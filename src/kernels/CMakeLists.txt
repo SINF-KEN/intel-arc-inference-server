@@ -2395,6 +2395,9 @@ if(B70_Q4EXP AND B70_MTP)
       add_ocloc_kernel(gdn_step_defer_M4_G1_RUNS4 SOURCE ${GDN_CL}
                        DEFINES ${GDN_DEFINES} DEFERRED=1 CTRL_PEND=30 PEND_PAR=1073152 M=4 RUNS=4 GDN_COLS=64
                        OPTIONS -cl-intel-256-GRF-per-thread)
+      add_ocloc_kernel(gdn_step_defer_M4_G1_RUNS4_C128 SOURCE ${GDN_CL}   # --bench-gdn-runs' 128-column arm
+                       DEFINES ${GDN_DEFINES} DEFERRED=1 CTRL_PEND=30 PEND_PAR=1073152 M=4 RUNS=4 GDN_COLS=128
+                       OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
     add_gemv_bf16_variant(${MM} 2560 2560 64 1)   # fc_embedding / fc_hidden
     add_ocloc_kernel(q4_mtp_M${MM}_SINGLE SOURCE ${Q4_CL}/q4_mtp.cl DEFINES ${CTRL_DEFINES} M=${MM} MTP_NORM_SINGLE=1)
@@ -2651,6 +2654,14 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
     if(MM EQUAL 8)   # the band-tree build GDN_COLS replaced (qwen4exp_kernels_test --bench-gdn-cols flash-next)
       add_ocloc_kernel(gdn_step_defer_M8_G1_BAND SOURCE ${GDN_CL}
                        DEFINES ${GDN_DEFINES} DEFERRED=1 CTRL_PEND=30 PEND_PAR=1073152 M=8)
+      # beside the drafter, the list over several requests' 8- and 4-row runs: every request's step in one launch
+      _q4e_add(gdn_step_defer_M8_G1_RUNS4 SOURCE ${GDN_CL}
+               DEFINES ${GDN_DEFINES} DEFERRED=1 CTRL_PEND=30 PEND_PAR=1073152 M=8 RUNS=4 GDN_COLS=64
+               OPTIONS -cl-intel-256-GRF-per-thread)
+      # two requests at 8 rows: 128 columns a work-group (kernels::qwen4exp::gdn_runs_cols)
+      _q4e_add(gdn_step_defer_M8_G1_RUNS4_C128 SOURCE ${GDN_CL}
+               DEFINES ${GDN_DEFINES} DEFERRED=1 CTRL_PEND=30 PEND_PAR=1073152 M=8 RUNS=4 GDN_COLS=128
+               OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
     _q4e_add(prep_gated_head_M${MM}_SIG SOURCE ${PREP_CL} DEFINES M=${MM} GDN_GATE_SIGMOID=1)
     _q4e_add(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
@@ -4609,10 +4620,20 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_test_kernel(gdn_step_defer_M${MM}${_gs}_G1_BAND SOURCE ${GDN_CL}
                          DEFINES ${_gdn} DEFERRED=1 CTRL_PEND=30 PEND_PAR=${_pend} M=${MM})
     endif()
-    if(MM EQUAL 4 AND E GREATER 0)   # the list over several requests' verifies: every request's step in one launch
-      q4_set_kernel(gdn_step_defer_M4${_gs}_G1_RUNS4 SOURCE ${GDN_CL}
-                    DEFINES ${_gdn} DEFERRED=1 CTRL_PEND=30 PEND_PAR=${_pend} M=4 RUNS=4 GDN_COLS=64
+    if((MM EQUAL 4 OR MM EQUAL 8) AND E GREATER 0)   # the list over several requests' verifies: every request's step
+      # in one launch, its runs at 4 rows (M 4), or beside the drafter one or two at 8 (M 8)
+      q4_set_kernel(gdn_step_defer_M${MM}${_gs}_G1_RUNS4 SOURCE ${GDN_CL}
+                    DEFINES ${_gdn} DEFERRED=1 CTRL_PEND=30 PEND_PAR=${_pend} M=${MM} RUNS=4 GDN_COLS=64
                     OPTIONS -cl-intel-256-GRF-per-thread)
+      if(MM EQUAL 8)   # two requests at 8 rows: 128 columns a work-group (kernels::qwen4exp::gdn_runs_cols)
+        q4_set_kernel(gdn_step_defer_M8${_gs}_G1_RUNS4_C128 SOURCE ${GDN_CL}
+                      DEFINES ${_gdn} DEFERRED=1 CTRL_PEND=30 PEND_PAR=${_pend} M=8 RUNS=4 GDN_COLS=128
+                      OPTIONS -cl-intel-256-GRF-per-thread)
+      else()   # --bench-gdn-runs' 128-column arm
+        q4_set_test_kernel(gdn_step_defer_M4${_gs}_G1_RUNS4_C128 SOURCE ${GDN_CL}
+                           DEFINES ${_gdn} DEFERRED=1 CTRL_PEND=30 PEND_PAR=${_pend} M=4 RUNS=4 GDN_COLS=128
+                           OPTIONS -cl-intel-256-GRF-per-thread)
+      endif()
     endif()
     q4_set_kernel(prep_gated_head_M${MM}${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=${MM} ${_sigd} ${_gh})
     # the attention prep (int4 S2 and the head's bf16 S1) and the sparse decode attention at the set's heads
@@ -5149,6 +5170,10 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
                      DEFINES ${CTRL_DEFINES} NEGA_OFF=${_conv} DTBIAS_OFF=${_dtb} ${_gh} DEFERRED=1 CTRL_PEND=30
                              PEND_PAR=${_pend} M=4 RUNS=4 GDN_COLS=64
                      OPTIONS -cl-intel-256-GRF-per-thread)
+        q4_set_test_kernel(gdn_step_defer_M4${_gs}_G1_RUNS4_C128 SOURCE ${GDN_CL}   # --bench-gdn-runs' 128 columns
+                           DEFINES ${CTRL_DEFINES} NEGA_OFF=${_conv} DTBIAS_OFF=${_dtb} ${_gh} DEFERRED=1 CTRL_PEND=30
+                                   PEND_PAR=${_pend} M=4 RUNS=4 GDN_COLS=128
+                           OPTIONS -cl-intel-256-GRF-per-thread)
       endif()
     endif()
     q4_tp_kernel(attn_prep_M${MM}${_ft} SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${_fa})
@@ -5215,6 +5240,17 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
         q4_set_test_kernel(gdn_step_defer_M${MM}${_gs}_G1_BAND SOURCE ${GDN_CL}
                            DEFINES ${CTRL_DEFINES} NEGA_OFF=${_conv} DTBIAS_OFF=${_dtb} ${_gh} DEFERRED=1 CTRL_PEND=30
                                    PEND_PAR=${_pend} M=${MM})
+      endif()
+      if(MM EQUAL 8 AND E GREATER 0)   # the drafter's list over several requests' 8- and 4-row runs: one launch
+        q4_tp_kernel(gdn_step_defer_M8${_gs}_G1_RUNS4 SOURCE ${GDN_CL}
+                     DEFINES ${CTRL_DEFINES} NEGA_OFF=${_conv} DTBIAS_OFF=${_dtb} ${_gh} DEFERRED=1 CTRL_PEND=30
+                             PEND_PAR=${_pend} M=8 RUNS=4 GDN_COLS=64
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+        # two requests at 8 rows: 128 columns a work-group (kernels::qwen4exp::gdn_runs_cols)
+        q4_tp_kernel(gdn_step_defer_M8${_gs}_G1_RUNS4_C128 SOURCE ${GDN_CL}
+                     DEFINES ${CTRL_DEFINES} NEGA_OFF=${_conv} DTBIAS_OFF=${_dtb} ${_gh} DEFERRED=1 CTRL_PEND=30
+                             PEND_PAR=${_pend} M=8 RUNS=4 GDN_COLS=128
+                     OPTIONS -cl-intel-256-GRF-per-thread)
       endif()
       q4_tp_kernel(prep_gated_head_M${MM}${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=${MM} ${_sigd} ${_gh})
       q4_tp_kernel(attn_prep_M${MM}${_ft} SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${_fa})
@@ -6612,8 +6648,9 @@ b70_write_variant_table(inkling2_prefill kernels::inkling2 kPrefillVariants B70_
 # d1 reads its answers off one pass (no decode): one sequence a pass, at most kernels::lfm3::kRows rows, every layer's
 # rows before the next layer. Shared sources at LFM3's shapes, each change behind the LFM3 define (every other
 # binary's command line and source unchanged): kol_prep.cl (the norm, the sandwich's post norm + add, the attention
-# prep with LFM3's gate and one-rounding RoPE, eps 1e-5), kol_pf_attn.cl (the 8-row flash over the pass's own rows:
-# `set` on the full layers, window 256), prefill/pf_embed.cl and prefill/pf_prep.cl's pf_res_fold at hidden 2048; the
+# prep with LFM3's gate and one-rounding RoPE, eps 1e-5), kol_pf_attn.cl (the flash over the pass's own rows: window
+# 256 in the 8-row form, `set` on the full layers in the query-in-the-lane form QLANE, its 8-row form kept for the
+# kernels test), prefill/pf_embed.cl and prefill/pf_prep.cl's pf_res_fold at hidden 2048; the
 # GEMMs are the shape-free pf_gemm builds over resident bf16 slabs. New: lfm3/lfm3_conv.cl, the short convolution.
 option(B70_LFM3 "build the LFM3 (d1-Omni-2B) prompt-pass variants" ON)
 set(LFM3_ROWS 65536)
@@ -6629,10 +6666,15 @@ b70_variant(lfm3 ROLE norm NAME lfm3_norm_M${LFM3_ROWS}_K2048_G16_W16 BUILD_IF B
             SOURCE ${KOL_CL}/kol_prep.cl DEFINES M=${LFM3_ROWS} K=2048 NORM_G=16 NORM_WGS=16 KOL_EPS=1e-5f)
 b70_variant(lfm3 ROLE post_add NAME lfm3_post_add_M${LFM3_ROWS}_K2048_G16 BUILD_IF B70_LFM3
             SOURCE ${KOL_CL}/kol_prep.cl DEFINES M=${LFM3_ROWS} K=2048 POST_G=16 KOL_EPS=1e-5f)
-b70_variant(lfm3 ROLE attn_prep NAME lfm3_attn_prep_M${LFM3_ROWS}_N3088_LD3328_Q16KV4 BUILD_IF B70_LFM3
+# attn_prep and conv: 0 over the bf16 GEMM's fp32 sums, 1 over the W8A8 GEMM's bf16 store (PART_BF16)
+b70_variant(lfm3 ROLE attn_prep 0 NAME lfm3_attn_prep_M${LFM3_ROWS}_N3088_LD3328_Q16KV4 BUILD_IF B70_LFM3
             SOURCE ${KOL_CL}/kol_prep.cl
             DEFINES ${CTRL_DEFINES} M=${LFM3_ROWS} QKV_N=3088 QKV_LD=3328 QKV_S=1 ${LFM3_HEADS} SLIDING=0 RING=0
                     LFM3=1 KOL_EPS=1e-5f)
+b70_variant(lfm3 ROLE attn_prep 1 NAME lfm3_attn_prep_M${LFM3_ROWS}_N3088_LD3328_Q16KV4_B16 BUILD_IF B70_LFM3
+            SOURCE ${KOL_CL}/kol_prep.cl
+            DEFINES ${CTRL_DEFINES} M=${LFM3_ROWS} QKV_N=3088 QKV_LD=3328 QKV_S=1 ${LFM3_HEADS} SLIDING=0 RING=0
+                    LFM3=1 KOL_EPS=1e-5f PART_BF16=1)
 foreach(SL 1 0)
   if(SL)
     set(_n lfm3_flash_attn_Q16KV4_W256)
@@ -6645,12 +6687,61 @@ foreach(SL 1 0)
               DEFINES KT=64 RPW=8 HPW=4 Q_HEADS=16 KV_HEADS=4 EXP2=0 EAGER=0 RING=0 LFM3=1 ${_w}
               OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
-b70_variant(lfm3 ROLE conv NAME lfm3_short_conv_D2048 BUILD_IF B70_LFM3
-            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_conv.cl DEFINES HIDDEN=2048)
+# the full layers' `set` mask on the transposed walk (kol_pf_attn.cl QLANE: the query in the lane, 16 rows a sub-group,
+# key tile 32): P as hi + lo bf16 halves (0, the pass's), or as one bf16 (1, PV_ONE)
+foreach(P1 0 1)
+  if(P1)
+    set(_n lfm3_flash_attn_Q16KV4_SET_QL_PV1)
+  else()
+    set(_n lfm3_flash_attn_Q16KV4_SET_QL)
+  endif()
+  b70_variant(lfm3 ROLE flash_set ${P1} NAME ${_n} BUILD_IF B70_LFM3 SOURCE ${KOL_CL}/kol_pf_attn.cl
+              DEFINES KT=32 RPW=16 HPW=4 Q_HEADS=16 KV_HEADS=4 EXP2=0 EAGER=0 RING=0 LFM3=1 WINDOW=0 QLANE=1
+                      PV_ONE=${P1} CVT=1
+              OPTIONS -cl-intel-256-GRF-per-thread)
+endforeach()
+# the sliding layers' window of 256 on the same transposed walk (QLANE, P hi + lo; key tile 64: 335.1 against 309.5 us a
+# layer at 4096 rows, card 1). CVT 1 in both: the hardware bf16 convert (bitwise; 4096 rows, 16 questions: `set`
+# 3075.6 -> 2947.0 us)
+b70_variant(lfm3 ROLE flash_window NAME lfm3_flash_attn_Q16KV4_W256_QL BUILD_IF B70_LFM3 SOURCE ${KOL_CL}/kol_pf_attn.cl
+            DEFINES KT=32 RPW=16 HPW=4 Q_HEADS=16 KV_HEADS=4 EXP2=0 EAGER=0 RING=0 LFM3=1 WINDOW=256 QLANE=1 PV_ONE=0
+                    CVT=1
+            OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(lfm3 ROLE conv 0 NAME lfm3_short_conv_D2048 BUILD_IF B70_LFM3
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_conv.cl DEFINES HIDDEN=2048 CVT=1)
+b70_variant(lfm3 ROLE conv 1 NAME lfm3_short_conv_D2048_B16 BUILD_IF B70_LFM3
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_conv.cl DEFINES HIDDEN=2048 PART_BF16=1 CVT=1)
+# W8A8: the convolution ending in out_proj's rotation and quantisation (CONV_QUANT, pf_quant_had's bytes; y not
+# written), at 1 or 4 sub-groups a 1024-block (HAD_SG; the pass binds 4 below 8k rows)
+foreach(HS 1 4)
+  b70_variant(lfm3 ROLE conv_quant ${HS} NAME lfm3_short_conv_quant_D2048_S${HS} BUILD_IF B70_LFM3
+              SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_conv.cl
+              DEFINES HIDDEN=2048 PART_BF16=1 CONV_QUANT=1 FWHT_FMA=1 HAD_SG=${HS} CVT=1)
+endforeach()
 # W8A8: a linear's bf16 input rotated by R_K and quantised a row (pf_quant_had; K 7680 zero-extended to 8192)
 b70_variant(lfm3 ROLE quant 2048 NAME lfm3_quant_had_K2048 BUILD_IF B70_LFM3
             SOURCE ${LFM3_PF}/pf_int8.cl DEFINES PF_QUANT_HAD=1 NBLK=2 FWHT_FMA=1)
 b70_variant(lfm3 ROLE quant 7680 NAME lfm3_quant_had_K7680 BUILD_IF B70_LFM3
             SOURCE ${LFM3_PF}/pf_int8.cl DEFINES PF_QUANT_HAD=1 NBLK=8 PAD_K=1 FWHT_FMA=1)
+# W8A8: the norm before a linear ending in the same rotation and quantisation (pf_norm_fused.cl NORM_QUANT, Kolibri's
+# norm): layer 0's (0: the embedded residual as it is) and the sandwich + next norm (1, over the GEMM's bf16 store);
+# the sandwich + next norm into bf16 x (pf_sandwich_norm: the bf16 pass over fp32 sums, W8A8's last sandwich over the
+# bf16 store, _B16); bitwise the launches they replace. Each at 1 or 4 sub-groups a 1024-block (HAD_SG; the pass binds
+# 4 below 1024 rows).
+foreach(HS 1 4)
+  b70_variant(lfm3 ROLE norm_quant 0 ${HS} NAME lfm3_norm_quant_K2048_G16_S${HS} BUILD_IF B70_LFM3
+              SOURCE ${LFM3_PF}/pf_norm_fused.cl
+              DEFINES K=2048 S_PREV=0 FOLD_G=16 NORM_QUANT=1 FWHT_FMA=1 KOL_NORM=1 KOL_EPS=1e-5f HAD_SG=${HS})
+  b70_variant(lfm3 ROLE norm_quant 1 ${HS} NAME lfm3_sandwich_quant_K2048_G16_S${HS} BUILD_IF B70_LFM3
+              SOURCE ${LFM3_PF}/pf_norm_fused.cl
+              DEFINES K=2048 S_PREV=1 FOLD_G=16 NORM_QUANT=1 FWHT_FMA=1 KOL_NORM=1 KOL_EPS=1e-5f SANDWICH=1 HAD_SG=${HS}
+                      PART_BF16=1)
+  b70_variant(lfm3 ROLE sandwich ${HS} 0 NAME lfm3_sandwich_K2048_G16_S${HS} BUILD_IF B70_LFM3
+              SOURCE ${LFM3_PF}/pf_norm_fused.cl
+              DEFINES K=2048 S_PREV=1 FOLD_G=16 KOL_NORM=1 KOL_EPS=1e-5f SANDWICH=1 HAD_SG=${HS})
+  b70_variant(lfm3 ROLE sandwich ${HS} 1 NAME lfm3_sandwich_K2048_G16_S${HS}_B16 BUILD_IF B70_LFM3
+              SOURCE ${LFM3_PF}/pf_norm_fused.cl
+              DEFINES K=2048 S_PREV=1 FOLD_G=16 KOL_NORM=1 KOL_EPS=1e-5f SANDWICH=1 HAD_SG=${HS} PART_BF16=1)
+endforeach()
 b70_write_variant_table(lfm3 kernels::lfm3 kVariants B70_LFM3_KERNELS)
 # ==== LFM3 text model (d1-Omni-2B) one-pass prompt ==== (end) ====

@@ -43,6 +43,7 @@
 
 #include "cli/bench_prompt.h"
 #include "cli/dflash_args.h"   // --spec dflash
+#include "cli/drafter_origin.h"
 #include "cli/dropped_models.h"
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
@@ -973,8 +974,9 @@ int run_inkling(const std::string& path, const Flags& f) {
     if (!f.dump_taps.empty()) return dump_inkling_taps(*one, f, ids, n, chunk, path, desc.draft.taps);
   }
   if (draft && checkpoint.dflash())
-    std::print(stderr, "Inkling DFlash 2 drafter: {}\n",
-               weights.draft_format == loader::DraftFormat::Int4G64 ? "packed int4 g64" : "int8 at load");
+    std::print(stderr, "Inkling DFlash 2 drafter: {}{}\n",
+               weights.draft_format == loader::DraftFormat::Int4G64 ? "packed int4 g64" : "int8 at load",
+               cli::drafter_origin::describe(cli::drafter_origin::read(f.draft_model.value)));
   if (int8_pass)
     std::print(stderr, "Inkling prompt pass: int8 - the attention linears int8 (rotated), int8 attention scores on the "
                "int8 cache, the pass's intermediate rows in bf16; {}\n",

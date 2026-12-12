@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -460,10 +461,79 @@ inline std::vector<uint32_t> verify_row_widths(const std::vector<uint32_t>& ks, 
   }
   return {};
 }
-// A step of two requests at 4 rows each beside the drafter in their 8-row list (one draft pass, the shared rows at 8)
-// against a 16-row one (two passes), measured (qwen4_dflash_rounds rows, 4k, int8 KV; draft + verify + commit): one
-// card 15.39 / 23.07 ms; tp 12.97 / 22.37 (kTpRowsPrice8).
-inline constexpr double kRowsPrice8 = 0.67, kTpRowsPrice8 = 0.58;
+// The static depth by requests: the drafts a run verifies at most in a row group of `n` requests beside the drafter -
+// the group's kWideRows rows split by its requests (16 / n - 1, within the lists' 4- and 8-row runs): alone its own
+// lists' deepest (`eight`: the 8-row lists built, K 7), two 8 rows each (`two8`: their list built), three one at 8 rows
+// and two at 4 (`one8`: those lists built; which one is rows_group_price's deal), four 4 rows each.
+inline uint32_t group_max_k(uint32_t n, bool two8, bool one8, bool eight) {
+  if (n == 1) return eight ? kDfRows - 1 : kMaxDraft;
+  return (n == 2 && two8) || (n == 3 && one8) ? kDfRows - 1 : kMaxDraft;
+}
+// tp's row groups over `seqs` requests: up to kWideRows / kVerifyRows requests one group, past that two, requests
+// rows_group1(seqs).. the second's (0: one group). A step verifies each group's runs on their own list, one group after
+// the other.
+inline uint32_t rows_group1(uint32_t seqs) { return seqs * kVerifyRows > kWideRows ? (seqs + 1) / 2 : 0; }
+// What a step over several requests' rows beside the drafter costs, ms at 4k (int8 KV, Qwen4-35B-A3B; the scheduler's
+// deal reads only their ratios): a row group's drafting runs in the drafter's batched passes (a pass takes runs while
+// their blocks fit the drafter's rows, TapDrafter::draft_rows_max - 8 for this drafter), then the verify list its runs
+// take. The commits are left out (each request commits its kept rows whatever the list). Measured with
+// qwen4_dflash_rounds rows (the medians of 32 steps) and stop (one request's verify by rows, the median of 8):
+//   - list16: the 16-row list of two requests at 8 rows each, three at 4, four at 4 - one card 17.33 / 17.37 / 18.69,
+//     tp 14.74 / 14.85 / 15.54; list84: three with one at 8 rows - 18.60, tp 15.46;
+//   - list8: two requests at 4 rows each in their 8-row list - one card 12.95, tp 10.04;
+//   - pass: one batched draft pass, the steps' draft medians over their passes (1 to 4) - one card 1.26, tp 1.34 (a
+//     lone request's own pass is 1.02 / 0.84);
+//   - own: a group's lone run, its own verify of k drafts at k + 1 rows (own[k]): one card 7.04 at 1 row, 11.74 at
+//     8; tp 5.37 / 9.40.
+// tp past 4 requests verifies one group's list after the other's: 5 / 6 / 7 / 8 requests at K 3 measured 24.13 / 25.53
+// / 30.51 / 31.14 ms against the groups' 24.22 / 25.58 / 30.39 / 31.08 here.
+// Qwen3.8-Flash-Next runs on the same engines; its several requests step a request a thread (its drafter has no batched
+// draft), so this table prices no step of it.
+struct RowsPrice {
+  std::array<double, 3> list16;   // two, three, four requests
+  double list84, list8, pass;
+  std::array<double, kDfRows> own;
+};
+inline constexpr RowsPrice kRowsPriceOneCard{{17.33, 17.37, 18.69}, 18.60, 12.95, 1.26,
+                                             {7.04, 7.98, 8.95, 9.50, 10.14, 10.81, 11.42, 11.74}};
+inline constexpr RowsPrice kRowsPriceTp{
+    {14.74, 14.85, 15.54}, 15.46, 10.04, 1.34, {5.37, 6.75, 8.10, 8.68, 8.04, 8.56, 8.98, 9.40}};
+// One row group's step over runs of these drafts (call order): a lone run its own verify and draft pass; else the list
+// verify_row_widths gives them (two at 4 rows each their 8-row list where `two8`) and the drafter's passes over the
+// runs that draft, packed in call order while their rows fit `cap` (as draft_tap_rows packs them). Infinity where no
+// list takes them.
+inline double rows_group_price(const RowsPrice& p, const std::vector<uint32_t>& ks, bool two8, bool one8,
+                               uint32_t cap) {
+  constexpr double none = std::numeric_limits<double>::infinity();
+  if (ks.size() == 1) return ks[0] < kDfRows ? p.own[ks[0]] + (ks[0] > 0 ? p.pass : 0.0) : none;
+  const std::vector<uint32_t> w = verify_row_widths(ks, two8, one8);
+  if (w.empty()) return none;
+  const bool wide = std::ranges::any_of(w, [](uint32_t x) { return x > kVerifyRows; });
+  double ms = ks.size() == 2 && two8 && !wide ? p.list8
+              : ks.size() == 3 && wide         ? p.list84
+                                               : p.list16[ks.size() - 2];
+  uint32_t rows = 0;   // the open pass's
+  for (uint32_t k : ks) {
+    if (k == 0) continue;
+    if (rows + k + 1 > cap) {
+      ms += p.pass;
+      rows = 0;
+    }
+    rows += k + 1;
+  }
+  return rows > 0 ? ms + p.pass : ms;
+}
+// A step over runs in row groups (run i in group[i]; each group's built lists in `two8` / `one8`): each group's price,
+// the groups one after the other.
+inline double rows_step_price(const RowsPrice& p, const std::vector<uint32_t>& group, const std::vector<uint32_t>& ks,
+                              const std::array<bool, 2>& two8, const std::array<bool, 2>& one8, uint32_t cap) {
+  std::array<std::vector<uint32_t>, 2> part;
+  for (size_t i = 0; i < ks.size(); ++i) part[group[i]].push_back(ks[i]);
+  double ms = 0;
+  for (uint32_t g = 0; g < 2; ++g)
+    if (!part[g].empty()) ms += rows_group_price(p, part[g], two8[g], one8[g], cap);
+  return ms;
+}
 // `pre_fc_norm_hidden`: vLLM's single RMS over the 4 x 2560 values (the only form).
 // draft attention: draft steps 1.. REUSE draft step 0's selection (vLLM's opt-in
 // index_share_for_mtp_iteration - it is not vLLM's default). The `fresh` arm (vLLM's default: select on

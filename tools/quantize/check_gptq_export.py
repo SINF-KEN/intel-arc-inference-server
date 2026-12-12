@@ -44,7 +44,8 @@ matter (every .qzeros word, every .scales f16, every .g_idx):
            has one; config.json keeps the source's architectures and dflash_config; and
            dflash_recipe.json records a 40-hex AutoRound commit and this recipe (W4A16, the
            group, sym, auto_round:auto_gptq, no quant_lm_head, the dflash_config's block size and
-           tap layers, no request of the held-out opencode-session-2), README.md the commit.
+           tap layers, no request of the held-out opencode-session-2), README.md the commit; README.md,
+           dflash_recipe.json and config.json name no local path (/home/..., /Users/...).
 
 numpy is the only dependency (no torch): any venv with numpy, or on the Mac
 `uv run --with numpy`. Exit 0 and one VERIFIED line, or exit 1 with every
@@ -208,6 +209,12 @@ def check_dflash(d, src_dir, ts, group, fails):
         rd = os.path.join(d, "README.md")
         if not os.path.isfile(rd) or commit not in open(rd).read():
             fails.append("dflash: README.md does not record the AutoRound commit")
+    for name in ("README.md", "dflash_recipe.json", "config.json"):   # what ships names no machine's folders
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            local = re.findall(r"(?:/home/|/Users/)[^\s'\"`)]*", open(p).read())
+            if local:
+                fails.append(f"dflash: {name} names a local path ({local[0]})")
     return len(packed), kept, commit
 
 

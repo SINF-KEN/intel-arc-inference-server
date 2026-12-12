@@ -25,6 +25,8 @@ using prefill::PtrArg;
 
 namespace {
 uint32_t pad256(uint32_t n) { return (n + 255) / 256 * 256; }
+// W8A8 split-K's int32 slices: at most a 128 x 256 tile a core
+constexpr size_t kSplitKBytes = size_t(kernels::kBuiltXeCores) * 128 * 256 * 4;
 }  // namespace
 
 // A layer linear on the card: bf16 [K][ld] (ld = pad256(N)), or W8A8's int8 VNNI-4 [Kq / 4][ld] u32 (ld = Np, a
@@ -115,7 +117,14 @@ Pass::Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8)
     L.kind = d_.kinds[l];
     if (L.kind == model::Lfm3Layer::Conv) {
       L.mix_in = lin(p + "conv.in_proj", 3 * H, H, plain(p + "conv.in_proj.weight", 3 * H, H));
-      L.conv_taps = vec(p + "conv.conv.weight", uint64_t(H) * d_.conv_taps);
+      {   // the taps tap-major, [conv_taps][H] (lfm3_conv.cl): one tap's channels in one block read
+        const uint32_t T = d_.conv_taps;
+        const std::vector<float> t = ck.f32(p + "conv.conv.weight", uint64_t(H) * T);
+        std::vector<float> tm(t.size());
+        for (uint32_t c = 0; c < H; ++c)
+          for (uint32_t k = 0; k < T; ++k) tm[size_t(k) * H + c] = t[size_t(c) * T + k];
+        L.conv_taps = mk(tm.data(), tm.size() * 4);
+      }
       L.mix_out = lin(p + "conv.out_proj", H, H, plain(p + "conv.out_proj.weight", H, H));
     } else {
       const std::string a = p + "self_attn.";
@@ -157,29 +166,56 @@ Pass::Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8)
 
 Pass::~Pass() = default;
 
-// out = x W: bf16 x [C][K] -> fp32 [C][w.ld] (silu: bf16 [C][N / 2], gate||up's SiLU epilogue)
-void Pass::linear(const Lin& w, const l0::Mem& x, uint32_t C, l0::Mem& out, bool silu) {
-  if (!w8a8_) {
-    const GemmBatch gb{C, w.K, w.ld, 1, w.K, w.ld, silu ? 0 : w.ld, 0, 0, 0};
-    if (silu)
-      prefill::gemm_l0_silu(cx_, kc_, gb, x.as<uint16_t>(), w.w->as<uint16_t>(), out.as<uint16_t>(), w.N / 2, false);
-    else
-      prefill::gemm_l0(cx_, kc_, gb, x.as<uint16_t>(), w.w->as<uint16_t>(), out.as<float>(), false);
-    return;
-  }
-  const uint32_t Mp = pad256(C), Kq = (w.K + 1023) / 1024 * 1024;
-  // the columns computed: N rounded to the GEMM's 256 (q||k||v||gate: 3328 of the file's 4096)
-  const uint32_t N = pad256(w.N), ldc = silu ? w.N / 2 : N;
+const l0::Mem& Pass::signs(uint32_t Kq) {
   auto sg = signs_.find(Kq);
   if (sg == signs_.end()) {
     const std::vector<float> v = prefill::int8_signs(Kq);
     sg = signs_.emplace(Kq, up(v.data(), v.size() * 4)).first;
   }
-  cx_.launch(kc_(kl::quant_variant(w.K), "pf_quant_had"), Mp, 1, 1,
-             {PtrArg(x.ptr()), PtrArg(sg->second.ptr()), PtrArg(xq_->ptr()), PtrArg(xs_->ptr()), arg_val(w.K)});
-  const std::string gv = kernels::pf_gemm_i8_variant(silu);
-  const uint32_t wgm = kernels::pf_gemm_i8_wg_m(Kq, N, Mp);
-  l0::Kernel& gemm = kc_(wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gv) : gv, "pf_gemm_i8");
+  return sg->second;
+}
+
+// out = x W: bf16 x [C][K] -> fp32 [C][w.ld] (silu: bf16 [C][N / 2], gate||up's SiLU epilogue). W8A8: x null when
+// the norm or the conv before wrote the rows rotated and quantised (xq_, xs_); b16: out bf16 [C][N] (pf_gemm_i8_B16's store,
+// rne of the fp32 sums: the words its readers round them to).
+void Pass::linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool silu, bool b16) {
+  if (!w8a8_) {
+    const GemmBatch gb{C, w.K, w.ld, 1, w.K, w.ld, silu ? 0 : w.ld, 0, 0, 0};
+    if (silu)
+      prefill::gemm_l0_silu(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<uint16_t>(), w.N / 2, false);
+    else
+      prefill::gemm_l0(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<float>(), false);
+    return;
+  }
+  const uint32_t Mp = pad256(C), Kq = (w.K + 1023) / 1024 * 1024;
+  // the columns computed: N rounded to the GEMM's 256 (q||k||v||gate: 3328 of the file's 4096)
+  const uint32_t N = pad256(w.N), ldc = silu ? w.N / 2 : N;
+  if (x)
+    cx_.launch(kc_(kl::quant_variant(w.K), "pf_quant_had"), Mp, 1, 1,
+               {PtrArg(x->ptr()), PtrArg(signs(Kq).ptr()), PtrArg(xq_->ptr()), PtrArg(xs_->ptr()), arg_val(w.K)});
+  const std::string gv = b16 ? "pf_gemm_i8_B16" : kernels::pf_gemm_i8_variant(silu);
+  // in_proj, q||k||v||gate and gate||up (more than 8 column blocks): 128-row work-groups in groups of 8 row blocks,
+  // so a wave reads a weight column block once for 8 row blocks (probe_i8_tile, card 1, 4096 rows: gate||up 1.059 ->
+  // 0.998 ms, in_proj 0.476 -> 0.429); out / o_proj and w2 (8) by the table
+  const bool wide = N / kernels::kPfGemmI8WgN > 8;
+  const uint32_t wgm = wide ? 128 : kernels::pf_gemm_i8_wg_m(Kq, N, Mp);
+  l0::Kernel& gemm = kc_(wide         ? kernels::pf_gemm_i8_m128_rg8_variant(gv)
+                         : wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gv)
+                                      : gv,
+                         "pf_gemm_i8");
+  // w2 at 256 rows (K 8192, 16 work-groups on 32 cores): K split over the cores in int32 slices, their sum scaled by
+  // pf_gemm_i8_skred - the same bytes (probe_i8_tile, card 1: 0.092 -> 0.060 ms)
+  const uint32_t wgs = Mp / wgm * (N / kernels::kPfGemmI8WgN);
+  if (wgm == 128 && Kq >= 8192 && wgs < kernels::kBuiltXeCores) {
+    const uint32_t splits = kernels::kBuiltXeCores / wgs;
+    cx_.launch(kc_("pf_gemm_i8_M128_SK", "pf_gemm_i8"), Mp / wgm, N / kernels::kPfGemmI8WgN, splits,
+               {PtrArg(xq_->ptr()), PtrArg(xs_->ptr()), PtrArg(w.w->ptr()), PtrArg(w.ws->ptr()), PtrArg(sk_->ptr()),
+                arg_val(Mp), arg_val(Kq), arg_val(N), arg_val(Kq / 2), arg_val(w.ld), arg_val(N)});
+    cx_.launch(kc_(b16 ? "pf_gemm_i8_skred_B16" : "pf_gemm_i8_skred", "pf_gemm_i8_skred"), N / 256, Mp, 1,
+               {PtrArg(sk_->ptr()), PtrArg(xs_->ptr()), PtrArg(w.ws->ptr()), PtrArg(out.ptr()), arg_val(Mp),
+                arg_val(N), arg_val(ldc), arg_val(splits)});
+    return;
+  }
   if (silu)
     cx_.launch(gemm, Mp / wgm, N / kernels::kPfGemmI8WgN, 1,
                {PtrArg(xq_->ptr()), PtrArg(xs_->ptr()), PtrArg(w.w->ptr()), PtrArg(w.ws->ptr()), PtrArg(out.ptr()),
@@ -193,9 +229,9 @@ void Pass::linear(const Lin& w, const l0::Mem& x, uint32_t C, l0::Mem& out, bool
 
 size_t Pass::scratch_bytes(const model::Lfm3Desc& d, uint32_t rows, uint32_t head_rows, bool w8a8) {
   const size_t R = pad256(rows), H = d.hidden, hr = head_rows == 0 ? 0 : pad256(head_rows);
-  const size_t q8 = w8a8 ? R * 8192 + R * 4 : 0;
-  return R * 4 + R * H * 2 * 4 /* resid, x, y, a */ + R * 3 * H * 4 + R * d.inter * 2 + R * d.q_n() * 4 +
-         R * d.kv_n() * 2 * 2 + R * d.q_heads * 4 + R * 8 + size_t(2) * kl::kG * kMaxRows * 4 +
+  const size_t q8 = w8a8 ? R * 8192 + R * 4 + kSplitKBytes : 0;
+  return R * 4 + R * H * 2 * 3 /* resid, x, y */ + R * 3 * H * 4 + R * d.inter * 2 + R * d.q_n() * 2 +
+         R * d.kv_n() * 2 * 2 + R * d.q_heads * 4 + R * 8 + size_t(kl::kG) * kMaxRows * 4 +
          hr * H * 2 + hr * d.vocab * 4 + q8;
 }
 
@@ -231,8 +267,7 @@ void Pass::reserve(uint32_t rows) {
   part_ = dev(size_t(R) * 3 * H * 4);   // in_proj's 6144 columns, the widest fp32 output
   y_ = dev(size_t(R) * H * 2);
   h_ = dev(size_t(R) * d_.inter * 2);
-  a_ = dev(size_t(R) * H * 2);
-  aq_ = dev(size_t(R) * d_.q_n() * 4);
+  aq_ = dev(size_t(R) * d_.q_n() * 2);
   k_ = dev(size_t(R) * d_.kv_n() * 2);
   v_ = dev(size_t(R) * d_.kv_n() * 2);
   gate_ = dev(size_t(R) * d_.q_heads * 4);
@@ -240,11 +275,9 @@ void Pass::reserve(uint32_t rows) {
   if (w8a8_) {
     xq_ = dev(size_t(R) * 8192);   // the widest rotated K: w2's 7680 zero-extended
     xs_ = dev(size_t(R) * 4);
+    if (!sk_) sk_ = dev(kSplitKBytes);
   }
-  if (!sumsq_r_) {
-    sumsq_r_ = dev(size_t(kl::kG) * kMaxRows * 4);
-    sumsq_a_ = dev(size_t(kl::kG) * kMaxRows * 4);
-  }
+  if (!sumsq_r_) sumsq_r_ = dev(size_t(kl::kG) * kMaxRows * 4);
   cap_ = R;
 }
 
@@ -267,6 +300,10 @@ Answer Pass::run(const Sequence& s) {
   ctrl->pos = 0;
   ctrl->n_active = C;
 
+  (void)cx_.take_launch_metrics();   // B70_PREFILL_PROFILE: this pass's launches only
+  const size_t first = cx_.launches();
+  std::vector<std::pair<size_t, const char*>> stages;   // the launch each stage starts at
+  auto stage = [&](const char* name) { stages.emplace_back(cx_.launches() - first, name); };
   const auto t0 = std::chrono::steady_clock::now();
   auto go = [&](const std::string& v, const char* e, uint32_t gx, uint32_t gy, uint32_t gz,
                 std::initializer_list<prefill::KernelArg> args) { cx_.launch(kc_(v, e), gx, gy, gz, args); };
@@ -274,43 +311,87 @@ Answer Pass::run(const Sequence& s) {
     go(kl::norm_variant(), "kol_norm_finish", kl::kNormW, C, 1,
        {PtrArg(sumsq_r_->ptr()), PtrArg(resid_->ptr()), PtrArg(w.ptr()), PtrArg(x_->ptr())});
   };
-  auto sandwich = [&](const l0::Mem& w) {   // part [C][H] -> a, Σa²; resid += post_norm(a); Σ resid²
-    go(kl::fold_variant(true), "pf_res_fold", G, C, 1,
-       {PtrArg(part_->ptr()), PtrArg(a_->ptr()), PtrArg(sumsq_a_->ptr()), arg_val(M)});
-    go(kl::post_add_variant(), "kol_post_add", G, C, 1,
-       {PtrArg(sumsq_a_->ptr()), PtrArg(a_->ptr()), PtrArg(w.ptr()), PtrArg(resid_->ptr()), PtrArg(sumsq_r_->ptr())});
+  // the fused norms below 1024 rows with 4 sub-groups a 1024-block (more lanes a row: the 47 W8A8 sandwiches at 200
+  // rows 1.08 -> 0.41 ms, card 1), from 1024 rows 1 (4096: 8.37 against 8.28 ms, 16384: 29.3 against 30.4)
+  const unsigned hsg = C < 1024 ? 4 : 1;
+  // W8A8: in_proj, q||k||v||gate, out / o_proj and w2 stored as bf16 for the conv, the attention prep and the sandwich
+  // (half the bytes written and read; the same words those readers made of the fp32 sums)
+  const bool b16 = w8a8_;
+  // part [C][H] -> a, Σa²; resid += post_norm(a); x = next(resid) in one launch - W8A8 with a linear after: x's rows
+  // rotated and quantised into xq_ / xs_
+  auto sandwich = [&](const l0::Mem& post, const l0::Mem& next, bool quant) {
+    if (quant)
+      go(kl::norm_quant_variant(true, hsg), "pf_sandwich_norm_quant", 1, C, 1,
+         {PtrArg(part_->ptr()), PtrArg(resid_->ptr()), PtrArg(post.ptr()), PtrArg(next.ptr()),
+          PtrArg(signs(H).ptr()), PtrArg(xq_->ptr()), PtrArg(xs_->ptr())});
+    else
+      go(kl::sandwich_variant(hsg, b16), "pf_sandwich_norm", 1, C, 1,
+         {PtrArg(part_->ptr()), PtrArg(resid_->ptr()), PtrArg(post.ptr()), PtrArg(next.ptr()), PtrArg(x_->ptr())});
   };
+  const l0::Mem* xin = w8a8_ ? nullptr : x_.get();   // a norm's output as a linear reads it
 
+  stage("embed");
   go(kl::embed_variant(), "pf_embed_gather", 1, C, 1,
      {PtrArg(ids_->ptr()), PtrArg(embed_->ptr()), PtrArg(resid_->ptr()), arg_val(C)});
-  go(kl::fold_variant(false), "pf_res_fold", G, C, 1,
-     {PtrArg(part_->ptr()), PtrArg(resid_->ptr()), PtrArg(sumsq_r_->ptr()), arg_val(M)});
-  for (const Layer& L : layers_) {
-    norm(*L.norm_op);
+  stage("norm");
+  if (w8a8_) {
+    go(kl::norm_quant_variant(false, hsg), "pf_res_norm_quant", 1, C, 1,
+       {PtrArg(part_->ptr()), PtrArg(resid_->ptr()), PtrArg(layers_[0].norm_op->ptr()), PtrArg(signs(H).ptr()),
+        PtrArg(xq_->ptr()), PtrArg(xs_->ptr()), arg_val(M)});
+  } else {
+    go(kl::fold_variant(false), "pf_res_fold", G, C, 1,
+       {PtrArg(part_->ptr()), PtrArg(resid_->ptr()), PtrArg(sumsq_r_->ptr()), arg_val(M)});
+    norm(*layers_[0].norm_op);
+  }
+  for (size_t l = 0; l < layers_.size(); ++l) {
+    const Layer& L = layers_[l];
     if (L.kind == model::Lfm3Layer::Conv) {
-      linear(L.mix_in, *x_, C, *part_, false);
-      go(kl::conv_variant(), "lfm3_short_conv", H / kl::kConvWg, C, 1,
-         {PtrArg(part_->ptr()), PtrArg(L.conv_taps->ptr()), PtrArg(y_->ptr()), arg_val(C)});
+      stage("conv_in");
+      linear(L.mix_in, xin, C, *part_, false, b16);
+      stage("conv");
+      // W8A8: out_proj's operand rotated and quantised by the conv itself (lfm3_kernels_test --bench-quant-fold, card
+      // 1, conv + pf_quant_had -> fused: 200 rows 14.5 -> 9.3 us at 4, 1k 55.7 -> 34.5 at 1, 4k 299.3 -> 167.5, 16k
+      // 1270.2 -> 659.4), 4 sub-groups a block below 8k rows (the taps tap-major and the hardware bf16 convert, 1 / 4:
+      // 1k 26.7 / 27.0, 4k 147.1 / 135.5, 16k 523.9 / 536.9)
+      if (w8a8_)
+        go(kl::conv_quant_variant(C < 8192 ? 4 : 1), "lfm3_short_conv_quant", 1, C, 1,
+           {PtrArg(part_->ptr()), PtrArg(L.conv_taps->ptr()), PtrArg(signs(H).ptr()), PtrArg(xq_->ptr()),
+            PtrArg(xs_->ptr())});
+      else
+        go(kl::conv_variant(b16), "lfm3_short_conv", H / kl::kConvWg, C, 1,
+           {PtrArg(part_->ptr()), PtrArg(L.conv_taps->ptr()), PtrArg(y_->ptr()), arg_val(C)});
     } else {
       const bool sliding = L.kind == model::Lfm3Layer::Sliding;
-      linear(L.mix_in, *x_, C, *part_, false);
-      go(kl::attn_prep_variant(), "kol_attn_prep", d_.q_heads + 2 * d_.kv_heads, C, 1,
+      stage("qkvg");
+      linear(L.mix_in, xin, C, *part_, false, b16);
+      stage("attn_prep");
+      // one sub-group a head, q out as bf16 (lfm3_kernels_test --bench-prep, card 1: 4k rows 102.8 us, 85 % of its
+      // bytes at 600 GB/s; one work-group a head and fp32 q: 327 us)
+      go(kl::attn_prep_variant(b16), "kol_attn_prep", 1, C, 1,
          {PtrArg(ctrl_->ptr()), PtrArg(part_->ptr()), PtrArg(L.qk_norm->ptr()),
           PtrArg((sliding ? rope_sliding_ : rope_full_)->ptr()), PtrArg(aq_->ptr()), PtrArg(k_->ptr()),
           PtrArg(v_->ptr()), PtrArg(gate_->ptr())});
-      go(kl::flash_variant(sliding), "kol_pf_flash_attn", (C + kl::kRpw - 1) / kl::kRpw, d_.kv_heads,
-         d_.q_heads / d_.kv_heads / kl::kHpw,
+      stage(sliding ? "flash_sliding" : "flash_full");
+      // the query in the lane, 16 rows a sub-group (lfm3_kernels_test --bench-flash, card 1, the window against the
+      // 8-row form: 1k rows 103.8 -> 69.1 us, 4k 436.2 -> 309.5, 16k 1831.8 -> 1129.2)
+      const uint32_t rpw = kl::kSetRpw;
+      go(sliding ? kl::flash_window_variant() : kl::flash_set_variant(false), "kol_pf_flash_attn", (C + rpw - 1) / rpw,
+         d_.kv_heads, d_.q_heads / d_.kv_heads / kl::kHpw,
          {PtrArg(aq_->ptr()), PtrArg(k_->ptr()), PtrArg(v_->ptr()), PtrArg(y_->ptr()), arg_val(0u), arg_val(C),
           arg_val(s.state_len), PtrArg(span_->ptr()), PtrArg(gate_->ptr())});
     }
-    linear(L.mix_out, *y_, C, *part_, false);
-    sandwich(*L.norm_post_op);
-    norm(*L.norm_ffn);
-    linear(L.w13, *x_, C, *h_, true);
-    linear(L.w2, *h_, C, *part_, false);
-    sandwich(*L.norm_post_ffn);
+    stage(L.kind == model::Lfm3Layer::Conv ? "conv_out" : "o_proj");
+    linear(L.mix_out, w8a8_ && L.kind == model::Lfm3Layer::Conv ? nullptr : y_.get(), C, *part_, false, b16);
+    stage("sandwich");
+    sandwich(*L.norm_post_op, *L.norm_ffn, w8a8_);
+    stage("w13");
+    linear(L.w13, xin, C, *h_, true);
+    stage("w2");
+    linear(L.w2, h_.get(), C, *part_, false, b16);
+    stage("sandwich");
+    const bool last = l + 1 == layers_.size();
+    sandwich(*L.norm_post_ffn, last ? *final_norm_ : *layers_[l + 1].norm_op, w8a8_ && !last);   // the head: bf16
   }
-  norm(*final_norm_);
 
   // the head at the code slots: their rows gathered, x [pad256(n)][H] against the tied embedding [vocab][H]
   const uint32_t nh = uint32_t(s.head_rows.size());
@@ -323,12 +404,20 @@ Answer Pass::run(const Sequence& s) {
     cx_.wait();
     for (uint32_t j = 0; j < nh; ++j)
       imm.copy(head_x_->as<uint16_t>() + size_t(j) * H, x_->as<uint16_t>() + size_t(s.head_rows[j]) * H, size_t(H) * 2);
+    stage("head");
     const GemmBatch gb{nh, H, d_.vocab, 1, H, H, d_.vocab, 0, 0, 0};
     prefill::gemm_l0(cx_, kc_, gb, head_x_->as<uint16_t>(), embed_->as<uint16_t>(), logits_->as<float>(), true);
   }
   cx_.wait();
   Answer out;
   out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const auto metrics = cx_.take_launch_metrics();
+  for (size_t i = 0, st = 0; i < metrics.each.size(); ++i) {
+    while (st + 1 < stages.size() && stages[st + 1].first <= i) ++st;
+    auto& e = out.profile[{stages[st].second, metrics.each[i].first}];
+    ++e.first;
+    e.second += metrics.each[i].second;
+  }
   out.slot_hidden.resize(s.slot_rows.size() * H);
   for (size_t j = 0; j < s.slot_rows.size(); ++j)
     imm.copy(out.slot_hidden.data() + j * H, x_->as<uint16_t>() + size_t(s.slot_rows[j]) * H, size_t(H) * 2);

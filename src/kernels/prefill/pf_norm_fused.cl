@@ -22,6 +22,15 @@
 //      is written: bitwise the five launches (gather, fold + finish twice).
 // NORM_QUANT: kernels pf_res_norm_quant and pf_norm_finish_quant (below), the int8 prompt pass's norm ending in
 //   pf_quant_had's rotation and quantisation.
+// KOL_NORM (NORM_QUANT only): the norm in Kolibri's form, kol_prep.cl's kol_norm_finish - x̂ rounded first and plain
+//   w, rne(f32(rne(r · rstd)) · w[k]), eps KOL_EPS (default 1e-6f) - LFM3's (d1-Omni-2B) W8A8 pass.
+// SANDWICH (NORM_QUANT, KOL_NORM, S_PREV 1): kernel pf_sandwich_norm_quant in place of pf_res_norm_quant - LFM3's
+//   sandwich and the next norm in one launch: a = rne(0.0f + partials), resid = rne(resid + post_norm(a)), then the
+//   norm of the new residual, rotated and quantised; bitwise pf_res_fold _Z + kol_post_add + kol_norm_finish +
+//   pf_quant_had (a, x and the group sums are not written). Without NORM_QUANT, kernel pf_sandwich_norm: the same
+//   walk ending in the norm's bf16 rows x (LFM3's bf16 pass, and its W8A8 pass's last sandwich before the head);
+//   bitwise pf_res_fold _Z + kol_post_add + kol_norm_finish.
+// PART_BF16 (SANDWICH): the sub-block's output arrives as the int8 GEMM's bf16 store, rne(partials), a's words.
 
 #ifndef K
 #error "pf_norm_fused: K (the hidden size) must be defined"
@@ -50,6 +59,21 @@
 #endif
 #ifndef NORM_QUANT
 #define NORM_QUANT 0
+#endif
+#ifndef KOL_NORM
+#define KOL_NORM 0
+#endif
+#ifndef KOL_EPS
+#define KOL_EPS 1e-6f
+#endif
+#ifndef SANDWICH
+#define SANDWICH 0
+#endif
+#if KOL_NORM && !(NORM_QUANT || SANDWICH)
+#error "pf_norm_fused: KOL_NORM is built only for NORM_QUANT and SANDWICH"
+#endif
+#if SANDWICH && !(KOL_NORM && S_PREV == 1)
+#error "pf_norm_fused: SANDWICH folds a sub-block's output (S_PREV 1) into Kolibri's norm (KOL_NORM)"
 #endif
 #if defined(MTP_FRONT) && S_PREV != 0
 #error "pf_norm_fused: MTP_FRONT norms rows as they are (S_PREV 0)"
@@ -84,39 +108,214 @@ __attribute__((always_inline)) inline void fold_group_sums(__local const float* 
   }
 }
 
-#if NORM_QUANT
+#if NORM_QUANT || SANDWICH
 // pf_res_norm_quant: the int8 prompt pass's norm whose only reader is an int8 linear (the post-attention norm before
 // gate||up) - the rows go straight into pf_had.h's rotation and quantisation, the int8 words and scale pf_quant_had
-// makes of the bf16 rows pf_res_norm writes; x is not written. Grid (1, M), NBLK sub-groups a row: sub-group b holds
-// 1024-block b, lane l element 16 j + l in v[j] (pf_quant_had's layout) for the fold and the norm alike; the group
-// sums are the tree above over the same squares. xq [M][K] int8, xs [M], sgn the rotation's signs over K.
+// makes of the bf16 rows pf_res_norm writes; x is not written. Grid (1, M), NBLK HAD_SG sub-groups a row: sub-group
+// (b, s) holds j = s NQ_J + i of 1024-block b, lane l element 16 j + l in v[i] (pf_quant_had's layout at HAD_SG 1)
+// for the fold and the norm alike. The group sums are fold_group_sums' tree over the same squares, evaluated in the
+// registers that hold them: group g's FOLD_CHUNK elements are GJ j values of one sub-group, its tree's pair (i,
+// i + 128) the j values t and t + 8, the strides 64 .. 16 the register pairs below and 8 .. 1 the same shuffles.
+// xq [M][K] int8, xs [M], sgn the rotation's signs over K.
+// HAD_SG (default 1): sub-groups a 1024-block - more lanes a row, a shorter walk a row at low row counts; the
+// rotation's last stages through SLM (pf_had.h's pf_had_quant_split).
 #if K % 1024 != 0
-#error "pf_norm_fused: NORM_QUANT rotates whole 1024-blocks"
+#error "pf_norm_fused: NORM_QUANT rotates whole 1024-blocks (SANDWICH holds the same layout)"
 #endif
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #define NBLK (K / 1024)
+#ifndef HAD_SG
+#define HAD_SG 1
+#endif
+#define NQ_J (64u / HAD_SG)          /* j values a lane holds */
+#define GJ (FOLD_CHUNK / 16)         /* j values a fold group spans */
+#if FOLD_CHUNK != 128 && FOLD_CHUNK != 256
+#error "pf_norm_fused: NORM_QUANT's group tree is built for fold groups of 128 or 256 elements"
+#endif
+#if (64 / HAD_SG) % (FOLD_CHUNK / 16) != 0
+#error "pf_norm_fused: a fold group wider than a sub-group's j values"
+#endif
+#if NORM_QUANT
 #include "prefill/pf_had.h"
-// pf_norm_finish's arithmetic over sub-group b's 1024-block v (the row's sum of squares `total`), each normed value
-// times its sign, then pf_had_quant into the row's xq / xs.
-__attribute__((always_inline)) inline void norm_had_quant(__private float* v, float total,
+#endif
+#define NQ_WG (SG * NBLK * HAD_SG)
+
+// The fold groups a sub-group holds, each fold_group_sums' tree over the squares fma(x, x, 0.0f) of its values
+// v[GJ i ..], into gs[g0 + i]
+#define SQ(x) fma((x), (x), 0.f)
+__attribute__((always_inline)) inline void group_sums_reg(__private const float* v, __local float* gs, uint g0,
+                                                          uint lane) {
+#pragma unroll
+  for (uint i = 0; i < NQ_J / GJ; ++i) {
+    float a[8];
+#pragma unroll
+    for (uint t = 0; t < 8; ++t)   // stride 128
+#if GJ == 16
+      a[t] = SQ(v[GJ * i + t]) + SQ(v[GJ * i + 8 + t]);
+#else
+      a[t] = SQ(v[GJ * i + t]) + 0.0f;
+#endif
+    float b[4];
+#pragma unroll
+    for (uint t = 0; t < 4; ++t) b[t] = a[t] + a[t + 4];   // stride 64
+    const float c0 = b[0] + b[2], c1 = b[1] + b[3];        // stride 32
+    float d = c0 + c1;                                     // stride 16
+    d = d + intel_sub_group_shuffle(d, (lane + 8) & 15);   // 8 (lanes < 8 matter)
+    d = d + intel_sub_group_shuffle(d, (lane + 4) & 15);   // 4
+    d = d + intel_sub_group_shuffle(d, (lane + 2) & 15);   // 2
+    d = d + intel_sub_group_shuffle(d, (lane + 1) & 15);   // 1
+    if (lane == 0) gs[g0 + i] = d;
+  }
+}
+#if NORM_QUANT
+// pf_norm_finish's arithmetic over the sub-group's values v (the row's sum of squares `total`; e0 the sub-group's
+// first element), each normed value times its sign, then the rotation and quantisation into the row's xq / xs.
+__attribute__((always_inline)) inline void norm_had_quant(__private float* v, float total, uint e0,
                                                           __global const float* restrict norm_w,
                                                           __global const float* restrict sgn, __local float* red,
-                                                          __global char* restrict xq, __global float* restrict xs) {
-  const uint b = get_sub_group_id();
+                                                          __local float* xch, __global char* restrict xq,
+                                                          __global float* restrict xs) {
+#if KOL_NORM
+  const float rstd = 1.0f / sqrt(total / (float)K + KOL_EPS);
+#else
   const float mean = total / (float)K;
   const float rstd = 1.0f / sqrt(mean + 1e-6f);
+#endif
 #pragma unroll
-  for (uint r = 0; r < 8u; ++r) {
-    const float8 w8 = as_float8(intel_sub_group_block_read8((__global const uint*)(norm_w + b * 1024u + r * 128u)));
-    const float8 s8 = as_float8(intel_sub_group_block_read8((__global const uint*)(sgn + b * 1024u + r * 128u)));
+  for (uint r = 0; r < NQ_J / 8u; ++r) {
+    const float8 w8 = as_float8(intel_sub_group_block_read8((__global const uint*)(norm_w + e0 + r * 128u)));
+    const float8 s8 = as_float8(intel_sub_group_block_read8((__global const uint*)(sgn + e0 + r * 128u)));
     const float wv[8] = {w8.s0, w8.s1, w8.s2, w8.s3, w8.s4, w8.s5, w8.s6, w8.s7};
     const float sv[8] = {s8.s0, s8.s1, s8.s2, s8.s3, s8.s4, s8.s5, s8.s6, s8.s7};
 #pragma unroll
-    for (uint q = 0; q < 8u; ++q) v[8u * r + q] = bf16f(rne_bf16(v[8u * r + q] * rstd * wv[q])) * sv[q];
+    for (uint q = 0; q < 8u; ++q)
+#if KOL_NORM
+      v[8u * r + q] = bf16f(rne_bf16(bf16f(rne_bf16(v[8u * r + q] * rstd)) * wv[q])) * sv[q];
+#else
+      v[8u * r + q] = bf16f(rne_bf16(v[8u * r + q] * rstd * wv[q])) * sv[q];
+#endif
   }
+#if HAD_SG > 1
+  pf_had_quant_split(v, red, xch, xq, xs);
+#else
   pf_had_quant(v, red, xq, xs);
+#endif
 }
-__attribute__((reqd_work_group_size(SG * NBLK, 1, 1)))
+#else
+// Kolibri's norm over the sub-group's values v (the row's sum of squares `total`), its bf16 rows into the row's x
+__attribute__((always_inline)) inline void norm_x_bf16(__private const float* v, float total, uint e0,
+                                                       __global const float* restrict norm_w,
+                                                       __global ushort* restrict x) {
+  const float rstd = 1.0f / sqrt(total / (float)K + KOL_EPS);
+#pragma unroll
+  for (uint r = 0; r < NQ_J / 8u; ++r) {
+    const float8 w8 = as_float8(intel_sub_group_block_read8((__global const uint*)(norm_w + e0 + r * 128u)));
+    const float wv[8] = {w8.s0, w8.s1, w8.s2, w8.s3, w8.s4, w8.s5, w8.s6, w8.s7};
+    ushort xb[8];
+#pragma unroll
+    for (uint q = 0; q < 8u; ++q) xb[q] = rne_bf16(bf16f(rne_bf16(v[8u * r + q] * rstd)) * wv[q]);
+    intel_sub_group_block_write_us8(x + e0 + r * 128u,
+                                    (ushort8)(xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7]));
+  }
+}
+#endif  // NORM_QUANT
+// The row's sum of squares: the group sums in ascending g from 0.0f
+__attribute__((always_inline)) inline float group_total(__local const float* gs) {
+  float total = 0.f;
+  for (uint g = 0; g < FOLD_G; ++g) total += gs[g];
+  return total;
+}
+#if NORM_QUANT && HAD_SG > 1
+#define NQ_XCH __local float xch[K];
+#else
+#define NQ_XCH __local float* xch = 0;
+#endif
+#if SANDWICH
+// pf_sandwich_norm_quant: LFM3's sandwich (the sub-block's partials -> a, its post norm added to the residual) and the
+// next norm, rotated and quantised, a row a work-group (grid (1, M), the layout above). The two group-sum trees are
+// pf_res_fold's over a² and kol_post_add's over the new residual's squares (one element a lane of its 256 at
+// FOLD_CHUNK 128: the same pairs as fold_group_sums).
+__attribute__((reqd_work_group_size(NQ_WG, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+#ifdef PART_BF16
+#define PART_T ushort
+#else
+#define PART_T float
+#endif
+#if NORM_QUANT
+__kernel void pf_sandwich_norm_quant(__global const PART_T* restrict partials,
+                                     __global ushort* restrict resid,
+                                     __global const float* restrict post_w,
+                                     __global const float* restrict norm_w,
+                                     __global const float* restrict sgn,
+                                     __global char* restrict xq, __global float* restrict xs) {
+#else
+__kernel void pf_sandwich_norm(__global const PART_T* restrict partials,
+                               __global ushort* restrict resid,
+                               __global const float* restrict post_w,
+                               __global const float* restrict norm_w,
+                               __global ushort* restrict x) {
+#endif
+  const uint m = get_group_id(1);
+  const uint sgi = get_sub_group_id(), lane = get_sub_group_local_id();
+  const uint e0 = (sgi / HAD_SG) * 1024u + (sgi % HAD_SG) * NQ_J * 16u, g0 = e0 / FOLD_CHUNK;
+  __local float gs_a[FOLD_G], gs[FOLD_G];
+#if NORM_QUANT
+  __local float red[NBLK * HAD_SG];
+  NQ_XCH
+#endif
+  __global ushort* rp = resid + (size_t)m * K + e0;
+  float v[NQ_J];
+#pragma unroll
+  for (uint r = 0; r < NQ_J / 8u; ++r) {
+#ifdef PART_BF16
+    const ushort8 p8 = intel_sub_group_block_read_us8(partials + (size_t)m * K + e0 + r * 128u);
+    const ushort pv[8] = {p8.s0, p8.s1, p8.s2, p8.s3, p8.s4, p8.s5, p8.s6, p8.s7};
+#pragma unroll
+    for (uint q = 0; q < 8u; ++q) v[8u * r + q] = bf16f(pv[q]);
+#else
+    const float8 p8 =
+        as_float8(intel_sub_group_block_read8((__global const uint*)(partials + (size_t)m * K + e0 + r * 128u)));
+    const float pv[8] = {p8.s0, p8.s1, p8.s2, p8.s3, p8.s4, p8.s5, p8.s6, p8.s7};
+#pragma unroll
+    for (uint q = 0; q < 8u; ++q) {
+      float acc = 0.f;
+      acc += pv[q];
+      const float a = bf16f(rne_bf16(acc));
+      v[8u * r + q] = a;
+    }
+#endif
+  }
+  group_sums_reg(v, gs_a, g0, lane);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rstd_a = 1.0f / sqrt(group_total(gs_a) / (float)K + KOL_EPS);
+#pragma unroll
+  for (uint r = 0; r < NQ_J / 8u; ++r) {
+    const ushort8 u8 = intel_sub_group_block_read_us8(rp + r * 128u);
+    ushort rb[8] = {u8.s0, u8.s1, u8.s2, u8.s3, u8.s4, u8.s5, u8.s6, u8.s7};
+    const float8 w8 = as_float8(intel_sub_group_block_read8((__global const uint*)(post_w + e0 + r * 128u)));
+    const float wv[8] = {w8.s0, w8.s1, w8.s2, w8.s3, w8.s4, w8.s5, w8.s6, w8.s7};
+#pragma unroll
+    for (uint q = 0; q < 8u; ++q) {
+      const ushort n = rne_bf16(bf16f(rne_bf16(v[8u * r + q] * rstd_a)) * wv[q]);
+      rb[q] = rne_bf16(bf16f(rb[q]) + bf16f(n));
+      const float x = bf16f(rb[q]);
+      v[8u * r + q] = x;
+    }
+    intel_sub_group_block_write_us8(rp + r * 128u,
+                                    (ushort8)(rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]));
+  }
+  group_sums_reg(v, gs, g0, lane);
+  barrier(CLK_LOCAL_MEM_FENCE);
+#if NORM_QUANT
+  norm_had_quant(v, group_total(gs), e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m);
+#else
+  norm_x_bf16(v, group_total(gs), e0, norm_w, x + (size_t)m * K);
+#endif
+}
+#elif NORM_QUANT
+__attribute__((reqd_work_group_size(NQ_WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_res_norm_quant(__global const float* restrict partials,
                                 __global ushort* restrict resid,
@@ -124,19 +323,20 @@ __kernel void pf_res_norm_quant(__global const float* restrict partials,
                                 __global const float* restrict sgn,
                                 __global char* restrict xq, __global float* restrict xs, uint m_count) {
   const uint m = get_group_id(1);
-  const uint b = get_sub_group_id(), lane = get_sub_group_local_id();
-  __local float sq[K];
+  const uint sgi = get_sub_group_id(), lane = get_sub_group_local_id();
+  const uint e0 = (sgi / HAD_SG) * 1024u + (sgi % HAD_SG) * NQ_J * 16u;
   __local float gs[FOLD_G];
-  __local float red[NBLK];
-  __global ushort* rp = resid + (size_t)m * K + b * 1024u;
-  float v[64];
+  __local float red[NBLK * HAD_SG];
+  NQ_XCH
+  __global ushort* rp = resid + (size_t)m * K + e0;
+  float v[NQ_J];
 #pragma unroll
-  for (uint r = 0; r < 8u; ++r) {
+  for (uint r = 0; r < NQ_J / 8u; ++r) {
     const ushort8 u8 = intel_sub_group_block_read_us8(rp + r * 128u);
     ushort rb[8] = {u8.s0, u8.s1, u8.s2, u8.s3, u8.s4, u8.s5, u8.s6, u8.s7};
 #if S_PREV == 1
-    const float8 p8 = as_float8(
-        intel_sub_group_block_read8((__global const uint*)(partials + (size_t)m * K + b * 1024u + r * 128u)));
+    const float8 p8 =
+        as_float8(intel_sub_group_block_read8((__global const uint*)(partials + (size_t)m * K + e0 + r * 128u)));
     const float pv[8] = {p8.s0, p8.s1, p8.s2, p8.s3, p8.s4, p8.s5, p8.s6, p8.s7};
 #pragma unroll
     for (uint q = 0; q < 8u; ++q) {
@@ -151,21 +351,19 @@ __kernel void pf_res_norm_quant(__global const float* restrict partials,
     for (uint q = 0; q < 8u; ++q) {
       const float x = bf16f(rb[q]);
       v[8u * r + q] = x;
-      sq[b * 1024u + r * 128u + 16u * q + lane] = fma(x, x, 0.f);
     }
   }
+  group_sums_reg(v, gs, e0 / FOLD_CHUNK, lane);
   barrier(CLK_LOCAL_MEM_FENCE);
-  fold_group_sums(sq, gs, b, lane, NBLK);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float total = 0.f;
-  for (uint g = 0; g < FOLD_G; ++g) total += gs[g];
-  norm_had_quant(v, total, norm_w, sgn, red, xq + (size_t)m * K, xs + m);
+  norm_had_quant(v, group_total(gs), e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m);
 }
+#endif  // SANDWICH
 
+#if NORM_QUANT
 // pf_norm_finish_quant: pf_norm_finish's norm over the group sums a fold launch wrote (sumsq [FOLD_G][m_count], the
 // tp card's pf_tp_res_fold), ending in the same rotation and quantisation - the tp unit's norm before gate||up. Grid
 // (1, M), the layout above; bitwise pf_norm_finish then pf_quant_had.
-__attribute__((reqd_work_group_size(SG * NBLK, 1, 1)))
+__attribute__((reqd_work_group_size(NQ_WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_norm_finish_quant(__global const float* restrict sumsq,
                                    __global const ushort* restrict resid,
@@ -173,21 +371,24 @@ __kernel void pf_norm_finish_quant(__global const float* restrict sumsq,
                                    __global const float* restrict sgn,
                                    __global char* restrict xq, __global float* restrict xs, uint m_count) {
   const uint m = get_group_id(1);
-  const uint b = get_sub_group_id();
-  __local float red[NBLK];
+  const uint sgi = get_sub_group_id();
+  const uint e0 = (sgi / HAD_SG) * 1024u + (sgi % HAD_SG) * NQ_J * 16u;
+  __local float red[NBLK * HAD_SG];
+  NQ_XCH
   float total = 0.f;
   for (uint g = 0; g < FOLD_G; ++g) total += sumsq[(size_t)g * m_count + m];
-  __global const ushort* rp = resid + (size_t)m * K + b * 1024u;
-  float v[64];
+  __global const ushort* rp = resid + (size_t)m * K + e0;
+  float v[NQ_J];
 #pragma unroll
-  for (uint r = 0; r < 8u; ++r) {
+  for (uint r = 0; r < NQ_J / 8u; ++r) {
     const ushort8 u8 = intel_sub_group_block_read_us8(rp + r * 128u);
     const ushort rb[8] = {u8.s0, u8.s1, u8.s2, u8.s3, u8.s4, u8.s5, u8.s6, u8.s7};
 #pragma unroll
     for (uint q = 0; q < 8u; ++q) v[8u * r + q] = bf16f(rb[q]);
   }
-  norm_had_quant(v, total, norm_w, sgn, red, xq + (size_t)m * K, xs + m);
+  norm_had_quant(v, total, e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m);
 }
+#endif  // NORM_QUANT
 #else
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -258,4 +459,4 @@ __kernel void pf_res_norm(__global const float* restrict partials,
 #endif
   }
 }
-#endif  // NORM_QUANT
+#endif  // NORM_QUANT || SANDWICH

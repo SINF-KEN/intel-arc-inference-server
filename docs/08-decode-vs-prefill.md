@@ -63,8 +63,7 @@ Two independent observations confirm that this, and not kernel quality, is the l
    each other. Both are throttled by the same structural problem.
 2. Adding GEMV kernels to that stack recovered 16% of decode at two requests at once.
 
-The measured memory bandwidth utilisation of 50-63% on those models is the direct consequence. The full story is in
-[09-vllm-patch-postmortem.md](09-vllm-patch-postmortem.md).
+The measured memory bandwidth utilisation of 50-63% on those models is the direct consequence.
 
 ## The gap a plain GEMV leaves: M = 2..8
 

@@ -1426,6 +1426,33 @@ if(B70_Q4EXP)
     list(APPEND _pit_kernels kernel_pf_gemm_i8_PF_HCFIN_D${D} kernel_pf_gemm_i8_HCFIN_D${D})
   endforeach()
 endif()
+# the raster order over groups of G row blocks (I8_RASTER_G), at 256 and 128 rows a work-group, each epilogue (the
+# production pf_gemm_i8_M128_RG8 / _SILU are src/kernels/prefill's)
+foreach(G 4 8 16)
+  foreach(epi "" _B16 _RES _SILU)
+    set(_epi_def "")
+    if(epi STREQUAL _B16)
+      set(_epi_def B16_EPI=1)
+    elseif(epi STREQUAL _RES)
+      set(_epi_def RESID_EPI=1)
+    elseif(epi STREQUAL _SILU)
+      set(_epi_def SILU_EPI=1 SILU_SIG=1)
+    endif()
+    add_ocloc_kernel(pf_gemm_i8_RG${G}${epi} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                     DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_RASTER_G=${G} ${_epi_def}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    if(NOT TARGET kernel_pf_gemm_i8_M128_RG${G}${epi})
+      add_ocloc_kernel(pf_gemm_i8_M128_RG${G}${epi} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                       DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_RASTER_G=${G} I8_WG_M=128 I8_B_PF_ALL=1
+                               ${_epi_def}
+                       OPTIONS -cl-intel-256-GRF-per-thread)
+    endif()
+    list(APPEND _pit_kernels kernel_pf_gemm_i8_RG${G}${epi} kernel_pf_gemm_i8_M128_RG${G}${epi})
+  endforeach()
+endforeach()
+add_ocloc_kernel(pf_gemm_i8_SK SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                 DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_SPLITK=1 OPTIONS -cl-intel-256-GRF-per-thread)
+list(APPEND _pit_kernels kernel_pf_gemm_i8_SK kernel_pf_gemm_i8_M128_SK kernel_pf_gemm_i8_skred)
 add_executable(probe_i8_tile probe_i8_tile.cc)
 target_include_directories(probe_i8_tile PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_i8_tile PRIVATE b70_prefill_host b70_runtime b70_l0)

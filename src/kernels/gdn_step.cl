@@ -366,11 +366,14 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 
 // RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS requests in one launch, grid
-// dimension 2 the request. Request z's rows are rows z M .. z M + M - 1 of the partials, a||b and gdn_o (the row lists'
-// kVerifyRows rows a request, back to back), its Control, conv ring, state and pending rows the z-th of the pointer
+// dimension 2 the request. The segment table is two words after the pointers: byte z of `run_r0` is request z's first
+// row in the list and byte z of `run_n` its rows (the list's runs, back to back: 4 rows each, or beside the drafter 8
+// and 4); request z's rows are rows run_r0 .. run_r0 + run_n - 1 of the partials, a||b and gdn_o, at most M (the
+// build's rows: the widest run's), and its Control, conv ring, state and pending rows are the z-th of the pointer
 // arguments (request 0 the plain arguments, 1.. the RUNS - 1 after them). A work-group runs exactly the one-sequence
-// kernel's code on its request's buffers, so every request is bitwise its own launch; the requests' work-groups share
-// nothing. One launch a layer in place of one a request: q4m's row list ran 4 x 30 launches of 192 work-groups.
+// kernel's code on its request's buffers at its run's rows, so every request is bitwise its own launch at its rows;
+// the requests' work-groups share nothing. One launch a layer in place of one a request: q4m's row list ran 4 x 30
+// launches of 192 work-groups.
 #ifdef RUNS
 #if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0) || RUNS < 2 || RUNS > 4
 #error "gdn_step RUNS: the one-sequence DEFERRED build, 2..4 requests"
@@ -704,18 +707,21 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
                        __global const uint* restrict ctrl2, __global ushort* restrict conv_ring2,
                        __global float* restrict state2, __global uchar* restrict pend2,
                        __global const uint* restrict ctrl3, __global ushort* restrict conv_ring3,
-                       __global float* restrict state3, __global uchar* restrict pend3
+                       __global float* restrict state3, __global uchar* restrict pend3,
+                       const uint run_r0, const uint run_n
 #endif
                        ) {
 #ifdef RUNS
-  {   // request z's buffers and rows (header, RUNS); uniform across the work-group
-    const uint z = get_group_id(2);
-    if (z == 1) ctrl = ctrl1, conv_ring = conv_ring1, state = state1, pend = pend1;
-    if (z == 2) ctrl = ctrl2, conv_ring = conv_ring2, state = state2, pend = pend2;
-    if (z == 3) ctrl = ctrl3, conv_ring = conv_ring3, state = state3, pend = pend3;
-    qkvz_partials += (size_t)z * M * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
-    ab_out += (size_t)z * M * AB_STRIDE;
-    gdn_o += (size_t)z * M * HEADS * DIM;
+  // request z's buffers and rows (header, RUNS); uniform across the work-group
+  const uint run_z = get_group_id(2), run_rows = (run_n >> (8 * run_z)) & 0xFFu;
+  {
+    const uint r0 = (run_r0 >> (8 * run_z)) & 0xFFu;
+    if (run_z == 1) ctrl = ctrl1, conv_ring = conv_ring1, state = state1, pend = pend1;
+    if (run_z == 2) ctrl = ctrl2, conv_ring = conv_ring2, state = state2, pend = pend2;
+    if (run_z == 3) ctrl = ctrl3, conv_ring = conv_ring3, state = state3, pend = pend3;
+    qkvz_partials += (size_t)r0 * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
+    ab_out += (size_t)r0 * AB_STRIDE;
+    gdn_o += (size_t)r0 * HEADS * DIM;
   }
 #endif
   const uint h = get_group_id(0);          // v-head
@@ -793,6 +799,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   }
 #endif
   if (n_act > M) n_act = M;                // the compiled variant is the ceiling
+#ifdef RUNS
+  if (n_act > run_rows) n_act = run_rows;  // and the run's rows (header, RUNS)
+#endif
 #ifdef TREE
   __global const uchar* restrict tr = (__global const uchar*)(ctrl + CTRL_TREE);
   n_act = min(n_act, *(__global const uint*)(tr + TREE_ROWS));   // the tree's rows only (header, TREE)

@@ -14,7 +14,8 @@
 // are reported up to where they part and the state is not compared. With seqs:N (N > 2, two cards up to 8: past 4 the drafter's
 // lists and the row lists two groups of requests) a step of all N requests, each its own prompt, at K 3 against each
 // alone the same way; then three of them with the middle one at the deepest K (8 rows, the other two 4) against each
-// alone at its K.
+// alone at its K; on tp with two groups, two requests of each group in one step at the deepest K (8 rows each, a list a
+// group) against each alone at that K.
 // Request 0's rounds alone keep at least floor=PCT % of their drafts (greedy ids stay right whatever the drafter
 // drafts, so only its acceptance shows a broken one).
 //   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT]
@@ -77,19 +78,21 @@ void rounds(E& e, Run& run, uint32_t kk = 0) {
 }
 
 // a step of the requests on the row lists (b70-serve's several-request step): one batched draft, one verify over
-// their rows, each request's accepted prefix and deferred commit; request r drafts ks[r]
+// their rows, each request's accepted prefix and deferred commit; run r is request slots[r] (r with no slots), drafting
+// ks[r]
 template <class E>
-void rows_round(E& e, Run* run, const std::vector<uint32_t>& ks) {
+void rows_round(E& e, Run* run, const std::vector<uint32_t>& ks, const std::vector<uint32_t>& slots = {}) {
   const uint32_t n = uint32_t(ks.size());
+  const auto slot = [&](uint32_t r) { return slots.empty() ? r : slots[r]; };
   std::vector<typename E::DraftRun> d;
   std::vector<typename E::Run> v;
   for (uint32_t r = 0; r < n; ++r) {
-    d.push_back({r, ks[r], 0.0f, 0});
-    v.push_back({r, ks[r]});
+    d.push_back({slot(r), ks[r], 0.0f, 0});
+    v.push_back({slot(r), ks[r]});
   }
   e.draft_tap_rows(d);
   std::vector<Ids> drafts(n);
-  for (uint32_t r = 0; r < n; ++r) drafts[r].assign(e.tap_readback(r).ids, e.tap_readback(r).ids + ks[r]);
+  for (uint32_t r = 0; r < n; ++r) drafts[r].assign(e.tap_readback(slot(r)).ids, e.tap_readback(slot(r)).ids + ks[r]);
   e.verify_rows(v);
   const uint32_t* x = e.rows_ids();
   std::vector<std::pair<uint32_t, uint32_t>> kept(n);   // each request's accepted drafts and next id
@@ -102,7 +105,7 @@ void rows_round(E& e, Run* run, const std::vector<uint32_t>& ks) {
     x += ks[r] + 1;
   }
   for (uint32_t r = 0; r < n; ++r) {
-    e.select(r);
+    e.select(slot(r));
     e.commit(kept[r].first, kept[r].second, true);
   }
 }
@@ -405,6 +408,36 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
           e.select(0);
           bad += compare<E>(&rows3[1], &wide_alone, 1, kw);
           for (uint32_t r : {0u, 2u}) bad += compare<E>(&rows3[r], &alone_n[r], 1, 3);
+        }
+        // tp past 4 requests: two row groups, each its own list - two requests of each group in one step, all at the
+        // deepest K two of a group take (8 rows each, the group's 8 / 8 list), each against itself alone at that K
+        if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) {
+          const uint32_t g1 = rq::rows_group1(n);
+          if (g1 != 0 && e.rows_max_k(2, 1) > rq::kMaxDraft) {
+            const uint32_t kw = e.rows_max_k(2, 1);
+            const std::vector<uint32_t> who{0, 1, g1, g1 + 1};
+            std::vector<Run> alone_w(who.size()), rows_w(who.size());
+            for (size_t i = 0; i < who.size(); ++i) {
+              e.select(who[i]);
+              e.reset();
+              e.prefill(prompt(who[i]));
+              rounds(e, alone_w[i], kw);
+              e.reset();
+            }
+            for (size_t i = 0; i < who.size(); ++i) {
+              e.select(who[i]);
+              e.prefill(prompt(who[i]));
+              rows_w[i].ids.push_back(e.pending());
+            }
+            for (uint32_t i = 0; i < kRounds; ++i)
+              rows_round(e, rows_w.data(), std::vector<uint32_t>(who.size(), kw), who);
+            for (uint32_t r : who) {
+              e.select(r);
+              e.reset();
+            }
+            e.select(0);
+            bad += compare<E>(rows_w.data(), alone_w.data(), uint32_t(who.size()), kw);
+          }
         }
       }
     }

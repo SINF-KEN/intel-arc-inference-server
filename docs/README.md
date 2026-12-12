@@ -57,4 +57,3 @@ decided each design.
 |---|---|
 | [06-prior-art.md](06-prior-art.md) | what to borrow from sycl-tla, oneDNN and vLLM's XPU kernels, and what not to |
 | [07-open-questions.md](07-open-questions.md) | what is not yet known about the hardware and the numerics |
-| [09-vllm-patch-postmortem.md](09-vllm-patch-postmortem.md) | the work that preceded this project: months of patching vLLM's kernels, and why it did not pay |

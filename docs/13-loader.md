@@ -44,7 +44,8 @@ config parser and `LinearSrc::classify`, all described below.
 | `load`, and `load_tp`, which slices every layer for tensor parallel so each card takes half | Qwen3.8-27B | `loader.cc` |
 | `load_kolibri1` | Kolibri-1 | `kolibri1_*` |
 | `load_qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (see the section near the end) | `qwen4exp_*` |
-| `load_drafter` | the DFlash draft model: the bf16 original, quantised to int8 at load, or our packed int4 export, loaded as shipped | `dflash_*`, `nvfp4.h` |
+| `load_drafter` | the DFlash 2 and DSpine draft models: the bf16 original, quantised to int8 at load, or our packed int4 export, loaded as shipped | `dflash_*`, `nvfp4.h` |
+| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B: its text model's bf16 tensors, and our W8A8 export (`d1-w8a8.safetensors`, its format, version, checkpoint revision and layer types checked) | `lfm3_loader.*` |
 
 ### Three forms of Qwen3.8's output head
 
@@ -69,7 +70,8 @@ The report's `lm_head` line names the form and the quantisation time, and the `W
 
 `resolve_snapshot(arg)` works in three steps:
 
-1. If `arg` is a directory containing `config.json`, that directory is the snapshot.
+1. If `arg` is a directory containing `config.json`, that directory is the snapshot. (An engine-only export that
+   ships no `config.json`, such as d1-Omni-2B's W8A8 file, is found by the file it does ship.)
 2. Otherwise `arg` must be an `<org>/<name>` repo id. It becomes `$HF_HOME/hub/models--<org>--<name>` (or
    `~/.cache/huggingface/hub/...`), the revision is read from `refs/main`, and the snapshot is
    `snapshots/<revision>/`

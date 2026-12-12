@@ -26,12 +26,20 @@ Qwen4-35B-A3B, one request, t/s:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| one card, DFlash 2 | standard | 321 | 374 | 342 | 507 | 227 | 259 | 182 | 311 | 420 |
+| one card, DFlash 2 | standard | 323 | 380 | 342 | 479 | 230 | 297 | 184 | 294 | 414 |
 | one card, DFlash 2 | greedy | 315 | 367 | 313 | 491 | 232 | 275 | 177 | 317 | 429 |
-| two cards `tp`, DFlash 2 | standard | 369 | 433 | 403 | 569 | 261 | 317 | 198 | 369 | 513 |
+| two cards `tp`, DFlash 2 | standard | 372 | 433 | 394 | 571 | 277 | 313 | 205 | 370 | 501 |
 | two cards `tp`, DFlash 2 | greedy | **347** | **411** | **336** | **531** | **264** | **304** | **183** | **349** | **456** |
 
-The standard rows are the current build's (every category: 160 measured requests a row, 44 of them on one card and 46 on `tp` stop at the prompt's `max_tokens`); the greedy rows were measured for 1.6.1.
+The standard rows are the current build's with the drafter made from `incoai/Qwen4-35B-A3B-DFlash2` (every category: 160 measured requests a row, 42 of them on one card and 47 on `tp` stop at the prompt's `max_tokens`); the greedy rows were measured for 1.6.1 with the earlier drafter.
+
+The drafter made from `incoai/Qwen4-35B-A3B-DFlash2` (`RadixArk/Qwen4-35B-A3B-Dflash2` fine-tuned on long context)
+against the earlier export made from RadixArk's, the same server and BetterBench run (warm-up, then one run each):
+weighted on one card 315 -> 323, code 368 -> 387, file_edit 313 -> 333, chat 297 -> 316, reasoning 232 -> 227; on
+`tp` 377 -> 372 (the warm-up run gave 368), chat 349 -> 370, prose 197 -> 205, json 599 -> 571. Over the repository's
+own greedy sets on one card (the bf16 releases loaded as int8, the same text) it accepts 4.20 ids a round on tool
+calls against 3.06 and 3.28 on a 12k agentic session against 2.64; code, prose and plain 4k / 32k continuations are
+level.
 
 Several requests at once. BetterBench's concurrency sweep sends 48 requests at each level, at most N at a time. The
 total is all their ids over the level's wall time. The server runs with `--max-num-seqs` set to the largest N in the
@@ -39,8 +47,8 @@ row. Total t/s at each level:
 
 | setup | profile | 1 request | 2 requests | 4 requests | 8 requests |
 |---|---|---:|---:|---:|---:|
-| one card | standard | 273 | 339 | 411 | |
-| two cards `tp` | standard | 319 | 367 | 437 | 443 |
+| one card | standard | 278 | 338 | 410 | |
+| two cards `tp` | standard | 313 | 382 | 451 | 452 |
 | two cards `replica` | standard | 274 | 506 | 572 | **750** |
 | two cards `replica` | greedy | 260 | 476 | 501 | **631** |
 

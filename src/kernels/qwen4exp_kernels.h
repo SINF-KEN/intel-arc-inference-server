@@ -1081,14 +1081,19 @@ inline constexpr unsigned kGdnDeferChunks = kGdnHd / 64;
 inline std::string gdn_defer_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {   // + _GK<k>V<v> off 16 / 48, as tp's
   return "gdn_step_defer_M" + std::to_string(M) + gdn_suffix(sh.gdn_k_heads, sh.gdn_v_heads) + "_G1";
 }
-// the list over several requests' verifies: every request's DEFERRED step at kMtpVerifyRows rows in one launch (_RUNS4,
-// grid z a request; gdn_step.cl's RUNS)
-inline std::string gdn_defer_runs_variant(const Q4Shapes& sh = kFlashNext) {
-  return gdn_defer_variant(kMtpVerifyRows, sh) + "_RUNS4";
+// The list over several requests' verifies: every request's DEFERRED step in one launch (_RUNS4, grid z a request, each
+// at its run's rows from the segment table; gdn_step.cl's RUNS) - M kMtpVerifyRows when every run is 4 rows, kDfRows
+// when one is 8 (beside the drafter). Columns a work-group (GDN_COLS): 128 for two requests at 8 rows (grid (heads, 1,
+// 2): qwen4exp_kernels_test --bench-gdn-runs, us a layer at 64 / 128 columns, q4m 31.6 / 29.3, its tp card 18.7 /
+// 17.8, Flash-Next 43.4 / 40.5), else 64 (8 + 4 + 4 rows 35.6 / 36.9, 21.7 / 23.3, 48.8 / 50.6; 4-row runs level or
+// slower at 128).
+inline constexpr unsigned gdn_runs_cols(unsigned M, unsigned runs) { return M == 8 && runs == 2 ? 128 : 64; }   // kDfRows
+inline std::string gdn_defer_runs_variant(unsigned M, unsigned runs, const Q4Shapes& sh = kFlashNext) {
+  return gdn_defer_variant(M, sh) + "_RUNS4" + (gdn_runs_cols(M, runs) == 128 ? "_C128" : "");
 }
-// the tp card's list over several requests' verifies (the drafter's 4-row runs): their DEFERRED steps in one launch
-inline std::string tp_gdn_defer_runs_variant(const Q4Shapes& sh = kFlashNext) {
-  return tp_gdn_defer_variant(kMtpVerifyRows, sh) + "_RUNS4";
+// the tp card's list over several requests' verifies (the drafter's runs): their DEFERRED steps in one launch
+inline std::string tp_gdn_defer_runs_variant(unsigned M, unsigned runs, const Q4Shapes& sh = kFlashNext) {
+  return tp_gdn_defer_variant(M, sh) + "_RUNS4" + (gdn_runs_cols(M, runs) == 128 ? "_C128" : "");
 }
 static_assert(gdn_pend_layer_bytes(16, kGdnHeads) == 1073152, "src/kernels/CMakeLists.txt's PEND_PAR (_G1)");
 inline std::string pf_ple_verify_variant(const Q4Shapes& sh = kFlashNext) { return pf_ple_variant(kMtpVerifyRows, sh); }   // q4_pf_ple_C4

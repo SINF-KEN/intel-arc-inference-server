@@ -382,10 +382,14 @@ if(B70_Q4EXP)
     endif()
   endforeach()
 endif()
-add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 SILU_EPI=1 SILU_SIG=1 I8_WIDE=1 I8_RASTER=1
+# The bf16 epilogues (_SILU, _RES, _B16 and their 128-row forms) round by the hardware convert (I8_CVT; the same
+# words): probe_i8_tile, card 1, 1024-16384 rows, 0.97-1.00x every model's linears (Qwen3.8 out / o_proj 0.97,
+# d1-Omni-2B gate||up 0.975).
+add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL}
+                 DEFINES PF_GEMM_I8=1 SILU_EPI=1 SILU_SIG=1 I8_CVT=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # out_proj / o_proj / down folding their scaled sums into the bf16 residual in the store (RESID_EPI).
-add_ocloc_kernel(pf_gemm_i8_RES SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 RESID_EPI=1 I8_WIDE=1 I8_RASTER=1
+add_ocloc_kernel(pf_gemm_i8_RES SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 RESID_EPI=1 I8_CVT=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # the kernels test's per-group form (qwen4exp_pf_kernels_test --bench-hc: the hyper-connection up linear in int8)
 add_ocloc_kernel(pf_gemm_i8_G SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_GROUP=1 I8_WIDE=1 I8_RASTER=1
@@ -393,7 +397,7 @@ add_ocloc_kernel(pf_gemm_i8_G SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_GROUP
 add_ocloc_kernel(pf_gemm_i8_GN SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_GROUP=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # The qkv||z rows past 1024 as bf16 (B16_EPI, pf_gemm_T0_B16's contract): Qwen3.8's and Qwen3.8-Flash-Next's.
-add_ocloc_kernel(pf_gemm_i8_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 B16_EPI=1 I8_WIDE=1 I8_RASTER=1
+add_ocloc_kernel(pf_gemm_i8_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 B16_EPI=1 I8_CVT=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # Each of the four in 128-row work-groups with every weight column prefetched (I8_WG_M, I8_B_PF_ALL; the same sums in
 # the same order, so the 256-row form's bytes): kernels::pf_gemm_i8_wg_m binds them at the linears and row counts
@@ -402,16 +406,38 @@ add_ocloc_kernel(pf_gemm_i8_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 B16_EP
 foreach(epi "" _B16 _RES _SILU)
   set(_epi_def "")
   if(epi STREQUAL _B16)
-    set(_epi_def B16_EPI=1)
+    set(_epi_def B16_EPI=1 I8_CVT=1)
   elseif(epi STREQUAL _RES)
-    set(_epi_def RESID_EPI=1)
+    set(_epi_def RESID_EPI=1 I8_CVT=1)
   elseif(epi STREQUAL _SILU)
-    set(_epi_def SILU_EPI=1 SILU_SIG=1)
+    set(_epi_def SILU_EPI=1 SILU_SIG=1 I8_CVT=1)
   endif()
   add_ocloc_kernel(pf_gemm_i8_M128${epi} SOURCE ${PF_INT8_CL}
                    DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_WG_M=128 I8_B_PF_ALL=1 ${_epi_def}
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
+# The 128-row form with the raster order over groups of 8 row blocks (I8_RASTER_G; the same sums): d1-Omni-2B's
+# launches over more than 8 column blocks (in_proj 6144, q||k||v||gate 3328, gate||up 15360 columns; 4096 rows
+# gate||up 1.059 -> 0.998 ms). The other models' slabs of 2-12 column blocks: 1.000-1.017x, not used there.
+# _B16: d1's in_proj and q||k||v||gate stored as bf16 for the conv and the attention prep.
+foreach(epi "" _B16 _SILU)
+  set(_epi_def "")
+  if(epi STREQUAL _B16)
+    set(_epi_def B16_EPI=1 I8_CVT=1)
+  elseif(epi STREQUAL _SILU)
+    set(_epi_def SILU_EPI=1 SILU_SIG=1 I8_CVT=1)
+  endif()
+  add_ocloc_kernel(pf_gemm_i8_M128_RG8${epi} SOURCE ${PF_INT8_CL}
+                   DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_RASTER_G=8 I8_WG_M=128 I8_B_PF_ALL=1 ${_epi_def}
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+endforeach()
+# The 128-row form with K split over the grid's z (I8_SPLITK: int32 slices) and the plain epilogue on their sum
+# (pf_gemm_i8_skred): the same bytes, for a grid of fewer work-groups than cores.
+add_ocloc_kernel(pf_gemm_i8_M128_SK SOURCE ${PF_INT8_CL}
+                 DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_WG_M=128 I8_B_PF_ALL=1 I8_SPLITK=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(pf_gemm_i8_skred SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8_SKRED=1)
+add_ocloc_kernel(pf_gemm_i8_skred_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8_SKRED=1 B16_EPI=1)
 
 # the fused flash attention, winner pfa_KT64_R16_H6_Q0;
 # RPW 8 (6 sub-groups per work-group) and EXP2=1 (exp2 with the scale folded):

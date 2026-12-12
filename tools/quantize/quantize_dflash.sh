@@ -67,7 +67,8 @@
 #            and the version scalars (checked 1) not shipped
 #   Output: QUANT_ROOT/Qwen3.8-27B-DSpine-b16-W4A16-g64-<date>/, QUANT_ROOT/dflash-dspine-current points at it.
 #
-# MODEL=qwen4 (Qwen4-35B-A3B's DFlash 2 drafter):
+# MODEL=qwen4 (Qwen4-35B-A3B's DFlash 2 drafter: incoai/Qwen4-35B-A3B-DFlash2, RadixArk/Qwen4-35B-A3B-Dflash2 fine-tuned on
+# long context, the same shape; DRAFTER=RadixArk/Qwen4-35B-A3B-Dflash2 with its own OUT makes the earlier export):
 #   sources  render the recordings with Qwen4's tokenizer and chat template.
 #   taps     one b70-decode --dump-taps on CARD, layers 19 / 23 / 27 / 31 / 35, each read at the next layer's
 #            attention input.
@@ -111,7 +112,7 @@ case "$MODEL" in
   dspine) DRAFTER="${DRAFTER:-tencent/Qwen3.8-27B-DSpine-b16}"; TARGET="${TARGET:-urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ}"
         TAP_DRAFTER="${TAP_DRAFTER:-urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound}"
         NAME=Qwen3.8-27B-DSpine-b16; CURRENT_LINK=dflash-dspine-current ;;
-  qwen4) DRAFTER="${DRAFTER:-RadixArk/Qwen4-35B-A3B-Dflash2}"
+  qwen4) DRAFTER="${DRAFTER:-incoai/Qwen4-35B-A3B-DFlash2}"
         TARGET="${TARGET:-urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ}"
         NAME=Qwen4-35B-A3B-DFlash2; CURRENT_LINK=""
         RAM_CAP_GB="${RAM_CAP_GB:-20}"; RAM_MIN_GB="${RAM_MIN_GB:-20}"; DISK_MIN_GB="${DISK_MIN_GB:-8}" ;;

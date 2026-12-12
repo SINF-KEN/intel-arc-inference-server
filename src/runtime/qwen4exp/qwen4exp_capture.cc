@@ -825,19 +825,9 @@ class Walk {
     require(L.gdn_qkvz->shape.N == c_.qkvz_n() && L.gdn_qkvz->shape.S == 1, "qkv||z is not the card's at S 1");
     linear(*L.gdn_qkvz, b_->x.ptr(), b_->partials);
     ab_linear(*L.gdn_ab);
-    if (rows()) {   // each run's step over its rows of qkv||z (S 1) and a||b, its gdn_o rows
-      bool narrow = true;   // every run at kVerifyRows rows: one launch for all (gdn_runs)
-      for (const RowRun& r : spec_.runs) narrow = narrow && r.rows == kVerifyRows;
-      if (narrow) {
-        require(tp_ || L.gdn_ab->shape.N == kq::kAbN, "a||b is not the kernel's padded row");
-        gdn_runs(l, L);
-      } else {
-        const size_t qr = size_t(c_.qkvz_n()) * 4, ar = size_t(L.gdn_ab->shape.N) * 4,
-                     orow = size_t(c_.gdn_v_heads) * c_.gdn_head * 4;
-        each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) {
-          gdn_step(l, L, true, at(sh.partials, r0 * qr), at(sh.ab, r0 * ar), at(sh.gdn_o, r0 * orow));
-        });
-      }
+    if (rows()) {   // each run's step over its rows of qkv||z (S 1) and a||b, its gdn_o rows: one launch for all
+      require(tp_ || L.gdn_ab->shape.N == kq::kAbN, "a||b is not the kernel's padded row");
+      gdn_runs(l, L);
     } else {
       gdn_step(l, L, verifying());
     }
@@ -882,37 +872,46 @@ class Walk {
   // `defer` (the verify and flush lists): the DEFERRED build - it first replays the rows the last commit left
   // in the layer's pending rows (Control::gdn_pend) into the state, then runs its own rows and writes their recurrence
   // inputs to the other parity, no per-row state; a work-item a state column, grid (heads, kGdnDeferChunks).
-  // `qkvz`, `ab`, `o`: the rows it reads and writes (null: the buffers' own)
-  void gdn_step(uint32_t l, const loader::Q4Layer& L, bool defer, void* qkvz = nullptr, void* ab = nullptr,
-                void* o = nullptr) {
+  void gdn_step(uint32_t l, const loader::Q4Layer& L, bool defer) {
     l0::Kernel& k = kernel(tp_ ? (defer ? kq::tp_gdn_defer_variant(M_, sh()) : kq::tp_gdn_variant(sh()))
                                : defer ? kq::gdn_defer_variant(M_, sh()) : kq::gdn_variant(M_, sh()),
                            "gdn_step", kWgGdn);
     k.arg_ptr(0, ctrl_);
-    k.arg_ptr(1, qkvz ? qkvz : b_->partials.ptr());
-    k.arg_ptr(2, ab ? ab : b_->ab.ptr());
+    k.arg_ptr(1, b_->partials.ptr());
+    k.arg_ptr(2, b_->ab.ptr());
     k.arg_ptr(3, L.gdn_small->ptr());
     k.arg_ptr(4, b_->conv_ring_layer(l));
     k.arg_ptr(5, b_->gdn_state_layer(l));
-    k.arg_ptr(6, o ? o : b_->gdn_o.ptr());
+    k.arg_ptr(6, b_->gdn_o.ptr());
     if (defer) k.arg_ptr(7, b_->gdn_pend_layer(l));
     launch(k, c_.gdn_v_heads, defer ? kq::kGdnDeferChunks : kGdnChunks);
   }
 
   // The list over several requests: every request's DEFERRED step in one launch (gdn_step's RUNS build, grid z a
-  // request) - request i's rows of qkv||z, a||b and gdn_o are the list's rows i kVerifyRows .., its Control, conv ring,
-  // state and pending rows its own buffers'; the unused requests' arguments repeat request 0's (no work-group reads them).
+  // request) - the segment table gives request i its first row in the list and its rows (byte i of the two words), its
+  // rows of qkv||z, a||b and gdn_o are those of the list's, its Control, conv ring, state and pending rows its own
+  // buffers'; the unused requests' arguments repeat request 0's (no work-group reads them). The build's rows are the
+  // widest run's (4, or beside the drafter 8), and it reads that many rows of qkv||z from each run's first.
   void gdn_runs(uint32_t l, const loader::Q4Layer& L) {
     struct Own {
       void *ctrl, *ring, *state, *pend;
     };
     std::vector<Own> own;
-    each_run([&](Qwen4ExpBuffers&, uint32_t) {
+    uint32_t run_r0 = 0, run_n = 0, M = 0, end = 0;
+    each_run([&](Qwen4ExpBuffers&, uint32_t r0) {
+      run_r0 |= r0 << (8 * own.size());
+      run_n |= M_ << (8 * own.size());
+      M = std::max(M, M_);
+      end = r0;
       own.push_back({ctrl_, b_->conv_ring_layer(l), b_->gdn_state_layer(l), b_->gdn_pend_layer(l)});
     });
-    require(own.size() >= 2 && own.size() <= 4, "the GDN step over several requests takes 2..4");
-    l0::Kernel& k = kernel(tp_ ? kq::tp_gdn_defer_runs_variant(sh()) : kq::gdn_defer_runs_variant(sh()), "gdn_step",
-                           kWgGdn);
+    require(own.size() >= 2 && own.size() <= 4 && (M == kVerifyRows || M == kDfRows),
+            "the GDN step over several requests takes 2..4, at 4 rows each or one at 8");
+    require(b_->partials.size() >= size_t(end + M) * c_.qkvz_n() * 4,
+            "the GDN step over several requests reads its build's rows of qkv||z from the last run's first");
+    const uint32_t n = uint32_t(own.size());
+    l0::Kernel& k = kernel(tp_ ? kq::tp_gdn_defer_runs_variant(M, n, sh()) : kq::gdn_defer_runs_variant(M, n, sh()),
+                           "gdn_step", kWgGdn);
     k.arg_ptr(0, own[0].ctrl);
     k.arg_ptr(1, b_->partials.ptr());
     k.arg_ptr(2, b_->ab.ptr());
@@ -928,7 +927,9 @@ class Walk {
       k.arg_ptr(6 + 4 * z, o.state);
       k.arg_ptr(7 + 4 * z, o.pend);
     }
-    launch(k, c_.gdn_v_heads, kq::kGdnDeferChunks, uint32_t(own.size()));
+    k.arg(20, run_r0);
+    k.arg(21, run_n);
+    launch(k, c_.gdn_v_heads, kq::kGdnHd / kq::gdn_runs_cols(M, n), n);
   }
 
   // the flush list - every GDN layer's DEFERRED step at M = 1, replayed at n_active 0: it applies the rows the

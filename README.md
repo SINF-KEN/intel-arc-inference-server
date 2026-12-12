@@ -21,7 +21,7 @@ API built for long coding-agent sessions.
 ## Highlights
 
 - **Fast writing, on by default.** Every model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
-  writes code at **374 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
+  writes code at **380 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
   15 tokens at a time: JSON at **230 t/s** and file edits at 212 t/s on one card.
 - **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **17,141 t/s** on two cards, a 4k prompt at 10,983 t/s on one card.
 - **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
@@ -42,8 +42,8 @@ fast a prompt is read: 4k / 32k.
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **One card** | **321** | **374** | 342 | 507 | 227 | 259 | 182 | 311 | 420 | 10,983 (4k, int8) |
-| Two cards, `tp` | 369 | 433 | 403 | 569 | 261 | 317 | 198 | 369 | 513 | 17,141 (32k, int8) |
+| **One card** | **323** | **380** | 342 | 479 | 230 | 297 | 184 | 294 | 414 | 10,983 (4k, int8) |
+| Two cards, `tp` | 372 | 433 | 394 | 571 | 277 | 313 | 205 | 370 | 501 | 17,141 (32k, int8) |
 
 ### Qwen3.8-Flash-Next
 
@@ -59,8 +59,8 @@ Total tokens per second across all requests, Qwen4-35B-A3B. One request is the s
 
 | Setup | 1 request | 2 requests | 4 requests | 8 requests |
 |---|---:|---:|---:|---:|
-| One card | 273 | 339 | 411 | |
-| Two cards, `tp` | 319 | 367 | 437 | 443 |
+| One card | 278 | 338 | 410 | |
+| Two cards, `tp` | 313 | 382 | 451 | 452 |
 | Two cards, `replica` (a model copy per card) | | 506 | | 750 |
 
 </details>

@@ -16,8 +16,8 @@ format decisions in [02-formats.md](02-formats.md), the time decomposition and t
 - Is W4A4 (int4 weights times int4 activations) usable? No. The DPAS rate is real, 4.000x bf16, but int4
   activations roughly double the output error ([05-perf-model.md](05-perf-model.md)).
 - Is W8A8 worth anything for prefill? Yes. The int8 prefill path, which turns the int4 weights into rotated int8 and
-  does the matrix math in int8, is the opt-in `l0-int8` backend, 1.24x to 1.46x the bf16 pass on one card for
-  Qwen3.8 ([16-int8-prefill.md](16-int8-prefill.md)).
+  does the matrix math in int8, is the opt-in `l0-int8` backend, 1.60x the bf16 pass on one card for Qwen3.8
+  at a 4k prompt (3,276 against 2,042 t/s) ([16-int8-prefill.md](16-int8-prefill.md)).
 - Does quantising `lm_head` (the output head that turns the last hidden state into vocabulary logits) to int8 cost
   accuracy? Not measurably against the gates, and it is the serving default
   ([05-perf-model.md](05-perf-model.md#1-quantise-lm_head)). The int4 head is still open, below.
@@ -43,11 +43,22 @@ the head is packed, judged by perplexity or `lm_eval`
 
 ## 2. Can the 24 MB L2 cache be used deliberately?
 
-24 MB is unusually large for this class of card. A 4096x4096 int4 tile is 8 MB, so keeping several layers' weights
-resident is conceivable. Whether that is achievable, or whether the replacement policy defeats it, is unknown, so
-measure before designing around it. One data point the other way: L2 did absorb a 6x KV reread in the attention
-kernel before register-packed GQA removed the reread. The cache helps when you do not plan for it, but that does not
-show it can be planned around.
+24 MB is unusually large for this class of card. Part of the question is answered by measurement:
+
+- For intermediates, yes. The delta-net prompt pass runs its stages (the conv, the prep, the WY step and the gated
+  norm) back to back over row slices sized so each stage's output is still in L2 when the next reads it, 256 to
+  1,024 rows by the card's delta-net heads (512 on Qwen4-35B-A3B's one card). The carried state runs slice after
+  slice, so the result is bitwise at any slice size. The kernels run 3-7 % faster; the whole prompt pass is about level.
+- For a weight slab, no. Holding a 512-column slab of the prompt pass's routed down projection resident across its
+  row tiles made it slower: 2.09 ms against 1.21.
+- Writing back costs. The L2 is write-back, so the dirty lines the small kernels leave before an MoE layer are
+  written to memory on the same bus the expert weights stream in on. Writing those outputs uncached sped the experts
+  up but slowed the attention that wrote them by more (Inkling 2 Mini's 8-row verify: 22.85 against 25.30 ms), so it
+  is not done.
+
+Still open: keeping weights resident across layers or tokens. One decode step reads far more than 24 MB of weights,
+so the only reuse within reach is inside one step, across a verify list's rows, and that already happens on its
+own.
 
 ## 3. What sets the decode attention kernel's per-launch cost?
 

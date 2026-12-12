@@ -63,8 +63,9 @@
 //   --bench-hc-rows [flash-next]  the hyper-connection down GEMVs at the row lists' M (4, 5..8, 16; --shapes, default q4m): the lists'
 //                      binary against its rows split over work-groups (_R<mr>); the pair down + up-mix at 5..8 and 16
 //                      rows against the forms the lists' _A / _KR8_A replaced; bitwise and timed (bench_hc_rows)
-//   --bench-gdn-runs [flash-next]  the several-request verify's GDN step (--shapes, default q4m): 4 one-request launches
-//                      against one _RUNS4 launch, bitwise and timed (bench_gdn_runs)
+//   --bench-gdn-runs [flash-next]  the several-request verify's GDN step (--shapes, default q4m; one card's heads and the
+//                      tp card's) at each run layout: before (a launch a run past 4 rows) against one _RUNS4 launch
+//                      over the segment table and its 128-column twin, bitwise and timed (bench_gdn_runs)
 //   --bench-gdn-cols [flash-next]  the verify lists' GDN step at 4 / 8 / 16 rows (--shapes, default q4m; one card's heads and
 //                      the tp card's half): the band-tree build against its column builds, bitwise and timed (bench_gdn_cols)
 //   --bench-gdn-row1 [flash-next]  the plain list's one-row GDN step (--shapes, default q4m; one card's heads and the tp
@@ -109,6 +110,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -2244,123 +2246,166 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-gdn-runs ----------------------------------------------------------------------------------------------
-// The several-request verify's GDN step (the set's widths): 4 requests' DEFERRED steps at 4 rows as 4 launches of the
-// one-request build (each at its rows of the shared partials, a||b and gdn_o) against one launch of the _RUNS4 build
-// (grid z a request). Each request has its own Control (pos 100 + 37 z, 4 rows, 4 pending rows to replay), conv ring,
-// state and pending rows; both arms start from the same values, primed by one step that left the pending rows. Every
-// output (gdn_o, state, ring, pending rows) bitwise, then lists of 30 layers' worth of launches (one state copy a
-// layer), 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a layer.
+// The several-request verify's GDN step (the set's heads, and the tp card's half) at each run layout a list takes: 2, 3
+// or 4 requests at 4 rows, and beside the drafter two at 8 or one at 8 and two at 4. Arm A is what the lists ran
+// before the segment table - one _RUNS4 launch at 4 rows each, else a launch of the one-request build a run (each at
+// its rows of the shared partials, a||b and gdn_o); arm B one launch of the _RUNS4 build at the widest run's rows over
+// the segment table; arm C the same at 128 columns a work-group (_C128, grid (heads, 1)). Each request has its own
+// Control (pos 100 + 37 z, its run's rows, as many pending rows to replay), conv ring, state and pending rows; every arm
+// starts from the same values, primed by one step that left the pending rows. Every output (gdn_o, state, ring, pending
+// rows) bitwise across the arms, then lists of 30 layers' worth of launches (one state a layer), 3 warm-up replays, 3
+// rounds of 20 replays A / B / C interleaved; the median round in us a layer.
 int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
-  constexpr uint32_t Z = 4, MR = qk::kMtpVerifyRows, L = 30, NR = 20, ROUNDS = 3;
-  const uint32_t KH = sh.gdn_k_heads, VH = sh.gdn_v_heads, CONV = (2 * KH + VH) * qk::kGdnHd,
-                 QN = CONV + VH * qk::kGdnHd, ON = VH * qk::kGdnHd;
-  const std::string va = qk::gdn_defer_variant(MR, sh), vb = qk::gdn_defer_runs_variant(sh);
-  if (!built(va) || !built(vb)) {
-    std::printf("bench-gdn-runs (%s): %s or %s not built\n", sh.name, va.c_str(), vb.c_str());
-    return 1;
-  }
-  const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * qk::kGdnHd * qk::kGdnHd * 4,
-               pend_b = 2 * kernels::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
-  const std::vector<float> part = random_f32(size_t(Z) * MR * QN, -1.f, 1.f, 990),
-                           ab = random_f32(size_t(Z) * MR * qk::kAbN, -1.f, 1.f, 991),
-                           small = random_f32(small_b / 4, -0.3f, -0.01f, 992);
-  const std::vector<uint16_t> ring0 = random_bf16(ring_b / 2, -1.f, 1.f, 993);
-  const std::vector<float> state0 = random_f32(state_b / 4, -0.05f, 0.05f, 994);
-  l0::Mem pb = d.upload(part), abb = d.upload(ab), smb = d.upload(small);
-  struct Req {   // one request's own buffers, for each arm
-    std::unique_ptr<Ctl> ctl;
-    l0::Mem ring, pend;
-    std::vector<l0::Mem> state;   // one a layer of the timed lists
-  };
-  const auto make = [&](uint32_t z) {
-    Req r{std::make_unique<Ctl>(d.ctx), d.upload(ring0), d.zeros(pend_b), {}};
-    r.ctl->at(100 + 37 * z, MR);
-    for (uint32_t l = 0; l < L; ++l) r.state.push_back(d.upload(state0));
-    return r;
-  };
-  std::vector<Req> ra, rb;
-  for (uint32_t z = 0; z < Z; ++z) ra.push_back(make(z)), rb.push_back(make(z));
-  l0::Mem oa = d.zeros(size_t(Z) * MR * ON * 4), ob = d.zeros(size_t(Z) * MR * ON * 4);
-  l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
-  const auto one = [&](Req& r, uint32_t z, uint32_t l, const l0::Mem& o) {
-    l0::Kernel k = ma.kernel("gdn_step");
-    k.group_size(256);
-    k.arg_ptr(0, r.ctl->m.ptr());
-    k.arg_ptr(1, static_cast<const float*>(pb.ptr()) + size_t(z) * MR * QN);
-    k.arg_ptr(2, static_cast<const float*>(abb.ptr()) + size_t(z) * MR * qk::kAbN);
-    k.arg_ptr(3, smb.ptr());
-    k.arg_ptr(4, r.ring.ptr());
-    k.arg_ptr(5, r.state[l].ptr());
-    k.arg_ptr(6, static_cast<float*>(o.ptr()) + size_t(z) * MR * ON);
-    k.arg_ptr(7, r.pend.ptr());
-    return k;
-  };
-  const auto runs = [&](uint32_t l) {
-    l0::Kernel k = mb.kernel("gdn_step");
-    k.group_size(256);
-    k.arg_ptr(0, rb[0].ctl->m.ptr());
-    k.arg_ptr(1, pb.ptr());
-    k.arg_ptr(2, abb.ptr());
-    k.arg_ptr(3, smb.ptr());
-    k.arg_ptr(4, rb[0].ring.ptr());
-    k.arg_ptr(5, rb[0].state[l].ptr());
-    k.arg_ptr(6, ob.ptr());
-    k.arg_ptr(7, rb[0].pend.ptr());
-    for (uint32_t z = 1; z < Z; ++z) {
-      k.arg_ptr(4 + 4 * z, rb[z].ctl->m.ptr());
-      k.arg_ptr(5 + 4 * z, rb[z].ring.ptr());
-      k.arg_ptr(6 + 4 * z, rb[z].state[l].ptr());
-      k.arg_ptr(7 + 4 * z, rb[z].pend.ptr());
+  constexpr uint32_t L = 30, NR = 20, ROUNDS = 3, NARM = 3;
+  const std::vector<std::vector<uint32_t>> layouts = {{4, 4}, {4, 4, 4}, {4, 4, 4, 4}, {8, 8}, {8, 4, 4}};
+  int bad = 0, ran = 0;
+  for (const uint32_t div : {1u, 2u})
+    for (const std::vector<uint32_t>& lay : layouts) {
+      const uint32_t Z = uint32_t(lay.size()), MR = *std::max_element(lay.begin(), lay.end());
+      const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * qk::kGdnHd,
+                     QN = CONV + VH * qk::kGdnHd, ON = VH * qk::kGdnHd;
+      const auto one_v = [&](uint32_t m) {
+        return "gdn_step_defer_M" + std::to_string(m) + kernels::gdn_suffix(KH, VH) + "_G1";
+      };
+      const std::string vr = one_v(MR) + "_RUNS4", vc = vr + "_C128";
+      const bool narrow = MR == qk::kMtpVerifyRows;   // arm A: today's _RUNS4 at 4 rows, else a launch a run
+      if (!built(vr) || !built(vc) || !built(one_v(4)) || !built(one_v(MR))) continue;
+      ++ran;
+      std::vector<uint32_t> r0(Z, 0);
+      for (uint32_t z = 1; z < Z; ++z) r0[z] = r0[z - 1] + lay[z - 1];
+      const uint32_t rows = r0[Z - 1] + lay[Z - 1];
+      uint32_t run_r0 = 0, run_n = 0;
+      for (uint32_t z = 0; z < Z; ++z) run_r0 |= r0[z] << (8 * z), run_n |= lay[z] << (8 * z);
+      const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * qk::kGdnHd * qk::kGdnHd * 4,
+                   pend_b = 2 * kernels::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
+      // the partials hold the build's rows past the last run's first (the lists' scratch does)
+      const std::vector<float> part = random_f32(size_t(r0[Z - 1] + MR) * QN, -1.f, 1.f, 990),
+                               ab = random_f32(size_t(rows) * qk::kAbN, -1.f, 1.f, 991),
+                               small = random_f32(small_b / 4, -0.3f, -0.01f, 992);
+      const std::vector<uint16_t> ring0 = random_bf16(ring_b / 2, -1.f, 1.f, 993);
+      const std::vector<float> state0 = random_f32(state_b / 4, -0.05f, 0.05f, 994);
+      l0::Mem pb = d.upload(part), abb = d.upload(ab), smb = d.upload(small);
+      struct Req {   // one request's own buffers, for each arm
+        std::unique_ptr<Ctl> ctl;
+        l0::Mem ring, pend;
+        std::vector<l0::Mem> state;   // one a layer of the timed lists
+      };
+      const auto make = [&](uint32_t z) {
+        Req r{std::make_unique<Ctl>(d.ctx), d.upload(ring0), d.zeros(pend_b), {}};
+        r.ctl->at(100 + 37 * z, lay[z]);
+        for (uint32_t l = 0; l < L; ++l) r.state.push_back(d.upload(state0));
+        return r;
+      };
+      std::vector<std::vector<Req>> rq(NARM);
+      std::vector<l0::Mem> out;
+      for (uint32_t a = 0; a < NARM; ++a) {
+        for (uint32_t z = 0; z < Z; ++z) rq[a].push_back(make(z));
+        out.push_back(d.zeros(size_t(rows) * ON * 4));
+      }
+      std::map<std::string, std::unique_ptr<l0::Module>> mods;
+      const auto mod = [&](const std::string& v) -> l0::Module& {
+        auto& m = mods[v];
+        if (!m) m = std::make_unique<l0::Module>(d.ctx, kernels::path(v));
+        return *m;
+      };
+      const auto one = [&](Req& r, uint32_t z, uint32_t l, const l0::Mem& o) {
+        l0::Kernel k = mod(one_v(lay[z])).kernel("gdn_step");
+        k.group_size(256);
+        k.arg_ptr(0, r.ctl->m.ptr());
+        k.arg_ptr(1, static_cast<const float*>(pb.ptr()) + size_t(r0[z]) * QN);
+        k.arg_ptr(2, static_cast<const float*>(abb.ptr()) + size_t(r0[z]) * qk::kAbN);
+        k.arg_ptr(3, smb.ptr());
+        k.arg_ptr(4, r.ring.ptr());
+        k.arg_ptr(5, r.state[l].ptr());
+        k.arg_ptr(6, static_cast<float*>(o.ptr()) + size_t(r0[z]) * ON);
+        k.arg_ptr(7, r.pend.ptr());
+        return k;
+      };
+      const auto runs = [&](const std::string& v, std::vector<Req>& rr, uint32_t l, const l0::Mem& o) {
+        l0::Kernel k = mod(v).kernel("gdn_step");
+        k.group_size(256);
+        k.arg_ptr(0, rr[0].ctl->m.ptr());
+        k.arg_ptr(1, pb.ptr());
+        k.arg_ptr(2, abb.ptr());
+        k.arg_ptr(3, smb.ptr());
+        k.arg_ptr(4, rr[0].ring.ptr());
+        k.arg_ptr(5, rr[0].state[l].ptr());
+        k.arg_ptr(6, o.ptr());
+        k.arg_ptr(7, rr[0].pend.ptr());
+        for (uint32_t z = 1; z < 4; ++z) {
+          const Req& q = rr[z < Z ? z : 0];
+          k.arg_ptr(4 + 4 * z, q.ctl->m.ptr());
+          k.arg_ptr(5 + 4 * z, q.ring.ptr());
+          k.arg_ptr(6 + 4 * z, q.state[l].ptr());
+          k.arg_ptr(7 + 4 * z, q.pend.ptr());
+        }
+        k.arg(20, run_r0);
+        k.arg(21, run_n);
+        return k;
+      };
+      // arm a's launches for layer l, each with its grid's chunk count
+      const auto arm = [&](uint32_t a, uint32_t l, std::vector<std::pair<l0::Kernel, uint32_t>>& ks) {
+        if (a == 0 && !narrow)
+          for (uint32_t z = 0; z < Z; ++z) ks.push_back({one(rq[a][z], z, l, out[a]), 0});
+        else if (a == 0)
+          ks.push_back({runs(vr, rq[a], l, out[a]), Z});   // (4-row runs: _RUNS4 at M 4 is today's build)
+        else
+          ks.push_back({runs(a == 1 ? vr : vc, rq[a], l, out[a]), Z});
+      };
+      const auto chunks = [&](uint32_t a) { return a == 2 ? 1u : qk::kGdnDeferChunks; };
+      const auto run_arm = [&](uint32_t a, uint32_t l) {
+        std::vector<std::pair<l0::Kernel, uint32_t>> ks;
+        arm(a, l, ks);
+        for (auto& [k, z] : ks) d.run(k, VH, chunks(a), z ? z : 1);
+      };
+      // prime: one step each (no replay) leaves its rows at parity 1, then every launch replays them
+      for (uint32_t a = 0; a < NARM; ++a) {
+        run_arm(a, 0);
+        for (uint32_t z = 0; z < Z; ++z) rq[a][z].ctl->c->gdn_pend = lay[z] | (1u << 8);
+        run_arm(a, 0);
+      }
+      bool same = true;
+      for (uint32_t a = 1; a < NARM; ++a) {
+        same = same && d.read<uint8_t>(out[0], size_t(rows) * ON * 4) == d.read<uint8_t>(out[a], size_t(rows) * ON * 4);
+        for (uint32_t z = 0; z < Z; ++z)
+          same = same && d.read<uint8_t>(rq[0][z].state[0], state_b) == d.read<uint8_t>(rq[a][z].state[0], state_b) &&
+                 d.read<uint8_t>(rq[0][z].ring, ring_b) == d.read<uint8_t>(rq[a][z].ring, ring_b) &&
+                 d.read<uint8_t>(rq[0][z].pend, pend_b) == d.read<uint8_t>(rq[a][z].pend, pend_b);
+      }
+      std::vector<l0::CmdList> lists;
+      std::vector<std::vector<std::pair<l0::Kernel, uint32_t>>> ks(NARM);
+      for (uint32_t a = 0; a < NARM; ++a) {
+        for (uint32_t l = 0; l < L; ++l) arm(a, l, ks[a]);
+        lists.push_back(l0::CmdList::regular(d.ctx));
+        for (auto& [k, z] : ks[a]) lists[a].launch(k, VH, chunks(a), z ? z : 1);
+        lists[a].close();
+      }
+      const auto replay = [&](l0::CmdList& l) {
+        const auto t0 = std::chrono::steady_clock::now();
+        d.q.execute(l, &d.f);
+        d.f.wait();
+        return seconds_since(t0);
+      };
+      for (int i = 0; i < 3; ++i)
+        for (l0::CmdList& l : lists) replay(l);
+      std::vector<std::vector<double>> t(NARM);
+      for (uint32_t round = 0; round < ROUNDS; ++round) {
+        std::vector<double> sum(NARM, 0.0);
+        for (uint32_t i = 0; i < NR; ++i)
+          for (uint32_t a = 0; a < NARM; ++a) sum[a] += replay(lists[a]);
+        for (uint32_t a = 0; a < NARM; ++a) t[a].push_back(sum[a] / (NR * L) * 1e6);
+      }
+      std::string tag;
+      for (uint32_t z = 0; z < Z; ++z) tag += (z ? "+" : "") + std::to_string(lay[z]);
+      std::printf("bench-gdn-runs (%s): %u / %u heads, runs %s: A %s %.1f us, B %s %.1f us (%.2fx), C _C128 %.1f us "
+                  "(%.2fx) a layer, %s\n",
+                  sh.name, KH, VH, tag.c_str(), narrow ? vr.c_str() : "a launch a run", median(t[0]), vr.c_str(),
+                  median(t[1]), median(t[0]) / median(t[1]), median(t[2]), median(t[0]) / median(t[2]),
+                  same ? "bitwise" : "DIFFERS");
+      bad += !same;
     }
-    return k;
-  };
-  // prime: one step each (no replay) leaves 4 rows at parity 1, then every launch replays them
-  for (uint32_t z = 0; z < Z; ++z) {
-    l0::Kernel a = one(ra[z], z, 0, oa), b = one(rb[z], z, 0, ob);
-    d.run(a, VH, qk::kGdnDeferChunks), d.run(b, VH, qk::kGdnDeferChunks);
-    ra[z].ctl->c->gdn_pend = rb[z].ctl->c->gdn_pend = MR | (1u << 8);
-  }
-  for (uint32_t z = 0; z < Z; ++z) {
-    l0::Kernel a = one(ra[z], z, 0, oa);
-    d.run(a, VH, qk::kGdnDeferChunks);
-  }
-  {
-    l0::Kernel b = runs(0);
-    d.run(b, VH, qk::kGdnDeferChunks, Z);
-  }
-  bool same = d.read<uint8_t>(oa, size_t(Z) * MR * ON * 4) == d.read<uint8_t>(ob, size_t(Z) * MR * ON * 4);
-  for (uint32_t z = 0; z < Z; ++z)
-    same = same && d.read<uint8_t>(ra[z].state[0], state_b) == d.read<uint8_t>(rb[z].state[0], state_b) &&
-           d.read<uint8_t>(ra[z].ring, ring_b) == d.read<uint8_t>(rb[z].ring, ring_b) &&
-           d.read<uint8_t>(ra[z].pend, pend_b) == d.read<uint8_t>(rb[z].pend, pend_b);
-  l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
-  std::vector<l0::Kernel> ka, kb;
-  for (uint32_t l = 0; l < L; ++l) {
-    for (uint32_t z = 0; z < Z; ++z) ka.push_back(one(ra[z], z, l, oa));
-    kb.push_back(runs(l));
-  }
-  for (l0::Kernel& k : ka) la.launch(k, VH, qk::kGdnDeferChunks, 1);
-  for (l0::Kernel& k : kb) lb.launch(k, VH, qk::kGdnDeferChunks, Z);
-  la.close();
-  lb.close();
-  const auto replay = [&](l0::CmdList& l) {
-    const auto t0 = std::chrono::steady_clock::now();
-    d.q.execute(l, &d.f);
-    d.f.wait();
-    return seconds_since(t0);
-  };
-  for (int i = 0; i < 3; ++i) replay(la), replay(lb);
-  std::vector<double> ta, tb;
-  for (uint32_t round = 0; round < ROUNDS; ++round) {
-    double sa = 0, sb = 0;
-    for (uint32_t i = 0; i < NR; ++i) sa += replay(la), sb += replay(lb);
-    ta.push_back(sa / (NR * L) * 1e6);
-    tb.push_back(sb / (NR * L) * 1e6);
-  }
-  std::printf("bench-gdn-runs (%s): %u requests at %u rows: %u x %s %.1f us, %s %.1f us a layer (%.2fx), %s\n", sh.name, Z,
-              MR, Z, va.c_str(), median(ta), vb.c_str(), median(tb), median(ta) / median(tb),
-              same ? "bitwise" : "DIFFERS");
-  return same ? 0 : 1;
+  if (!ran) std::printf("bench-gdn-runs (%s): no _RUNS4 / _C128 build\n", sh.name);
+  return bad || !ran ? 1 : 0;
 }
 
 // ---- --bench-gdn-cols ----------------------------------------------------------------------------------------------

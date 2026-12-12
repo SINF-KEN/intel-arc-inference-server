@@ -1696,7 +1696,9 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
   auto kept = lists.extract(order);   // verify_rows replays the profiled list, the captured one back after
   lists.emplace(order, std::move(profiled));
   std::vector<std::pair<std::string, double>> out;
-  for (size_t k = 0; k < lists.at(order).kernel_count; ++k) out.emplace_back(lists.at(order).labels[k], 0.0);
+  const size_t n = lists.at(order).kernel_count;
+  for (size_t k = 0; k < n; ++k) out.emplace_back("d0 " + lists.at(order).labels[k], 0.0);
+  double wall = 0, span = 0;   // span: the first launch's start to the last one's end on the device
   const uint32_t was = seq_;
   for (uint32_t r = 0; r < replays; ++r) {
     for (l0::Event& e : prof.events) e.reset();
@@ -1704,16 +1706,21 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
       seq_ = u.slot;
       for (uint32_t i = 0; i < u.k; ++i) set_draft_input(i, pending());
     }
+    const auto t0 = std::chrono::steady_clock::now();
     verify_rows(runs);
+    wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / replays;
     for (const Run& u : runs) {
       seq_ = u.slot;
       commit(0, verify_ids()[0]);
     }
-    for (size_t k = 0; k < out.size(); ++k) out[k].second += prof.events[k].duration_us() / replays;
+    for (size_t k = 0; k < n; ++k) out[k].second += prof.events[k].duration_us() / replays;
+    span += prof.events[n - 1].elapsed_us(prof.events[0]) / replays;
   }
   seq_ = was;
   lists.erase(order);
   lists.insert(std::move(kept));
+  out.emplace_back("host wall ms", wall * 1000);
+  out.emplace_back("d0 span", span);
   return out;
 }
 

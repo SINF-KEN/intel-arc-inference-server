@@ -27,7 +27,7 @@
 //                          the int8 head pre-selecting 64 candidates a row; the planner carries the drafter's weights,
 //                          buffers and prompt tap staging on the last device (under tp card 1, with the whole int8
 //                          head the drafter reads). Qwen4-35B-A3B: the same order (our int4 export, else
-//                          RadixArk/Qwen4-35B-A3B-Dflash2 int8 at load) on one card, tp and
+//                          incoai/Qwen4-35B-A3B-DFlash2 int8 at load) on one card, tp and
 //                          replica (a drafter a card), with --max-num-seqs a drafter session a request (one card
 //                          and replica: a step of several requests one batched draft of their blocks and one verify
 //                          over their rows: two requests K <= 7 each, more K <= 3)
@@ -67,7 +67,7 @@ namespace cli::qwen4exp {
 inline constexpr const char* kPackedDrafter = "urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound";
 inline constexpr const char* kBf16Drafter = "incoai/Qwen3.8-Flash-Next-DFlash2";
 inline constexpr const char* kQwen4MoePackedDrafter = "urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound";
-inline constexpr const char* kQwen4MoeDrafter = "RadixArk/Qwen4-35B-A3B-Dflash2";
+inline constexpr const char* kQwen4MoeDrafter = "incoai/Qwen4-35B-A3B-DFlash2";
 // `model` (model_name's) has a DFlash 2 drafter the engine is built for.
 inline bool has_drafter(const std::string& model) {
   return model == "Qwen3.8-Flash-Next" || model == "Qwen4-35B-A3B";

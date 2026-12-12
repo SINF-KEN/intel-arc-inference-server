@@ -19,7 +19,9 @@
 // W8A8 (`w8a8`): every layer linear int8 x int8 from our AutoRound export (urakozz/d1-Omni-2B-W8A8-AutoRound,
 // d1-w8a8.safetensors: the int8 of W R_K per output channel, VNNI-4, one slab over all its padded columns), the
 // linear's bf16 input rotated by R_K and quantised a row (pf_quant_had), y = acc x row scale x column scale
-// (pf_gemm_i8). The attention, the norms, the conv taps and the head stay bf16.
+// (pf_gemm_i8); the norm before in_proj, q||k||v||gate and gate||up writes their rows rotated and quantised itself, the
+// sandwich and that norm in one launch (pf_sandwich_norm_quant), and so does the conv before out_proj
+// (lfm3_short_conv_quant). The attention, the norms, the conv taps and the head stay bf16.
 namespace runtime::lfm3 {
 
 struct Sequence {
@@ -36,6 +38,9 @@ struct Answer {
   std::vector<uint16_t> logits;         // [head_rows][vocab] bf16
   std::vector<uint16_t> state_hidden;   // [state_rows][2048] bf16
   double ms = 0;                        // the pass on the card, the head included
+  // B70_PREFILL_PROFILE=2: (stage, entry) -> launches, device ms, the pass's launches by the stage they ran in
+  // (embed, norm, conv_in, conv, qkvg, attn_prep, flash_full, flash_sliding, conv_out, o_proj, sandwich, w13, w2, head)
+  std::map<std::pair<std::string, std::string>, std::pair<size_t, double>> profile;
 };
 
 // The rows of a full layer each row sees past the state: [first, end) of its question (rows past the state);
@@ -59,7 +64,8 @@ class Pass {
  private:
   struct Lin;
   struct Layer;
-  void linear(const Lin& w, const l0::Mem& x, uint32_t C, l0::Mem& out, bool silu);
+  void linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool silu, bool b16 = false);
+  const l0::Mem& signs(uint32_t Kq);
   void reserve(uint32_t rows);
   l0::Mem up(const void* p, size_t bytes);
 
@@ -73,8 +79,8 @@ class Pass {
   size_t weight_bytes_ = 0;
   // the pass's rows, sized to the longest sequence so far (pad 256)
   uint32_t cap_ = 0;
-  std::unique_ptr<l0::Mem> ids_, resid_, x_, part_, y_, h_, a_, aq_, k_, v_, gate_, span_, sumsq_r_, sumsq_a_, head_x_,
-      logits_, xq_, xs_;
+  std::unique_ptr<l0::Mem> ids_, resid_, x_, part_, y_, h_, aq_, k_, v_, gate_, span_, sumsq_r_, head_x_,
+      logits_, xq_, xs_, sk_;   // sk_: W8A8 split-K's int32 slices
   std::map<uint32_t, l0::Mem> signs_;   // W8A8: R_K's signs a rotated K
 };
 

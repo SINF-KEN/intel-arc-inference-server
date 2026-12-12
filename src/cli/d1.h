@@ -3,6 +3,7 @@
 // bench of b70-decode --bench (the route of b70-serve: cli/d1_serve.h).
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <print>
 #include <stdexcept>
@@ -52,7 +53,8 @@ inline bool w8a8(bool given, const std::string& backend) {
 }
 
 // b70-decode d1 --bench --prefill-length a,b,...: each length with 1 and 16 questions, a warm-up pass and the median of
-// five, the head included; ms and tokens/s a row.
+// five, the head included; ms and tokens/s a row. With B70_PREFILL_PROFILE=2 one more pass a length (1 question) prints
+// its launches by stage and entry and a "pp:" line (tools/probe/step_budget.py --prompt --model d1-omni-2b).
 inline int bench(const std::string& path, const std::vector<uint32_t>& lens, bool w8a8) {
   l0::Context ctx(0);
   runtime::lfm3::Pass pass(ctx, path, w8a8);
@@ -68,6 +70,18 @@ inline int bench(const std::string& path, const std::vector<uint32_t>& lens, boo
       std::sort(ms.begin(), ms.end());
       std::print("| {} | {} | {:.2f} | {:.0f} |\n", len, questions, ms[2], len / ms[2] * 1e3);
     }
+  const char* prof = std::getenv("B70_PREFILL_PROFILE");
+  if (prof == nullptr || std::string(prof) != "2") return 0;
+  for (uint32_t len : lens.empty() ? std::vector<uint32_t>{200, 1024, 4096} : lens) {
+    const runtime::lfm3::Answer a = pass.run(synthetic(len, 1, pass.desc().vocab));
+    std::print("  per-launch trace (B70_PREFILL_PROFILE=2): stage, entry, launches, L0_gpu_ms\n");
+    size_t n = 0;
+    for (const auto& [key, e] : a.profile) {
+      std::print("    {:<13} {:<36} {:8d} {:10.3f}\n", key.first, key.second, e.first, e.second);
+      n += e.first;
+    }
+    std::print("pp: {} ids in {:.2f} ms (chunk {}, PROFILED), {} L0 launches\n", len, a.ms, len, n);
+  }
   return 0;
 }
 

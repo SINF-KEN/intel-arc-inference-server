@@ -14,7 +14,7 @@ prompt pass. The other models' own kernels are listed at the end.
 
 | part | kernels | what decides their shape |
 |---|---|---|
-| decode linears | `gemv`, `gemv_i8w`, `gemv_bf16`, `gemm_sm`, `gemm_sm_wide` | reading weights at the memory system's rate; split-K to fill the card at one row |
+| decode linears | `gemv`, `gemv_i8w`, `gemv_bf16`, `gemm_sm`, `gemm_sm_wide` | reading weights at the memory system's rate; split-K to fill the card at one row; a row's bits the same in every list |
 | between the linears | `prep_*`, `embed_gather`, `argmax` | matching torch's bf16 rounding points exactly; enough sub-groups |
 | GDN decode | `gdn_step` | a 128 x 128 fp32 state per head, updated in place |
 | decode attention | `attn_prep`, `attn_decode_v2`, `attn_reduce_v2`, `attn_verify_dpas` | a fixed grid under replay, a fixed softmax merge order |
@@ -86,24 +86,26 @@ kept as evidence for why a kernel is shaped as it is, not as the current speed. 
 
 Qwen3.8-27B has 64 layers: 48 GDN layers and 16 full-attention layers. The hidden size is 5120, the MLP width
 17408, and attention has 24 query heads and 4 key/value heads of 256 dimensions ([03-models.md](03-models.md)).
-One decode token is 774 launches in 18 modules, recorded once and replayed;
-`tests/runtime/replay_determinism_test.cc` pins both numbers. One layer is:
+One decode token is 774 kernels' work, 758 of them launched, in 19 modules, recorded once and replayed;
+`tests/runtime/replay_determinism_test.cc` pins these numbers. One layer on one card is:
 
 | step | GDN layer | full-attention layer |
 |---|---|---|
-| residual add + RMSNorm (2 launches) | `prep_res_fold`, `prep_norm_finish` | the same |
-| mixer, 5 launches | `gemv` qkv‖z, `gemv_bf16` a‖b, `gdn_step`, `prep_gated_head`, `gemv` out_proj | `gemv` q‖k‖v, `attn_prep`, `attn_decode_v2`, `attn_reduce_v2`, `gemv` o_proj |
+| residual add + RMSNorm (2 launches) | `prep_res_fold`, `prep_norm_finish` | `prep_res_fold`; the finish runs inside q‖k‖v's `gemm_sm` |
+| mixer, 5 launches | `gemm_sm` qkv‖z, `gemv_bf16` a‖b, `gdn_step`, `prep_gated_head`, `gemm_sm` out_proj | `gemm_sm` q‖k‖v, `attn_prep`, `attn_verify_dpas`, `attn_reduce_v2`, `gemm_sm` o_proj |
 | residual add + RMSNorm (2 launches) | the same | the same |
-| MLP, 3 launches | `gemv` gate‖up, `prep_silu_mul`, `gemv` down | the same |
+| MLP, 3 launches | `gemm_sm` gate‖up, `prep_silu_mul`, `gemm_sm` down | the same |
 
-That is 12 launches a layer. The other 6 are `embed_gather` first, then the final norm (2), the `lm_head` GEMV
-and the two argmax stages: 12 x 64 + 6 = 774. The `lm_head` is int8 (`gemv_i8w`) by default.
+That is 12 kernels a layer, 11 launched in a full-attention layer. The other 6 are `embed_gather` first, then the
+final norm (2), the `lm_head` and the two argmax stages: 12 x 64 + 6 = 774, less the 16 folded finishes = 758. The
+`lm_head` is int8 (`gemm_sm_i8w` at one row) by default.
 
 Speculative decoding guesses several tokens ahead and checks them in one verify step of several rows. Its lists
-bind the same kernels compiled for M rows, with `gemm_sm` in place of `gemv` for M >= 2, and `attn_verify_dpas`
-in place of `attn_decode_v2` where the depth rule says so.
+bind the same kernels compiled for M rows. The plain step binds the forms the verify rows bind (`gemm_sm` at one
+row, `attn_verify_dpas` at the same key blocks), so a verify row is bitwise the plain step's row at the same position
+and greedy speculative text is the plain greedy text.
 
-Plain decode (MTP off) on one card runs at about 33.5 tokens/s at depth 4096, with the int8 `lm_head` and a bf16
+Plain decode (MTP off) on one card runs at about 35 tokens/s at depth 4096, with the int8 `lm_head` and a bf16
 KV cache. Decode is a stream of weight reads, and the GEMV family was about 69% of the step in the anatomy
 below, so most of the work in this doc is about reading the weights at the memory system's rate.
 
@@ -132,8 +134,8 @@ later stacks, so none of them is re-based onto a later step time here.
 ## `gemv` - int4 g64 × bf16, M = 1
 
 `src/kernels/gemv.cl`, variants `gemv_M<M>_K<K>_N<N>_S<S>_L<LAYOUT>`. These are the decode linears of every
-layer. The kernel is written for M in [1,8]; the engine binds it at M = 1, and `gemm_sm` takes over at M >= 2
-(`runtime::gemv_kind`, see below).
+layer. The kernel is written for M in [1,8]; the engine binds it at M = 1 for the shapes `gemm_sm` is not built for
+at one row, and `gemm_sm` takes over at M >= 2 (`runtime::gemv_kind`, see below).
 
 ### What it computes
 
@@ -210,7 +212,8 @@ defines in `src/kernels/CMakeLists.txt`):
 
 Under tensor parallel (every layer split over both cards) each card's halves take the one-card cell's settings.
 `qkv‖z` is the one place the tiled layout still wins (next section); the other four shapes read the checkpoint's
-own layout, so most weights are mapped without a repack.
+own layout, so most weights are mapped without a repack. Each of these shapes also has a `gemm_sm` row built at one
+row, which Qwen3.8's one-row lists bind (see `gemm_sm`'s dispatch), so the weights are laid out for both kernels.
 
 ### Measured
 
@@ -386,12 +389,14 @@ drafter's int8 linears.
 
 ### Dispatch
 
-`runtime::gemv_kind(M)` (`src/runtime/gemv_kind.h`) decides. M = 1 binds `gemv` / `gemv_i8w`, bit for bit as
-before, so plain decode did not change. M >= 2 binds `gemm_sm` for the shapes that have a row in
-`kernels::kSmallMTuning`, and `gemv` for the rest. There is no user flag (`CaptureOptions::force_linear` exists
-for tests and probes). The consequence is the one the golden gate documents
-([14-golden-gate.md](14-golden-gate.md)): verify rows are not bitwise a plain step's rows, so speculative
-output is judged against an f32 reference.
+`runtime::gemv_kind(M)` (`src/runtime/gemv_kind.h`) decides. M >= 2 binds `gemm_sm` for the shapes that have a row
+in `kernels::kSmallMTuning`, and `gemv` for the rest. At M = 1 a target's one-row lists (the plain step and
+`verify(0)`) bind `gemm_sm` wherever the shape's row is built at one row (`kernels::pool_plain_tuning`): every Qwen3.8
+linear and its int8 head, one card and `tp`; on one card also Qwen4-35B-A3B's qkv‖z, out_proj / o_proj,
+q‖gate‖k‖v and int8 head, and Inkling 2 Mini's fused attention projection and heads. The rest keep `gemv` /
+`gemv_i8w`. With the row property below, a row's bits then do not depend on the list that computes it: on one card
+a verify row is bitwise the plain step's row ([14-golden-gate.md](14-golden-gate.md)). There is no user flag
+(`CaptureOptions::force_linear` exists for tests and probes).
 
 ### Tuning
 
@@ -410,8 +415,8 @@ All three are speed only: the output bits do not change.
 
 `tests/kernels/gemm_sm_test.cc` holds this at every built M: a DPAS output row depends only on its own A row. The
 per-group order (4 × k16 DPAS from a zero accumulator, then `acc += group × scale` in fp32), the row block of 8,
-`S` and the work-group shape do not depend on M. So row m's output is bitwise the same at every M >= 2, whatever
-the other rows hold, and that is why the tuning table needs no M column.
+`S` and the work-group shape do not depend on M. So row m's output is bitwise the same at every M (one row too, where the shape is built
+there), whatever the other rows hold, and that is why the tuning table needs no M column.
 
 ### Measured
 
@@ -732,7 +737,7 @@ about.
 
 ## `gdn_step` - the gated delta-rule decode step
 
-`src/kernels/gdn_step.cl`, variants `gdn_step_M<M>` and, for speculative decoding, `gdn_step_slots_M<M>` (below).
+`src/kernels/gdn_step.cl`, variants `gdn_step_M<M>` and, for speculative decoding, `gdn_step_defer_M<M>` (below).
 48 of the model's 64 layers run this. No library implements it and `sycl-tla` has no example for it: it is the
 engine's own original kernel, and the one that decides whether the golden gate can pass.
 
@@ -788,6 +793,11 @@ The trees are stated once and obeyed twice (`gdn_step.cl` and `gdn_ref.h` carry 
 A tree's order is a property of the bands, not of `c` or `lane`, so the host reference can walk whole 128-column
 heads and land on the same bits, and no atomic is needed: two replays give identical bytes.
 
+The one-row plain step (`GDN_ROW1`, on by default at M = 1) computes the same trees with fewer waits: the state tile
+is read before the conv, so its loads are in flight under the conv's reads; each l2norm is one sub-group's (the same
+tree, its last strides by xor shuffle), one barrier in place of nine; and the kv and o trees are summed in registers
+(`band_sum`), one barrier each in place of five. Every value is the per-row form's.
+
 SLM use is 6912 B (conv outputs, l2norm sums, normalised q/k, and two reduction arrays laid out `[16 bands][32
 columns]` so writes and every tree step are lane-contiguous). The compiler reports 128 GRF, SIMD16, one barrier,
 and neither a `private_size` nor a `spill_mem_size` entry, so the state stays in registers, which was the design's
@@ -821,10 +831,21 @@ slots and requires `gdn_o` to be bitwise unchanged.
 
 ### Speculative-decoding variants
 
-`gdn_step_slots_M<M>` (built with `SPEC_SLOTS`) also writes the state after row `m` into slot
-`(live + m) % N_SLOTS` of a separate spec buffer, so a verify step that accepts fewer rows than it checked can keep
-the right state (4 slots for MTP; the `_N8` builds have 8 for DFlash). The plain variants write the state in place.
-`gdn_step_slots_test` covers them.
+Qwen3.8's verify lists, with the MTP head or a drafter, on one card and `tp`, bind the deferred build
+(`gdn_step_defer_M<M>`, `DEFERRED`). It writes no per-row state: each row's recurrence inputs (k, v, the decay and
+beta) go to a pending-row buffer, and committing j accepted drafts is the host setting a count. The next launch reads
+the state, replays those j + 1 rows (the chain's own operations on the chain's own values, so the state is bitwise the
+state after row j), stores it back in place and only then runs its own rows. A sequence therefore holds one state
+however many rows it verifies. The deferred build runs the column form (`GDN_COLS` 64 or 128, whichever keeps the
+grid in one wave): a work-item holds a whole state column's 128 k-rows in the 256-register file and takes both
+contractions alone, the 16 bands' chains side by side and then the band tree in registers, so the values are the
+band-tree kernel's with no SLM tree and no barrier a row. The row lists of several requests (`BATCH_ROWS`) replay
+each sequence's rows at its turn; the 16-row draft-tree list (`TREE`) runs the tree's rows in a depth-first schedule
+that saves and restores columns, and a chain-shaped tree is bitwise `gdn_step_defer_M16`.
+
+`gdn_step_slots_M<M>` (built with `SPEC_SLOTS`) instead writes the state after row `m` into slot
+`(live + m) % N_SLOTS` of a separate spec buffer (4 slots for MTP; the `_N8` builds have 8 for DFlash), for a shape
+without the deferred build. `gdn_step_slots_test` covers them.
 
 ### What the test asserts
 
@@ -864,7 +885,8 @@ was in the one-work-group residual norm and a‖b, not here.
 ## Decode attention
 
 Each of the 16 full-attention layers runs three kernels, in order: `attn_prep`, `attn_decode_v2`,
-`attn_reduce_v2`. `attn_prep` is in `src/kernels/attn.cl`; the pair is in `src/kernels/attn_v2.cl`. The
+`attn_reduce_v2`. `attn_prep` is in `src/kernels/attn.cl`; the pair is in `src/kernels/attn_v2.cl`. On one card every
+list binds `attn_verify_dpas` in the middle (below), which writes the same partials. The
 first-generation pair in `attn.cl` (`attn_decode` + `attn_reduce`, "v1") is now test-only: it is the reference
 `attn_v2_test` grades v2 against, and `attn_test` grades it against its host twin. The int8 KV cache has twins of
 all three in `src/kernels/kv8.cl` (see "The int8 KV cache" below).
@@ -1091,10 +1113,20 @@ rounded to bf16, the row error grew to 1 − cos of about 2e-5 against fp64 (v2:
 moved a DFlash verify row's logits by up to 9 and its argmax off the f32 top. Random-data tests (cosine about
 0.99999 either way) cannot see this; only a real-weights f32 check did.
 
-Which attention a list binds comes from the table in `runtime/verify_attn.h`, by M, KV form and key count: v2 at
-M = 1 always, and DPAS at M >= 2 from a measured depth. For bf16: M = 2 from 11585 keys, M = 3..5 from 4096, M =
-6..8 always. For int8: M = 2 from 11585, M = 3..4 from 4096, M = 5..8 always. The paired v2/DPAS time ratio at 32768 keys is 1.22
-(bf16, M = 2), 1.71 (M = 4) and 8.22 (M = 8), timed on a busy machine. A later long-context rework (int8 K by 2D reads,
+Which attention a list binds comes from `runtime/verify_attn.h`. On one card every list of the target binds one form
+(`one_form_attn`): `attn_verify_dpas` at 8 key blocks with v2's reduce, at every row count - one row (the plain step
+and `verify(0)`, their own M = 1 builds), 2 to 8 rows, and in bf16 the 16-, 32- and 64-row lists as the 8-row build
+in row chunks of 8 (`RCHUNK`). v2's fp32 dot and the DPAS round apart, and the key blocks split a row's keys, so
+binding one form at one block count is what makes a row's bits independent of the list that computes it
+(`verify_rows_bitwise_*_test`). Over the 16 attention layers at 512 / 4k / 32k keys one row costs 0.72 / 0.95 / 4.76
+ms against v2's 0.25 / 0.80 / 4.55, and 6 rows 0.76 / 1.29 / 4.78 against the 32-block DPAS line's 1.29 / 2.43 /
+7.36. A several-request server binds the same form at 8 key blocks a row in every list, one card and `tp`.
+
+A `tp` card with one request keeps the measured table, by M, KV form and key count: v2 at M = 1 always, and DPAS at
+M >= 2 from a measured depth. For bf16: M = 2 from 11585 keys, M = 3..5 from 4096, M = 6..8 always. For int8: M = 2
+from 11585, M = 3..4 from 4096, M = 5..8 always. The paired v2/DPAS time ratio at 32768 keys is 1.22 (bf16, M = 2),
+1.71 (M = 4) and 8.22 (M = 8), timed on a busy machine. Its 16-row tap list (DSpine's block) binds the one form at
+the card's heads. A later long-context rework (int8 K by 2D reads,
 S split by key atom, P·V by dimension atom) made the whole verify step at 150k keys 11.4% faster in bf16 and 20.5%
 faster in int8, bitwise the previous kernel. Re-timing on that kernel would move four of the thresholds, but each
 move changes rounding, so they stay until the f32 judge has checked them.
@@ -1110,7 +1142,8 @@ its two slices' tiles exactly as before, the first merges its slices into the pa
 own states after the partials, and `attn_verify_slice_merge` adds them in slice order with the walk's merge, so every
 partial word is the one-work-group kernel's (`attn_slice_wg_test`, which also times the two with `--bench`).
 
-The 16-row line, for prompt lookup's wide verify, takes the same split at one key slice. Each row block's two
+The table's 16-row line (32 key blocks), which tests and probes bind beside the one form, takes the same split at
+one key slice. Each row block's two
 sub-groups compute one key atom of the scores each and swap them through SLM (`PAIR`); 8 more sub-groups make 32
 (`PVX`); and P·V is owned by dimension atom over half the row blocks (`PVR 2`), so V is read twice a work-group
 instead of twelve times and the register file holds no P staging. SLM use is 129,024 of 131,072 bytes, with no
@@ -1121,13 +1154,17 @@ A timing pitfall turned up on the way. At a position where a launch's rows cross
 row 0 at 1,024 keys a block, the rest at 1,088), every work-group walks its block once per row group, twice the
 work. Time at a position whose rows share one block size.
 
-The 32- and 64-row lists run that same 16-row line in row chunks of 16 (`RCHUNK`, on grid dimension 0, so a block's
-chunks run side by side and share its K / V tiles through the cache). Work-group (chunk c, head, block) is exactly
-the 16-row kernel's work-group launched at pos + 16 c, so every row is bitwise the 16-row list's row at the same key
-count (`attn_verify_dpas_test` part W), and `attn_reduce_v2` is built on its own at the list's rows
-(`REDUCE_ONLY`). Measured, the four chunks of a 64-row verify cost four 16-row launches (8.7 / 45.7 ms against
-2.3 / 11.6 at 4,096 / 32,768 keys): the cache already serves the K / V re-reads, and what remains is each row's own
-scores and P·V, a third of the 64-row step at 32k.
+The wide lists run a narrower line in row chunks (`RCHUNK`, on grid dimension 0, so a block's chunks run side by
+side and share its K / V tiles through the cache): the one form's 16-, 32- and 64-row lists the 8-row line in chunks
+of 8, the table's 32- and 64-row builds the 16-row line in chunks of 16. Work-group (chunk c, head, block) is exactly
+the narrow kernel's work-group launched at pos + 8 c (or 16 c), so every row is bitwise the narrow list's row at the
+same key count (`attn_verify_dpas_test` part W), and `attn_reduce_v2` is built on its own at the list's rows
+(`REDUCE_ONLY`). The cache serves the K / V re-reads, and what remains is each row's own scores and P·V.
+
+A draft tree in the one-card 16-row list (DSpine's) binds the one form's TREE twin: row m at depth d walks exactly
+the keys a chain list's row d walks, its list keys its ancestors, in two launches (the walk, then
+`attn_verify_tree_pv` for the rows off the top-1 chain) before the reduce; a chain-shaped tree is bitwise the 16-row
+list.
 
 Their delta-net step is a chain of the 16-row deferred launch (`gdn_step.cl` with `ROW0` 0 / 16 / 32 / 48). Link b
 starts from the scratch state link b − 1 stored, and links past the first write their rows' conv inputs to a conv
@@ -1528,7 +1565,8 @@ in a directory or file of `src/kernels/` and are described in their source heade
 | `kolibri/` | Kolibri-1: sliding-window and full attention, experts |
 | `qwen4exp/` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the block-selection attention, experts, hyper-connections, per-layer embeddings, multi-token head (below) |
 | `inkling2/` | Inkling 2 Mini: the FP32 residual and depth mix, the rows into the attention cache, the int8 prompt linears, the drafter's inputs |
-| `dflash/` | the DFlash 2 drafter: its attention over the context ring, the candidate lists and the selector walk; `df_candidate.cl` also gives every model's sampled rows their top 64 (or 128) candidates |
+| `dflash/` | the DFlash 2 and DSpine drafters: their attention over the context ring, the candidate lists and the selector walk; DSpine's code bridge (`ds_bridge.cl`) and serial refinement walk (`df_select.cl`'s `DSPINE` build), and its 16-row draft attention, which on one card runs both 8-row blocks of a KV head in one work-group (`RB2`); `df_candidate.cl` also gives every model's sampled rows their top 64 (or 128) candidates |
+| `lfm3/`, `kolibri/`'s LFM3 forms | d1-Omni-2B's one pass: the short convolution (`lfm3_conv.cl`), the attention prep and flash attention under d1's question mask and the 256-key window, and with W8A8 the norm that writes the next linear's rows rotated and quantised (`pf_norm_fused.cl`'s `KOL_NORM`, with the block's closing norm in one launch: `pf_sandwich_norm_quant`) |
 | `tp.cl`, `prefill/pf_tp.cl`, `tp_mail.h` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax. `tp_mail.h` is the mailbox form, a flag in every word: Inkling's all-reduce in one launch (`tp_mail`) and the MoE crossing inside `q4_moe_finish_mail` |
 | `noop.cl`, `ctrl_read.cl`, `bw_sum.cl` | measurement helpers: per-launch fixed cost, a control-block read, a read-only bandwidth probe |
 
@@ -1545,7 +1583,7 @@ experts of width 640 and 24 on 2. The GatedDeltaNet layers run the Qwen3.8 kerne
 |---|---|
 | `q4_hc.cl` | the hyper-connections: a gated residual is a combine + grouped norm, a down GEMV and an up-mix. The mixers run in int8. The down (`q4_hc_down_i8`) sums each group of 32 terms on the bf16 matrix engine at every row count (`DN_DPAS`), so a row comes out the same whichever list computes it; the up-mix stays a scalar chain in decode, and the prompt pass does it on the matrix engine |
 | `q4_qsa.cl` | the sparse-attention indexer (int4 x int4 on DPAS after a 128-point Hadamard): the query prep and compressed keys, the block scores, and the select of the top 512 blocks plus the open block |
-| `q4_qsa_attn.cl` | decode attention over the selected position list: waves of 16 positions, a fixed-order online softmax, slices merged ascending |
+| `q4_qsa_attn.cl` | decode attention over the selected position list: waves of 16 positions, a fixed-order online softmax, slices merged ascending. Over the int8 cache, Qwen4-35B-A3B's lists put the two dots on the bf16 matrix engine (`_KV8_DP`) at every row count; a `tp` card with one KV head (Flash-Next) holds each wave's cache rows and scales in registers at 2 to 8 rows (`QSA_KV8_REG`), bitwise the per-wave form |
 | `q4_pf_attn.cl` | the prompt pass's attention for rows past the dense range, each row over its own selection |
 | `q4_moe.cl`, `q4_moe_union.cl` | the softmax route (exact ties to the lower id) and the shared-expert block; the union form reads each distinct expert once for every verify row that chose it, bitwise the per-row form. Under `tp`, `q4_moe_finish_mail` combines the card's experts and crosses the row to the other card through the mailbox in one launch |
 | `q4_pf_moe.cl` | the routed experts over a prompt chunk: sort, gather, dequantise, combine around the grouped GEMMs of `prefill/pf_moe_gemm.cl` |

@@ -946,6 +946,11 @@ add_test(NAME ab_int4_test COMMAND ab_int4_test)
 # config.json's max_position_embeddings (text_config or top level), the
 # bound of --max-len. Host only; inline JSON.
 # b70-serve --prefix-cache-gb auto: host-only, the size rule over /proc/meminfo text.
+# a drafter's origin on its startup line and the newer drafter named for an outdated one (cli/drafter_origin.h)
+add_executable(drafter_origin_test cli/drafter_origin_test.cc)
+target_include_directories(drafter_origin_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(drafter_origin_test PRIVATE b70_loader)
+add_test(NAME drafter_origin_test COMMAND drafter_origin_test)
 add_executable(prefix_cache_size_test cli/prefix_cache_size_test.cc)
 target_include_directories(prefix_cache_size_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME prefix_cache_size_test COMMAND prefix_cache_size_test)
@@ -3686,18 +3691,21 @@ if(B70_Q4EXP AND B70_MTP)
   foreach(MM 1 2 3 4)
     list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gdn_step_defer_M${MM}_G1 kernel_gemv_bf16_M${MM}_K2560_N2560
       kernel_q4_mtp_M${MM}_SINGLE)
-    if(MM EQUAL 4)   # the down GEMVs' rows split (kernels::qwen4exp::hc_down_i8_mr)
+    # the down GEMVs' rows split (kernels::qwen4exp::hc_down_i8_mr); a||b as row groups of two (ab_m_variant: the
+    # 4-row build is only qwen4exp_kernels_test's reference)
+    if(MM EQUAL 4)
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M4_N336_KS32_R2 kernel_q4_hc_down_i8_M4_N320_KS32_R2
-        kernel_gdn_step_defer_M4_G1_RUNS4)
+        kernel_gdn_step_defer_M4_G1_RUNS4 kernel_gemv_bf16_M2_K2560_N128_C16_S16_RGS)
     elseif(NOT MM EQUAL 1)
-      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M${MM}_N336_KS32 kernel_q4_hc_down_i8_M${MM}_N320_KS32)
+      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M${MM}_N336_KS32 kernel_q4_hc_down_i8_M${MM}_N320_KS32
+        kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16)
     endif()
     if(NOT MM EQUAL 1)   # one draft step over several requests: the head's MoE at a row each
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SHB)
     endif()
     if(NOT MM EQUAL 1)
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gemv_M${MM}_K2560_N16384_S1_L0 kernel_gemv_M${MM}_K2560_N13312_S2_L0
-        kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312 kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16
+        kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312
         kernel_gemv_bf16_M${MM}_K2560_N640_C16_S16 kernel_gemv_bf16_M${MM}_K2560_N528_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N12800 kernel_gemv_bf16_M${MM}_K2560_N248320 kernel_gemv_i8w_M${MM}_K2560_N248320
         kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2
@@ -5423,7 +5431,7 @@ set(B70_HOST_TESTS
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test
   dflash_engine_accept_oracle_test dflash_engine_host_test dflash_head_test dflash_loader_test
   dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_scheduler_test
-  dflash_tp_split_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
+  dflash_tp_split_test drafter_origin_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
   engine_adapter_test expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
   gemm_sm_ref_test gemv_kind_test gpu_state_test gpu_state_unannotated_test gpu_state_unplanned_test greedy_tie_test
   hardware_pair_test inkling2_dflash_desc_test inkling2_ops_test inkling2_variant_names_test inkling_server_test int4_test
@@ -5497,4 +5505,5 @@ if(B70_LFM3)
   target_link_libraries(lfm3_plan_test PRIVATE b70_lfm3_runtime)
   add_test(NAME lfm3_plan_test COMMAND lfm3_plan_test)
   set_tests_properties(lfm3_plan_test PROPERTIES LABELS "lfm3;host")
+  add_dependencies(host_tests lfm3_plan_test)   # defined after B70_HOST_TESTS: host_tests is made above
 endif()

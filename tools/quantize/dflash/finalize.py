@@ -13,7 +13,9 @@
   no head (the target's are shared);
 - config.json = the source's (architectures DFlash2DraftModel, dflash_config) + AutoRound's quantization_config;
   `mask_embedding.pt` / `mask_embedding.safetensors` copied byte for byte when the source ships one;
-- dflash_recipe.json (autoround_run.py) copied, and README.md with the provenance;
+- dflash_recipe.json (autoround_run.py) and README.md with the provenance, both without a local path (public_recipe):
+  a snapshot in the HF cache becomes `<org>/<name>@<revision, 8 hex>`, AutoRound its version and upstream commit, the
+  taps and the output folder are left out;
 - DSpine: serial_tables.safetensors, the refinement's tables from the target's bf16 lm_head (`--target-head`, the
   head the drafter was trained against) and the source's bridge, in fp32 sums rounded to bf16 once (build_serial_tables):
   tg [vocab][rank] = bf16(bf16(head * norm.weight) @ feature_write_weights[last]), tsv [vocab][2 rank] =
@@ -25,6 +27,7 @@ import glob
 import json
 import math
 import os
+import re
 import shutil
 import sys
 
@@ -73,6 +76,36 @@ def rename_qc(qc: dict) -> dict:
     return qc
 
 
+HF_SNAPSHOT = re.compile(r"[^\s'\"]*/models--([^/\s'\"]+?)--([^/\s'\"]+)/snapshots/([0-9a-f]{8})[0-9a-f]*/?")
+LOCAL_PATH = re.compile(r"(?:/home/|/Users/|/root/|/tmp/)[^\s'\"]*")
+
+
+def public_name(text: str) -> str:
+    """`text` with every HF cache snapshot path as <org>/<name>@<revision, 8 hex> and any other local path as its last
+    component."""
+    text = HF_SNAPSHOT.sub(lambda m: f"{m[1]}/{m[2]}@{m[3]}", text)
+    return LOCAL_PATH.sub(lambda m: os.path.basename(os.path.normpath(m[0])), text)
+
+
+def public_recipe(recipe: dict) -> dict:
+    """The recipe as it ships: no local path. AutoRound is its version and the upstream intel/auto-round commit our
+    checkout sits on (the checkout's own commit only adds a dataset cache this calibration does not read); the call's
+    output folder and the taps folder are left out."""
+    def walk(v):
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return public_name(v) if isinstance(v, str) else v
+    ar = recipe["autoround"]
+    out = walk({k: v for k, v in recipe.items() if k != "autoround"})
+    out["autoround"] = {"version": ar["version"], "commit": ar.get("base") or ar["commit"], "patched": ar["patched"]}
+    if "call" in recipe:
+        out["call"] = public_name(re.sub(r"quantize_and_save\('[^']*', ", "quantize_and_save(", recipe["call"]))
+    out["calibration"].pop("taps", None)
+    return out
+
+
 def readme(recipe: dict, source: str, repo: str) -> str:
     ar, s, c = recipe["autoround"], recipe["settings"], recipe["calibration"]
     dspine = bool(recipe.get("dropped"))
@@ -82,13 +115,13 @@ def readme(recipe: dict, source: str, repo: str) -> str:
     dropped = f"; not shipped: {', '.join(recipe['dropped'])}" if dspine else ""
     return f"""# {repo.split("/")[-1]}, W4A16 g64 (AutoRound, tuned)
 
-`{repo}` (`{os.path.basename(os.path.normpath(source))}`) quantised by
+`{repo}` (`{os.path.basename(os.path.normpath(source))[:8]}`) quantised by
 `tools/quantize/quantize_dflash.sh`: int4 symmetric, group 64, `auto_round:auto_gptq`
 (`w = (q - 8) * scale`, qzeros 0x77777777, no act-order).
 
 ## Quantisation provenance
 
-- tool: auto-round {ar['version']} at commit `{ar['commit']}` (AR_PATCH={ar['patched']}, from {ar['repo']}, branch {ar.get('ref', '?')}, upstream base `{ar.get('base', '?')}`)
+- tool: auto-round {ar['version']} at intel/auto-round commit `{ar['commit']}` (AR_PATCH={ar['patched']})
 - recipe: scheme {s['scheme']}, group_size {s['group_size']}, sym {s['sym']}, iters {s['iters']}, nsamples
   {s['nsamples']}, batch_size {s['batch_size']}, seed {s['seed']}, format {s['format']}, quant_lm_head
   {s['quant_lm_head']} (the embedding and head are the target's); the full call is in dflash_recipe.json
@@ -212,8 +245,9 @@ def main() -> None:
             shutil.copyfile(os.path.join(a.source, m), os.path.join(a.out, m))
     recipe_path = os.path.join(a.raw, "dflash_recipe.json")
     with open(recipe_path) as f:
-        recipe = json.load(f)
-    shutil.copyfile(recipe_path, os.path.join(a.out, "dflash_recipe.json"))
+        recipe = public_recipe(json.load(f))
+    with open(os.path.join(a.out, "dflash_recipe.json"), "w") as f:
+        json.dump(recipe, f, indent=1)
     with open(os.path.join(a.out, "README.md"), "w") as f:
         f.write(readme(recipe, a.source, a.drafter_repo))
     if dspine and a.target_head:

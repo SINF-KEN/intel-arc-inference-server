@@ -76,14 +76,14 @@ levers below were pulled, and it is kept whole because it is what those levers w
 
 The table is a partition: every launch and the host appear once, and the rows sum to the measured step, which is
 why they carry three decimals where the prose rounds to two. The launch count is 645 because the profile predates
-the `prep` split that took it to 774.
+the `prep` split that took it to 774 kernels (758 launched: the full-attention layers' input-norm finish runs inside
+their q‖k‖v GEMM).
 
 The table settled four things.
 
 1. **Host overhead is not the problem in this engine.** 99.77 % of the step is inside `execute` plus
    `fence.wait()`; the host spends 97 us per token writing four bytes and submitting. There is no host work left to
-   delete. The host-overhead thesis was always about vLLM's Python and Triton launch path
-   ([09-vllm-patch-postmortem.md](09-vllm-patch-postmortem.md)), and replaying a recorded list did exactly what
+   delete. The host-overhead thesis was always about vLLM's Python and Triton launch path, and replaying a recorded list did exactly what
    [08-decode-vs-prefill.md](08-decode-vs-prefill.md) said it would. That is precisely why the remaining gap
    cannot be excused as overhead: it is kernel time.
 2. **The linears are not the problem.** They run at 89-97 % of their per-shape bandwidth ceilings, and `lm_head`
@@ -195,7 +195,8 @@ tensors per layer per step. This matters most for the MoE model families.
 ### 4. Exploit 24 MB of L2
 
 The L2 is unusually large for this class of card. A 4096x4096 int4 tile is 8 MB, so keeping several layers'
-weights in cache is at least arguable. It is unmeasured; measure it before designing around it.
+weights in cache is at least arguable. What has been measured, and what is still open, is in
+[07-open-questions.md](07-open-questions.md#2-can-the-24-mb-l2-cache-be-used-deliberately).
 
 ## What to expect
 

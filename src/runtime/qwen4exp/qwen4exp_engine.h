@@ -384,24 +384,19 @@ class Qwen4ExpEngine {
   // into its rows_taps() (row r at row r; no head's KV pass), and a request's commit after it copies its committed rows
   // into its session's taps before its projection; a run then verifies k <= rows_max_k(n): two requests each 8 rows
   // (their parts the 8-row lists' wide forms, the commit list writing their rings), three one at 8 rows and two at 4
-  // (lists84: a list a set and its 8-row request), four 4 rows each - the runs' drafts fit verify_row_widths (rows_fit).
+  // (lists84: a list a set and its 8-row request), four 4 rows each - the runs' drafts fit verify_row_widths
+  // (rows_price).
   // Two requests at 4 rows each beside the drafter take an 8-row list of their own (lists2: the shared rows at 8).
   void build_rows();
   bool rows_built() const { return rs_.st != nullptr; }
-  // the drafts a run of a verify over `n` requests takes at most: kDfRows - 1 for two or three beside the drafter (each
-  // of two 8 rows; one of three), else kMaxDraft (4 rows each)
-  uint32_t rows_max_k(uint32_t n) const {
-    return (n == 2 && !rs_.lists8.empty()) || (n == 3 && !rs_.lists84.empty()) ? kDfRows - 1 : kMaxDraft;
-  }
-  // whether one verify_rows list takes runs of these drafts (call order)
-  bool rows_fit(const std::vector<uint32_t>& ks) const {
-    return !verify_row_widths(ks, !rs_.lists8.empty(), !rs_.lists84.empty()).empty();
-  }
-  // the price of a step over runs of these drafts (call order) against a 16-row one, the draft pass with it: the 8-row
-  // list of two requests at 4 rows (lists2) kRowsPrice8, any other list 1, no list infinity
+  // the drafts a run of a verify over `n` requests takes at most (group_max_k: kDfRows - 1 for two or three beside the
+  // drafter - each of two 8 rows, one of three - else kMaxDraft, 4 rows each; a lone run its own lists')
+  uint32_t rows_max_k(uint32_t n) const { return group_max_k(n, !rs_.lists8.empty(), !rs_.lists84.empty(), eight_); }
+  // what a step over runs of these drafts (call order) beside the drafter costs (rows_group_price: the drafter's
+  // batched passes and the list the runs take, ms at kRowsPriceOneCard); infinity where no list takes them
   double rows_price(const std::vector<uint32_t>& ks) const {
-    if (!rows_fit(ks)) return std::numeric_limits<double>::infinity();
-    return two_short(ks) ? kRowsPrice8 : 1.0;
+    return rows_group_price(kRowsPriceOneCard, ks, !rs_.lists8.empty(), !rs_.lists84.empty(),
+                            drafter_->draft_rows_max());
   }
   // Several requests' MTP drafts (each `k` steps; 2..kMaxDraftRows requests): draft step s of every request still
   // drafting in one list - each request's head step on its own buffers, the head GEMV once over their rows - then each
@@ -414,8 +409,9 @@ class Qwen4ExpEngine {
   void read_draft_row_top_logits_into(uint32_t* ids, float* logits, uint32_t m);
   const uint32_t* rows_ids() const { return rows_ids_.data(); }
   void read_rows_logits_into(float* host, uint32_t r0, uint32_t n);
-  // probes: each launch of the runs' list (its label) and its mean us over `replays` verify_rows + commit(0), with the
-  // head or the drafter (its 8-row runs' list where a run takes more than kMaxDraft drafts)
+  // probes: each launch of the runs' list ("d0 <label>") and its mean us over `replays` verify_rows + commit(0), with
+  // the head or the drafter (its 8-row runs' list where a run takes more than kMaxDraft drafts); then "host wall ms"
+  // (verify_rows' mean wall in us) and "d0 span" (the first launch's start to the last one's end, us)
   std::vector<std::pair<std::string, double>> profile_rows(const std::vector<Run>& runs, uint32_t replays);
   // cli::SlotsEngineT's names for the requests (the engine's sequence slots)
   static constexpr uint32_t kMaxRows = kWideRows;

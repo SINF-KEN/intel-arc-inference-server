@@ -45,6 +45,11 @@ floor against --tps (Qwen3.8-27B's tp pass has no profile).
 
 usage: step_budget.py --prompt <bench.log> --model qwen4-35b-a3b [--tp] [--int8] [--tps N=t/s,...] [--ghz 2.8]
 
+d1-Omni-2B (--model d1-omni-2b): b70-decode <d1> --bench --prefill-length 200,1024,4096,16384 with
+B70_PREFILL_PROFILE=2 prints each length's launches by stage (one pass, one chunk); each linear shape is its own
+group, the int8 pass's rotation + quantisation of the linears no norm or conv feeds another, the norms as fused
+sandwiches.
+
 --draft: the DFlash drafter's lists instead, from qwen4_dflash_rounds --launches ("launch draft <list> <us> us <layer>
 <entry> <variant>" and each list's "draft <list>: <ms> ms wall"): per list and kernel group its launches, bytes, floor
 at --gbs and measured ms. The widths come from the variant names: gemm_sm LAYOUT 1 int4 g64 (K N / 2 + an f16 scale a
@@ -136,10 +141,11 @@ def launch_bytes(entry, v, rows, tp, experts):
         if entry == "gemv_bf16" and n in (272, 528):
             return "MoE (routed + shared)", b   # the router + the shared expert's gate (256 / 512 experts + 16)
         return "linear", b   # placed by its layer below
-    # the GDN value heads: the variant's V<n> (Qwen3.8-27B's builds name none on one card: its 48)
+    # the GDN value heads: the variant's V<n> (Qwen3.8-27B's builds name none on one card: its 48); a RUNS<r> build
+    # steps r requests in one launch, each its own state and its M rows
     if entry in ("gdn_step",):
-        gv = num(r"V(\d+)", v, 48)
-        return "GDN core", gv * 128 * 128 * 4 * 2 + M * gv * 128 * 2 * 4
+        gv, runs = num(r"V(\d+)", v, 48), num(r"_RUNS(\d+)", v, 1)
+        return "GDN core", runs * (gv * 128 * 128 * 4 * 2 + M * gv * 128 * 2 * 4)
     if entry in ("prep_gated_head", "gdn_rows_prep"):
         gv = num(r"V(\d+)", v, 48)
         return "GDN core", M * gv * 128 * 2 * 3
@@ -255,10 +261,19 @@ PROMPT = {
                         vocab=248320),
     "inkling-2-mini": dict(kind="ink", H=2304, layers=48, attn=8, q=24, kv=8, hd=128, window=1024, E=128, k=8, I=1152,
                            vocab=201024),
+    "d1-omni-2b": dict(kind="lfm3", H=2048, layers=24, attn=11, conv=13, full=6, sliding=5, window=256, q=16, kv=4, hd=128,
+                       qkvg=3088, inter=7680, vocab=128000),
 }
-GROUPS = ["dense linears + HC GEMMs", "dense linears", "experts", "MoE glue", "GDN core", "attention core",
-          "QSA indexer + select", "HC combine + norm", "norms, residual, SiLU", "glue (mixes, controllers, norms)",
-          "PLE, embed", "head", "other"]
+LFM3_LINEARS = {"conv_in": "conv in_proj (2048 -> 6144)", "qkvg": "q||k||v||gate (2048 -> 3088)",
+                "conv_out": "out_proj + o_proj (2048 -> 2048)", "o_proj": "out_proj + o_proj (2048 -> 2048)",
+                "w13": "gate||up (2048 -> 15360)", "w2": "down (7680 -> 2048)"}
+LFM3_STAGES = {"conv": "short conv", "attn_prep": "attention prep", "flash_full": "attention core (full, set)",
+               "flash_sliding": "attention core (sliding 256)", "sandwich": "norms + sandwich", "norm": "norms + sandwich",
+               "head": "head", "embed": "PLE, embed"}
+GROUPS = ["dense linears + HC GEMMs", "dense linears", *dict.fromkeys(LFM3_LINEARS.values()), "rotation + quantisation",
+          "experts", "MoE glue", "GDN core", "short conv", "attention prep", "attention core",
+          "attention core (full, set)", "attention core (sliding 256)", "QSA indexer + select", "HC combine + norm",
+          "norms, residual, SiLU", "norms + sandwich", "glue (mixes, controllers, norms)", "PLE, embed", "head", "other"]
 
 
 def span(n, cap):
@@ -332,6 +347,31 @@ def prompt_work(name, n, chunk, tp, int8):
         add("norms, residual, SiLU", 0.0, "bf16", n * L * 2 * (H * 4 * 2 + H * 2))   # SiLU: the gate||up's epilogue
         add("PLE, embed", 0.0, "bf16", n * H * 2)
         add("head", 2 * H * m["vocab"] / t, "bf16", H * m["vocab"] * 2 / t)
+    elif m["kind"] == "lfm3":
+        # d1's one pass (n rows, one chunk): every linear's weights once, its rows in (int8 + a scale, or bf16) and its
+        # output out (fp32 sums, the int8 pass's bf16 store of them; gate||up: the SiLU epilogue's bf16 half); the int8
+        # pass's rotation + quantisation of the linears whose input no norm or conv writes (o_proj, down: bf16 in,
+        # int8 over K rounded to 1024 out; the int8 pass's conv writes out_proj's int8 rows + scales); the norms as fused sandwiches (the partials, the residual in and out, the next linear's rows out); attention's
+        # useful work (the full layers' `set` mask: about every row against every row; the sliding window of 256)
+        C, F, S, q, kv, hd, I, N3 = m["conv"], m["full"], m["sliding"], m["q"], m["kv"], m["hd"], m["inter"], m["qkvg"]
+        wb, xb, pb = (1, 1, 2) if int8 else (2, 2, 4)
+        for g, k, c, cnt, silu in ((LFM3_LINEARS["conv_in"], H, 3 * H, C, False),
+                                   (LFM3_LINEARS["qkvg"], H, N3, F + S, False),
+                                   (LFM3_LINEARS["o_proj"], q * hd, H, L, False),
+                                   (LFM3_LINEARS["w13"], H, 2 * I, L, True),
+                                   (LFM3_LINEARS["w2"], I, H, L, False)):
+            add(g, 2 * n * k * c * cnt, lin, cnt * (k * c * wb + (c * 4 if int8 else 0) + n * k * xb +
+                                                    n * (c if silu else c * pb)))
+        if int8:
+            add("rotation + quantisation", 0.0, "bf16", (F + S) * n * (H * 2 + H + 4) + L * n * (I * 2 + 8192 + 4))
+        add("norms + sandwich", 0.0, "bf16", n * H * (2 + xb) + 2 * L * n * H * (pb + 4 + xb) + n * H * (2 - xb))
+        add("short conv", 0.0, "bf16", C * n * (3 * H * pb + (H + 4 if int8 else H * 2)))
+        add("attention prep", 0.0, "bf16", (F + S) * n * (3328 * pb + q * hd * 2 + 2 * kv * hd * 2 + q * 4))   # q bf16
+        per_row = n * (2 * kv * hd * 2 + q * hd * 2 + q * hd * 2)
+        add("attention core (full, set)", 4 * q * hd * n * n * F, "bf16", F * per_row)
+        add("attention core (sliding 256)", 4 * q * hd * span(n, m["window"]) * S, "bf16", S * per_row)
+        add("PLE, embed", 0.0, "bf16", n * H * 2 * 2)
+        add("head", 2 * H * m["vocab"], "bf16", H * m["vocab"] * 2 + m["vocab"] * 4)
     else:
         q, kv, hd, E, k, I = m["q"], m["kv"], m["hd"], m["E"], m["k"], m["I"]
         linears("dense linears", [(H, (2 * q + 2 * kv) * hd // t, L), (q * hd // t, H, L)], "int8", 1)   # q, gate, k, v; o
@@ -348,6 +388,10 @@ def prompt_work(name, n, chunk, tp, int8):
 
 def prompt_group(model, stage, entry):
     kind = PROMPT[model]["kind"]
+    if kind == "lfm3":
+        if entry == "pf_quant_had":
+            return "rotation + quantisation"
+        return LFM3_LINEARS.get(stage) or LFM3_STAGES.get(stage, "other")
     if kind == "ink":
         if stage.startswith(("fp4", "fp8")):
             return "experts"
@@ -608,7 +652,7 @@ def draft(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("profile")
-    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(MODELS))
+    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(set(MODELS) | set(PROMPT)))
     ap.add_argument("--device", default="0")
     ap.add_argument("--wall", type=float, help="the list's wall ms when the file has no wall line")
     ap.add_argument("--experts", type=float, help="distinct routed experts a layer")

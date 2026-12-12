@@ -218,9 +218,16 @@ def raw_export(drafter, raw, commit="0123456789abcdef0123456789abcdef01234567", 
               "calibration": {"block_size": 8, "target_layer_ids": [1, 3], "anchors_per_sample": 3,
                               "context_rows": 64, "target": "t", "samples": 4, "requests_used": 1,
                               "recordings": ["rec-a"], "requests": list(requests), "held_out": ["opencode-session-2"]},
-              "kept_source_precision": ["norms"], "made": "now", "seconds": 1, "torch": torch.__version__}
+              "kept_source_precision": ["norms"], "made": "now", "seconds": 1, "torch": torch.__version__,
+              "call": f"AutoRound(DFlash2Calib('{LOCAL_SNAPSHOT}')).quantize_and_save('/home/u/q.work/raw', format='x')",
+              "source": LOCAL_SNAPSHOT}
+    recipe["calibration"].update(taps="/home/u/q.work/taps", target=LOCAL_SNAPSHOT)
     with open(os.path.join(raw, "dflash_recipe.json"), "w") as f:
         json.dump(recipe, f)
+
+
+# a source as autoround_run.py records it: the HF cache path on the machine that made the export
+LOCAL_SNAPSHOT = "/home/u/.cache/huggingface/hub/models--org--drafter/snapshots/0123456789abcdef0123456789abcdef01234567"
 
 
 def check(out, drafter):
@@ -238,6 +245,12 @@ def test_finalize_and_check(root, drafter):
     assert "fc.qweight" in names and "hidden_norm.weight" in names and not any(n.startswith("encoder.") for n in names)
     qc = json.load(open(os.path.join(out, "config.json")))["quantization_config"]
     assert qc["block_name_to_quantize"] == [["fc"], ["layers.0", "layers.1"], ["candidate_selector"]]
+    shipped = json.load(open(os.path.join(out, "dflash_recipe.json")))   # no local path ships
+    assert shipped["source"] == "org/drafter@01234567" and "taps" not in shipped["calibration"], shipped
+    assert shipped["call"] == "AutoRound(DFlash2Calib('org/drafter@01234567')).quantize_and_save(format='x')"
+    assert shipped["autoround"] == {"version": "0.17.0", "commit": shipped["autoround"]["commit"], "patched": "0"}
+    for name in ("README.md", "dflash_recipe.json"):
+        assert "/home/" not in open(os.path.join(out, name)).read(), name
     rc, txt = check(out, drafter)
     assert rc == 0 and "VERIFIED DFLASH" in txt and "20 packed linears" in txt, txt
     print("finalize + check: " + txt.strip().splitlines()[-1][:160])
@@ -284,6 +297,7 @@ def test_finalize_and_check(root, drafter):
     refused(recipe(lambda r: r["settings"].update(quant_lm_head=True)), "quant_lm_head")
     refused(recipe(lambda r: r["calibration"].update(block_size=16)), "block size / tap layers")
     refused(lambda d: os.remove(os.path.join(d, "dflash_recipe.json")), "no dflash_recipe.json")
+    refused(lambda d: open(os.path.join(d, "README.md"), "a").write("\nfrom /home/u/auto-round\n"), "local path")
     print("check --dflash refuses: a changed codebook, an unpacked linear, a head, a bad commit, a held-out request,"
           " quant_lm_head, another block size, no recipe")
 
