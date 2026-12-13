@@ -346,6 +346,13 @@ SparseQ dflash_q(const uint32_t* cand, const float* scores, uint32_t n, float te
   return q;
 }
 
+SparseQ dflash_q(const uint32_t* cand, const float* scores, float rms, uint32_t n, float temperature) {
+  if (n > SparseQ::kMax) throw std::invalid_argument("server::dflash_q: more than 16 candidates");
+  float s[SparseQ::kMax];
+  for (uint32_t i = 0; i < n; ++i) s[i] = scores[i] / rms;
+  return dflash_q(cand, s, n, temperature);
+}
+
 float dflash_temperature(const Sampling& s) { return s.temperature > 0.0f ? s.temperature : 1.0f; }
 
 AcceptResult accept_sparse(const float* p_rows, const SparseQ* q, const uint32_t* drafts, uint32_t k,
@@ -368,6 +375,64 @@ AcceptResult accept_point_mass(const float* p_rows, const uint32_t* drafts, uint
 AcceptResult accept_point_mass(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                                const Sampling& s, std::mt19937_64& rng) {
   return point_mass_rule(top_rows(p, vocab_used, s), drafts, k, rng);
+}
+
+namespace {
+template <class P>
+TreeAcceptResult point_mass_tree_rule(const P& p_row, uint32_t rows, const uint8_t* parent, const uint32_t* id,
+                                      std::mt19937_64& rng) {
+  std::uniform_real_distribution<double> uniform(0.0, 1.0);
+  TreeAcceptResult out{{0}, 0};
+  for (;;) {
+    const uint32_t at = out.path.back();
+    const FilteredProbs p = p_row(at, out.path);
+    std::vector<double> residual(p.probs.begin(), p.probs.end());
+    double total = p.mass;
+    uint32_t next = 0;
+    for (uint32_t c = at + 1; c < rows && next == 0; ++c) {
+      if (parent[c] != at) continue;
+      const auto hit = std::find(p.ids.begin(), p.ids.end(), id[c]);
+      const double w = hit == p.ids.end() ? 0.0 : residual[size_t(hit - p.ids.begin())];
+      if (uniform(rng) < (total > 0.0 ? w / total : 0.0)) {
+        next = c;
+      } else if (w > 0.0) {   // tried: off the rest
+        residual[size_t(hit - p.ids.begin())] = 0.0;
+        total -= w;
+      }
+    }
+    if (next != 0) {
+      out.path.push_back(uint8_t(next));
+      continue;
+    }
+    if (std::none_of(residual.begin(), residual.end(), [](double w) { return w > 0.0; })) {   // the tried held it all
+      out.next_token = draw(p, rng);
+    } else {
+      std::discrete_distribution<uint32_t> d(residual.begin(), residual.end());
+      out.next_token = p.ids[d(rng)];
+    }
+    return out;
+  }
+}
+}  // namespace
+
+TreeAcceptResult accept_point_mass_tree(const float* p_rows, uint32_t rows, const uint8_t* parent, const uint32_t* id,
+                                        uint32_t vocab_used, size_t row_stride, const Sampling& s, std::mt19937_64& rng,
+                                        uint32_t x) {
+  return point_mass_tree_rule(
+      [&](uint32_t r, const std::vector<uint8_t>& path) {
+        std::vector<uint32_t> tail{x};
+        if (s.penalised())
+          for (size_t d = 1; d < path.size(); ++d) tail.push_back(id[path[d]]);
+        return filter_probs(p_rows + r * row_stride, vocab_used, s, s.penalised() ? std::span<const uint32_t>(tail)
+                                                                                  : std::span<const uint32_t>{});
+      },
+      rows, parent, id, rng);
+}
+
+TreeAcceptResult accept_point_mass_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
+                                        uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng) {
+  const auto row = top_rows(p, vocab_used, s);
+  return point_mass_tree_rule([&](uint32_t r, const std::vector<uint8_t>&) { return row(r); }, rows, parent, id, rng);
 }
 
 }  // namespace server

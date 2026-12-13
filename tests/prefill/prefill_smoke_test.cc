@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
   // int8 KV: 32 KiB of rows + 256 B of scales a position instead of 64 KiB (PersistentDims::sizes). The layout's own
   // sum; buffers_test pins its bytes.
   CHECK_EQ(eng.buffers().persistent_bytes(), runtime::PersistentDims::sizes(kMaxLen, model::qwen38(), kv).total());
-  CHECK_EQ(eng.step().kernel_count, size_t(774));
+  CHECK_EQ(eng.step().kernel_count + eng.step().folded_launches, size_t(774));
   std::printf("R7: persistent %zu B, decode list %zu launches / %zu modules, PrefillScratch"
               " not allocated\n",
               eng.buffers().persistent_bytes(), eng.step().kernel_count,

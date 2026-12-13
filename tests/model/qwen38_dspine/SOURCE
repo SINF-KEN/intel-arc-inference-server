@@ -1,0 +1,7 @@
+config.json: tencent/Qwen3.8-27B-DSpine-b16 @ 260a6c23 (Apache 2.0), config.json byte for byte (2026-12-11).
+model.safetensors (4.05 GB bf16, header read 2026-12-11): fc [5120, 25600] (5 taps x 5120), no embed_tokens / lm_head
+(the target's), hidden_norm, norm, per layer q [4096, 5120] / k / v [1024, 5120] / o [5120, 4096], q_norm / k_norm,
+gate / up [17408, 5120] / down [5120, 17408], the two norms; selected_prefix_bridge.{codebook [248320, 1024],
+read_weight [1024, 5120], early_read_weights [4, 1024, 5120], feature_write_weights [5, 5120, 512], gate [512, 1024] +
+bias [512], predecessor_gate [512, 1024], prev [512, 1024], out [1024, 512]} and the I64 version scalars
+draft_block_causal_version, last_write_refine_version, independent_write_version, terminal_disabled_version.

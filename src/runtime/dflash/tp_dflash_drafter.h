@@ -49,7 +49,7 @@ class TpDFlashDrafter final : public TpTapDrafter {
   std::array<l0::CmdList*, 2> draft_lists(uint32_t k, float temperature, uint64_t seed) override;
   std::array<l0::CmdList*, 2> merge() override;
   const DFlashDraftOut& readback() const override;
-  bool samples() const override { return true; }   // DFlash 2 (the TP lists are built for it)
+  bool samples() const override { return true; }   // DFlash 2 and DSpine (the TP lists are built for them)
   size_t ring_bytes() const override;
   void save_ring(void* host) const override;
   void load_ring(const void* host) override;
@@ -67,12 +67,16 @@ class TpDFlashDrafter final : public TpTapDrafter {
   const CapturedStep& draft_step(uint32_t r) const { return *half_.at(r)->draft.at(0); }
   const CapturedStep& tail_step(uint32_t r) const { return *half_.at(r)->tail.at(0); }
   const CapturedStep& project_step(uint32_t r) const { return *half_.at(r)->project.at(0); }
+  // one session: each card's draft and projection lists captured again against `e`, with prof[r]'s / project[r]'s
+  // per-launch events on card r (nullptr: none, the production list)
+  void recapture_draft(TpEngine& e, std::array<ProfileEvents*, 2> prof, std::array<ProfileEvents*, 2> project = {});
 
  private:
   struct Half final : TapSink {
     Half(l0::Context& c, loader::DFlashWeights w, uint32_t max_len, uint32_t max_k, const CaptureOptions& opt,
          uint32_t seqs);
     uint32_t max_k() const override { return k_max; }
+    bool wide_block() const override { return w.desc.dspine(); }
     const std::vector<uint32_t>& tap_layers() const override { return w.desc.taps; }
     l0::Mem& taps() override { return *b.session(cur).taps; }
     uint32_t window() const override;

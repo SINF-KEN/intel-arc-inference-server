@@ -35,7 +35,9 @@ rounds, the product plus fma of the RoPE) with fp32 / fp64 numpy; cos / sin are 
 double, rounded once), so a case is expected to match bit for bit or to a few fp32 ulps (the max error is printed).
 The indexer's int4 form (`_I4H`) is only run for identity; its 3D case runs the same source without QSA_I4H (the rope
 and the compressed key are the shared code; the model has no int4 packer). Exit 1 on any failure.
-Nothing here needs Intel-only extensions: the kernels build as they are under PoCL's OpenCL 3.0.
+The prompt-pass writers' one-sub-group form (PREP_SG, their default) needs cl_intel_subgroups, which PoCL 5.0 has, and
+the short / char 1D block reads and writes, which it lacks: EMU_SHORT spells those per lane in front of the source.
+Each writer is launched at its compiled work-group size (16 for that form, 256 for the work-group one).
 """
 import argparse
 import re
@@ -47,6 +49,33 @@ import pyopencl as cl
 ROT_HALF = 32
 THETA = 1e7
 SECTIONS = (11, 11, 10)
+
+# cl_intel_subgroups_short / _char's 1D block reads and writes, which PoCL 5.0 lacks: lane l's value k at p[l + 16 k]
+EMU_SHORT = """
+inline ushort8 intel_sub_group_block_read_us8(const __global ushort* p) {
+  ushort b[8]; const uint l = get_sub_group_local_id();
+  for (uint k = 0; k < 8; ++k) b[k] = p[l + 16 * k];
+  return vload8(0, b);
+}
+inline void intel_sub_group_block_write_us8(__global ushort* p, ushort8 v) {
+  ushort b[8]; vstore8(v, 0, b); const uint l = get_sub_group_local_id();
+  for (uint k = 0; k < 8; ++k) p[l + 16 * k] = b[k];
+}
+inline uchar8 intel_sub_group_block_read_uc8(const __global uchar* p) {
+  uchar b[8]; const uint l = get_sub_group_local_id();
+  for (uint k = 0; k < 8; ++k) b[k] = p[l + 16 * k];
+  return vload8(0, b);
+}
+inline void intel_sub_group_block_write_uc16(__global uchar* p, uchar16 v) {
+  uchar b[16]; vstore16(v, 0, b); const uint l = get_sub_group_local_id();
+  for (uint k = 0; k < 16; ++k) p[l + 16 * k] = b[k];
+}
+"""
+
+
+def wg_of(c, k):
+    """A kernel's compiled work-group size (reqd_work_group_size): 16 for the writers' PREP_SG form, 256 otherwise."""
+    return k.get_work_group_info(cl.kernel_work_group_info.COMPILE_WORK_GROUP_SIZE, c.q.device)[0] or 256
 
 
 def sfx(qh, kvh):
@@ -90,6 +119,8 @@ class Ctx:
             # the score kernel's int4 DPAS builtin is Intel's: a stub lets the file build (the score kernel is not run)
             o.append("-Dintel_sub_group_i4_i4_matrix_mad_k64(a,b,c)=(c)")
             text = open(f"{self.repo}/{src}").read()
+            if "intel_sub_group_block_write_us8" in text or "intel_sub_group_block_read_us8" in text:
+                text = EMU_SHORT + text
             prog = cl.Program(self.ctx, text).build(options=" ".join(o + ["-cl-fp32-correctly-rounded-divide-sqrt"]))
             self.cache[key] = (prog, dict(x[2:].split("=") if "=" in x else (x[2:], "1") for x in o if x.startswith("-D")))
         return self.cache[key]
@@ -363,7 +394,8 @@ def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf
             bufs.append(c.buf(rpos))
         k = cl.Kernel(prog, "pf_attn_prep")
         k.set_args(*bufs)
-        cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), rows_n), (256, 1))
+        wg = wg_of(c, k)
+        cl.enqueue_nd_range_kernel(c.q, k, (wg * (qh + kvh), rows_n), (wg, 1))
         c.q.finish()
         outs[variant] = [c.read(b, a) for b, a in zip(bufs[4:8], (aq, ag, kk, kv))]
     base, ident_out, got = outs[name], outs[mr + "/ident"], outs[mr]
@@ -399,7 +431,8 @@ def kv8_run(c, variant, qh, kvh, rows_n, pos, qkv, small, table, rpos=None, shif
         bufs.append(c.buf(rpos))
     k = cl.Kernel(prog, "attn_prep_kv8")
     k.set_args(*bufs)
-    cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), rows_n), (256, 1))
+    wg = wg_of(c, k)
+    cl.enqueue_nd_range_kernel(c.q, k, (wg * (qh + kvh), rows_n), (wg, 1))
     c.q.finish()
     return [c.read(b, a) for b, a in zip(bufs[4:4 + len(outs)], outs)]
 

@@ -114,9 +114,9 @@ def inv_freq(theta, partial, dim):
 def set_mask(start, width, state, question, real):
     """Which keys queries `start` .. `start + width` see on a full layer under `set`, [B, 1, width, T]: a state
     token every token, every token the state, a question token its own question; padding never."""
-    q = torch.arange(start, start + width)[None, :, None]
+    q = torch.arange(start, start + width, device=real.device)[None, :, None]
     s = state[:, None, None]
-    m = (q < s) | (torch.arange(real.shape[1])[None, None, :] < s) | (question[:, start:start + width, None] ==
+    m = (q < s) | (torch.arange(real.shape[1], device=real.device)[None, None, :] < s) | (question[:, start:start + width, None] ==
                                                                       question[:, None, :])
     return (m & real[:, None, :])[:, None]
 
@@ -148,9 +148,9 @@ class D1Text:
     """The LFM3 text model of a d1 checkpoint: weights from `model.language_model.*`, the linears on one input fused
     as d1 serves them (q||k||v||gate, w1||w3: `lfm3.fuse_projections`)."""
 
-    def __init__(self, snapshot, dtype=torch.bfloat16, package=None):
+    def __init__(self, snapshot, dtype=torch.bfloat16, package=None, device=torch.device("cpu")):
         package = package or d1_package()
-        self.snapshot, self.dtype = Path(snapshot), dtype
+        self.snapshot, self.dtype, self.device = Path(snapshot), dtype, device
         self.config = json.loads((self.snapshot / "config.json").read_text())
         self.c = c = package.configuration_lfm3.Lfm3Config.from_dict(self.config["text_config"])
         self.kinds = list(c.layer_types)
@@ -170,7 +170,7 @@ class D1Text:
             with safe_open(self.snapshot / file, framework="pt", device="cpu") as f:
                 for n in text:
                     if names[n] == file:
-                        self.w[n[len(ROOT):]] = f.get_tensor(n).to(dtype)
+                        self.w[n[len(ROOT):]] = f.get_tensor(n).to(device=device, dtype=dtype)
         for i, kind in enumerate(self.kinds):
             p = f"layers.{i}."
             if kind == "conv":
@@ -187,7 +187,7 @@ class D1Text:
         """cos and sin a layer kind, [1, T, head_dim], rounded to the run's dtype."""
         out = {}
         for kind, freq in self.rope.items():
-            emb = torch.arange(t)[None, :, None].float() * freq
+            emb = torch.arange(t, device=self.device)[None, :, None].float() * freq.to(self.device)
             emb = torch.cat((emb, emb), dim=-1)
             out[kind] = ((emb.cos() * 1.0).to(self.dtype), (emb.sin() * 1.0).to(self.dtype))
         return out
@@ -261,12 +261,12 @@ def reader(package):
     """d1's runner (`runner.SystemOne`: prompts, packing, batches, readouts, pointer, calibration) over `D1Text`."""
 
     class D1Ref(package.runner.SystemOne):
-        def __init__(self, snapshot, dtype=torch.bfloat16):
+        def __init__(self, snapshot, dtype=torch.bfloat16, device=torch.device("cpu")):
             from transformers import AutoTokenizer
 
             code = d1_code()
-            self.text = D1Text(snapshot, dtype, package)
-            self.model, self.device = None, torch.device("cpu")
+            self.text = D1Text(snapshot, dtype, package, device)
+            self.model, self.device = None, device
             self.tokenizer = AutoTokenizer.from_pretrained(code)
             self.bos = self.tokenizer.bos_token if isinstance(self.tokenizer.bos_token, str) else ""
             self.lead = package.prompt.default_lead(self.text.config["model_type"], self.tokenizer)
@@ -279,25 +279,33 @@ def reader(package):
             self.token_budget, self.processor, self.revision = 65536, None, REVISION
             self.records = []
 
-        def _slot_logits(self, seqs, batch, slots, pointer):
-            """`SystemOne._slot_logits` over `D1Text.forward`, every row and slot recorded."""
+        def _pass(self, seqs, batch, slots, pointer):
+            """The backbone and the head over a batch: each row's state hidden [state_len, D], the slots' hidden
+            [S, D] and their `SlotLogits` (on the CPU)."""
             ids, lengths, _ = self._rows(seqs, batch)
             width = ids.shape[1]
             mask = (torch.arange(width) < torch.tensor(lengths)[:, None]).long()
-            state = torch.tensor([seqs[b][3] for b in batch])
-            question = torch.tensor([seqs[b][4] + [-1] * (width - len(seqs[b][4])) for b in batch])
-            hidden = self.text.forward(ids, mask, state, question)
+            state = torch.tensor([seqs[b][3] for b in batch], device=self.device)
+            question = torch.tensor([seqs[b][4] + [-1] * (width - len(seqs[b][4])) for b in batch], device=self.device)
+            hidden = self.text.forward(ids.to(self.device), mask.to(self.device), state, question).cpu()
             row, last = torch.tensor([s[0] for s in slots]), torch.tensor([s[3] for s in slots])
             at = hidden[row, last]
             states = hidden[pointer["rows"], : pointer["width"]] if pointer is not None else None
-            rows = package.slots.split(at, states, pointer, lambda h: F.linear(h, self.text.head))
+            head = self.text.head
+            rows = package.slots.split(at.to(self.device), None if states is None else states.to(self.device), pointer,
+                                       lambda h: F.linear(h, head))
+            rows = package.slots.SlotLogits(rows.codes.cpu(), None if rows.positions is None else rows.positions.cpu())
+            return [hidden[r, : seqs[b][3]] for r, b in enumerate(batch)], at, rows
+
+        def _slot_logits(self, seqs, batch, slots, pointer):
+            """`SystemOne._slot_logits` over `_pass` (`D1Text.forward`), every row and slot recorded."""
+            state_rows, at, rows = self._pass(seqs, batch, slots, pointer)
             codes = rows.codes.float()
             lse = torch.logsumexp(codes, dim=-1, keepdim=True)
             code_slots = pointer["code_slots"].tolist() if pointer is not None else list(range(len(slots)))
             asked = [package.prompt.readout_table(self.tokenizer, slots[j][2])[0] for j in code_slots]
             self.records.append({
-                "seqs": [(b, seqs[b][2], seqs[b][3], seqs[b][4], hidden[r, : seqs[b][3]].clone())
-                         for r, b in enumerate(batch)],
+                "seqs": [(b, seqs[b][2], seqs[b][3], seqs[b][4], state_rows[r].clone()) for r, b in enumerate(batch)],
                 "slots": [(batch[s[0]], s[1], s[3], j in code_slots, at[j].clone()) for j, s in enumerate(slots)],
                 "lse": lse[:, 0].clone(),
                 "asked": [(list(tokens), codes[n, list(tokens)].clone()) for n, tokens in enumerate(asked)],
@@ -342,7 +350,7 @@ def write_run(ref, request, answer, out):
         "slot.seq": torch.tensor(seq, dtype=torch.int32), "slot.pos": torch.tensor(pos, dtype=torch.int32),
         "slot.code": torch.tensor(code, dtype=torch.int8), "slot.hidden": torch.stack(hidden),
         "slot.lse": torch.cat(lse), "slot.ids": torch.tensor(ids, dtype=torch.int32),
-        "slot.logits": torch.cat(logits), "slot.ids_offsets": torch.tensor(offsets, dtype=torch.int32),
+        "slot.logits": torch.cat(logits) if logits else torch.zeros(0, dtype=torch.float32), "slot.ids_offsets": torch.tensor(offsets, dtype=torch.int32),
     })
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -8,13 +8,16 @@
 //                          [--grf 128|256] [--s N] [--rounds 5] [--launches 40]
 //   probe_small_m levers   [--shape all] [--orient wB,wA] [--rounds 5]
 //   probe_small_m numerics <snapshot> [--shape all] [--trials 1000]
-//   probe_small_m prod     [--shape all] [--m 2,4,8,16] [--rounds 5]   (production gemm_sm + levers;
+//   probe_small_m prod     [--shape all] [--m 1,2,4,8,16] [--rounds 5]   (production gemm_sm + levers;
 //                          Qwen3.8's shapes, the token sum over them; --m 32,64: probe builds, 128 and
 //                          256 GRF, property R against M = 16 and N2 on random rows; the psm_v2 arms
 //                          at 32 / 64 rows - property R against gemm_sm at 16 rows over --trials trials, N2 on
 //                          the first, the device's work-group / SLM limits and each arm's spill, the int4 token sum;
 //                          [--v2 label,...]: only those psm_v2 arms, A2D arms among them - swap_a2d,
 //                          swap_a2d_pf1, swap_a2d_pf2, rc32_a2d_pf1_g256 and the 64-row ablation swap_a2d_nodq)
+//   probe_small_m m1       [--shape all|<model>] [--rounds 5]   (every model's one-row linears that have a
+//                          kSmallMTuning row: gemv / gemv_i8w at M = 1 against the row's gemm_sm at M = 1, interleaved;
+//                          us a launch, the ratio and its range a shape, the layer-weighted sum a model)
 //   (every mode: [--device 0]; the card is whatever ZE_AFFINITY_MASK leaves at index 0)
 //
 // check:    every built variant of the selected shapes and M against the fp64 reference
@@ -254,7 +257,7 @@ std::unique_ptr<Launch> make_control(l0::Context& ctx, const Shape& s, uint32_t 
   L->mod = std::make_unique<l0::Module>(ctx, kernels::path(L->name));
   if (s.kind == 0) {
     L->k = std::make_unique<l0::Kernel>(*L->mod, "gemv");
-    L->k->group_size(64);
+    L->k->group_size(M == 16 ? 64 : kernels::gemv_wg_size(s.K, s.N, s.S, s.L, M));   // a K-split cell (_KS / _KO)
     L->gx = s.N / 64; L->gy = s.S; L->S = s.S;
   } else if (s.kind == 2) {
     L->k = std::make_unique<l0::Kernel>(*L->mod, "gemv_i8w");
@@ -856,6 +859,79 @@ std::unique_ptr<Launch> make_prod(l0::Context& ctx, const kernels::SmallMTuning&
   L->S = kernels::gemm_sm_out_s(t);
   return L;
 }
+// ================================ m1 ==============================================
+// The one-row lists' linears of every model whose verify lists bind gemm_sm (the shapes with a kSmallMTuning row),
+// gemv / gemv_i8w at M = 1 against the row's gemm_sm at M = 1. `key` is the model, `layers` the launches a token.
+const Shape kM1Shapes[] = {
+    {"qwen38", "qkv||z", 5120, 16384, 1, 1, 48, 0, 0, model::LinearId::QkvZ},
+    {"qwen38", "out_proj / o_proj", 6144, 5120, 4, 0, 64, 0, 0, model::LinearId::OutProj},
+    {"qwen38", "q||k||v", 5120, 14336, 2, 0, 16, 0, 0, model::LinearId::Qkv},
+    {"qwen38", "gate||up", 5120, 34816, 8, 0, 64, 0, 0, model::LinearId::GateUp},
+    {"qwen38", "down", 17408, 5120, 4, 0, 64, 0, 0, model::LinearId::Down},
+    {"qwen38", "int8 head", 5120, 248320, 1, 2, 1, 2, 0, model::LinearId::LmHead},
+    {"qwen38tp", "qkv||z (card)", 5120, 8192, 1, 1, 48, 0, 0, model::LinearId::QkvZ},
+    {"qwen38tp", "q||k||v (card)", 5120, 7168, 2, 0, 16, 0, 0, model::LinearId::Qkv},
+    {"qwen38tp", "gate||up (card)", 5120, 17408, 8, 0, 64, 0, 0, model::LinearId::GateUp},
+    {"qwen38tp", "out_proj / o_proj (card)", 3072, 5120, 4, 0, 64, 0, 0, model::LinearId::OutProj},
+    {"qwen38tp", "down (card)", 8704, 5120, 4, 0, 64, 0, 0, model::LinearId::Down},
+    {"qwen38tp", "int8 head half", 5120, 124160, 1, 2, 1, 2, 0, model::LinearId::LmHead},
+    {"qwen4", "GDN qkv||z", 2048, 12288, 1, 0, 30, 0, 0, model::LinearId::QkvZ},
+    {"qwen4", "out_proj / o_proj", 4096, 2048, 8, 0, 40, 0, 0, model::LinearId::OutProj},
+    {"qwen4", "QSA q||gate||k||v", 2048, 9216, 2, 0, 10, 0, 0, model::LinearId::Qkv},
+    {"qwen4", "int8 head", 2048, 248320, 1, 2, 1, 2, 0, model::LinearId::LmHead},
+    {"flashnext", "GDN qkv||z", 2560, 16384, 1, 0, 36, 0, 0, model::LinearId::QkvZ},
+    {"flashnext", "QSA q||gate||k||v", 2560, 13312, 2, 0, 12, 0, 0, model::LinearId::Qkv},
+    {"flashnext", "out_proj / o_proj", 6144, 2560, 8, 0, 48, 0, 0, model::LinearId::OutProj},
+    {"flashnext", "int8 head", 2560, 248320, 1, 2, 1, 2, 0, model::LinearId::LmHead},
+    {"inkling", "int8 2304 x 3072", 2304, 3072, 1, 2, 48, 2, 0, model::LinearId::Qkv},
+    {"inkling", "int8 2304 x 1024", 2304, 1024, 1, 2, 48, 2, 0, model::LinearId::Qkv},
+    {"inkling", "int8 2304 x 384", 2304, 384, 1, 2, 48, 2, 0, model::LinearId::Qkv},
+    {"inkling", "int8 2304 x 64", 2304, 64, 1, 2, 48, 2, 0, model::LinearId::Qkv},
+    {"inkling", "o_proj", 3072, 2304, 1, 2, 48, 2, 0, model::LinearId::OProj},
+    {"inkling", "int8 head", 2304, 200064, 1, 2, 1, 2, 0, model::LinearId::LmHead},
+    {"inklingtp", "o_proj (card)", 1536, 2304, 1, 2, 48, 2, 0, model::LinearId::OProj},
+};
+int run_m1(l0::Context& ctx, const Opts& o) {
+  l0::Queue q(ctx);
+  l0::Fence f(q);
+  box_line();
+  std::printf("m1: gemv at M = 1 against the shape's gemm_sm row at M = 1, %u rounds interleaved after 3 warm-up "
+              "executions\n\n| model | shape | K x N | gemv us | gemm_sm us | gemm_sm / gemv (range) |\n"
+              "|---|---|---|---|---|---|\n", o.rounds);
+  std::map<std::string, std::pair<double, double>> sum;   // [model] (gemv, gemm_sm) us a token
+  for (const Shape& s : kM1Shapes) {
+    bool any = o.shapes.empty();
+    for (auto& k : o.shapes) any |= k == "all" || k == s.key;
+    if (!any) continue;
+    const kernels::SmallMTuning* t = kernels::small_m_tuning(s.K, s.N, s.kind == 2 ? 1 : s.S, s.kind == 2 ? 2 : s.L);
+    if (!t) { std::printf("| %s | %s | no kSmallMTuning row |\n", s.key, s.name); continue; }
+    const std::string pn = kernels::gemm_sm_variant(1, *t), cn = ctl_name(s, 1);
+    if (!file_exists(kernels::path(pn)) || !file_exists(kernels::path(cn))) {
+      std::printf("| %s | %s | NO BINARY: %s |\n", s.key, s.name,
+                  (file_exists(kernels::path(pn)) ? cn : pn).c_str());
+      continue;
+    }
+    Inputs in;
+    in.sh = &s;
+    make_random_weights(in, 42 + s.K + s.N);
+    upload(ctx, in, true);
+    set_rows(ctx, in, random_rows(kMaxM, s.K, 5 + s.K));
+    const uint32_t nl = launches_for(s, o.launches);
+    auto c = make_timed(ctx, make_control(ctx, s, 1), in, nl);
+    auto p = make_timed(ctx, make_prod(ctx, *t, 1), in, nl);
+    interleave(q, f, {c.get(), p.get()}, o.rounds);
+    const double cu = median(c->us), pu = median(p->us);
+    sum[s.key].first += s.layers * cu;
+    sum[s.key].second += s.layers * pu;
+    std::printf("| %s | %s | %u x %u | %.1f | %.1f | %.4f (%s) |\n", s.key, s.name, s.K, s.N, cu, pu,
+                median(ratios(*p, *c)), range_str(ratios(*p, *c)).c_str());
+    std::fflush(stdout);
+  }
+  std::printf("\n| model | gemv sum us | gemm_sm sum us | x |\n|---|---|---|---|\n");
+  for (auto& [m, v] : sum) std::printf("| %s | %.1f | %.1f | %.4f |\n", m.c_str(), v.first, v.second, v.second / v.first);
+  return 0;
+}
+
 // the production row at M (both GRF modes) on M random rows: rows 0..15 bitwise the M = 16 build's from
 // the same first 16 rows (property R across M and the GRF boundary; the other rows are absent there), and N2
 // against fp64 on the first 512 columns of every row. Uses copy 0 of the timing inputs.
@@ -1117,7 +1193,6 @@ int run_prod(l0::Context& ctx, const Opts& o) {
                 "|---|---|---|---|---|---|\n", s.name, s.K, s.N, s.layers);
     auto ctl1 = make_timed(ctx, make_control(ctx, s, 1), in, nl);
     for (uint32_t M : o.ms) {
-      if (M < 2) continue;
       std::unique_ptr<Timed> ctlM;
       if (file_exists(kernels::path(ctl_name(s, M)))) ctlM = make_timed(ctx, make_control(ctx, s, M), in, nl);
       const bool prod256 = kernels::gemm_sm_variant(M, *t).find("_g256") != std::string::npos;   // g256_from
@@ -1214,7 +1289,6 @@ int run_prod(l0::Context& ctx, const Opts& o) {
   double base = 0;
   for (const Shape* s : done) base += s->layers * ctl[s->key][1];
   for (uint32_t M : o.ms) {
-    if (M < 2) continue;
     double p = 0, b = 0;
     for (const Shape* s : done) {
       p += s->layers * prod_us[s->key][M];
@@ -1523,6 +1597,7 @@ int main(int argc, char** argv) {
   if (o.mode == "levers") return run_levers(ctx, o);
   if (o.mode == "numerics") return run_numerics(ctx, o);
   if (o.mode == "prod") return run_prod(ctx, o);
+  if (o.mode == "m1") return run_m1(ctx, o);
   std::fprintf(stderr, "unknown mode %s\n", o.mode.c_str());
   return 2;
 }

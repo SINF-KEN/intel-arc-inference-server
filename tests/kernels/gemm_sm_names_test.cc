@@ -2,10 +2,12 @@
 // builds gemm_sm (src/kernels/CMakeLists.txt) name the same binaries. Host only, no device.
 //
 // usage: gemm_sm_names_test <every kernel_gemm_sm_* target the block made> -- <the consumer builds it made>
+//                            -- <its builds with a residual norm in the activation load>
 // Every (row, M) of the table at kernels::gemm_sm_built_m must be built, and the block builds nothing else -
 // a row whose knobs the block spells differently is a failure here on the Mac, not a missing file at
 // capture on the GPU machine. The consumers: gate||up's one-slice row needs prep_silu_mul's _S1 build at M 2..8
-// (kernels::gemm_sm_silu_variant), and nothing else. gemm_sm_wide's rows at 32 / 64 are in the same list.
+// (kernels::gemm_sm_silu_variant), and nothing else. gemm_sm_wide's rows at 32 / 64 are in the same list. The norm
+// builds: every (row, M) kernels::gemm_sm_norm_x names, and nothing else.
 #include <cstdio>
 #include <set>
 #include <string>
@@ -14,17 +16,28 @@
 #include "kernels/kernels.h"
 
 int main(int argc, char** argv) {
-  std::set<std::string> built, consumers;
-  bool after = false;
+  std::set<std::string> built, consumers, norm_x;
+  int part = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--") {
-      after = true;
+      ++part;
       continue;
     }
     CHECK(a.rfind("kernel_", 0) == 0);
-    (after ? consumers : built).insert(a.substr(7));
+    (part == 0 ? built : part == 1 ? consumers : norm_x).insert(a.substr(7));
   }
+  std::set<std::string> want_nx;
+  for (const kernels::SmallMTuning& t : kernels::kSmallMTuning)
+    for (unsigned M : kernels::gemm_sm_built_m(t))
+      if (kernels::gemm_sm_norm_x(M, t)) want_nx.insert(kernels::gemm_sm_norm_x_variant(M, t, 20));
+  for (const std::string& n : want_nx)
+    if (!norm_x.count(n)) std::fprintf(stderr, "kernels::gemm_sm_norm_x names %s, which the CMake block does not build\n", n.c_str());
+  for (const std::string& n : norm_x)
+    if (!want_nx.count(n)) std::fprintf(stderr, "the CMake block builds %s, which kernels::gemm_sm_norm_x does not name\n", n.c_str());
+  CHECK(want_nx == norm_x);
+  // one card's q||k||v at one row
+  CHECK_EQ(want_nx.size(), size_t(1));
   // The consumer builds a one-slice row of another S needs: gate||up's SiLU (I = N / 2) at the lists' M (
   // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16) has none:
   // its crossing sums the one slice.
@@ -71,11 +84,16 @@ int main(int argc, char** argv) {
   const kernels::SmallMTuning* gu = kernels::small_m_tuning(5120, 34816, 8, 0);
   CHECK(gu != nullptr);
   CHECK_EQ(kernels::gemm_sm_variant(8, *gu), std::string("gemm_sm_M8_K5120_N34816_S1_L0_wg_mg_b2d"));
+  CHECK(!kernels::gemm_sm_norm_x(1, *gu));
   CHECK_EQ(kernels::gemm_sm_silu_variant(8, 17408, kernels::gemm_sm_out_s(*gu), 8), std::string("prep_silu_mul_M8_S1"));
   CHECK_EQ(kernels::gemm_sm_silu_variant(8, 17408, 8, 8), std::string("prep_silu_mul_M8"));
   const kernels::SmallMTuning* qz = kernels::small_m_tuning(5120, 16384, 1, 1);
   CHECK(qz != nullptr);
   CHECK_EQ(kernels::gemm_sm_variant(4, *qz), std::string("gemm_sm_M4_K5120_N16384_S1_L1_mg"));
+  const kernels::SmallMTuning* qkv = kernels::small_m_tuning(5120, 14336, 2, 0);
+  CHECK(qkv != nullptr);
+  CHECK_EQ(kernels::gemm_sm_norm_x_variant(1, *qkv, 20), std::string("gemm_sm_M1_K5120_N14336_S2_L0_mg_b2d_nx20"));
+  CHECK(!kernels::gemm_sm_norm_x(8, *qkv));
   const kernels::SmallMTuning* hd = kernels::small_m_tuning(5120, 248320, 1, 2);
   CHECK(hd != nullptr);
   CHECK_EQ(kernels::gemm_sm_variant(7, *hd), std::string("gemm_sm_i8w_M7_K5120_N248320_wg"));

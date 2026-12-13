@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
   bool ok = true;
   if (mode == "both" || mode == "slices") {
     runtime::TpEngine e = make_tp(d0, d1, ckpt, model::TpCrossing::Slices, kv, true);
-    CHECK_EQ(e.step(0).kernel_count, runtime::tp_launches(*e.model(0).desc, false));
+    CHECK_EQ(e.step(0).kernel_count + e.step(0).folded_launches, runtime::tp_launches(*e.model(0).desc, false));
     for (uint32_t r = 0; r < 2; ++r) std::printf("slices: %s\n", e.memory_line(r).c_str());
     Record first;
     for (int round = 0; round < 2; ++round) {

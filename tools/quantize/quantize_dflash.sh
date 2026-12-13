@@ -58,7 +58,17 @@
 #     B70_BOX_RUN="tools/gpu_lock.sh box" tools/quantize/quantize_dflash.sh run --only taps
 #     CARD=1 B70_CARD_RUN="tools/gpu_lock.sh card" tools/quantize/quantize_dflash.sh run
 #
-# MODEL=qwen4 (Qwen4-35B-A3B's DFlash 2 drafter):
+# MODEL=dspine (tencent/Qwen3.8-27B-DSpine-b16, the 16-row-block drafter with the code bridge; as MODEL=qwen except):
+#   taps     probe_dflash_iter with our Qwen3.8 DFlash 2 drafter (TAP_DRAFTER; the engine loads no DSpine drafter)
+#            and --tap-layers 1,16,31,46,61, DSpine's: the same teacher-forced taps at DSpine's layers
+#   quant    model.py's DSpineCalib (tools/oracle/dspine_ref.py's forward, batched): blocks of 16, the layers with
+#            their bridge writes; the bridge stays bf16 (buffers, not tuned), fc and the five layers' linears int4
+#   export   the bridge shipped as the source's bytes; the codebook (508 MB: the engine keeps TSV), the zero `out`
+#            and the version scalars (checked 1) not shipped
+#   Output: QUANT_ROOT/Qwen3.8-27B-DSpine-b16-W4A16-g64-<date>/, QUANT_ROOT/dflash-dspine-current points at it.
+#
+# MODEL=qwen4 (Qwen4-35B-A3B's DFlash 2 drafter: incoai/Qwen4-35B-A3B-DFlash2, RadixArk/Qwen4-35B-A3B-Dflash2 fine-tuned on
+# long context, the same shape; DRAFTER=RadixArk/Qwen4-35B-A3B-Dflash2 with its own OUT makes the earlier export):
 #   sources  render the recordings with Qwen4's tokenizer and chat template.
 #   taps     one b70-decode --dump-taps on CARD, layers 19 / 23 / 27 / 31 / 35, each read at the next layer's
 #            attention input.
@@ -81,7 +91,7 @@
 # Overridables (environment): DRAFTER (z-lab/Qwen3.8-27B-DFlash2 or a snapshot dir), TARGET
 # (urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ or a dir), RECORDINGS (space-separated dirs), QUANT_ROOT
 # ($B70_DATA/quant), OUT (default: the run `dflash-current` points at, else a new dated one), TAPS ($WORK/taps;
-# another run's taps dir to reuse it), CARD (1), ITERS, NSAMPLES, ANCHORS, BATCH,
+# another run's taps dir to reuse it), TAP_DRAFTER (MODEL=dspine), CARD (1), ITERS, NSAMPLES, ANCHORS, BATCH,
 # CONTEXT (2304 context rows), RAM_CAP_GB (64), RAM_MIN_GB (40), DISK_MIN_GB (20), PROBE, VENVPY, SITE, AR_REPO, AR_REF,
 # LOGDIR ($B70_DATA/logs/dflash-quant).
 set -euo pipefail
@@ -99,11 +109,14 @@ case "$MODEL" in
   flash-next) DRAFTER="${DRAFTER:-incoai/Qwen3.8-Flash-Next-DFlash2}"
         TARGET="${TARGET:-urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ}"
         NAME=Qwen3.8-Flash-Next-DFlash2; CURRENT_LINK=dflash-flash-next-current ;;
-  qwen4) DRAFTER="${DRAFTER:-RadixArk/Qwen4-35B-A3B-Dflash2}"
+  dspine) DRAFTER="${DRAFTER:-tencent/Qwen3.8-27B-DSpine-b16}"; TARGET="${TARGET:-urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ}"
+        TAP_DRAFTER="${TAP_DRAFTER:-urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound}"
+        NAME=Qwen3.8-27B-DSpine-b16; CURRENT_LINK=dflash-dspine-current ;;
+  qwen4) DRAFTER="${DRAFTER:-incoai/Qwen4-35B-A3B-DFlash2}"
         TARGET="${TARGET:-urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ}"
         NAME=Qwen4-35B-A3B-DFlash2; CURRENT_LINK=""
         RAM_CAP_GB="${RAM_CAP_GB:-20}"; RAM_MIN_GB="${RAM_MIN_GB:-20}"; DISK_MIN_GB="${DISK_MIN_GB:-8}" ;;
-  *) echo "quantize_dflash: MODEL=$MODEL - qwen, inkling, flash-next or qwen4" >&2; exit 2 ;;
+  *) echo "quantize_dflash: MODEL=$MODEL - qwen, dspine, inkling, flash-next or qwen4" >&2; exit 2 ;;
 esac
 MAX_CONT="${MAX_CONT:-256}"
 DECODE="${DECODE:-$REPO/build/src/cli/b70-decode}"
@@ -251,7 +264,7 @@ PYBATCH
 
 stage_taps() {
   mkdir -p "$TAPS"
-  if [ "$MODEL" != qwen ]; then
+  if [ "$MODEL" != qwen ] && [ "$MODEL" != dspine ]; then
     if [ "$MODEL" = inkling ]; then stage_taps_inkling; else stage_taps_batched; fi
     stage_sources
     python3 -c 'import json, sys; sys.exit(len(json.load(open(sys.argv[1]))) != 0)' "$WORK/sources.json" ||
@@ -260,8 +273,13 @@ stage_taps() {
   fi
   if [ "$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$WORK/sources.json")" != 0 ]; then
     build_tree "$PROBE" probe_dflash_iter b70-decode   # b70-decode brings every kernel binary the engine loads
-    (cd "$REPO" && card_run "$PROBE" "$TSNAP" "$DSNAP" --format int8 \
-      --engine-taps "$WORK/sources.json" "$TAPS" --anchors 1)
+    if [ "$MODEL" = dspine ]; then
+      (cd "$REPO" && card_run "$PROBE" "$TSNAP" "$(snapshot "$TAP_DRAFTER")" --format int4 \
+        --engine-taps "$WORK/sources.json" "$TAPS" --anchors 1 --tap-layers 1,16,31,46,61)
+    else
+      (cd "$REPO" && card_run "$PROBE" "$TSNAP" "$DSNAP" --format int8 \
+        --engine-taps "$WORK/sources.json" "$TAPS" --anchors 1)
+    fi
   fi
   stage_sources
   python3 -c 'import json, sys; sys.exit(len(json.load(open(sys.argv[1]))) != 0)' "$WORK/sources.json" ||
@@ -279,7 +297,9 @@ stage_quant() {
 stage_export() {
   [ -e "$OUT/model.safetensors" ] && to_trash "$OUT/model.safetensors"
   env_py
-  "$VENVPY" "$Q/finalize.py" "$WORK/raw" "$DSNAP" "$OUT" --drafter-repo "$DRAFTER"
+  local head=()   # DSpine's serial tables: the original Qwen3.8 bf16 head (the one the drafter was trained against)
+  [ "$MODEL" = dspine ] && head=(--target-head "$(snapshot Qwen/Qwen3.8-27B)")
+  "$VENVPY" "$Q/finalize.py" "$WORK/raw" "$DSNAP" "$OUT" --drafter-repo "$DRAFTER" "${head[@]}"
 }
 
 stage_check() {

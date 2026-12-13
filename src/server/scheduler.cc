@@ -948,8 +948,10 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
   // of drafts with the most expected ids per cost of the step, each row up to its own K (a wider list costs more, so
   // four requests at K 7 only where their acceptance pays for the 32 rows); the requests' own acceptance (alpha).
   const auto deal_cost = [&](std::vector<size_t> by_age, uint32_t budget) {
-    if (engine_.row_cost(std::vector<uint32_t>(by_age.size(), 0)) <= 0) return false;
     std::sort(by_age.begin(), by_age.end(), [&](size_t a, size_t b) { return jobs[a]->order < jobs[b]->order; });
+    std::vector<uint32_t> slots;
+    for (size_t i : by_age) slots.push_back(static_cast<uint32_t>(jobs[i]->slot));
+    if (engine_.row_cost(slots, std::vector<uint32_t>(by_age.size(), 0)) <= 0) return false;
     std::vector<double> alpha;
     std::vector<uint32_t> want;
     for (size_t i : by_age) {
@@ -957,7 +959,7 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
       want.push_back(ks[i]);
     }
     const std::vector<uint32_t> k =
-        deal_by_cost(alpha, want, budget, [&](const std::vector<uint32_t>& x) { return engine_.row_cost(x); });
+        deal_by_cost(alpha, want, budget, [&](const std::vector<uint32_t>& x) { return engine_.row_cost(slots, x); });
     for (size_t n = 0; n < k.size(); ++n) ks[by_age[n]] = k[n];
     return true;
   };

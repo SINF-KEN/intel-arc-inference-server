@@ -2,7 +2,25 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "kernels/tree_desc.h"
+
 namespace runtime {
+// A draft tree verified in the 16-row tap list (src/kernels/tree_desc.h says what each field is).
+struct TreeDesc {
+  uint8_t parent[16];
+  uint8_t depth[16];
+  uint16_t anc[16];
+  uint8_t sched[16][4];   // {row, restore slot, save slot, 0}, TREE_NONE = none
+  uint8_t path[16];
+  uint32_t rows;
+  uint32_t path_n;
+};
+static_assert(offsetof(TreeDesc, parent) == TREE_PARENT && offsetof(TreeDesc, depth) == TREE_DEPTH &&
+                  offsetof(TreeDesc, anc) == TREE_ANC && offsetof(TreeDesc, sched) == TREE_SCHED &&
+                  offsetof(TreeDesc, path) == TREE_PATH && offsetof(TreeDesc, rows) == TREE_ROWS &&
+                  offsetof(TreeDesc, path_n) == TREE_PATH_N && sizeof(TreeDesc) == TREE_BYTES,
+              "TreeDesc and src/kernels/tree_desc.h disagree");
+
 // The ONLY mutable state the host and the captured list share. Lives in
 // zeMemAllocShared memory; every kernel that needs position or the current
 // token reads it; argmax_stage2 writes out_token/cur_token and advances pos.
@@ -40,7 +58,11 @@ struct Control {
   // the 32- and 64-row verify lists' ids (their embed_gather reads CTRL_CUR 64, their argmax writes
   // CTRL_OUT 128; every other list keeps its offsets): deep_cur[0..63] in, deep_out[0..63] out. Qwen3.8-Flash-Next's
   // 16-row list under tp (no deep list there) writes each row's winning value (fp32 bits) to deep_out[0..15].
-  uint32_t deep_cur[64];
+  // A drafter's engine builds no deep list: its draft tree (the TREE builds' CTRL_TREE 64) takes deep_cur's words.
+  union {
+    uint32_t deep_cur[64];
+    TreeDesc tree;
+  };
   uint32_t deep_out[64];
   // The Qwen family's M-RoPE (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B; kernels/mrope.h; the _MR binaries'
   // CTRL_SHIFT = word 192): the rotary position of the token at p is p + rope_shift on every axis - a generated token,

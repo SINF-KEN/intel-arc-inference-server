@@ -130,9 +130,11 @@ constexpr uint32_t kArgmaxChunk = 1024;
 // gdn_step: CHUNK_V = 32 state columns per work-group, so 128/32 chunks of a
 // head (gdn_step.cl, "Grid and the tile mapping").
 constexpr uint32_t kGdnStateChunks = Qwen35::kGdnHeadDim / 32;
-// the one-card verify lists' DEFERRED build (gdn_step_defer_M<M>, GDN_COLS 64) and the row lists'
-// (gdn_step_rows_defer_M<M>, _M8_W32): a work-item a state column, 64 columns a work-group
-constexpr uint32_t kGdnDeferChunks = Qwen35::kGdnHeadDim / 64;
+// the verify lists' DEFERRED build (gdn_step_defer_M<M>) and the row lists' (gdn_step_rows_defer_M<M>, _M8_W32): a
+// work-item a state column, kernels::gdn_defer_cols columns a work-group (128 at one card's heads, 64 at a tp card's)
+constexpr uint32_t gdn_defer_chunks(uint32_t v_heads) {
+  return Qwen35::kGdnHeadDim / kernels::gdn_defer_cols(v_heads);
+}
 
 // --- per-layer slices of the persistent state -------------------------------
 // The strides that runtime/buffers.cc sized these allocations with are
@@ -369,23 +371,28 @@ class Capture {
       }
       head_kv_fill(br_->hin);
     }
+    // the walk's launches: those it made and those the norm folds left out (CapturedStep::folded_launches)
+    const size_t walked = step_.kernel_count + step_.folded_launches;
     // require() builds its message before it tests, so the TP count is read only where a TpLink is bound.
     const size_t tp_want = tp_ ? tp_launches(d_, tp_->folded) : 0;
-    require(mode_ != Mode::Tp || step_.kernel_count == tp_want,
-            "the TP list has " + std::to_string(step_.kernel_count) + " launches, not tp_launches()'s " +
+    require(mode_ != Mode::Tp || walked == tp_want,
+            "the TP list has " + std::to_string(walked) + " launches, not tp_launches()'s " +
                 std::to_string(tp_want));
-    require(mode_ != Mode::TpVerifyTaps || step_.kernel_count == tp_want,
-            "the TP tap verify list has " + std::to_string(step_.kernel_count) + " launches, not tp_launches()'s " +
-                std::to_string(tp_want));
-    require(mode_ != Mode::TpVerify || step_.kernel_count == tp_verify_launches(d_),
-            "the TP verify list has " + std::to_string(step_.kernel_count) + " launches, not tp_verify_launches()'s " +
+    // past 8 rows each row-parallel linear's own tp_send (2 a layer), as the row lists'; at 8 rows the split attention's
+    // merge (slice_merge, one a FA layer)
+    const size_t tp_taps_want = tp_want + (kCapM > DecodeBuffers::kM ? 2 * size_t(d_.layers) : 0) + split_launches_;
+    require(mode_ != Mode::TpVerifyTaps || walked == tp_taps_want,
+            "the TP tap verify list has " + std::to_string(walked) + " launches, not tp_launches()'s " +
+                std::to_string(tp_taps_want));
+    require(mode_ != Mode::TpVerify || walked == tp_verify_launches(d_),
+            "the TP verify list has " + std::to_string(walked) + " launches, not tp_verify_launches()'s " +
                 std::to_string(tp_verify_launches(d_)));
-    require(mode_ != Mode::TpRows || step_.kernel_count == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
-            "the TP row list has " + std::to_string(step_.kernel_count) + " launches, not tp_rows_launches()'s " +
+    require(mode_ != Mode::TpRows || walked == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
+            "the TP row list has " + std::to_string(walked) + " launches, not tp_rows_launches()'s " +
                 std::to_string(tp_rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " +
                 std::to_string(split_launches_) + " for the attention's 8-row groups)");
-    require(mode_ != Mode::Rows || step_.kernel_count == rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
-            "the row list has " + std::to_string(step_.kernel_count) + " launches, not rows_launches()'s " +
+    require(mode_ != Mode::Rows || walked == rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
+            "the row list has " + std::to_string(walked) + " launches, not rows_launches()'s " +
                 std::to_string(rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " + std::to_string(split_launches_) +
                 " for the attention's halves)");
 
@@ -394,21 +401,22 @@ class Capture {
                 " GDN / " + std::to_string(d_.fa_layers) + " FA");
     // The plain list's length is a property of the model (decode_launches): 774 on
     // Qwen3.8. A walk that grew or lost a launch throws here.
-    require(mode_ != Mode::Plain || step_.kernel_count == decode_launches(d_),
-            "the decode list has " + std::to_string(step_.kernel_count) + " launches, not the " +
+    require(mode_ != Mode::Plain || walked == decode_launches(d_),
+            "the decode list has " + std::to_string(walked) + " launches, not the " +
                 std::to_string(decode_launches(d_)) + " decode_launches() gives " + d_.name);
     // the verify list is the decode list at M rows plus the head's KV fill
     // (verify_launches): Qwen3.8 782, at every M.
     // a deep list's delta-net step is kCapM / 16 links a layer; its bf16 GEMVs run in row chunks.
     const size_t links = (deep() ? (kCapM / 16 - 1) * size_t(d_.gdn_layers) : 0) + split_launches_ + cand_launches_;
-    require(mode_ != Mode::Verify || step_.kernel_count == verify_launches(d_) + links,
-            "the verify list has " + std::to_string(step_.kernel_count) + " launches, not the " +
+    require(mode_ != Mode::Verify || walked == verify_launches(d_) + links,
+            "the verify list has " + std::to_string(walked) + " launches, not the " +
                 std::to_string(verify_launches(d_) + links) + " verify_launches() gives " + d_.name);
     // a tap drafter's verify list launches exactly the decode list's kernels at M rows
     // (the taps are copies, which no count includes).
-    require(mode_ != Mode::VerifyTaps || step_.kernel_count == decode_launches(d_) + cand_launches_,
-            "the tap verify list has " + std::to_string(step_.kernel_count) + " launches, not the " +
-                std::to_string(decode_launches(d_) + cand_launches_) + " decode_launches() gives " + d_.name);
+    require(mode_ != Mode::VerifyTaps || walked == decode_launches(d_) + cand_launches_ + split_launches_,
+            "the tap verify list has " + std::to_string(walked) + " launches, not the " +
+                std::to_string(decode_launches(d_) + cand_launches_ + split_launches_) + " decode_launches() gives " +
+                d_.name);
     // Every Kernel this walk made was launched exactly once, so kernels[i] is
     // what launch i ran - which is the property that makes the vector a usable
     // record of the list rather than a lifetime bag.
@@ -431,9 +439,11 @@ class Capture {
                                           " != buffers max_len " + std::to_string(b_.max_len));
     // decode attention v2 bakes no MAXLEN (one binary per M, `_T<kAttnV2Blocks>`); the
     // int8 cache is read by its kv8 twin. (v1, which baked MAXLEN, was removed in the zero-config cleanup.)
+    // (a draft tree's list binds only the one form's TREE pair, below)
     std::vector<std::string> attn_bins =
-        kv8_ ? std::vector<std::string>{pg(kernels::attn_v2_kv8_variant(kCapM, DecodeBuffers::kAttnV2Blocks, d_.fa_q_heads, d_.fa_kv_heads))}
-             : std::vector<std::string>{pg(kernels::attn_v2_variant(kCapM, DecodeBuffers::kAttnV2Blocks, d_.fa_q_heads, d_.fa_kv_heads))};
+        tree() ? std::vector<std::string>{}
+        : kv8_ ? std::vector<std::string>{pg(kernels::attn_v2_kv8_variant(kCapM, DecodeBuffers::kAttnV2Blocks, d_.fa_q_heads, d_.fa_kv_heads))}
+               : std::vector<std::string>{pg(kernels::attn_v2_variant(kCapM, DecodeBuffers::kAttnV2Blocks, d_.fa_q_heads, d_.fa_kv_heads))};
     // a row list binds the `_ROWS` pair (attn_pair_rows), not the production one - which at M = 5..8 over
     // int8 KV nothing builds (B70_KV8's decode block stops at M = 4).
     if (rows())
@@ -458,11 +468,24 @@ class Capture {
             std::string("attn_part (") + std::to_string(b_.attn_part.size()) + " B) is smaller than decode attention "
                 "v2's partials");
     // an M >= 2 list of v2 binds attn_verify_dpas + the v2 binary's reduce where the measured rule
-    // (runtime/verify_attn.h) says so; M = 1 and the row builds never switch.
+    // (runtime/verify_attn.h) says so; M = 1 and the row builds never switch. A slot's own target lists of a
+    // several-request server (paged: the pool's) bind the pool's one form at every M (pool_attn).
     {
-      vattn_ = !rows()
-                   ? verify_attn_kind(kCapM, vattn_keys_, kv8_, d_.fa_q_heads, d_.fa_kv_heads, opt_.force_attn)
-                   : VerifyAttn::V2;
+      const bool target = mode_ == Mode::Plain || mode_ == Mode::Verify || mode_ == Mode::VerifyTaps ||
+                          mode_ == Mode::Tp || mode_ == Mode::TpVerify || mode_ == Mode::TpVerifyTaps;
+      // one sequence on one card: the plain step and every verify list the same form (verify_attn.h, one_form_attn),
+      // a draft tree's list too (its TREE twin)
+      const bool one_card = (mode_ == Mode::Plain || mode_ == Mode::Verify || mode_ == Mode::VerifyTaps) &&
+                            !sb_.pages &&
+                            one_form_attn(kCapM, kv8_, d_.fa_q_heads, d_.fa_kv_heads);
+      // a tp card's 16-row tap list: the one form's attention at the card's heads (its only 16-row build)
+      const bool tp16 = mode_ == Mode::TpVerifyTaps && kCapM == DecodeScratchDims::kWideM;
+      pool_attn_ = target && opt_.force_attn == VerifyAttnForce::Auto &&
+                   ((sb_.pages && pool_attn(kCapM, d_.fa_q_heads, d_.fa_kv_heads)) || one_card || tp16);
+      require(!tree() || pool_attn_, "a draft tree's list binds the one form's attention (no forced kind)");
+      vattn_ = pool_attn_ ? VerifyAttn::Dpas
+               : !rows()  ? verify_attn_kind(kCapM, vattn_keys_, kv8_, d_.fa_q_heads, d_.fa_kv_heads, opt_.force_attn)
+                          : VerifyAttn::V2;
       if (vattn_ == VerifyAttn::Dpas) {
         attn_bins.push_back(pg(kernels::attn_verify_dpas_variant(kCapM, attn_tgt(), kv8_, d_.fa_q_heads, d_.fa_kv_heads)));
         // its reduce at its key blocks (8 at M = 8)
@@ -554,9 +577,10 @@ class Capture {
     require(!draft_rows() ||
                 (dr_ != nullptr && dr_->hctl && dr_->head_rows && dr_->dh && dr_->logits),
             "a row draft list needs its head Control, row table, hidden rows and logits rows (one card or a TP card)");
-    // an engine with sequence slots holds every further sequence's kSlots states after them.
-    require(mtp_->gdn_spec.size() ==
-                gdn_state_stride() * d_.gdn_layers * ((mtp_->slots - 1) + size_t(mtp_->slots) * (mtp_->seqs - 1)),
+    // an engine with sequence slots holds every further sequence's kSlots states after them (a tp card none).
+    require(!mtp_->gdn_spec ||
+                mtp_->gdn_spec->size() ==
+                    gdn_state_stride() * d_.gdn_layers * ((mtp_->slots - 1) + size_t(mtp_->slots) * (mtp_->seqs - 1)),
             "gdn_spec is not (slots - 1) x " + std::to_string(d_.gdn_layers) + " slices (+ slots per further sequence)");
     require(mtp_->kv_lay.form == b_.kv_lay.form && mtp_->kv_lay.layers == 1 &&
                 mtp_->kv_lay.layer_rows() == head_kv_stride() && mtp_->kv_k.size() == mtp_->kv_lay.bytes() &&
@@ -603,8 +627,9 @@ class Capture {
         k.arg_ptr(5, kv.vs);
         k.arg_ptr(6, b_.attn_part.ptr());
         if (sb_.pages) k.arg_ptr(7, sb_.pages);
-        launch(k, ad.fa_kv_heads, T);
+        launch(k, ad.fa_kv_heads, T, slice_wgs());
       }
+      slice_merge(ctrl, T);
       {
         l0::Kernel& k = kernel(v, "attn_reduce_v2_kv8", kWgAttn);
         k.arg_ptr(0, ctrl);
@@ -628,12 +653,24 @@ class Capture {
       k.arg_ptr(3, vv);
       k.arg_ptr(4, b_.attn_part.ptr());
       if (sb_.pages) k.arg_ptr(5, sb_.pages);
-      // the deep lists' row chunks of 16, a block's chunks side by side (grid dimension 0)
-      const uint32_t chunk = kernels::attn_verify_chunk_rows(ad.fa_q_heads, ad.fa_kv_heads);
+      if (tree()) k.arg_ptr(5, tv_->tree_scratch->ptr());
+      // the deep lists' row chunks of 16 (the one form's of 8), a block's chunks side by side (grid dimension 0)
+      const uint32_t chunk = pool_attn_ ? DecodeScratchDims::kM : kernels::attn_verify_chunk_rows(ad.fa_q_heads, ad.fa_kv_heads);
       if (vattn_ == VerifyAttn::Dpas && kCapM > chunk)
         launch(k, kCapM / chunk, ad.fa_kv_heads, T);
       else
-        launch(k, ad.fa_kv_heads, T, 1);
+        launch(k, ad.fa_kv_heads, T, slice_wgs());
+    }
+    slice_merge(ctrl, T);
+    // a draft tree's rows off the top-1 chain: their P V over V in their path's order (attn_verify_tree_pv)
+    if (tree()) {
+      l0::Kernel& k = kernel(kernels::attn_verify_dpas_tree_variant(), "attn_verify_tree_pv", 256);
+      k.arg_ptr(0, ctrl);
+      k.arg_ptr(1, vv);
+      k.arg_ptr(2, tv_->tree_scratch->ptr());
+      k.arg_ptr(3, b_.attn_part.ptr());
+      launch(k, 2 * kCapM, ad.fa_q_heads);
+      ++split_launches_;   // one more a FA layer than the decode list
     }
     // attn_reduce_v2(ctrl, attn_part, attn_gate, attn_out), grid (24 q-heads, M).
     {
@@ -720,7 +757,8 @@ class Capture {
         }
         return;
       }
-      l0::Kernel& k = kernel(kernels::gdn_step_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
+      l0::Kernel& k = kernel(tree() ? kernels::gdn_step_tree_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)
+                                    : kernels::gdn_step_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
                              "gdn_step", kWgGdn);
       k.arg_ptr(0, ctrl());
       k.arg_ptr(1, b_.partials.ptr());
@@ -730,7 +768,8 @@ class Capture {
       k.arg_ptr(5, state0() + size_t(g) * gdn_state_stride());
       k.arg_ptr(6, b_.gdn_o.ptr());
       k.arg_ptr(7, static_cast<uint8_t*>(pend) + size_t(g) * pend_layer);
-      launch(k, d_.gdn_v_heads, kGdnDeferChunks);
+      if (tree()) k.arg_ptr(8, tv_->tree_scratch->ptr());   // every layer's saved states in turn
+      launch(k, d_.gdn_v_heads, gdn_defer_chunks(d_.gdn_v_heads));
       return;
     }
     // the verify list binds the SPEC_SLOTS build, whose eighth argument is
@@ -803,7 +842,8 @@ class Capture {
       k.arg_ptr(10, static_cast<uint8_t*>(br_->pend) +
                         size_t(g) * kernels::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads));
     if (wide) k.arg_ptr(11, gdn_prep());   // the prep launch's words (above)
-    launch(k, d_.gdn_v_heads, wide || br_->pend ? kGdnDeferChunks : kGdnStateChunks, wide ? br_->seqs : 1);
+    launch(k, d_.gdn_v_heads, wide || br_->pend ? gdn_defer_chunks(d_.gdn_v_heads) : kGdnStateChunks,
+           wide ? br_->seqs : 1);
   }
   // the wide row step's prep words (gdn_step.cl GDN_PREP: qf, kf, the head scalars, v) in `partials` past the qkv||z
   // rows it reads - free until out_proj writes there after the step.
@@ -932,11 +972,34 @@ class Capture {
   // rows a group.
   static constexpr uint32_t kRowG = 8;
   // the 16- and 32-row lists across sequences too (one card's and a TP card's).
-  bool wide_rowg() const { return (mode_ == Mode::Verify || rows()) && kCapM >= DecodeScratchDims::kWideM; }
+  bool wide_rowg() const {
+    return (mode_ == Mode::Verify || mode_ == Mode::VerifyTaps || mode_ == Mode::TpVerifyTaps || rows()) &&
+           kCapM >= DecodeScratchDims::kWideM;
+  }
   // a DPAS list's blocks by M (verify_attn_blocks: 8 at M = 8), the probe's count over it.
   uint32_t attn_tgt() const {
     if (vattn_ != VerifyAttn::Dpas) return DecodeBuffers::kAttnV2Blocks;
+    if (pool_attn_) return kPoolAttnBlocks;
     return !sb_.pages && opt_.probe_attn_tgt ? opt_.probe_attn_tgt : verify_attn_blocks(kCapM);
+  }
+  // the work-groups a block's slices of the DPAS walk run over (kernels::attn_verify_slice_wgs; 1 for v2)
+  uint32_t slice_wgs() const {
+    return vattn_ == VerifyAttn::Dpas ? kernels::attn_verify_slice_wgs(kCapM, attn_tgt(), d_.fa_q_heads, d_.fa_kv_heads)
+                                      : 1u;
+  }
+  // after a split walk, its binary's attn_verify_slice_merge: the second work-group's slices into the partials, which
+  // it keeps after the list's own in attn_part (one more launch a FA layer than the decode list)
+  void slice_merge(void* ctrl, uint32_t T) {
+    if (slice_wgs() == 1) return;
+    // the partials and the second work-group's two slices (KS 4) after them
+    require(b_.attn_part.size() >= size_t(3) * d_.fa_q_heads * T * kCapM * (Qwen35::kFaHeadDim + 2) * kFp32,
+            "attn_part holds the split walk's slices after the partials");
+    l0::Kernel& k = kernel(pg(kernels::attn_verify_dpas_variant(kCapM, T, kv8_, d_.fa_q_heads, d_.fa_kv_heads)),
+                           "attn_verify_slice_merge", Qwen35::kFaHeadDim);
+    k.arg_ptr(0, ctrl);
+    k.arg_ptr(1, b_.attn_part.ptr());
+    launch(k, d_.fa_q_heads, T);
+    ++split_launches_;
   }
   l0::Kernel& dpas_kernel() {
     l0::Kernel& k = kernel(pg(kernels::attn_verify_dpas_variant(kCapM, attn_tgt(), kv8_,
@@ -1075,7 +1138,10 @@ class Capture {
   // `b_.norm_sumsq` is a single 640-byte allocation shared by all 129 sites:
   // the list is in-order, so a site's stage B has consumed its own stage A's
   // sums before the next site's stage A overwrites them.
-  void res_norm(uint32_t s_prev, const void* norm_w) {
+  //
+  // `defer` (norm_x_row: the next linear has a gemm_sm.cl NORM_X build at this M): the finish is left out and that
+  // linear, the next gemv(), loads x from `resid`, the sums and `norm_w` as the finish would have written it.
+  void res_norm(uint32_t s_prev, const void* norm_w, bool defer = false) {
     const uint32_t g = DecodeBuffers::kNormGroups;
     if (tp_main() && s_prev != 0) {
       tp_fold(s_prev);   // both cards' parts of the row-parallel linear, after the peer's arrives
@@ -1087,6 +1153,11 @@ class Capture {
       k.arg_ptr(1, b_.resid.ptr());
       k.arg_ptr(2, b_.norm_sumsq.ptr());
       launch(k, g, kCapM);
+    }
+    if (defer) {
+      norm_x_ = norm_w;
+      ++step_.folded_launches;
+      return;
     }
     {
       l0::Kernel& k =
@@ -1117,7 +1188,8 @@ class Capture {
   //
   // `out` is `partials` for every per-layer GEMV - its consumer is a `prep`
   // that folds the S slices. `lm_head` passes `logits` instead; see `head()`.
-  // Returns the split-K slices it wrote (gemv's S; 1 for gemm_sm's 2x8 work-group on gate||up).
+  // Returns the split-K slices it wrote (gemv's S; 1 for gemm_sm's 2x8 work-group on gate||up, 0 when that wrote the
+  // SiLU's x).
   uint32_t gemv(uint32_t layer, LinearId id, const void* x, const l0::Mem& out) {
     const loader::DeviceWeight& w = m_.linears.at({layer, id});
     const model::GemvShape& s = w.shape;
@@ -1126,19 +1198,26 @@ class Capture {
     require((s.layout == 0) == bool(w.scales),
             s.layout == 0 ? "layout-0 GEMV has no independent scales allocation"
                           : "layout-1 GEMV unexpectedly owns a separate scales allocation");
-    // `gemv.cl` writes `out[(s*M + m)*N + n]`, so the output allocation must
-    // hold S*M*N floats. Nothing else checks this: `partials` is sized as the
-    // max-S x max-N rectangle over the table's int4 rows (buffers.cc), which
-    // stops covering a GEMV the moment one is bound to a different allocation.
-    require(out.size() >= size_t(s.S) * kCapM * s.N * sizeof(float),
-            "the GEMV's output allocation is smaller than its [S][M][N] fp32 result");
     // at M >= 2 (runtime::gemv_kind) a tuned shape binds gemm_sm (gemm_sm.cl) - gemv's four
     // arguments in gemv's order, gemv's [S][M][N] output at the shape's S (the consumer's fold unchanged),
     // except gate||up under the 2x8 work-group: one slice, and mlp() binds the SiLU's _S1 build. Only the
     // variant, the entry, the work-group and the grid differ. Past 16 rows the int4 rows bind gemm_sm_wide (the
     // same arguments, output and grid; its own work-group).
-    const uint32_t key_s = tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S) : s.S;
-    const kernels::SmallMTuning* t = small_m(s.K, s.N, key_s, s.layout);
+    const kernels::SmallMTuning* t = linear_row(id, s);
+    // a deferred norm (res_norm): the row's NORM_X build reads `resid`, the sums and the weight; qkv||z's also writes
+    // x for a||b, one card's gate||up writes silu(g) x u into x in place of its slice (returning 0: mlp() then binds no
+    // SiLU).
+    const void* const norm_w = norm_x_;
+    norm_x_ = nullptr;
+    require(!norm_w || (t && kernels::gemm_sm_norm_x(kCapM, *t)), "a deferred norm before a linear without a NORM_X build");
+    const bool silu = norm_w && kernels::gemm_sm_silu_out(kCapM, *t);
+    const l0::Mem& dst = silu ? b_.x : out;
+    // `gemv.cl` writes `out[(s*M + m)*N + n]`, so the output allocation must
+    // hold S*M*N floats. Nothing else checks this: `partials` is sized as the
+    // max-S x max-N rectangle over the table's int4 rows (buffers.cc), which
+    // stops covering a GEMV the moment one is bound to a different allocation.
+    require(silu ? dst.size() >= size_t(kCapM) * (s.N / 2) * kBf16 : dst.size() >= size_t(s.S) * kCapM * s.N * sizeof(float),
+            "the GEMV's output allocation is smaller than its [S][M][N] fp32 result (the SiLU's [M][N / 2] bf16)");
     if (t)
       require(kernels::gemm_sm_out_s(*t) == s.S || id == LinearId::GateUp,
               "gemm_sm writes another split-K S than the consumer folds (only gate||up's SiLU has an S 1 build)");
@@ -1153,27 +1232,47 @@ class Capture {
                                                    std::to_string(tp_s_) + " slices");
     std::string v = t ? kernels::gemm_sm_variant(kCapM, *t) : kernels::gemv_variant(kCapM, s.K, s.N, s.S, s.layout);
     if (fold_send) v = kernels::tp_fold_send_variant(v, t != nullptr);
+    if (norm_w) v = kernels::gemm_sm_norm_x_variant(kCapM, *t, DecodeBuffers::kNormGroups);
     l0::Kernel& k = t ? kernel(v, kernels::gemm_sm_entry(kCapM, *t), kernels::gemm_sm_wg_size(kCapM, *t))
                       : kernel(v, "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout));
     k.arg_ptr(0, w.mem.ptr());
     k.arg_ptr(1, s.layout == 0 ? w.scales->ptr() : w.mem.ptr());
-    k.arg_ptr(2, x);
-    k.arg_ptr(3, out.ptr());
+    k.arg_ptr(2, norm_w ? b_.resid.ptr() : x);
+    k.arg_ptr(3, dst.ptr());
     if (fold_send) {
       k.arg_ptr(4, tp_->peer_land);
       k.arg_ptr(5, tp_->send_ctr);
       k.arg_ptr(6, tp_->own);
+    }
+    if (norm_w) {
+      k.arg_ptr(4, b_.norm_sumsq.ptr());
+      k.arg_ptr(5, norm_w);
+      if (kernels::gemm_sm_norm_x_out(*t)) k.arg_ptr(6, x);
     }
     if (t)
       launch(k, s.N / kernels::gemm_sm_cols(*t), kernels::gemm_sm_grid_y(*t));
     else
       launch(k, s.N / kGemvColsPerWg, s.S);
     if (cross && !fold_send) tp_send(t ? kernels::gemm_sm_out_s(*t) : s.S);
-    return t ? kernels::gemm_sm_out_s(*t) : s.S;
+    if (silu) ++step_.folded_launches;
+    return silu ? 0 : t ? kernels::gemm_sm_out_s(*t) : s.S;
+  }
+  // The gemm_sm row a linear binds at this list's M, or null (gemv): a tp card's gate||up by its split
+  // (kernels::tp_gate_up_s).
+  const kernels::SmallMTuning* linear_row(LinearId id, const model::GemvShape& s) const {
+    const uint32_t key_s = tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S) : s.S;
+    return small_m(s.K, s.N, key_s, s.layout);
+  }
+  // Whether the residual norm before `layer`'s linear `id` folds into it (gemm_sm.cl NORM_X; res_norm's `defer`).
+  bool norm_x_row(uint32_t layer, LinearId id) const {
+    const loader::DeviceWeight& w = m_.linears.at({layer, id});
+    const kernels::SmallMTuning* t = w.kind == model::WeightKind::Int4 ? linear_row(id, w.shape) : nullptr;
+    return t && kernels::gemm_sm_norm_x(kCapM, *t);
   }
 
   // --- the TP crossings (capture.h, build_tp; src/kernels/tp.cl) ----------------------------------------
-  // tp_send(partials, peer_land, send_ctr, own) after a row-parallel linear of `s` slices, grid (kNormGroups, M).
+  // tp_send(partials, peer_land, send_ctr, own) after a row-parallel linear of `s` slices, grid (kNormGroups, M); on the
+  // 32-row landing (kNormGroups, 1): a work-group a chunk for all the rows (tp.cl TP_CHUNK_FLAG).
   void tp_send(uint32_t s) {
     require(s == tp_s_, "a row-parallel linear writes " + std::to_string(s) + " slices, the crossing sends " +
                             std::to_string(tp_s_));
@@ -1182,7 +1281,7 @@ class Capture {
     k.arg_ptr(1, tp_->peer_land);
     k.arg_ptr(2, tp_->send_ctr);
     k.arg_ptr(3, tp_->folded ? tp_->own : b_.partials.ptr());
-    launch(k, DecodeBuffers::kNormGroups, kCapM);
+    launch(k, DecodeBuffers::kNormGroups, kCapM > kernels::kTpMRows && tp_->folded ? 1u : kCapM);
   }
   // tp_res_fold(mine, land, resid, sumsq, fold_ctr, state, spin_limit) in place of prep_res_fold.
   void tp_fold(uint32_t s_prev) {
@@ -1214,12 +1313,13 @@ class Capture {
     require(mode_ == Mode::TpVerifyTaps || mode_ == Mode::TpRows || prof_ == nullptr,
             "a TP list other than a tap verify or row list has no profiling events");
     require(mode_ == Mode::TpVerify       ? kCapM <= MtpBuffers::kSlots
-            : mode_ == Mode::TpVerifyTaps ? kCapM <= DecodeBuffers::kM
+            : mode_ == Mode::TpVerifyTaps ? kCapM <= DecodeBuffers::kM || kCapM == DecodeScratchDims::kWideM
             : mode_ == Mode::TpRows       ? kCapM <= DecodeBuffers::kM || kCapM == 16 ||
                                           kCapM == DecodeScratchDims::kWideRowsM
             : mode_ == Mode::TpDraftRows  ? kCapM <= kTpDraftRows
                                           : kCapM == 1,
-            "a TP list is M = 1 (an MTP verify list M <= 4, a tap verify list M <= 8, a row list M <= 8, 16 or 32, a "
+            "a TP list is M = 1 (an MTP verify list M <= 4, a tap verify list M <= 8 or 16, a row list M <= 8, 16 or "
+            "32, a "
             "row draft list M <= " + std::to_string(kTpDraftRows) + ")");
     tp_s_ = d_.shape(LinearId::Down).S;
     require(d_.shape(LinearId::OutProj).S == tp_s_ && d_.shape(LinearId::OProj).S == tp_s_,
@@ -1263,7 +1363,13 @@ class Capture {
 
   // the gemm_sm row this list binds for a shape, or null (gemv / gemv_i8w): the rule
   // runtime::linear_kind(M, options) - Gemv at M = 1 unless forced - and the shape's kSmallMTuning row.
+  // The one-row target lists (one card's or a tp card's, one sequence or a several-request server's: the plain step
+  // and verify(0)) bind the row lists' gemm_sm wherever the shape is built at M = 1 (kernels::pool_plain_tuning).
   const kernels::SmallMTuning* small_m(uint32_t K, uint32_t N, uint32_t S, uint32_t layout) const {
+    const bool target = mode_ == Mode::Plain || mode_ == Mode::Verify || mode_ == Mode::VerifyTaps ||
+                        mode_ == Mode::Tp || mode_ == Mode::TpVerify || mode_ == Mode::TpVerifyTaps;
+    if (kCapM == 1 && target && opt_.force_linear == LinearForce::Auto)
+      return kernels::pool_plain_tuning(K, N, S, layout);
     return linear_kind(kCapM, opt_) == kernels::LinearKind::SmallM ? kernels::small_m_tuning(K, N, S, layout)
                                                                     : nullptr;
   }
@@ -1434,12 +1540,14 @@ class Capture {
   // partials, gate‖up, SiLU·mul, down. `mixer_s` is the split-K width of the
   // GEMV that produced those partials (out_proj / o_proj, both S = 4).
   void mlp(uint32_t layer, uint32_t mixer_s) {
-    res_norm(mixer_s, at(small_of(layer).norms, sl_.norms_off_post));
+    const bool nx = norm_x_row(layer, LinearId::GateUp);
+    res_norm(mixer_s, at(small_of(layer).norms, sl_.norms_off_post), nx);
+    // 0 slices: the norm folded, one card's gate||up wrote silu(g) x u into x itself
     const uint32_t gu_s = gemv(layer, LinearId::GateUp, b_.x.ptr());
     // prep_silu_mul(partials, x_out) - prep.cl, grid (I/256, M) = (68, M)
     // at I = 17408 (one output a lane), WG 256.
     // SILU_S is baked - gate||up's S, or the _S1 build after gemm_sm's 2x8 work-group.
-    {
+    if (gu_s != 0) {
       l0::Kernel& k = kernel(kernels::gemm_sm_silu_variant(kCapM, d_.intermediate, gu_s,
                                                            d_.shape(LinearId::GateUp).S),
                              "prep_silu_mul", kWgSilu);
@@ -1456,7 +1564,7 @@ class Capture {
     // and `resid` is exactly embed_gather's output: the SP0 variant. Every
     // other layer folds the previous layer's `down` (S = 4).
     res_norm(layer == 0 ? 0u : d_.ffn_fold_s(),
-             at(small_of(layer).norms, sl_.norms_off_input));
+             at(small_of(layer).norms, sl_.norms_off_input), norm_x_row(layer, LinearId::QkvZ));
     tap_copy(layer);   // layer - 1's output, when a drafter taps it
     gemv(layer, LinearId::QkvZ, b_.x.ptr());
     // a||b in the checkpoint's form (ModelDesc::ab): bf16 through gemv_bf16
@@ -1489,7 +1597,7 @@ class Capture {
 
   // A full-attention layer (16 of 64 on Qwen3.8): 12 launches.
   void fa_layer(uint32_t layer, uint32_t f) {
-    res_norm(d_.ffn_fold_s(), at(small_of(layer).norms, sl_.norms_off_input));
+    res_norm(d_.ffn_fold_s(), at(small_of(layer).norms, sl_.norms_off_input), norm_x_row(layer, LinearId::Qkv));
     tap_copy(layer);   // layer - 1's output, when a drafter taps it
     gemv(layer, LinearId::Qkv, b_.x.ptr());
     // This FA layer's KV cache slices - bf16 [max_len][4][256] each, indexed by
@@ -1636,7 +1744,9 @@ class Capture {
 
   const l0::Mem& spec_mem() const {
     if (tv_) return *tv_->gdn_spec;   // the drafter's verify slots
-    return mtp_->gdn_spec;
+    require(mtp_->gdn_spec != nullptr, "the slot build needs MtpBuffers::gdn_spec (a tp card's lists keep the rows "
+                                       "pending and hold none)");
+    return *mtp_->gdn_spec;
   }
   // the bound slot's persistent state (capture.h, SlotBind) - each the buffers' own when not bound.
   void* ctrl() const { return sb_.control ? sb_.control : b_.control.ptr(); }
@@ -1660,10 +1770,17 @@ class Capture {
   void check_taps() {
     require(tv_ != nullptr && tv_->taps != nullptr, "a tap verify list needs its tap buffer");
     require(tap_ == nullptr, "a tap verify list is single-card, with no residual tap");
-    if (mode_ == Mode::VerifyTaps && (sb_.gdn_pend || tv_->gdn_pend)) {
+    // one card's lists on the pending rows, and a tp card's (its 16-row list a block of 16)
+    if ((mode_ == Mode::VerifyTaps || mode_ == Mode::TpVerifyTaps) && (sb_.gdn_pend || tv_->gdn_pend)) {
       sites_ = tap_sites(d_, tv_->layers);
-      require(tv_->taps->size() >= size_t(DecodeBuffers::kM) * tv_->layers.size() * d_.hidden * kBf16,
-              "the tap buffer is smaller than [kM][taps][hidden] bf16");
+      require(tv_->taps->size() >= size_t(std::max(kCapM, DecodeBuffers::kM)) * tv_->layers.size() * d_.hidden * kBf16,
+              "the tap buffer is smaller than [list rows][taps][hidden] bf16");
+      require(kCapM <= DecodeBuffers::kM || !kv8_, "the 16-row tap verify list is built for the bf16 KV cache");
+      require(!tv_->tree_scratch || (kCapM == DecodeScratchDims::kWideM && !sb_.pages),
+              "a draft tree's list is the one-slot 16-row tap list");
+      // the attention's tfix shares the GDN layers' saved states (free between GDN layers: the list runs in order)
+      require(!tv_->tree_scratch || tv_->tree_scratch->size() >= kernels::attn_tree_fix_bytes(),
+              "the draft tree's scratch is smaller than the tree attention's");
       return;
     }
     require(tv_->gdn_spec != nullptr || sb_.gdn_spec != nullptr, "a tap verify list needs its GDN slots");
@@ -1841,7 +1958,10 @@ class Capture {
   // the bound slot's KV base as a pointer offset - 0 when it is paged (capture.h, SlotBind).
   uint32_t kv_base() const { return sb_.pages ? 0 : sb_.kv_base; }
   // The binary a KV site binds: its paged twin when the slot is paged.
-  std::string pg(const std::string& v) const { return sb_.pages ? kernels::kv_paged(v) : v; }
+  // a draft tree's list (TapVerify::tree_scratch) binds every attention build's TREE twin: RoPE at the row's depth,
+  // the keys of the row's ancestors (src/kernels/tree_desc.h)
+  std::string pg(const std::string& v) const { return (sb_.pages ? kernels::kv_paged(v) : v) + (tree() ? "_TREE" : ""); }
+  bool tree() const { return mode_ == Mode::VerifyTaps && tv_ && tv_->tree_scratch; }
 
   // The verify list's tail: only the head's K/V of the M rows are needed (the next
   // drafts attend over them); its output hidden and logits are not, so the walk stops
@@ -1983,6 +2103,7 @@ class Capture {
   const uint32_t kCapM;
   size_t split_launches_ = 0;
   size_t cand_launches_ = 0;    // the greedy head's six launches (head_candidates)   // the further launches of a deep list's row-chunked bf16 GEMVs
+  const void* norm_x_ = nullptr;   // a deferred norm's weight, for the next gemv() (res_norm)
   const MtpBuffers* mtp_;
   const Mode mode_;
   const uint32_t draft_i_;
@@ -1994,6 +2115,7 @@ class Capture {
   CaptureOptions opt_{};
   uint32_t vattn_keys_ = 1;
   VerifyAttn vattn_ = VerifyAttn::V2;
+  bool pool_attn_ = false;   // vattn_ is the several-request server's one form (kPoolAttnBlocks)
   CapturedStep step_;
   size_t kv_stride_ = 0;
   int layer_ = kBoundary;
@@ -2113,19 +2235,25 @@ CapturedStep build_verify(l0::Context& ctx, const loader::LoadedModel& m, Decode
 
 CapturedStep build_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                                const TapVerify& tv, uint32_t M, const CaptureOptions& opt, const SlotBind& slot) {
-  // with pending rows (the DEFERRED build) the rows need no slot each - only the list's rows bound M.
-  const uint32_t most = slot.gdn_pend || tv.gdn_pend ? DecodeBuffers::kM : std::min(tv.slots, DecodeBuffers::kM);
-  if (M == 0 || M > most)
+  // with pending rows (the DEFERRED build) the rows need no slot each - only the list's rows bound M; one card's
+  // pending rows also take the 16-row list (DecodeScratchDims::kWideM: a drafter's block of 16).
+  const bool deferred = slot.gdn_pend || tv.gdn_pend;
+  const uint32_t most = deferred ? DecodeBuffers::kM : std::min(tv.slots, DecodeBuffers::kM);
+  if (M == 0 || (M > most && !(deferred && M == DecodeScratchDims::kWideM)))
     throw std::runtime_error("runtime::build_verify_taps: M " + std::to_string(M) + " is outside [1, " +
-                             std::to_string(most) + "] (TapVerify::slots, or the list's rows with pending rows)");
+                             std::to_string(most) + "] (TapVerify::slots, or the list's rows with pending rows: "
+                             "also " + std::to_string(DecodeScratchDims::kWideM) + ")");
   return Capture(ctx, m, b, tv, M).options(opt).slot(slot).run();
 }
 
 CapturedStep build_tp_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TapVerify& tv,
                                   const TpLink& link, uint32_t M, const CaptureOptions& opt, const SlotBind& slot) {
-  if (M == 0 || M > tv.slots || M > DecodeBuffers::kM)
+  // with pending rows also the 16-row list (a drafter's block of 16), as one card's
+  const bool wide = (slot.gdn_pend || tv.gdn_pend) && M == DecodeScratchDims::kWideM;
+  if (M == 0 || ((M > tv.slots || M > DecodeBuffers::kM) && !wide))
     throw std::runtime_error("runtime::build_tp_verify_taps: M " + std::to_string(M) + " is outside [1, " +
-                             std::to_string(tv.slots) + "] (TapVerify::slots)");
+                             std::to_string(tv.slots) + "] (TapVerify::slots; with pending rows also " +
+                             std::to_string(DecodeScratchDims::kWideM) + ")");
   return Capture(ctx, m, b, tv, link, M).options(opt).slot(slot).run();
 }
 

@@ -40,7 +40,7 @@ inline constexpr std::array<std::pair<unsigned, unsigned>, 4> kDraftBf16Linears{
 }};
 
 inline std::string int8(unsigned m, unsigned k, unsigned n) {
-  return int8_linear_variant(m == 1 ? LinearKind::Gemv : LinearKind::SmallM, m, k, n);
+  return int8_linear_variant(LinearKind::SmallM, m, k, n);   // one row: gemm_sm where its row is built at M 1
 }
 // o_proj at one row on gemm_sm's in-work-group K split (36 column work-groups alone read at ~290 GB/s), the output
 // convolution and partial sum in its epilogue (gemm_sm.cl INK_ATTN_POST): 256 work-items, grid N / 32.
@@ -95,6 +95,8 @@ inline std::string prefill_attn(bool local) { return prefill_name("prefill_attn"
 // 16 rows - grid (ceil(rows / 16), kv heads, 1).
 inline constexpr uint32_t kPrefillAttnGroup = 16 * 2 * (D::q_heads / D::kv_heads);
 inline constexpr std::string_view kPrefillPrep = variant(kPrefillVariants, "prefill_prep");
+// The prompt prep (and tp's) runs one sub-group a (head, row): grid (heads, rows).
+inline constexpr uint32_t kPrefillPrepGroup = 16;
 // The prompt pass's glue (its rows between kernels bf16) and the drafter's context store.
 inline constexpr std::string_view kPrefillGlue = variant(kPrefillVariants, "prefill_glue");
 inline constexpr std::string_view kDraftContextPrefill = variant(kPrefillVariants, "draft_context_prefill");

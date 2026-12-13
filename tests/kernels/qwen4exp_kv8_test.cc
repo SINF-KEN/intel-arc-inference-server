@@ -15,15 +15,17 @@
 // qwen4exp_kv8_test --bench: the readers' device time, int8 against bf16 on the same lists (decode: attention + reduce
 // at p 131072, 2049 listed; prompt: the sparse flash over 64 rows of 2048..2051 listed at pos 131072) - lists of 50
 // launches, a warm-up, then 3 rounds A / B interleaved; the median round in us a launch.
-// qwen4exp_kv8_test --prep-against <kernel dir>: the prompt pass's writers (pf_attn_prep_kv8_<form>, its _I8S) and gate
-// (pf_attn_gate_kv8_<form>) at every head form built (24 / 2, 12 / 1, 16 / 2, 8 / 1), 4096 rows at pos 0, BITWISE the
-// same-named binary of that directory (another tree's) on every output byte, then timed interleaved with it (lists of
-// 20 launches, a warm-up, 3 rounds; the median in us a launch).
+// qwen4exp_kv8_test --prep-against <kernel dir>: the prompt pass's writers over the int8 cache (pf_attn_prep_kv8_<form>,
+// its int8-q, own-rows and paged builds) and the bf16 cache (pf_attn_prep_q16_<form>, paged) and the gate
+// (pf_attn_gate_kv8_<form>) at every head form built (Qwen3.8's 24 / 4 and its tp card's 12 / 2, 24 / 2, 12 / 1, 16 / 2,
+// 8 / 1), 4096 rows at pos 0 (the paged builds over the two pages swapped), BITWISE the same-named binary of that
+// directory (another tree's) on every output byte, then timed interleaved with it (lists of 20 launches, a warm-up,
+// 3 rounds; the median in us a launch).
 // qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader (q4_qsa_attn_M<M>_T32<heads>[_KV8] + its reduce),
-// int8 and bf16 cache, at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's heads, one card and a tp card, M 1 / 8 / 16 (the
-// forms built in both trees), each row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named binary of
-// that directory on the partials and the output, then timed interleaved with it (lists of 50 launches, a warm-up, 3
-// rounds; the median in us a launch).
+// int8 and bf16 cache, at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's heads, one card and a tp card, M 1 / 2 / 4 / 8 /
+// 16 (the forms built in both trees), each row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named
+// binary of that directory on the partials and the output, then timed interleaved with it (lists of 50 launches, a
+// warm-up, 3 rounds; the median in us a launch).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -272,9 +274,9 @@ void writers(Dev& dv) {
             ks2 = dv.zeros(size_t(max_len) * KVH * 2), vs2 = dv.zeros(size_t(max_len) * KVH * 2);
     ctl.at(pos, C);
     const std::string bv = qk::pf_attn_prep_q4_variant(qk::without_mrope(qk::kFlashNext)), kv = qk::kv8_variant(bv);
-    dv.go(bv, "pf_attn_prep", 256, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q0, nullptr, k0, v0});
-    dv.go(kv, "attn_prep_kv8", 256, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k1, v1, ks, vs});
-    dv.go(qk::kv8_variant(kernels::kv_only(bv)), "attn_prep_kv8", 256, KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k2, v2, ks2, vs2});
+    dv.go(bv, "pf_attn_prep", kernels::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q0, nullptr, k0, v0});
+    dv.go(kv, "attn_prep_kv8", kernels::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k1, v1, ks, vs});
+    dv.go(qk::kv8_variant(kernels::kv_only(bv)), "attn_prep_kv8", kernels::kPfPrepWg, KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k2, v2, ks2, vs2});
     bool kv_ok = true;
     for (int which = 0; which < 2; ++which) {
       const std::vector<uint16_t> rows = dv.rd<uint16_t>(which ? v0 : k0, size_t(C) * KVN, size_t(pos) * KVN * 2);
@@ -473,8 +475,16 @@ double timed(Dev& dv, const std::vector<std::pair<l0::Kernel*, std::array<uint32
   dv.f.wait();
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
+// wg 0: the kernel's own reqd_work_group_size (another tree's binary may have another)
 l0::Kernel bound(l0::Module& m, const char* entry, uint32_t wg, std::initializer_list<Dev::A> args) {
   l0::Kernel k = m.kernel(entry);
+  if (wg == 0) {
+    ze_kernel_properties_t p{};
+    p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    check(zeKernelGetProperties(k.handle(), &p) == ZE_RESULT_SUCCESS && p.requiredGroupSizeX > 0,
+          "a writer without reqd_work_group_size");
+    wg = p.requiredGroupSizeX;
+  }
   k.group_size(wg);
   uint32_t i = 0;
   for (const Dev::A& a : args) {
@@ -574,11 +584,11 @@ int decode_against(Dev& dv, const std::string& dir) {
   std::vector<Form> forms;
   for (const bool i8 : {true, false})
     for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe})
-      for (const uint32_t m : {1u, 8u, 16u})
+      for (const uint32_t m : {1u, 2u, 4u, 8u, 16u})
         for (const bool tp : {false, true}) forms.push_back(Form{sh, m, tp, i8});
   for (const Form& f : forms) {
     const std::string v0 = f.tp ? qk::tp_qsa_attn_variant(f.m, *f.sh) : qk::qsa_attn_variant(f.m, *f.sh);
-    const std::string v = f.i8 ? qk::kv8_variant(v0) : v0;
+    const std::string v = f.i8 ? qk::list_kv8_variant(v0) : v0;
     if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
       std::printf("%s: not built here or there, skipped\n", v.c_str());
       continue;
@@ -639,9 +649,13 @@ int prep_against(Dev& dv, const std::string& dir) {
   constexpr uint32_t C = 4096;
   Ctl ctl(dv.ctx);
   ctl.at(0, C);
+  // the two KV pages of the C rows swapped, for the paged writers
+  const std::vector<uint32_t> pages{1, 0};
+  static_assert(C == 2 * kernels::kKvPage, "the paged writers' table covers C rows in two pages");
+  l0::Mem pg = dv.up(pages);
   int ran = 0;
-  for (const auto& [qh, kvh] : std::vector<std::pair<uint32_t, uint32_t>>{{24, 2}, {12, 1}, {16, 2}, {8, 1}}) {
-    const std::string tag = "Q" + std::to_string(qh) + "KV" + std::to_string(kvh);
+  for (const auto& [qh, kvh] :
+       std::vector<std::pair<uint32_t, uint32_t>>{{24, 4}, {12, 2}, {24, 2}, {12, 1}, {16, 2}, {8, 1}}) {
     const uint32_t qkvn = (2 * qh + 2 * kvh) * HD;
     std::vector<float> rope(size_t(C) * 64);
     for (uint32_t p = 0; p < C; ++p)
@@ -652,40 +666,63 @@ int prep_against(Dev& dv, const std::string& dir) {
       }
     l0::Mem pb = dv.up(rnd(size_t(C) * qkvn, -3.f, 3.f, 61)), sb = dv.up(rnd(2 * HD, -0.5f, 0.5f, 62)),
             rb = dv.up(rope), ob = dv.up(rnd(size_t(qh) * C * HD, -2.f, 2.f, 63));
-    // 0 the writer, 1 its _I8S build, 2 the gate
-    for (int kind = 0; kind < 3; ++kind) {
-      const std::string v = kind == 0 ? "pf_attn_prep_kv8_" + tag
-                            : kind == 1 ? "pf_attn_prep_kv8_" + tag + "_I8S"
-                                        : "pf_attn_gate_kv8_" + tag;
+    const std::string w8 = kernels::pf_attn_prep_kv8_variant(qh, kvh), w16 = kernels::pf_attn_prep_q16_variant(qh, kvh);
+    // the writers over the int8 cache (plain, int8 q in either name order, the split chunk's own rows, paged), over the
+    // bf16 cache (plain, paged), and the gate
+    enum Kind { kKv8, kI8s, kOwn, kKv8Pg, kI8sPg, kQ16, kQ16Pg, kGate };
+    const std::vector<std::pair<Kind, std::string>> bins{
+        {kKv8, w8}, {kI8s, w8 + "_I8S"}, {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh)},
+        {kOwn, kernels::pf_attn_prep_kv8_variant(qh, kvh, true)}, {kKv8Pg, kernels::kv_paged(w8)},
+        {kI8sPg, kernels::kv_paged(w8 + "_I8S")},
+        {kI8sPg, kernels::kv_paged(kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh))}, {kQ16, w16},
+        {kQ16Pg, kernels::kv_paged(w16)}, {kGate, kernels::pf_attn_gate_kv8_variant(qh, kvh)}};
+    for (const auto& [kind, v] : bins) {
       if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
         std::printf("%s: not built here or there, skipped\n", v.c_str());
         continue;
       }
       ++ran;
-      // one output set an arm: q (bf16, int8) or the gate's out, K, V, their scales, q's scales
-      const size_t qb = size_t(C) * qh * HD * (kind == 1 ? 1 : 2), kb = size_t(C) * kvh * HD, sc = size_t(C) * kvh * 2,
+      // one output set an arm: q (bf16, int8) or the gate's out, K, V (bf16 or int8), their scales, q's scales, the
+      // own rows' K and V
+      const size_t qb = size_t(C) * qh * HD * 2, kb = size_t(C) * kvh * HD * 2, sc = size_t(C) * kvh * 2,
                    qs = size_t(C) * qh * 4;
+      constexpr size_t kOut = 8;
       std::vector<l0::Mem> o;
       for (int a = 0; a < 2; ++a)
-        for (size_t n : {qb, kb, kb, sc, sc, qs}) o.push_back(dv.zeros(n));
+        for (size_t n : {qb, kb, kb, sc, sc, qs, kb, kb}) o.push_back(dv.zeros(n));
       l0::Module ma(dv.ctx, dir + "/" + v + ".bin"), mb(dv.ctx, kernels::path(v));
       std::vector<l0::Kernel> ks;
       for (int a = 0; a < 2; ++a) {
         l0::Module& m = a == 0 ? ma : mb;
-        const l0::Mem* x = &o[size_t(a) * 6];
-        if (kind == 2)
-          ks.push_back(bound(m, "pf_attn_gate_kv8", 256, {ob, pb, x[0], C * HD}));
-        else if (kind == 1)
-          ks.push_back(bound(m, "attn_prep_kv8", 256, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));
-        else
-          ks.push_back(bound(m, "attn_prep_kv8", 256, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]}));
+        const l0::Mem* x = &o[size_t(a) * kOut];
+        const uint32_t wg = 0;   // each tree's own
+        switch (kind) {
+          case kGate: ks.push_back(bound(m, "pf_attn_gate_kv8", 256, {ob, pb, x[0], C * HD})); break;
+          case kKv8: ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]})); break;
+          case kI8s:
+            ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));
+            break;
+          case kOwn:
+            ks.push_back(
+                bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[6], x[7]}));
+            break;
+          case kKv8Pg:
+            ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], pg}));
+            break;
+          case kI8sPg:
+            ks.push_back(
+                bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5], pg}));
+            break;
+          case kQ16: ks.push_back(bound(m, "pf_attn_prep", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2]})); break;
+          case kQ16Pg: ks.push_back(bound(m, "pf_attn_prep", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], pg})); break;
+        }
       }
-      const std::array<uint32_t, 3> g{kind == 2 ? qh : qh + kvh, C, 1};
+      const std::array<uint32_t, 3> g{kind == kGate ? qh : qh + kvh, C, 1};
       for (int a = 0; a < 2; ++a) timed(dv, {{&ks[a], g}}, 1);
       size_t differ = 0;
-      for (size_t i = 0; i < 6; ++i) {
+      for (size_t i = 0; i < kOut; ++i) {
         const size_t n = o[i].size();
-        const std::vector<uint8_t> x = dv.rd<uint8_t>(o[i], n), y = dv.rd<uint8_t>(o[6 + i], n);
+        const std::vector<uint8_t> x = dv.rd<uint8_t>(o[i], n), y = dv.rd<uint8_t>(o[kOut + i], n);
         for (size_t b = 0; b < n; ++b) differ += x[b] != y[b];
       }
       check(differ == 0, (v + " is not bitwise the other directory's").c_str());

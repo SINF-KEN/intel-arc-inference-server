@@ -10,12 +10,18 @@
 //     steps of 16 rows (runs of 8, 5 and 3) and 12 (7, 4 and 1);
 //   * the row step's attention (the prompt flash's row form on DPAS: window, F, F_KV8): bitwise each request's run as
 //     a row step alone, and within q's and P's bf16 rounding of the one-request decode attention (cosine).
+// inkling2_pool_kernels_test --prep-against <kernel dir>: the prompt pass's prep (one card and a tp card: a full visit
+// over the bf16 and the int8 cache, contiguous and paged, a window visit into its ring) over 4096 rows at pos 0, BITWISE
+// the same-named binary of that directory (another tree's) on q, relative and the cache rows and scales, then timed
+// interleaved with it (lists of 20 launches, a warm-up, 3 rounds; the median in us a launch).
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -28,6 +34,8 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "l0/queue.h"
+#include "l0/fence.h"
 #include "runtime/batch_rows.h"
 #include "runtime/control.h"
 
@@ -599,19 +607,19 @@ void test_prompt(Gpu& g) {
       auto qd = g.up(in.q), rd = g.up(in.rel);
       const std::string pv = prep + kv + (paged ? "_PAGED" : "");
       if (kv8 && paged)
-        g.run(pv, "ink_qkv_prep", HD, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
               pos, 0u, eps, clip, r_clip, floor, alpha, pages.ptr());
       else if (kv8)
-        g.run(pv, "ink_qkv_prep", HD, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
               pos, 0u, eps, clip, r_clip, floor, alpha);
       else if (paged)
-        g.run(pv, "ink_qkv_prep", HD, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), pos, 0u, eps, clip,
               r_clip, floor, alpha, pages.ptr());
       else
-        g.run(pv, "ink_qkv_prep", HD, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), pos, 0u, eps, clip,
               r_clip, floor, alpha);
       std::vector<std::vector<uint8_t>> outs;
@@ -866,8 +874,109 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
 
 }  // namespace
 
-int main() {
+// ---- --prep-against: the prompt prep against another tree's binaries ----------------------------------------------
+template <bool TP>
+int prep_against(Gpu& g, const std::string& dir) {
+  using S = Heads<TP>;
+  constexpr uint32_t Q = S::Q, KV = S::KV, KW = S::KW, C = 4096;
+  const char* card = TP ? "tp" : "one card";
+  const std::string prep(TP ? ink::kTpPrefillPrep : ink::kPrefillPrep);
+  std::vector<float> qs(S::QN), rs(Q * REL), kt(4 * D::kv_n), vt(4 * D::kv_n), hk(3 * KW), hv(3 * KW);
+  fill(qs, 1, .25f); fill(rs, 2, .25f); fill(kt, 3, .1f); fill(vt, 4, .1f); fill(hk, 8, 1.f); fill(hv, 9, 1.f);
+  for (auto& x : qs) x += 1.f;
+  for (auto& x : rs) x += 1.f;
+  const PrepIn in = prep_in<TP>(C, 77);
+  auto qsd = g.up(qs), rsd = g.up(rs), ktd = g.up(kt), vtd = g.up(vt), khd = g.up(hk), vhd = g.up(hv), kd = g.up(in.k),
+       vd = g.up(in.v), kpd = g.up(in.kd), vpd = g.up(in.vd);
+  auto pages = g.up(std::vector<uint32_t>{1, 0});   // C rows in two pages, swapped
+  const float eps = 1e-6f, clip = 22.6274f, r_clip = 8.f, alpha = .1f;
+  const uint32_t floor = 8192;
+  l0::Queue queue(g.ctx);
+  l0::Fence fence(queue);
+  int ran = 0;
+  struct Form {
+    const char* suffix;
+    bool kv8, paged, window;
+  };
+  for (const Form f : {Form{"", false, false, false}, Form{"_KV8", true, false, false}, Form{"_PAGED", false, true, false},
+                       Form{"_KV8_PAGED", true, true, false}, Form{"", false, false, true}}) {
+    const std::string v = prep + f.suffix;
+    if (!std::ifstream(kernels::path(v)) || !std::ifstream(dir + "/" + v + ".bin")) {
+      std::printf("%s: not built here or there, skipped\n", v.c_str());
+      continue;
+    }
+    ++ran;
+    const uint32_t ring = f.window ? kRing : 0, rows = f.window ? kRing : C;
+    const size_t row_bytes = f.kv8 ? KW : KW * 2;
+    // an arm's outputs: q, relative (both rewritten in place), K and V rows, their scales
+    std::vector<l0::Mem> o;
+    for (int a = 0; a < 2; ++a) {
+      o.push_back(g.up(in.q));
+      o.push_back(g.up(in.rel));
+      for (size_t n : {size_t(rows) * row_bytes, size_t(rows) * row_bytes, size_t(rows) * KV * 2, size_t(rows) * KV * 2})
+        o.push_back(g.up(std::vector<uint8_t>(n)));
+    }
+    l0::Module ma(g.ctx, dir + "/" + v + ".bin"), mb(g.ctx, kernels::path(v));
+    std::vector<l0::Kernel> ks;
+    for (int a = 0; a < 2; ++a) {
+      l0::Kernel k = (a == 0 ? ma : mb).kernel("ink_qkv_prep");
+      ze_kernel_properties_t p{};
+      p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+      CHECK(zeKernelGetProperties(k.handle(), &p) == ZE_RESULT_SUCCESS && p.requiredGroupSizeX > 0);
+      k.group_size(p.requiredGroupSizeX);   // each tree's own
+      const l0::Mem* x = &o[size_t(a) * 6];
+      const void* kp = f.window ? nullptr : kpd.ptr();
+      const void* vp = f.window ? nullptr : vpd.ptr();
+      if (f.kv8)
+        args(k, x[0].ptr(), x[1].ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(),
+             kp, vp, x[2].ptr(), x[3].ptr(), x[4].ptr(), x[5].ptr(), 0u, ring, eps, clip, r_clip, floor, alpha);
+      else
+        args(k, x[0].ptr(), x[1].ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(),
+             kp, vp, x[2].ptr(), x[3].ptr(), 0u, ring, eps, clip, r_clip, floor, alpha);
+      if (f.paged) k.arg_ptr(f.kv8 ? 23 : 21, pages.ptr());
+      ks.push_back(std::move(k));
+    }
+    const auto timed = [&](l0::Kernel& k, uint32_t reps) {
+      l0::CmdList list = l0::CmdList::regular(g.ctx);
+      for (uint32_t r = 0; r < reps; ++r) list.launch(k, Q + 2 * KV, C, 1);
+      list.close();
+      const auto t0 = std::chrono::steady_clock::now();
+      queue.execute(list, &fence);
+      fence.wait();
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+    };
+    for (int a = 0; a < 2; ++a) timed(ks[size_t(a)], 1);
+    size_t differ = 0;
+    for (size_t i = 0; i < 6; ++i) {
+      const size_t n = o[i].size();
+      const auto x = g.down<uint8_t>(o[i], n), y = g.down<uint8_t>(o[6 + i], n);
+      for (size_t b = 0; b < n; ++b) differ += x[b] != y[b];
+    }
+    CHECK(differ == 0);
+    timed(ks[0], 20);
+    timed(ks[1], 20);
+    std::vector<double> ta, tb;
+    for (int r = 0; r < 3; ++r) {
+      ta.push_back(timed(ks[0], 20));
+      tb.push_back(timed(ks[1], 20));
+    }
+    std::sort(ta.begin(), ta.end());
+    std::sort(tb.begin(), tb.end());
+    std::printf("%s %s%s, %u rows: %zu bytes differ; against %.1f us, this build %.1f us (%.3fx)\n", card, v.c_str(),
+                f.window ? " (window ring)" : "", C, differ, ta[1], tb[1], tb[1] / ta[1]);
+  }
+  return ran;
+}
+
+int main(int argc, char** argv) {
   Gpu g;
+  if (argc > 2 && std::string(argv[1]) == "--prep-against") {
+    if (prep_against<false>(g, argv[2]) + prep_against<true>(g, argv[2]) == 0) {
+      std::puts("SKIP: no prompt prep built in both trees");
+      return 77;
+    }
+    return 0;
+  }
   for (const auto* reqs : {&kReqs, &kReqs16, &kReqs12}) {   // row steps of 6, 16 and 12 rows
     test_prep<false>(g, *reqs);
     test_attention<false>(g, *reqs);

@@ -7,14 +7,19 @@
 //
 //   df_embed       grid (1, M), WG 256: resid[r] = (r == 0 ? embed[ctrl.cur_token[0]] : mask_row) * in_scale (fp32)
 //   df_norm        grid (1, rows), WG 256: h = (x · rstd) · w, rstd = 1 / sqrt(Σx² / H + eps); writes fp32 h and its
-//                  bf16 copy x (the next GEMV's input). Σx²: lane l over i = l, l + 256, ... then a pairwise tree.
+//                  bf16 copy x (the next GEMV's input). Σx²: lane l over i = l, l + 256, ... then a pairwise tree
+//                  (tree_sum: one barrier); the row's values read once, kept in registers for the output
 //   df_conv_prep   grid (ceil(H / 256), M): the grouped two-tap convolution's prepare side (side 0) - out =
 //                  bf16(conv(h))
 //   df_conv_add    grid (ceil(H / 256), M): its finish side (side 1) folded into the residual - resid += conv(src)
 //   df_add         grid (ceil(H / 256), M): resid += src (DFlash v1: no convolution)
 //   df_silu_mul    grid (ceil(I / 256), M): a = bf16(g / (1 + exp(-g)) · u), gate || up concatenated
 //   df_qkv_prep    grid (NH + 2 NKV, M), WG HD: q heads (q_norm, RoPE at pos + r), the block's k heads (k_norm,
-//                  RoPE) and v heads - fp32, the block's own K / V never touch the ring
+//                  RoPE) and v heads - fp32, the block's own K / V never touch the ring; after q's fp32 rows the
+//                  same q split for the DPAS attention part (df_attn_dpas.cl's ring forms read it): bf16 hi, mid, lo
+//                  [M / 8][NH][HD / 16][3][8][16] (a row block, head, dim atom and term: 8 rows x 16 dims, the
+//                  part's A operand by one block read), written once here where every ring block's work-group of a
+//                  head split the same rows again
 //   df_ctx_store   grid (L · 2 NKV, M), WG HD: the context projection's last step - per layer k (k_norm, RoPE at
 //                  proj_pos + r) and v of rows r < proj_n into ring slot (proj_pos + r) % RING, bf16 (
 //                  the commit list projects the committed rows)
@@ -23,6 +28,7 @@
 // (KPN = 2 · CTAPS · G floats); side 0 is the prepare, side 1 the finish; base is [side][tap][H]. Tap t reaches row
 // r - t only when r >= t - one row of look-back for the published drafters.
 #pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 #ifndef H
 #error "H (the drafter's hidden size) must be defined"
@@ -86,19 +92,26 @@ inline float fold_at(__global const float* src, size_t stride, size_t i, uint sl
 #define CONV_SLICES(n)
 #endif
 
-// The fixed Σ: lane partials then strides WG/2 .. 1 (prep.cl's tree). `red` holds WG floats.
-inline float wg_sum(float v, __local float* red) {
-  const uint lid = get_local_id(0);
-  red[lid] = v;
+// The fixed Σ of N lanes' values (N a power of two, TSG <= N <= WG): the pairwise tree, strides N / 2 .. 1 (prep.cl's
+// tree), behind one barrier instead of one a stride. Every sub-group reads all N values from `red` and folds them in
+// the tree's order - the strides of TSG and up across the sub-groups in registers (lane j holds the values j, j + TSG,
+// ...), the strides under TSG across the lanes by xor shuffles (a pair's sum is the same whichever lane adds it) - so
+// every lane returns the tree's root. The kernel's sub-group is TSG; `red` (N floats) is not written again before
+// another barrier.
+#define TSG 16
+inline float tree_sum(float v, __local float* red, const uint N) {
+  const uint lane = get_sub_group_local_id();
+  red[get_local_id(0)] = v;
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint s = WG / 2; s > 0; s >>= 1) {
-    if (lid < s) red[lid] = red[lid] + red[lid + s];
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  const float r = red[0];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return r;
+  float a[WG / TSG];
+  for (uint g = 0; g < N / TSG; ++g) a[g] = red[g * TSG + lane];
+  for (uint s = N / TSG / 2; s > 0; s >>= 1)
+    for (uint g = 0; g < s; ++g) a[g] = a[g] + a[g + s];
+  float t = a[0];
+  for (uint s = TSG / 2; s > 0; s >>= 1) t = t + intel_sub_group_shuffle_xor(t, s);
+  return t;
 }
+#define NPER ((H + WG - 1) / WG)   /* a lane's values of a row: i = lid, lid + WG, ... */
 
 #ifdef VOCAB
 __attribute__((reqd_work_group_size(WG, 1, 1)))
@@ -121,35 +134,50 @@ __kernel void df_embed(__global const uint* restrict ctrl, __global const ushort
 }
 #endif
 
+__attribute__((intel_reqd_sub_group_size(TSG)))
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void df_norm(__global const float* restrict src, __global const float* restrict w, __global float* restrict h,
                       __global ushort* restrict x) {
   __local float red[WG];
   const uint r = get_group_id(1), lid = get_local_id(0);
   __global const float* s = src + (size_t)r * H;
+  float sv[NPER];
   float a = 0.0f;
-  for (uint i = lid; i < H; i += WG) a = a + s[i] * s[i];
-  const float ss = wg_sum(a, red);
+  for (uint k = 0; k < NPER; ++k) {
+    const uint i = lid + k * WG;
+    sv[k] = i < H ? s[i] : 0.0f;
+    if (i < H) a = a + sv[k] * sv[k];
+  }
+  const float ss = tree_sum(a, red, WG);
   const float rstd = 1.0f / sqrt(ss / (float)H + EPS);
-  for (uint i = lid; i < H; i += WG) {
-    const float v = (s[i] * rstd) * w[i];
+  for (uint k = 0; k < NPER; ++k) {
+    const uint i = lid + k * WG;
+    if (i >= H) break;
+    const float v = (sv[k] * rstd) * w[i];
     h[(size_t)r * H + i] = v;
     x[(size_t)r * H + i] = f2bf(v);
   }
 }
 #ifdef FOLD
+__attribute__((intel_reqd_sub_group_size(TSG)))
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void df_norm_fc(__global const float* restrict src, __global const float* restrict w, __global float* restrict h,
                       __global ushort* restrict x) {
   __local float red[WG];
   const uint r = get_group_id(1), lid = get_local_id(0);
-  __global const float* s = src + (size_t)r * H;
+  float sv[NPER];
   float a = 0.0f;
-  for (uint i = lid; i < H; i += WG) { const float v = fold_at(src, (size_t)CTX_ROWS * H, (size_t)r * H + i, 8); a = a + v * v; }
-  const float ss = wg_sum(a, red);
+  for (uint k = 0; k < NPER; ++k) {
+    const uint i = lid + k * WG;
+    sv[k] = i < H ? fold_at(src, (size_t)CTX_ROWS * H, (size_t)r * H + i, 8) : 0.0f;
+    if (i < H) a = a + sv[k] * sv[k];
+  }
+  const float ss = tree_sum(a, red, WG);
   const float rstd = 1.0f / sqrt(ss / (float)H + EPS);
-  for (uint i = lid; i < H; i += WG) {
-    const float v = (fold_at(src, (size_t)CTX_ROWS * H, (size_t)r * H + i, 8) * rstd) * w[i];
+  for (uint k = 0; k < NPER; ++k) {
+    const uint i = lid + k * WG;
+    if (i >= H) break;
+    const float v = (sv[k] * rstd) * w[i];
     h[(size_t)r * H + i] = v;
     x[(size_t)r * H + i] = f2bf(v);
   }
@@ -218,12 +246,34 @@ __kernel void df_silu_mul(__global const float* restrict gu, __global ushort* re
 #define QN (NH * HD)
 #define KVN (NKV * HD)
 #define QKVN (QN + 2 * KVN)
-// One head's RMSNorm over HD lanes (Σ² by the pairwise tree) and neox RoPE from the table [pos][cos HALF | sin HALF]
-// (ROPE_INV: from inv_freq [HALF], the angle computed).
-// `y` is HD floats of local scratch; returns this lane's output.
+// x = hi + mid + lo in bf16 (each the rne of what the previous left): df_attn_dpas.cl's split3, the same chain.
+inline void split3(float x, ushort* hi, ushort* mid, ushort* lo) {
+  *hi = f2bf(x);
+  const float r1 = x - bf16f(*hi);
+  *mid = f2bf(r1);
+  *lo = f2bf(r1 - bf16f(*mid));
+}
+
+// One head's RMSNorm over HD lanes (Σ² by the pairwise tree, tree_sum) and neox RoPE from the table
+// [pos][cos HALF | sin HALF] (ROPE_INV: from inv_freq [HALF], the angle computed).
+// `y` is HD floats of local scratch; returns this lane's output. The kernel's sub-group is TSG.
+#if defined(HD) && HD > WG
+#error "head_norm_rope's tree takes at most WG lanes"
+#endif
+// 32 q heads and up: main's SLM tree a stride and the compiler's sub-group (tree_sum's forced 16 lanes made df_qkv_prep
+// 2.33 -> 2.63 us a launch at Qwen3.8's 32 / 8 heads, and the SLM tree at 16 lanes 3.21; at 16 / 4 tree_sum gains
+// 2.12 -> 1.77 - dflash_head_kernels_test --bench-prep); the same sum either way. HNR_SG: the kernels' sub-group.
+#if defined(NH) && NH >= 32
+#define HNR_SLM 1
+#define HNR_SG
+#else
+#define HNR_SLM 0
+#define HNR_SG __attribute__((intel_reqd_sub_group_size(TSG)))
+#endif
 inline float head_norm_rope(float x, __global const float* restrict w, __global const float* restrict rope, uint pos,
                             __local float* y) {
   const uint i = get_local_id(0);
+#if HNR_SLM
   y[i] = x * x;
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint s = HD / 2; s > 0; s >>= 1) {
@@ -231,7 +281,10 @@ inline float head_norm_rope(float x, __global const float* restrict w, __global 
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   const float rstd = 1.0f / sqrt(y[0] / (float)HD + EPS);
-  barrier(CLK_LOCAL_MEM_FENCE);
+#else
+  const float rstd = 1.0f / sqrt(tree_sum(x * x, y, HD) / (float)HD + EPS);
+#endif
+  barrier(CLK_LOCAL_MEM_FENCE);   // every sub-group has read y
   const float v = (x * rstd) * w[i];
   y[i] = v;
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -249,6 +302,7 @@ inline float head_norm_rope(float x, __global const float* restrict w, __global 
 }
 
 // qn_kn: this layer's [q_norm | k_norm][HD] (loader/dflash_layout.h).
+HNR_SG
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 #ifdef SEQS
 __kernel void df_qkv_prep(__global const uint* restrict seqs, __global const float* restrict qkv,
@@ -267,7 +321,15 @@ __kernel void df_qkv_prep(__global const uint* restrict ctrl, __global const flo
   const uint pos = ctrl[CTRL_POS] + r;
 #endif
   if (s < NH) {
-    q[((size_t)r * NH + s) * HD + i] = head_norm_rope(x, qn_kn, rope, pos, y);
+    const float v = head_norm_rope(x, qn_kn, rope, pos, y);
+    q[((size_t)r * NH + s) * HD + i] = v;
+    __global ushort* qs = (__global ushort*)(q + (size_t)M * QN) +
+                          ((((size_t)(r / 8) * NH + s) * (HD / 16) + i / 16) * 3 * 8 + r % 8) * 16 + i % 16;
+    ushort hi, mid, lo;
+    split3(v, &hi, &mid, &lo);
+    qs[0] = hi;
+    qs[8 * 16] = mid;
+    qs[2 * 8 * 16] = lo;
   } else if (s < NH + NKV) {
     kb[((size_t)r * NKV + (s - NH)) * HD + i] = head_norm_rope(x, qn_kn + HD, rope, pos, y);
   } else {
@@ -276,6 +338,7 @@ __kernel void df_qkv_prep(__global const uint* restrict ctrl, __global const flo
 }
 
 #if INK_CONTEXT
+HNR_SG
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void df_ink_qkv(__global const uint* ctrl, __global const float* q_raw,
                          __global const float* k_raw, __global const float* v_raw,
@@ -301,6 +364,7 @@ __kernel void df_ink_qkv(__global const uint* ctrl, __global const float* q_raw,
 #if INK_CONTEXT
 // Inkling's context K/V are projected independently from their layer's
 // target tap mix. A zero ring uses the full cache at the absolute position.
+HNR_SG
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 #if INK_PREFILL
 __kernel void df_ink_context(uint pos0,
@@ -330,6 +394,7 @@ __kernel void df_ink_context(__global const uint* restrict dctl,
 #ifdef RING
 // kv: the projection GEMVs' outputs [L][M][2 KVN] (layer l's k || v rows of q||k||v); qk_norm [L][q | k][HD];
 // ring_k / ring_v [L][RING][NKV][HD] bf16.
+HNR_SG
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 #ifdef SEQS
 // The rows projection: row r of the row table's slot z - committed while r - row0 < rows - into slot z's

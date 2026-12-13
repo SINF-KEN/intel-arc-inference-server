@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
           bound.insert(v);
       }
       for (const std::string& v : kq::draft_variants(int8)) bound.insert(v);
-      bound.insert(kq::gdn_defer_runs_variant());   // the list over several requests' verifies
+      bound.insert(kq::gdn_defer_runs_variant(kq::kMtpVerifyRows, 4));   // the list over several requests' verifies
       for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M)   // a draft step over several requests
         for (const std::string& v : kq::draft_rows_variants(M, int8, kernels::gemv_kind(M))) bound.insert(v);
       for (unsigned C : {kq::kPfC, kq::kPfCWide})   // both chunk sizes' head pass

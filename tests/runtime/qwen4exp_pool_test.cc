@@ -446,8 +446,8 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
   const auto by_entry = [](const std::vector<std::pair<std::string, double>>& prof, std::map<std::string, double>& m) {
     double all = 0;
     for (const auto& [label, us] : prof) {
-      const size_t b = label.rfind(' ');   // "<where> <entry> <variant>", "d<card> " ahead in profile_wide's
-      if (b == std::string::npos || b == 0 || label.ends_with(" span")) continue;
+      const size_t b = label.rfind(' ');   // "d<card> <where> <entry> <variant>"
+      if (b == std::string::npos || b == 0 || label.ends_with(" span") || label == "host wall ms") continue;
       const size_t a = label.rfind(' ', b - 1) + 1;
       m[label.substr(a, b - a)] += us;
       all += us;

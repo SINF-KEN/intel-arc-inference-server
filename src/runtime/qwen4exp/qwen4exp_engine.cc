@@ -1389,6 +1389,43 @@ void Qwen4ExpEngine::verify_wide(uint32_t M, CapturedStep* given) {
   st().ctl->gdn_pend &= ~0xFFu;   // the list replayed the committed rows
 }
 
+std::vector<uint16_t> Qwen4ExpEngine::verify_h(uint32_t k) {
+  require_spec("verify_h");
+  flush_projection();
+  if (k > kMaxDraft || (pos() == 0 && q().mtp)) throw std::out_of_range("verify_h: k " + std::to_string(k));
+  const model::Qwen4ExpDesc& d = model_.desc;
+  const uint32_t M = k + 1;
+  l0::Mem tap(st().ctx, l0::MemKind::Device, size_t(kHTapCombines) * M * d.hc_n() * 2);
+  ListSpec ls;
+  ls.kind = ListKind::Verify;
+  ls.M = M;
+  ls.opt = cap_;
+  ls.h_tap = tap.ptr();
+  if (drafter_) {
+    ls.df_taps = drafter_->taps().ptr();
+    ls.df_layers = &drafter_->tap_layers();
+  }
+  CapturedStep list = build(st().ctx, model_, model_.parts[0], st().buffers, nullptr, nullptr, ls,
+                            q().mtp ? &q().mtp_bind : nullptr);
+  const uint32_t p = pos();
+  st().ctl->n_active = M;
+  if (q().mtp) {
+    Control* h = hctl();
+    h->pos = p - 1;
+    h->n_active = M;
+    for (uint32_t r = 0; r < M; ++r) h->cur_token[r] = st().ctl->cur_token[r];
+  }
+  q().verify_pos = p;
+  q().verify_k = k;
+  q().last_verify_m = M;
+  q().rings = false;
+  submit(list);
+  st().ctl->gdn_pend &= ~0xFFu;
+  std::vector<uint16_t> v(tap.size() / 2);
+  st().imm.copy(v.data(), tap.ptr(), tap.size());
+  return v;
+}
+
 std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_wide(uint32_t replays, uint32_t M) {
   const bool wf = M > kVerifyRows;   // a wide-form list: the 16-row one or an 8-row one
   if (wf)
@@ -1679,7 +1716,9 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
   auto kept = lists.extract(order);   // verify_rows replays the profiled list, the captured one back after
   lists.emplace(order, std::move(profiled));
   std::vector<std::pair<std::string, double>> out;
-  for (size_t k = 0; k < lists.at(order).kernel_count; ++k) out.emplace_back(lists.at(order).labels[k], 0.0);
+  const size_t n = lists.at(order).kernel_count;
+  for (size_t k = 0; k < n; ++k) out.emplace_back("d0 " + lists.at(order).labels[k], 0.0);
+  double wall = 0, span = 0;   // span: the first launch's start to the last one's end on the device
   const uint32_t was = seq_;
   for (uint32_t r = 0; r < replays; ++r) {
     for (l0::Event& e : prof.events) e.reset();
@@ -1687,16 +1726,21 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
       seq_ = u.slot;
       for (uint32_t i = 0; i < u.k; ++i) set_draft_input(i, pending());
     }
+    const auto t0 = std::chrono::steady_clock::now();
     verify_rows(runs);
+    wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / replays;
     for (const Run& u : runs) {
       seq_ = u.slot;
       commit(0, verify_ids()[0]);
     }
-    for (size_t k = 0; k < out.size(); ++k) out[k].second += prof.events[k].duration_us() / replays;
+    for (size_t k = 0; k < n; ++k) out[k].second += prof.events[k].duration_us() / replays;
+    span += prof.events[n - 1].elapsed_us(prof.events[0]) / replays;
   }
   seq_ = was;
   lists.erase(order);
   lists.insert(std::move(kept));
+  out.emplace_back("host wall ms", wall * 1000);
+  out.emplace_back("d0 span", span);
   return out;
 }
 

@@ -9,7 +9,8 @@
 //       row; and against gemv / gemv_i8w at the same M (M <= 8, where that binary is built), the same bound.
 //       Columns: all of them up to N = 65536; above, one column of every 64-column work-group (a different
 //       lane each) plus the first and last 512 - every work-group is checked, not three windows.
-// a row with the 2D block read is bitwise its plain-read twin at every M, where that twin is built.
+// a row with the 2D block read is bitwise its plain-read twin at every M, where that twin is built; a row with another
+//       thread shape or load path (cols_sg, nt, wpf, xa2d) bitwise its plain form, where tools/probe builds that.
 // an int8 row at an output head's width reads the loader's k-major tiles (loader::int8_tiled_index):
 //       bitwise today's n-major order at every M the probe builds that order for (tools/probe/CMakeLists.txt
 //       PI8H_CELLS, pi8h_gemm_sm_i8w_*_NM) over the same weights tiled n-major.
@@ -327,6 +328,19 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
         ++fails;
       } else if (M == Mmax) {
         std::printf("  %s: bitwise %s at every M\n", name0.c_str(), kernels::gemm_sm_variant(M, plain).c_str());
+      }
+    }
+    // the thread shape and load path (cols_sg, nt, wpf, xa2d) - bitwise the row's plain form where tools/probe builds it
+    // (the drafters' arms, gemm_sm::drafter_plain)
+    const kernels::SmallMTuning pl = gemm_sm::drafter_plain(t);
+    if ((t.cols_sg || t.nt != 1 || t.wpf || t.xa2d) && !kernels::gemm_sm_wide_arm(M, t) &&
+        exists(kernels::gemm_sm_variant(M, pl))) {
+      Bound b3 = bind_gemm_sm(d, pl, M);
+      if (!bitwise(p, run(d, bf, b3, xm, t.N))) {
+        std::printf("FAIL %s M=%u: not bitwise %s\n", name0.c_str(), M, kernels::gemm_sm_variant(M, pl).c_str());
+        ++fails;
+      } else {
+        std::printf("  %s M=%u: bitwise %s\n", name0.c_str(), M, kernels::gemm_sm_variant(M, pl).c_str());
       }
     }
     // today's n-major order, bitwise, where the probe builds it at this M

@@ -38,6 +38,16 @@
 // a page of KV_PAGED positions holds KV_PAGED / 4 blocks, so block b is slot pages[b / (KV_PAGED / 4)] x (KV_PAGED / 4) +
 // b % (KV_PAGED / 4). The scores stay indexed by b; every value written and read is unchanged.
 //
+// **RUNS** (with KV_PAGED and QSA_I4H, the decode form at IDX_DIM 128; undefined on every other command line): the list
+// over several requests' runs of at most 4 rows in one launch of the build at the list's rows (M) - q4_qsa_prep,
+// q4_qsa_score, q4_qsa_cand and q4_qsa_select_cand. The segment table is two words after the other arguments: byte z of
+// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, at most 4); row
+// g is the last run's whose first row is at or below it. Its Control and (prep, score) page table are that request's -
+// request 0's the plain arguments, 1.. the three after them (q4_qsa_prep: ctrl1..3, tail1..3, pages1..3; q4_qsa_score:
+// ctrl1..3, pages1..3; the select's: ctrl1..3) - and the row's buffers (idx_f32, idx_q, scores, cand, list, diag) are
+// rebased to its run's first row, so a work-group's code is the one-request launch's at its row m = g - first row:
+// every row bitwise its request's own launch. q4_qsa_select is not built under RUNS.
+//
 // Plain OpenCL C, but q4_qsa_select's prefix sums (the radix digit's walk, the ties' and the taken blocks' offsets):
 // sub-group scans (sel_scan) in place of one lane's serial walks - integer counts, the same results.
 //
@@ -88,8 +98,11 @@
 #ifndef SCORE_R
 #error "q4_qsa: the prefill form's SCORE_R (kernels::qwen4exp::kPfScoreRows) must be defined"
 #endif
-#elif M < 1 || M > 4
+#elif (M < 1 || M > 4) && !defined(RUNS)
 #error "q4_qsa: M is 1..4 (the 8-slot tail ring holds a 4-row launch)"
+#endif
+#if defined(RUNS) && (!defined(KV_PAGED) || !defined(QSA_I4H) || defined(QSA_PF))
+#error "q4_qsa RUNS: the pool's decode form (KV_PAGED, QSA_I4H, not QSA_PF)"
 #endif
 // The indexer's shapes are defines with Flash-Next's values as defaults (every existing binary leaves them unset); a
 // shape set's builds pass its own (the _H<heads> names, kernels::qwen4exp::qsa_variant).
@@ -166,6 +179,35 @@ inline uint n_rows(__global const uint* restrict ctrl) {
   const uint n = ctrl[CTRL_NACT];
   return n > M ? M : n;
 }
+#ifdef RUNS
+// row g's request in the segment table (header, RUNS)
+inline uint run_of(uint g, uint run_r0) {
+  uint z = 0;
+  for (uint i = 1; i < 4; ++i) {
+    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
+    if (r0 != 0 && g >= r0) z = i;
+  }
+  return z;
+}
+#define RUN_BYTE(w, z) (((w) >> (8 * (z))) & 0xFFu)
+// row g's run z, its first row r0 and its rows' bound (n_active and the run's rows); then each kernel rebases its row
+// buffers by r0 rows and runs as the one-request launch at m = g - r0 (header, RUNS)
+#define RUN_ROW(g)                                                    \
+  const uint run_z = run_of(g, run_r0), run_0 = RUN_BYTE(run_r0, run_z); \
+  if (run_z == 1) ctrl = ctrl1;                                       \
+  if (run_z == 2) ctrl = ctrl2;                                       \
+  if (run_z == 3) ctrl = ctrl3;                                       \
+  const uint run_rows = min(n_rows(ctrl), RUN_BYTE(run_n, run_z))
+#define RUNS_CTRL_ARGS                                                                                          \
+  , __global const uint *restrict ctrl1, __global const uint *restrict ctrl2, __global const uint *restrict ctrl3
+#define RUNS_PAGES_ARGS                                                                                         \
+  , __global const uint *restrict pages1, __global const uint *restrict pages2, __global const uint *restrict pages3
+#define RUNS_TABLE_ARGS , const uint run_r0, const uint run_n
+#define RUN_PAGES()                \
+  if (run_z == 1) pages = pages1;  \
+  if (run_z == 2) pages = pages2;  \
+  if (run_z == 3) pages = pages3
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 #define WG_PREP IDX_DIM
@@ -252,14 +294,30 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #ifdef KV_PAGED
                           , __global const uint* restrict pages
 #endif
+#ifdef RUNS
+                          RUNS_CTRL_ARGS, __global ushort* restrict tail1, __global ushort* restrict tail2,
+                          __global ushort* restrict tail3 RUNS_PAGES_ARGS RUNS_TABLE_ARGS
+#endif
 #ifdef MROPE_ROWS
                           , __global const uint* restrict rpos
 #endif
                           ) {
   const uint h = get_group_id(0);
-  const uint m = get_group_id(1);
   const uint i = get_local_id(0);
+#ifdef RUNS
+  RUN_ROW(get_group_id(1));
+  RUN_PAGES();
+  if (run_z == 1) tail = tail1;
+  if (run_z == 2) tail = tail2;
+  if (run_z == 3) tail = tail3;
+  const uint m = get_group_id(1) - run_0;
+  if (m >= run_rows) return;   // uniform
+  idx_f32 += (size_t)run_0 * IDX_LD;
+  idx_q += (size_t)run_0 * IDX_HEADS * IDX_DIM;
+#else
+  const uint m = get_group_id(1);
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   __local float v[IDX_DIM], red[IDX_DIM];
   const uint pos = ctrl[CTRL_POS];
   const uint p = pos + m;
@@ -351,11 +409,23 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
 #ifdef KV_PAGED
                            , __global const uint* restrict pages
 #endif
+#ifdef RUNS
+                           RUNS_CTRL_ARGS RUNS_PAGES_ARGS RUNS_TABLE_ARGS
+#endif
                            ) {
   const uint g = get_group_id(0);
-  const uint m0 = get_group_id(1) * I4_ROWS;
   const uint lid = get_local_id(0);
+#ifdef RUNS
+  RUN_ROW(get_group_id(1));
+  RUN_PAGES();
+  const uint m0 = get_group_id(1) - run_0;
+  const uint C = run_rows;
+  idx_q += (size_t)run_0 * IDX_HEADS * IDX_DIM;
+  scores += (size_t)run_0 * stride;
+#else
+  const uint m0 = get_group_id(1) * I4_ROWS;
   const uint C = n_rows(ctrl);
+#endif
   if (m0 >= C) return;   // uniform
   const uint rows = min((uint)I4_ROWS, C - m0), p0 = ctrl[CTRL_POS] + m0;
   const uint nl = (p0 + rows) / BLK;   // the last row's complete blocks
@@ -411,6 +481,9 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
   }
 }
 #else
+#ifdef RUNS
+#error "q4_qsa RUNS: the IDX_DIM 128 score"
+#endif
 // IDX_DIM 256: the form above at I4_G groups a vector (the header's rule).
 __attribute__((reqd_work_group_size(WG_SCORE, 1, 1))) __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const float* restrict idx_q,
@@ -593,6 +666,7 @@ inline uint sel_scan(uint v, __local uint* sgt, uint* total) {
   barrier(CLK_LOCAL_MEM_FENCE);   // sgt is the next scan's
   return r;
 }
+#ifndef RUNS
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(SEL_WG, 1, 1)))
 __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const float* restrict scores, uint stride,
@@ -695,6 +769,7 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
     diag[m * 2 + 1] = all_ties > need ? as_float(T) : as_float(cnt[0]);
   }
 }
+#endif   // RUNS: q4_qsa_select is the prompt pass's
 
 // ---------------------------------------------------------------------------------------------------------------
 // **The deep select in two launches** (decode and verify rows; the prompt pass keeps q4_qsa_select):
@@ -768,9 +843,22 @@ inline void sel_threshold(__global const uint* restrict key, uint b0, uint b1, u
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(SEL_WG, 1, 1)))
 __kernel void q4_qsa_cand(__global const uint* restrict ctrl, __global const float* restrict scores, uint stride,
-                          __global uint* restrict cand) {
-  const uint g = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
+                          __global uint* restrict cand
+#ifdef RUNS
+                          RUNS_CTRL_ARGS RUNS_TABLE_ARGS
+#endif
+                          ) {
+  const uint g = get_group_id(0), lid = get_local_id(0);
+#ifdef RUNS
+  RUN_ROW(get_group_id(1));
+  const uint m = get_group_id(1) - run_0;
+  if (m >= run_rows) return;   // uniform
+  scores += (size_t)run_0 * stride;
+  cand += (size_t)run_0 * SEL_CAND_ROW;
+#else
+  const uint m = get_group_id(1);
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   const uint n = (ctrl[CTRL_POS] + m + 1) / BLK, G = sel_groups(n);
   if (G < 2 || g >= G) return;   // uniform: below two slices q4_qsa_select_cand reads the scores
   __global const uint* restrict key = (__global const uint*)(scores + (size_t)m * stride);
@@ -812,10 +900,24 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(SEL_WG, 1, 1)))
 __kernel void q4_qsa_select_cand(__global const uint* restrict ctrl, __global const float* restrict scores, uint stride,
                                  __global const uint* restrict cand, __global uint* restrict list,
-                                 __global float* restrict diag) {
-  const uint m = get_group_id(1);
+                                 __global float* restrict diag
+#ifdef RUNS
+                                 RUNS_CTRL_ARGS RUNS_TABLE_ARGS
+#endif
+                                 ) {
   const uint lid = get_local_id(0);
+#ifdef RUNS
+  RUN_ROW(get_group_id(1));
+  const uint m = get_group_id(1) - run_0;
+  if (m >= run_rows) return;   // uniform
+  scores += (size_t)run_0 * stride;
+  cand += (size_t)run_0 * SEL_CAND_ROW;
+  list += (size_t)run_0 * LIST_ROW;
+  diag += (size_t)run_0 * 2;
+#else
+  const uint m = get_group_id(1);
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   const uint p = ctrl[CTRL_POS] + m;
   const uint n = (p + 1) / BLK;
   __global uint* restrict row = list + (size_t)m * LIST_ROW;

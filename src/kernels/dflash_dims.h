@@ -5,6 +5,11 @@ namespace kernels::dflash {
 
 inline constexpr unsigned kM = 8;          // the block's rows (the list's M): anchor + up to 7 drafts
 inline constexpr unsigned kR = kM - 1;     // the head's rows (mask rows 1..7)
+// a 16-row block's lists (Qwen3.8's DSpine drafter, kQwen38Spine): anchor + up to 15 drafts. Its causal rows 0..7 are
+// also the 8-row lists' (kM), every other drafter's block stays kM.
+inline constexpr unsigned kSpineM = 16;
+// DSpine's draft attention part on DPAS (df_attn_dpas.cl at M 16): its KS and the ring keys a work-group
+inline constexpr unsigned kSpineAttnKs = 1, kSpineAttnPb = 128;
 inline constexpr unsigned kTopK = 16, kQs = 16;
 inline constexpr unsigned kWg = 256;       // df_prep's, df_topk's, df_select's work-group
 inline constexpr unsigned kAttnPb = 64, kAttnWg = 128;   // df_attn_part: ring offsets per block, its work-group
@@ -14,8 +19,9 @@ inline constexpr unsigned kSeqs = 4;
 // with the candidate head; the other forms keep one list of kM rows).
 inline constexpr unsigned kSeqsRows = kSeqs * kM;
 inline constexpr unsigned kTopkChunk = 4096;              // df_topk_stage1's logits per work-group
-// df_rerank's work-group at C candidates a row: a 16-lane sub-group a candidate, 512 lanes past 64 candidates
-inline constexpr unsigned rerank_wg(unsigned c) { return c * 16 <= 1024 ? c * 16 : 512; }
+// df_rerank's candidates a work-group (a 16-lane sub-group each; grid (C / kRerankCands, rows)); df_rerank_top ranks a
+// row's C candidates in one work-group of C (grid (rows))
+inline constexpr unsigned kRerankCands = 8;
 
 // Grid split-K for the int4 layout-1 block linears. Consumers fold these slices inside their existing launch.
 inline constexpr unsigned int4_slices(unsigned K, unsigned N) {

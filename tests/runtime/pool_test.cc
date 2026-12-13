@@ -347,8 +347,8 @@ bool s3(Ctx& c, const std::vector<uint32_t>& deep, const std::vector<uint32_t>& 
     e.control()->cur_token[0] = pend[q];
     for (uint32_t i = 0; i < ks[q]; ++i) e.control()->cur_token[1 + i] = drafts[q][i];
   };
-  // The rows each run writes: its GDN states (indices (live + j) % 4 of its group; live is 0 after load_state) and
-  // its KV rows at pos .. pos + k (the head's at pos - 1 ..).
+  // The rows each run writes: its GDN states (indices (live + j) % 4 of its group; live is 0 after load_state - on
+  // the pending rows the slot holds state 0 alone) and its KV rows at pos .. pos + k (the head's at pos - 1 ..).
   auto outputs = [&](const std::vector<uint32_t>& slots, uint32_t first_row) {
     std::vector<RowOut> o;
     uint32_t m = first_row;
@@ -358,7 +358,8 @@ bool s3(Ctx& c, const std::vector<uint32_t>& deep, const std::vector<uint32_t>& 
         RowOut r;
         r.logits = c.rows(e.rows_logits_device(), m, 1);
         r.id = e.rows_ids()[m];
-        r.dst = c.dev_hash(j == 0 ? v.state0 : v.spec + size_t(j - 1) * c.state_bytes(), c.state_bytes());
+        if (j == 0 || v.states > 1)
+          r.dst = c.dev_hash(j == 0 ? v.state0 : v.spec + size_t(j - 1) * c.state_bytes(), c.state_bytes());
         r.kv = c.kv_hash(q, pos[q] - 1 + j, 2);
         o.push_back(r);
       }
@@ -984,6 +985,12 @@ int main(int argc, char** argv) {
   std::printf("pool_test: %u sequences up to %u sharing %u KV pages, %s KV; %s\n", e.slots(), kCap, e.kv_pool_pages(),
               runtime::kv_cache_name(e.kv_cache()), e.memory_line().c_str());
   CHECK_EQ(e.slots(), kSeqs);
+  // plan == allocation before the first prefill (no prefill term): the decode state plan_pool counts - with the MTP
+  // head one GDN state a sequence and one snapshot staging (EngineSizes::snap_stage)
+  const runtime::MemoryPlan pp = runtime::plan_pool(*e.model().desc, {kSeqs, kPoolPages, kCap}, mtp, 0,
+                                                    runtime::PrefillPath{false}, e.kv_cache());
+  std::printf("pool_test: decode state %zu B, plan_pool %zu B\n", e.memory_use().decode_state, pp.decode_state);
+  CHECK_EQ(e.memory_use().decode_state, pp.decode_state);
   CHECK_EQ(e.slot_base(2), 2 * runtime::kv_pages(kCap) * runtime::kKvPage);
   CHECK_EQ(e.max_len(), kCap);
   const auto long32k = golden::read_ids("tests/golden/prompts/long32k.ids");

@@ -96,6 +96,7 @@ struct RowRun {
   const MtpBinding* mtp = nullptr;
   uint32_t rows = kVerifyRows;
 };
+inline constexpr uint32_t kHTapCombines = 128;   // ListSpec::h_tap's slots
 struct ListSpec {
   ListKind kind = ListKind::Decode;
   uint32_t M = 1;        // Verify: 1..kVerifyRows; Wide: kWideRows or 5..kDfRows; Decode / Draft: 1
@@ -107,6 +108,9 @@ struct ListSpec {
   CaptureOptions opt;
   // Probes only: launch i signals prof->events[i] (runtime/capture.h's ProfileEvents; observes only).
   ProfileEvents* prof = nullptr;
+  // Diagnosis only (one card, Verify): H copied after every combine, in walk order, into bf16 h_tap[c][M][hc_n]
+  // (Qwen4ExpEngine::verify_h; at most kHTapCombines).
+  void* h_tap = nullptr;
   // Decode / Verify, one card or tp: each MoE layer with a host mirror hands its host-RAM experts
   // to the CPU (qwen4exp_cpu_experts.h: the copies out, `ready`, gate||up _CPU, the wait on `done`, down _CPU); `card` is
   // this list's part (tp: its rank).

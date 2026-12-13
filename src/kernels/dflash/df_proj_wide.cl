@@ -22,6 +22,7 @@
 // A row's values depend on its own row only, so the ring does not depend on how a prompt was cut into passes.
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 #ifndef H
 #error "H (the drafter's hidden size) must be defined"
@@ -87,36 +88,42 @@ __kernel void df_w_add(__global const float* restrict t, __global float* restric
   c[(size_t)r * N + j] = t[(size_t)r * NS + j] + t[T + (size_t)r * NS + j];
 }
 
-// The fixed Σ: lane partials then strides WG/2 .. 1 (df_prep.cl's wg_sum).
-inline float wg_sum(float v, __local float* red) {
-  const uint lid = get_local_id(0);
-  red[lid] = v;
+// The fixed Σ of N lanes' values behind one barrier (df_prep.cl's tree_sum).
+#define TSG 16
+inline float tree_sum(float v, __local float* red, const uint N) {
+  const uint lane = get_sub_group_local_id();
+  red[get_local_id(0)] = v;
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint s = WG / 2; s > 0; s >>= 1) {
-    if (lid < s) red[lid] = red[lid] + red[lid + s];
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  const float r = red[0];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return r;
+  float a[WG / TSG];
+  for (uint g = 0; g < N / TSG; ++g) a[g] = red[g * TSG + lane];
+  for (uint s = N / TSG / 2; s > 0; s >>= 1)
+    for (uint g = 0; g < s; ++g) a[g] = a[g] + a[g + s];
+  float t = a[0];
+  for (uint s = TSG / 2; s > 0; s >>= 1) t = t + intel_sub_group_shuffle_xor(t, s);
+  return t;
 }
+#define NPER ((H + WG - 1) / WG)
 
+__attribute__((intel_reqd_sub_group_size(TSG)))
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void df_w_norm(__global const float* restrict src, __global const float* restrict scales,
                         __global const float* restrict w, __global ushort* restrict x, const uint scaled) {
   __local float red[WG];
   const uint r = get_group_id(1), lid = get_local_id(0);
   __global const float* s = src + (size_t)r * H;
+  float sv[NPER];
   float a = 0.0f;
-  for (uint i = lid; i < H; i += WG) {
-    const float v = scaled ? s[i] * scales[i] : s[i];
-    a = a + v * v;
+  for (uint k = 0; k < NPER; ++k) {
+    const uint i = lid + k * WG;
+    sv[k] = i < H ? (scaled ? s[i] * scales[i] : s[i]) : 0.0f;
+    if (i < H) a = a + sv[k] * sv[k];
   }
-  const float ss = wg_sum(a, red);
+  const float ss = tree_sum(a, red, WG);
   const float rstd = 1.0f / sqrt(ss / (float)H + EPS);
-  for (uint i = lid; i < H; i += WG) {
-    const float v = scaled ? s[i] * scales[i] : s[i];
-    x[(size_t)r * H + i] = f2bf((v * rstd) * w[i]);
+  for (uint k = 0; k < NPER; ++k) {
+    const uint i = lid + k * WG;
+    if (i >= H) break;
+    x[(size_t)r * H + i] = f2bf((sv[k] * rstd) * w[i]);
   }
 }
 
@@ -125,14 +132,8 @@ __kernel void df_w_norm(__global const float* restrict src, __global const float
 inline float head_norm_rope(float x, __global const float* restrict w, __global const float* restrict rope, uint pos,
                             __local float* y) {
   const uint i = get_local_id(0);
-  y[i] = x * x;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint s = HD / 2; s > 0; s >>= 1) {
-    if (i < s) y[i] = y[i] + y[i + s];
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  const float rstd = 1.0f / sqrt(y[0] / (float)HD + EPS);
-  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rstd = 1.0f / sqrt(tree_sum(x * x, y, HD) / (float)HD + EPS);
+  barrier(CLK_LOCAL_MEM_FENCE);   // every sub-group has read y
   const float v = (x * rstd) * w[i];
   y[i] = v;
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -150,6 +151,7 @@ inline float head_norm_rope(float x, __global const float* restrict w, __global 
 }
 
 // kv: this layer's [rows][2 KVN]; scales: its k||v columns' [2 KVN]; k_norm [HD]; ring_k / ring_v: its [RING][NKV][HD].
+__attribute__((intel_reqd_sub_group_size(TSG)))
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void df_w_ctx_store(__global const float* restrict kv, __global const float* restrict scales,
                              __global const float* restrict k_norm, __global const float* restrict rope,

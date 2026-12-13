@@ -7,14 +7,16 @@
 #include <set>
 #include <string>
 
+#include "runtime/verify_attn.h"
+
 namespace runtime {
 
 // The most sequences a tensor-parallel row draft list drafts for at once: every request of a pair's eight (the MTP
 // head's row binaries at M = 2..8).
 inline constexpr uint32_t kTpDraftRows = 8;
-// The 16- and 32-row lists' attention: key blocks a run (BatchRowsBind::attn_blocks) - one card's
-// runtime::Engine::kRowsAttnBlocks, measured there.
-inline constexpr uint32_t kTpRowsAttnBlocks = 4;
+// The row lists' attention: key blocks a run (BatchRowsBind::attn_blocks) - the pool's one form's (kPoolAttnBlocks),
+// as one card's runtime::Engine::kRowsAttnBlocks.
+inline constexpr uint32_t kTpRowsAttnBlocks = kPoolAttnBlocks;
 
 // The union over every list a TpEngine captures on either card: the decode list (both crossings), the MTP verify lists
 // at M = 1..MtpBuffers::kSlots, the draft lists (with and without the draft probability) and the tap verify lists at

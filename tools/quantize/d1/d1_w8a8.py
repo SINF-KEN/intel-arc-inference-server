@@ -152,7 +152,8 @@ def autoround_info() -> dict:
 
     return {"version": auto_round.__version__, "path": os.path.dirname(auto_round.__file__),
             "commit": os.environ.get("AR_COMMIT", "?"), "base": os.environ.get("AR_BASE", "?"),
-            "repo": os.environ.get("AR_REPO", "?"), "patched": os.environ.get("AR_PATCH", "?")}
+            "ref": os.environ.get("AR_REF", "?"), "repo": os.environ.get("AR_REPO", "?"),
+            "patched": os.environ.get("AR_PATCH", "?")}
 
 
 def autoround_parts():

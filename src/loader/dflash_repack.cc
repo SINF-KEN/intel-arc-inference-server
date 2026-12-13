@@ -75,6 +75,10 @@ std::vector<std::string> dflash_expected_names(const model::DFlashDesc& d) {
     for (const char* n : {"candidate_selector.hidden_projection.weight", "candidate_selector.predecessor_codebook",
                           "candidate_selector.successor_codebook"})
       v.push_back(n);
+  if (d.dspine())   // the code bridge our export ships (its codebook, zero terminal projection and version scalars not)
+    for (const char* n : {"early_read_weights", "read_weight", "feature_write_weights", "gate.weight", "gate.bias",
+                          "predecessor_gate.weight", "prev.weight"})
+      v.push_back(std::string(kDSpineBridge) + n);
   if (d.dspark()) {   // Kolibri DSpark: the Markov head, and the confidence head when it ships (read for its shape only)
     v.push_back("markov_head.markov_w1.weight");
     v.push_back("markov_head.markov_w2.weight");
@@ -182,6 +186,15 @@ void DFlashCheckpoint::open_and_check(bool require_packed_g64) {
     shape["candidate_selector.hidden_projection.weight"] = {d_.sel_rank, H};
     shape["candidate_selector.predecessor_codebook"] = {d_.vocab, d_.sel_rank};
     shape["candidate_selector.successor_codebook"] = {d_.vocab, d_.sel_rank};
+  }
+  if (d_.dspine()) {
+    const std::string b = kDSpineBridge;
+    const uint64_t C = d_.code_size, R = d_.sel_rank;
+    shape[b + "early_read_weights"] = {d_.layers - 1, C, H};
+    shape[b + "read_weight"] = {C, H};
+    shape[b + "feature_write_weights"] = {d_.layers, H, R};
+    shape[b + "gate.weight"] = shape[b + "predecessor_gate.weight"] = shape[b + "prev.weight"] = {R, C};
+    shape[b + "gate.bias"] = {R};
   }
   if (d_.dspark()) {
     shape["markov_head.markov_w1.weight"] = {d_.vocab, d_.sel_rank};
@@ -419,19 +432,47 @@ DFlashHostLinear DFlashCheckpoint::make_linear(const std::vector<std::string>& p
     const uint16_t* src = bf16(p);
     rows.insert(rows.end(), src, src + (t.end - t.begin) / 2);
   }
+  if (f == DraftFormat::Bf16) return bf16_linear(rows.data(), K, uint32_t(rows.size() / K), parts[0]);
   h.N = uint32_t(rows.size() / K);
   if (h.N % 16 || K % 16) refuse(dir_, "a linear's N or K is not a multiple of 16 (the GEMV tiles): " + parts[0]);
-  if (f == DraftFormat::Bf16) {
-    h.kind = model::WeightKind::Bf16;
-    h.bf16.resize(rows.size());
-    common::repack_bf16_tiled(rows.data(), K, h.N, h.bf16.data());
-  } else {
-    h.kind = model::WeightKind::Int8;
-    h.i8.resize(rows.size());
-    h.scales.resize(h.N);
-    quantise_int8_tiled(rows.data(), K, h.N, h.i8.data(), h.scales.data(), threads);
-  }
+  h.kind = model::WeightKind::Int8;
+  h.i8.resize(rows.size());
+  h.scales.resize(h.N);
+  quantise_int8_tiled(rows.data(), K, h.N, h.i8.data(), h.scales.data(), threads);
   return h;
+}
+
+DFlashHostLinear DFlashCheckpoint::bf16_linear(const uint16_t* rows, uint32_t K, uint32_t N,
+                                               const std::string& what) const {
+  if (N % 16 || K % 16) refuse(dir_, "a linear's N or K is not a multiple of 16 (the GEMV tiles): " + what);
+  DFlashHostLinear h;
+  h.K = K;
+  h.N = N;
+  h.kind = model::WeightKind::Bf16;
+  h.bf16.resize(size_t(K) * N);
+  common::repack_bf16_tiled(rows, K, N, h.bf16.data());
+  return h;
+}
+
+DFlashHostLinear DFlashCheckpoint::bridge_linear(BridgeLinear which, uint32_t l) const {
+  if (!d_.dspine()) refuse(dir_, "the code bridge is DSpine's");
+  if (l >= d_.layers) refuse(dir_, "no layer " + std::to_string(l));
+  const std::string b = kDSpineBridge;
+  const uint32_t H = d_.hidden, C = d_.code_size, R = d_.sel_rank;
+  switch (which) {
+    case BridgeLinear::Read:   // early_read_weights[l] before the last layer, read_weight after it
+      return l + 1 < d_.layers ? bf16_linear(bf16(b + "early_read_weights") + size_t(l) * C * H, H, C, "read")
+                               : bf16_linear(bf16(b + "read_weight"), H, C, "read");
+    case BridgeLinear::Write:
+      return bf16_linear(bf16(b + "feature_write_weights") + size_t(l) * H * R, R, H, "feature_write");
+    case BridgeLinear::Packed: {   // q | s | v: gate, predecessor_gate, prev
+      std::vector<uint16_t> rows;
+      for (const char* n : {"gate.weight", "predecessor_gate.weight", "prev.weight"})
+        rows.insert(rows.end(), bf16(b + n), bf16(b + n) + size_t(R) * C);
+      return bf16_linear(rows.data(), C, 3 * R, "gate || predecessor_gate || prev");
+    }
+  }
+  refuse(dir_, "unknown bridge linear");
 }
 
 DFlashHostLinear DFlashCheckpoint::fc(DraftFormat f, unsigned threads) const {
@@ -483,6 +524,38 @@ std::vector<float> DFlashCheckpoint::final_norm() const {
   widen_into(bf16("norm.weight"), d_.hidden, v);
   return v;
 }
+DSpineTables DFlashCheckpoint::serial_tables() const {
+  if (!d_.dspine()) refuse(dir_, "the serial tables are DSpine's");
+  const std::string path = dir_ + "serial_tables.safetensors";
+  if (!exists(path))
+    refuse(dir_, "has no serial_tables.safetensors (TG / TSV: tools/quantize/dflash/finalize.py --serial-tables builds "
+                 "them beside the export)");
+  DSpineTables t{MappedFile(path)};
+  uint64_t hlen = 0;
+  if (t.file.size() < 8) refuse(dir_, "serial_tables.safetensors is truncated");
+  std::memcpy(&hlen, t.file.data(), 8);
+  if (hlen > t.file.size() - 8) refuse(dir_, "serial_tables.safetensors: header length exceeds the file");
+  const auto entries = SafetensorsSet::parse_header(t.file.data(), t.file.size());
+  for (const auto& [name, info] : entries) {
+    const bool tg = name == "tg";
+    if (!tg && name != "tsv") refuse(dir_, "serial_tables.safetensors holds " + name + ": only tg and tsv");
+    const std::vector<uint64_t> want = {d_.vocab, uint64_t(tg ? 1 : 2) * d_.sel_rank};
+    if (info.dtype != "BF16" || info.shape != want || info.end - info.begin != want[0] * want[1] * 2 ||
+        8 + hlen + info.end > t.file.size())
+      refuse(dir_, "serial_tables.safetensors' " + name + " is not bf16 [vocab][" + std::to_string(want[1]) + "]");
+    (tg ? t.tg : t.tsv) = reinterpret_cast<const uint16_t*>(t.file.data() + 8 + hlen + info.begin);
+  }
+  if (!t.tg || !t.tsv) refuse(dir_, "serial_tables.safetensors lacks tg or tsv");
+  return t;
+}
+
+std::vector<float> DFlashCheckpoint::bridge_bias() const {
+  if (!d_.dspine()) refuse(dir_, "the code bridge is DSpine's");
+  std::vector<float> v;
+  widen_into(bf16(std::string(kDSpineBridge) + "gate.bias"), d_.sel_rank, v);
+  return v;
+}
+
 std::vector<float> DFlashCheckpoint::layer_norms(uint32_t l) const {
   const std::string L = "layers." + std::to_string(l) + ".";
   std::vector<float> v;

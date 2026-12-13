@@ -64,8 +64,8 @@ TpPfDeviceSizes tp_pf_device_sizes(const model::ModelDesc& card, uint32_t chunk_
 
 // TpEngine::Card's own allocations beside its PersistentBuffers / DecodeScratch / MtpBuffers (one of each
 // name, runtime/tp_engine_card.h): the crossing - the landing buffer (the other card's tp_send writes it), the two call
-// counter arrays, the shared state words (a step's first failure), the folded row - the debug tap and a drafter's GDN
-// slots 1..7 at the card's shapes; with the 16- and 32-row lists across requests (several sequences with the MTP
+// counter arrays, the shared state words (a step's first failure), the folded row - and the debug tap; with the 16- and
+// 32-row lists across requests (several sequences with the MTP
 // head) their own landing laid out for 32 rows and its counters (`_w`) and the folded row at 32 rows; with a proposer
 // every sequence's pending delta-net rows (two parities of the card's 48 layers at 8 / 24 heads, sequence q at q x two).
 struct TpCardSizes {
@@ -79,7 +79,6 @@ struct TpCardSizes {
   size_t state = 0;
   [[=gs::scratch]] size_t own = 0;
   [[=gs::scratch]] size_t tap = 0;
-  [[=gs::state, =gs::zero_on_reset, =EngSnap{EngineSnap::DrafterSlots}]] size_t df_slots = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]]
   size_t land_w = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
@@ -94,18 +93,19 @@ struct TpCardSizes {
 static_assert(gs::sizes_problem<TpCardSizes, EngineSnap>().empty(), gs::sizes_problem<TpCardSizes, EngineSnap>());
 // `wide_seqs` - the sequences of an engine with the 16- and 32-row lists (0: none); `pend_seqs` - the sequences whose
 // pending delta-net rows it holds (with a proposer every sequence, 0: none).
-TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap, bool drafter,
+TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap,
                           uint32_t wide_seqs = 0, uint32_t pend_seqs = 0);
 // What the 16- and 32-row lists add on a card beside tp_card_plan's - tp_card_sizes' `wide_seqs` terms, the further
 // sequences' pending rows (tp_card_plan holds one sequence's) and the decode scratch at DecodeScratchDims::kDeepM rows
 // (the MTP head's rows at 32: its 24 q heads are two cards' 12) for its kWideM.
 size_t tp_wide_rows_bytes(const model::ModelDesc& card, model::TpCrossing c, uint32_t seqs);
-// The crossing's device bytes on one card (TpCardSizes without the tap and the drafter's slots).
+// The crossing's device bytes on one card (TpCardSizes without the tap).
 size_t tp_crossing_bytes(const model::ModelDesc& card, model::TpCrossing c);
 
 // One card's plan at max_len; `model_bytes` the card's loaded weights without the RoPE table.
 // `drafter` - a card's half of the DFlash drafter (runtime::dflash::drafter_plan at the half's shapes),
-// with the engine's 7 more GDN slots and the prefill's tap staging at the card's shapes (runtime::plan's drafter term).
+// with the prefill's tap staging at the card's shapes (runtime::plan's drafter term). No GDN slot with either proposer
+// (the lists keep the rows pending).
 MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint32_t max_len, size_t model_bytes,
                         KvCache kv = default_kv_cache(), const PrefillPath& path = PrefillPath{false},
                         bool mtp = false, const DrafterPlan& drafter = {});
@@ -133,9 +133,10 @@ uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing 
 // tp_plan_pool: one card's plan for `s` - tp_card_plan at the pool's positions (the main cache's and the head's KV at
 // the card's kv heads, the RoPE table: the engine's max_len), with the int8 prefill's widening scratch at one request's
 // cap, and the further sequences' state (MemoryPlan::slot_state): SlotDims' rings, Controls and the page table at
-// pool_table_pages, with a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes), with MTP every sequence's
-// head states and hidden rows (MtpDims::tp_sizes' `seqs`), with a drafter every further sequence's 8 GDN states, its
-// drafter session (DrafterPlan::session at the cap) and the batched draft's rows (DrafterPlan::rows). The crossing's
+// pool_table_pages and every further sequence's one GDN state (with a proposer too: the lists keep the rows pending), with
+// a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes), with MTP every sequence's hidden rows
+// (MtpDims::tp_sizes' `seqs`), with a drafter every further sequence's drafter session (DrafterPlan::session at the
+// cap) and the batched draft's rows (DrafterPlan::rows). The crossing's
 // buffers and the prefill extras do not grow with the pool. Throws std::invalid_argument outside [2,
 // SlotDims::kMaxTpSeqs] sequences (above kMaxTpDflashSeqs beside a drafter, naming --spec mtp) or for a cap off the
 // grid or past the pool.

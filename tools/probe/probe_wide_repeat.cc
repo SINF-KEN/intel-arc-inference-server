@@ -6,7 +6,9 @@
 //   probe_wide_repeat <snapshot> <prompt.ids> [runs = 20] [max_len = 16384] [attn = rule|v2] [flush]   (cwd = the source tree)
 // attn v2: the lists recaptured with the verify attention forced to v2 (CaptureOptions::force_attn) - which kernel
 // a difference comes from.
+//   probe_wide_repeat <snapshot> <prompt.ids> <runs> <max_len> rule - time: the 1-, 4- and 16-row lists' wall a call
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -97,6 +99,29 @@ int main(int argc, char** argv) {
       d.assign(ids.begin() + i + 1, ids.begin() + i + 16);
       break;
     }
+  // `time` (7th argument): the 1-, 4- and 16-row verify lists' wall a call (verify(0), verify(3), verify(kWideK) from the
+  // saved state, the drafts above): a warm-up pass, then `runs` passes with the three in turn; the median of each.
+  if (argc > 7 && std::string(argv[7]) == "time") {
+    const uint32_t ks[] = {0, 3, runtime::Engine::kWideK};
+    std::vector<double> ms[3];
+    for (uint32_t r = 0; r <= runs; ++r)
+      for (uint32_t a = 0; a < 3; ++a) {
+        e.load_state(saved.ptr(), pos);
+        e.control()->cur_token[0] = pending;
+        for (uint32_t i = 0; i < 3; ++i) e.control()->cur_token[1 + i] = d[i];
+        for (uint32_t i = 0; i < 15; ++i) e.control()->wide_cur[1 + i] = d[i];
+        const auto t0 = std::chrono::steady_clock::now();
+        e.verify(ks[a]);
+        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r > 0) ms[a].push_back(t);
+      }
+    for (uint32_t a = 0; a < 3; ++a) {
+      std::sort(ms[a].begin(), ms[a].end());
+      std::printf("WIDE_TIME pos %u: %2u-row verify %.3f ms (median of %u, min %.3f)\n", pos, ks[a] + 1,
+                  ms[a][ms[a].size() / 2], runs, ms[a].front());
+    }
+    return 0;
+  }
   const runtime::MtpBuffers& mb = *e.mtp_buffers();
   // The plain reference: 16 R one-row steps (verify(0) + commit) from the same state - their ids become the drafts of R
   // consecutive wide verifies (every one kept, each committed at 15), their hidden rows and the head's K rows of

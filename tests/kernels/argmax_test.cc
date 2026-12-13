@@ -57,6 +57,7 @@ static_assert(offsetof(runtime::Control, out_token) == 4 * kernels::ctrl_index::
 static_assert(offsetof(runtime::Control, wide_cur) == 4 * kernels::ctrl_index::kWideCur, "wide_cur offset");
 static_assert(offsetof(runtime::Control, wide_out) == 4 * kernels::ctrl_index::kWideOut, "wide_out offset");
 static_assert(offsetof(runtime::Control, deep_cur) == 4 * kernels::ctrl_index::kDeepCur, "deep_cur offset");
+static_assert(offsetof(runtime::Control, tree) == 4 * kernels::ctrl_index::kTree, "tree offset");
 static_assert(offsetof(runtime::Control, deep_out) == 4 * kernels::ctrl_index::kDeepOut, "deep_out offset");
 static_assert(offsetof(runtime::Control, debug_flag) == 4 * kernels::ctrl_index::kDebugFlag,
               "CTRL_DEBUG disagrees with runtime::Control");

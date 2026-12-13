@@ -6,6 +6,7 @@
 //   PF_REQUANT_ROT (LAYOUT)    pf_requant_rot  int4 g64 -> per-channel int8 of (W R_K)
 //                              pf_colmax_rot   max |W R_K| per column (load-time scales)
 //   PF_GEMM_I8   (SILU_EPI)    pf_gemm_i8      i8 x i8, scales in the epilogue only
+//   PF_GEMM_I8_SKRED           pf_gemm_i8_skred  the plain epilogue on I8_SPLITK's int32 slices
 // R_K = D_K blockdiag(H_1024) / 32 over K. D_K comes from
 // runtime/prefill/int8_signs.h. PAD_K zero-extends TP down from K=8704 to 9216
 // before rotating; weights still use their raw K for addressing. The quantiser holds block element 16 j + lane
@@ -224,6 +225,14 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef SILU_EPI
 #define SILU_EPI 0
 #endif
+// I8_CVT 1: the epilogues' bf16 words by the hardware fp32 -> bf16 convert (round to nearest even), one instruction
+// in place of bf16.h's add-and-shift; the same word for every finite value (pf_gdn_intra.cl's GDN_CVT).
+#ifndef I8_CVT
+#define I8_CVT 0
+#endif
+#if I8_CVT
+#define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
+#endif
 // SILU_SIG 1 (with SILU_EPI): the SiLU read from pf_gemm.cl's table (`sig`, one more argument after ldc), bitwise.
 #ifndef SILU_SIG
 #define SILU_SIG 0
@@ -255,6 +264,15 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #if I8_GROUP && (SILU_EPI || RESID_EPI || B16_EPI)
 #error "pf_gemm_i8: the per-group form has the plain epilogue only"
 #endif
+// I8_SPLITK 1: the K axis split over get_num_groups(2) work-groups, each storing its slice's int32 sums for
+// pf_gemm_i8_skred (below), whose plain epilogue on their total is this kernel's bytes (int32 sums are exact in any
+// order): a grid of fewer work-groups than cores at few rows.
+#ifndef I8_SPLITK
+#define I8_SPLITK 0
+#endif
+#if I8_SPLITK && (SILU_EPI || RESID_EPI || B16_EPI || I8_GROUP || HC8_FIN)
+#error "pf_gemm_i8: the split-K slices have the plain epilogue only"
+#endif
 // pw8_gemm (tools/probe/probe_w8a8.cl), the gsweep tile: WG 256 x 128, 32
 // sub-groups 8 (m) x 4 (n), per sub-group 32 m x 32 n, B int8 VNNI-4, int32
 // accumulation over the whole K. Mainloop and plain epilogue copied verbatim
@@ -265,6 +283,9 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #endif
 #ifndef I8_RASTER
 #define I8_RASTER 0
+#endif
+#ifndef I8_RASTER_G
+#define I8_RASTER_G 1
 #endif
 #ifndef HC8_FIN
 #define HC8_FIN 0
@@ -325,10 +346,17 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
                          ) {
 #if I8_RASTER
   // pf_gemm's RASTER order: the N axis fastest, so a wave holds fewer row blocks and each A row block is read
-  // from memory once per slab rather than once per wave.
+  // from memory once per slab rather than once per wave. I8_RASTER_G > 1: the same over groups of I8_RASTER_G row
+  // blocks, the M axis fastest inside a group, so a wave of a launch over many columns holds I8_RASTER_G row blocks
+  // x (32 / I8_RASTER_G) column blocks and a weight column block is read from memory once per group, not once per
+  // row block.
   const uint wid = get_group_id(0) + get_num_groups(0) * get_group_id(1);
-  const uint m0 = (wid / get_num_groups(1)) * WG_M;
-  const uint n0 = (wid % get_num_groups(1)) * WG_N;
+  const uint nn = (uint)get_num_groups(1), nm = (uint)get_num_groups(0);
+  const uint g0 = wid / (I8_RASTER_G * nn) * I8_RASTER_G;   // the group's first row block
+  const uint gm = min((uint)I8_RASTER_G, nm - g0);
+  const uint t = wid - g0 * nn;
+  const uint m0 = (g0 + t % gm) * WG_M;
+  const uint n0 = (t / gm) * WG_N;
 #else
   const uint m0 = get_group_id(0) * WG_M;
   const uint n0 = get_group_id(1) * WG_N;
@@ -340,7 +368,13 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
   const int x_w = (int)K, x_h = (int)M, x_p = (int)(ldxq * 2u);
   const int b_w = (int)(N * 4u), b_h = (int)(K / 4u), b_p = (int)(ldb * 4u);
   const int c_w = (int)(N * 4u), c_h = (int)M, c_p = (int)(ldc * 4u);
-  const uint NCH = K / CHUNK;
+#if I8_SPLITK
+  // slice z of get_num_groups(2): the 64-k chunks [CH0, NCH)
+  const uint z = get_group_id(2), nz = get_num_groups(2);
+  const uint CH0 = K / CHUNK * z / nz, NCH = K / CHUNK * (z + 1u) / nz;
+#else
+  const uint CH0 = 0, NCH = K / CHUNK;
+#endif
 #if I8_GROUP
   float8 acc[NA][NB];
   #pragma unroll
@@ -357,7 +391,7 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
 
   #pragma unroll
   for (int pf = 0; pf < 2; ++pf) {
-    const int kpf = pf * CHUNK;
+    const int kpf = (int)(CH0 * CHUNK) + pf * CHUNK;
     intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)xq16, x_w, x_h, x_p,
                                                   (int2)(kpf / 2, (int)(m0 + 8u * s)));
 #if I8_WIDE
@@ -373,7 +407,7 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
 #endif
   }
 
-  for (uint ch = 0; ch < NCH; ++ch) {
+  for (uint ch = CH0; ch < NCH; ++ch) {
     const uint k0 = ch * CHUNK;
     intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
 
@@ -577,6 +611,15 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
                                                  (int2)((int)(nb + 16u * (uint)b), (int)(mb + 8u * (uint)a)), ov);
     }
   }
+#elif I8_SPLITK
+  // the slice's int32 sums: slice z's rows at z M + row of an int32 [nz M][ldc] (pf_gemm_i8_skred adds and scales)
+  #pragma unroll
+  for (int b = 0; b < NB; ++b)
+    #pragma unroll
+    for (int a = 0; a < NA; ++a)
+      intel_sub_group_2d_block_write_32b_8r16x1c(
+          (__global void*)C, c_w, (int)(nz * M), c_p,
+          (int2)((int)(nb + 16u * (uint)b), (int)(z * M + mb + 8u * (uint)a)), (__private uint*)&acc[a][b]);
 #elif I8_GROUP
   #pragma unroll
   for (int b = 0; b < NB; ++b)
@@ -610,3 +653,29 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
 #endif
 }
 #endif  // PF_GEMM_I8
+
+#ifdef PF_GEMM_I8_SKRED
+// pf_gemm_i8_skred: C[m][n] = f32(sum of the nz slices' P[z][m][n]) x (ws[n] x xs[m]) - pf_gemm_i8's plain epilogue on
+// I8_SPLITK's int32 slices ([nz M][N]). grid (N / 256, M), WG 256. B16_EPI: stored as rne_bf16 at bf16 pitch ldc
+// (pf_gemm_i8_B16's epilogue).
+#ifndef B16_EPI
+#define B16_EPI 0
+#endif
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void pf_gemm_i8_skred(__global const int* restrict P, __global const float* restrict xs,
+#if B16_EPI
+                               __global const float* restrict ws, __global ushort* restrict C, uint M, uint N,
+#else
+                               __global const float* restrict ws, __global float* restrict C, uint M, uint N,
+#endif
+                               uint ldc, uint nz) {
+  const uint n = get_global_id(0), m = get_global_id(1);
+  int acc = 0;
+  for (uint z = 0; z < nz; ++z) acc += P[((size_t)z * M + m) * N + n];
+#if B16_EPI
+  C[(size_t)m * ldc + n] = rne_bf16((float)acc * (ws[n] * xs[m]));
+#else
+  C[(size_t)m * ldc + n] = (float)acc * (ws[n] * xs[m]);
+#endif
+}
+#endif  // PF_GEMM_I8_SKRED

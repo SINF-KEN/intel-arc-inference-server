@@ -26,12 +26,20 @@ Qwen4-35B-A3B, one request, t/s:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| one card, DFlash 2 | standard | 309 | 357 | 306 | 474 | 234 | 265 | 178 | 317 | 408 |
+| one card, DFlash 2 | standard | 323 | 380 | 342 | 479 | 230 | 297 | 184 | 294 | 414 |
 | one card, DFlash 2 | greedy | 315 | 367 | 313 | 491 | 232 | 275 | 177 | 317 | 429 |
-| two cards `tp`, DFlash 2 | standard | 356 | 416 | 379 | 555 | 254 | 310 | 189 | 350 | 490 |
+| two cards `tp`, DFlash 2 | standard | 372 | 433 | 394 | 571 | 277 | 313 | 205 | 370 | 501 |
 | two cards `tp`, DFlash 2 | greedy | **347** | **411** | **336** | **531** | **264** | **304** | **183** | **349** | **456** |
 
-The standard rows are the current build's (every category: 160 measured requests a row, 46 of them on one card and 44 on `tp` stop at the prompt's `max_tokens`); the greedy rows were measured for 1.6.1.
+The standard rows are the current build's with the drafter made from `incoai/Qwen4-35B-A3B-DFlash2` (every category: 160 measured requests a row, 42 of them on one card and 47 on `tp` stop at the prompt's `max_tokens`); the greedy rows were measured for 1.6.1 with the earlier drafter.
+
+The drafter made from `incoai/Qwen4-35B-A3B-DFlash2` (`RadixArk/Qwen4-35B-A3B-Dflash2` fine-tuned on long context)
+against the earlier export made from RadixArk's, the same server and BetterBench run (warm-up, then one run each):
+weighted on one card 315 -> 323, code 368 -> 387, file_edit 313 -> 333, chat 297 -> 316, reasoning 232 -> 227; on
+`tp` 377 -> 372 (the warm-up run gave 368), chat 349 -> 370, prose 197 -> 205, json 599 -> 571. Over the repository's
+own greedy sets on one card (the bf16 releases loaded as int8, the same text) it accepts 4.20 ids a round on tool
+calls against 3.06 and 3.28 on a 12k agentic session against 2.64; code, prose and plain 4k / 32k continuations are
+level.
 
 Several requests at once. BetterBench's concurrency sweep sends 48 requests at each level, at most N at a time. The
 total is all their ids over the level's wall time. The server runs with `--max-num-seqs` set to the largest N in the
@@ -39,13 +47,14 @@ row. Total t/s at each level:
 
 | setup | profile | 1 request | 2 requests | 4 requests | 8 requests |
 |---|---|---:|---:|---:|---:|
-| one card | standard | 271 | 332 | 404 | |
-| two cards `tp` | standard | 307 | 355 | 436 | 433 |
-| two cards `replica` | standard | 263 | 489 | 571 | **710** |
+| one card | standard | 278 | 338 | 426 | |
+| two cards `tp` | standard | 319 | 393 | 459 | 464 |
+| two cards `replica` | standard | 274 | 506 | 572 | **750** |
 | two cards `replica` | greedy | 260 | 476 | 501 | **631** |
 
-The standard rows are the current build's; each request at the top level gets a median 129 t/s on one card (4
-requests), 73 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
+The standard rows are the current build's, each cell the faster of two runs of it (the attention, PLE and indexer
+over every request in one launch lifted 4 requests on one card and every `tp` level); each request at the top level
+gets a median 129 t/s on one card (4 requests), 71 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
 `replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484 greedy); each request
 gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449 (499 greedy), code 606
 and prose 317.
@@ -60,16 +69,22 @@ Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram tabl
 The README's projected PCIe 5.0 + DDR5 + AVX-512 row applies the `tp` shares below to these: decode x1.07-1.15, the
 prompt pass x1.05-1.13.
 
-Inkling 2 Mini (thinking off: the prompt ends in an open text block, so every reply is the answer; 16 of its 160
+Inkling 2 Mini (thinking off: the prompt ends in an open text block, so every reply is the answer; 17 of its 160
 standard requests on one card and 15 on `tp` stop at the prompt's `max_tokens`; the greedy rows count reasoning ids
 too, measured while thinking off still reasoned first), t/s:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| one card, DFlash 2 | standard | 194 | 225 | 214 | 244 | 143 | 204 | 127 | 131 | 224 |
+| one card, DFlash 2 | standard | 191 | 216 | 216 | 247 | 140 | 195 | 131 | 133 | 220 |
 | one card, DFlash 2 | greedy | 181 | 185 | 199 | 233 | 140 | 209 | 144 | 175 | 241 |
-| two cards `tp`, DFlash 2 | standard | 248 | 288 | 265 | 325 | 178 | 257 | 168 | 188 | 289 |
+| two cards `tp`, DFlash 2 | standard | 249 | 276 | 259 | 325 | 193 | 273 | 171 | 171 | 296 |
 | two cards `tp`, DFlash 2 | greedy | **235** | **245** | **258** | **297** | **184** | **272** | **178** | **234** | **309** |
+| one card, DSpark | standard | 141 | 152 | 201 | 183 | 94 | 153 | 93 | 106 | 140 |
+| two cards `tp`, DSpark | standard | 187 | 207 | 252 | 253 | 127 | 192 | 115 | 129 | 210 |
+
+The DSpark rows (`--spec mtp`, the release's own drafter, up to 7 drafts a step) are the current build's: a request
+keeps 48.5 % of its drafts on one card and 47.1 % on `tp` on average (11 and 13 of the 160 requests stop at the
+prompt's `max_tokens`).
 
 | setup | profile | total at 1 / 2 / 4 / 8 | code at 8 | prose at 8 | each request at 8 (median) |
 |---|---|---|---:|---:|---:|
@@ -82,8 +97,13 @@ Qwen3.8-27B, t/s:
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | one card, DFlash | standard | 136 | 169 | 163 | 185 | 95 | 113 | 71 | 112 | 170 |
 | one card, DFlash | greedy | 133 | 161 | 162 | 184 | 98 | 108 | 71 | 152 | 168 |
-| two cards `tp`, DFlash | standard | 173 | 215 | 196 | 232 | 126 | 147 | 96 | 146 | 222 |
+| one card, DSpine | standard | 142 | 168 | 212 | 230 | 87 | 102 | 58 | 123 | 170 |
+| two cards `tp`, DFlash | standard | 180 | 216 | 210 | 245 | 137 | 144 | 106 | 158 | 239 |
 | two cards `tp`, DFlash | greedy | **169** | **210** | **195** | **226** | **124** | **136** | **95** | **200** | **215** |
+
+The DSpine row (`--spec dflash --draft-model urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound`, up to 15 drafts a
+step) and the `tp` standard row are the current build's (63 of each row's 160 requests stop at the prompt's
+`max_tokens`); the one-card DFlash rows and the `tp` greedy row predate them.
 
 | setup | profile | total at 1 / 2 / 4 / 8 | code at 8 | prose at 8 | each request at 8 (median) |
 |---|---|---|---:|---:|---:|
@@ -199,10 +219,12 @@ t/s:
 | setup | 4k | 16k | 32k | 64k |
 |---|---:|---:|---:|---:|
 | one card (bf16) | 5,110 | 4,808 | 4,429 | 3,838 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,349** | **5,029** | **4,594** | **3,915** |
-| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` | **8,295** | **8,397** | **7,804** | **6,817** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,641** | **5,029** | **4,791** | **3,915** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` | **8,454** | **8,397** | **7,958** | **6,817** |
 
-On two cards `l0-int8` runs the experts' gate||up on a 4-bit copy made at load (3.6 GB a card on `tp`).
+On two cards `l0-int8` runs the experts' gate||up on a 4-bit copy made at load (3.6 GB a card on `tp`). The int8 rows'
+4k and 32k figures are the current build's (`--prefill-length 4096,32768 --max-len 33280`); their 16k and 64k columns
+and the bf16 row predate them.
 
 ### Qwen3.8-27B
 
@@ -211,9 +233,9 @@ The prompt pass alone (`b70-decode --bench --prefill-length 4096,32768`: no draf
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card (bf16) | 2,042 | 1,671 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,276** | **2,596** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,401** | **2,693** |
 | two cards `tp` (bf16) | 3,034 | 2,436 |
-| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **4,969** | **4,089** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **4,988** | **4,116** |
 
 With `--prefill-backend l0-int8`, `--max-len auto` sizes one card's context for 4096-row prompt chunks (245,504 with
 the DFlash drafter and the int8 cache; `--max-len 262144` for the full context at 2048-row chunks) and runs them to
@@ -332,9 +354,9 @@ ids before the timed ones, so the 4k pass is not timed on a card still at idle c
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,690 | 8,836 |
-| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 10,956 | 10,146 |
+| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 11,150 | 10,436 |
 | two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16), `--max-len 65536` | 13,416 | 15,320 |
-| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 14,517 | **17,127** |
+| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 14,673 | **17,217** |
 | two cards `replica`, 2 prompts sent together (total), DFlash 2 | 16,773 | |
 | two cards `replica`, 8 prompts sent together (total), DFlash 2 | 13,457 | |
 | two cards `tp`, 4 prompts sent together (total), DFlash 2 | 9,389 | |
@@ -489,6 +511,24 @@ the card holds 28.3 of its 32.5 GB, 19.5 GB of it the model. The n-gram table is
 
 Sampled at the model's own settings (generation_config.json; 8 seeds a prompt, 256 tokens), MTP on one card: code 147,
 prose 132, tool calls 166 t/s.
+
+## d1-Omni-2B: one pass a request
+
+d1-Omni-2B generates nothing: a request is one prompt pass, and its answers are read at the question rows. The table is
+the pass on the card in milliseconds, one card, one question, the median of five passes:
+
+```sh
+b70-decode LiquidAI/d1-Omni-2B --bench --prefill-length 200,1024,4096,16384 [--prefill-backend l0-int8]
+```
+
+| Pass | 200 tokens | 1k tokens | 4k tokens | 16k tokens |
+|---|---:|---:|---:|---:|
+| W8A8 (`--prefill-backend l0-int8`) | 7.09 | 17.89 | 89.40 | 577.08 |
+| bf16 | 16.04 | 67.31 | 136.58 | 928.16 |
+
+- With `head_ids` (only the options' ids at the head), 200 tokens with 16 questions take 6.16 ms on the W8A8 pass.
+- Answers against an fp32 run of the same model on 60 recorded requests (288 questions): 5 decisions differ on the
+  W8A8 pass, 3 on bf16.
 
 ## Decode changes, before and after
 

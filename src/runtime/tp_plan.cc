@@ -58,7 +58,8 @@ TpPfDeviceSizes tp_pf_device_sizes(const model::ModelDesc& card, uint32_t chunk_
     s.hslab = size_t(2) * card.hidden * kernels::kPfSlabWidth * 2;      // fc's K: [2 x hidden][1024]
   }
   // the window's rows and 255 more: a wide projection (TpTapDrafter::project_wide) reads its rows padded to 256
-  if (n_taps) s.df_taps = TapVerifyDims::prefill_taps_bytes(card, n_taps, window) + size_t(255) * n_taps * card.hidden * 2;
+  // (a window, not a chunk cap: DSpine's is 8192)
+  if (n_taps) s.df_taps = (size_t(window) + 255) * n_taps * card.hidden * 2;
   return s;
 }
 
@@ -67,7 +68,7 @@ size_t tp_prefill_extra_bytes(const model::ModelDesc& card, uint32_t chunk_cap) 
   return s.resid_b + s.own + s.own_b + s.land;
 }
 
-TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap, bool drafter,
+TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap,
                           uint32_t wide_seqs, uint32_t pend_seqs) {
   TpCardSizes s;
   s.land = L.total_bytes();
@@ -76,7 +77,6 @@ TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, boo
   s.state = tp::kStateWords * 4;
   if (folded) s.own = size_t(tp::kMRows) * card.hidden * 4;
   if (tap) s.tap = size_t(card.layers) * card.hidden * 2;
-  if (drafter) s.df_slots = TapVerifyDims::gdn_spec_bytes(card);
   if (wide_seqs) {
     tp::Layout W = L;
     W.mrows = kernels::kTpWideMRows;
@@ -91,14 +91,14 @@ TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, boo
 size_t tp_wide_rows_bytes(const model::ModelDesc& card, model::TpCrossing c, uint32_t seqs) {
   const tp::Layout L = tp::layout(card, c);
   const bool folded = c == model::TpCrossing::Folded;
-  return tp_card_sizes(card, L, folded, false, false, seqs, seqs).total() -
-         tp_card_sizes(card, L, folded, false, false, 0, 1).total() +
+  return tp_card_sizes(card, L, folded, false, seqs, seqs).total() -
+         tp_card_sizes(card, L, folded, false, 0, 1).total() +
          DecodeScratchDims::sizes(0, card, DecodeScratchDims::kDeepM).total() -
          DecodeScratchDims::sizes(0, card, DecodeScratchDims::kWideM).total();
 }
 
 size_t tp_crossing_bytes(const model::ModelDesc& card, model::TpCrossing c) {
-  return tp_card_sizes(card, tp::layout(card, c), c == model::TpCrossing::Folded, false, false).total();
+  return tp_card_sizes(card, tp::layout(card, c), c == model::TpCrossing::Folded, false).total();
 }
 
 size_t tp_prefill_mtp_bytes(const model::ModelDesc& card, uint32_t chunk_cap) {
@@ -110,12 +110,23 @@ MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint3
                         KvCache kv, const PrefillPath& path, bool mtp, const DrafterPlan& drafter) {
   MemoryPlan p = plan(card, max_len, /*mtp=*/false, model_bytes, path, kv, drafter);
   p.decode_state += tp_crossing_bytes(card, c);
+  // no GDN slot beside a drafter: the lists keep the rows pending and a snapshot copies from the cards straight to the
+  // host (TpEngine::save_state)
+  p.decode_state -= p.drafter_slots;
+  p.drafter_slots = 0;
   // with a proposer the sequence's pending delta-net rows (its verify lists' DEFERRED build)
   if (mtp || drafter.on()) {
     const size_t pend =
-        tp_card_sizes(card, tp::layout(card, c), c == model::TpCrossing::Folded, false, false, 0, 1).gdn_pend;
+        tp_card_sizes(card, tp::layout(card, c), c == model::TpCrossing::Folded, false, 0, 1).gdn_pend;
     p.deep += pend;
     p.decode_state += pend;
+  }
+  // a block of 16 on one sequence: its 16-row tap list's landing and counters laid out for 32 rows, the folded row's
+  if (drafter.wide_block && kv == KvCache::Bf16) {
+    const tp::Layout L = tp::layout(card, c);
+    const bool folded = c == model::TpCrossing::Folded;
+    p.decode_state += tp_card_sizes(card, L, folded, false, 1, 1).total() -
+                      tp_card_sizes(card, L, folded, false, 0, 1).total();
   }
   if (path.prefill) p.prefill_scratch += tp_prefill_extra_bytes(card, path.chunk_cap);
   // a drafter's tap staging is the prompt's last window here (TpPfCard::df_taps), not plan()'s chunk.
@@ -162,20 +173,18 @@ MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const
     p.prefill_lazy -= extra;
     p.prefill_scratch -= extra;
   }
-  p.slot_state = SlotDims::sizes(card, s.seqs, mtp || drafter.on(), pool_table_pages(s)).total();
+  // every further sequence's one GDN state with either proposer too (TpEngine's pool: the lists read state 0 alone)
+  p.slot_state = SlotDims::sizes(card, s.seqs, false, pool_table_pages(s)).total();
   // the 16- and 32-row lists; beside a drafter its row tables, row taps and batched scratch too
   if (mtp || drafter.on()) p.slot_state += tp_wide_rows_bytes(card, c, s.seqs);
   if (drafter.on()) p.slot_state += drafter.rows;
-  if (mtp) {   // every further sequence's head states and hidden rows (may be negative: one sequence's 65 hh rows)
+  if (mtp) {   // every further sequence's hidden rows (may be negative: one sequence's 65 hh rows)
     const int64_t more = int64_t(MtpDims::tp_sizes(positions, card, model::qwen38(), kv, s.seqs).total()) -
                          int64_t(MtpDims::tp_sizes(positions, card, model::qwen38(), kv).total());
     p.slot_state = size_t(int64_t(p.slot_state) + more);
     p.mtp_buffers = size_t(int64_t(p.mtp_buffers) + more);
   }
-  if (drafter.on()) {   // every further sequence's 8 GDN states (the slot build) and its drafter session
-    const size_t state = PersistentDims::sizes(0, card).gdn_state;
-    p.slot_state += size_t(s.seqs - 1) * TapVerifyDims::kSlots * state + size_t(s.seqs - 1) * drafter.session(s.cap);
-  }
+  if (drafter.on()) p.slot_state += size_t(s.seqs - 1) * drafter.session(s.cap);   // every further sequence's session
   p.decode_state += p.slot_state;   // tp_card_plan counted MtpBuffers at one sequence
   p.slot_lens.assign(s.seqs, s.cap);
   p.pool_pages = s.pages;

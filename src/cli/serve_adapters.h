@@ -20,8 +20,10 @@
 #include <vector>
 
 #include "model/qwen35.h"
+#include "runtime/draft_tree.h"
 #include "runtime/engine.h"
 #include "runtime/prefill/backend.h"
+#include "cli/round_times.h"
 #include "server/adaptive_k.h"
 #include "server/chat_qwen4.h"
 #include "server/deps.h"
@@ -148,8 +150,8 @@ struct EngineAdapter : server::EngineIface {
     }
   }
 
-  // The deepest K any proposer runs (DFlash's 7) - the per-K counters' size.
-  static constexpr uint32_t kMaxIterK = 7;
+  // The deepest K any proposer runs (a DFlash block of 16's 15) - the per-K counters' size.
+  static constexpr uint32_t kMaxIterK = runtime::Engine::kWideK;
 
   // A sampled acceptance's p rows [0, rows) of the selected slot's last verify as candidates (server::TopRows: each
   // row's best Engine::kTopLogits ids and their logits, ~0.5 KB a row read back instead of ~1 MB) where the engine
@@ -244,7 +246,14 @@ struct EngineAdapter : server::EngineIface {
         std::print(stderr, ", K 4/5/6/7: {:d}/{:d}/{:d}/{:d}", (unsigned long long)mtp_iters_at_k[4],
                    (unsigned long long)mtp_iters_at_k[5], (unsigned long long)mtp_iters_at_k[6],
                    (unsigned long long)mtp_iters_at_k[7]);
+      if (df_ && eng.max_draft() > 7) {   // a block of 16's K 8..15
+        std::print(stderr, ", K 8..15:");
+        for (uint32_t k = 8; k <= kMaxIterK; ++k)
+          std::print(stderr, "{}{:d}", k == 8 ? " " : "/", (unsigned long long)mtp_iters_at_k[k]);
+      }
+      if (tree_rounds_) std::print(stderr, ", draft trees {:d}", (unsigned long long)tree_rounds_);
       // the lookup iterations (not in the counts above) and the ids they produced
+      if (df_) rt_.print();
       if (dflash_lookup_ || lk_iters_ > 0)
         std::print(stderr, "; lookup: {:d} iterations, {:d}/{:d} drafts accepted, {:d} of {:d} ids",
                    (unsigned long long)lk_iters_, (unsigned long long)lk_accepted_,
@@ -258,6 +267,7 @@ struct EngineAdapter : server::EngineIface {
     mtp_iters = mtp_drafted = mtp_accepted = 0;
     lk_iters_ = lk_drafted_ = lk_accepted_ = lk_ids_ = lk_wide_ = lk_deep_ = lk_deep64_ = lk_confirmed_ = 0;
     for (auto& n : mtp_iters_at_k) n = 0;
+    rt_ = {};
     gen_tokens_ = 0;
     flush_commit();
   }
@@ -377,6 +387,7 @@ struct EngineAdapter : server::EngineIface {
   // first k are the run, its first a.accepted are kept. Returns x and the kept drafts.
   std::vector<uint32_t> spec_run(uint32_t n, uint32_t x, uint32_t k, const server::AcceptResult& a,
                                  const std::vector<uint32_t>& drafts, bool lookup = false) {
+    pending_path_.clear();
     pending_ = true;
     pending_pos_ = n;
     pending_j_ = a.accepted;
@@ -411,7 +422,10 @@ struct EngineAdapter : server::EngineIface {
     uint32_t k = std::min({k_req, k_, eng.max_verify_k()});
     if (!sampling.greedy && !df_->samples()) k = 0;
     verified_ = k;
-    if (stop_ && live_ && k > 0) return step_dflash_stopped(sampling, k);
+    if (stop_ && live_ && k > 0) return step_dflash_stopped(sampling, k, true);
+    // a K the 16-row list verifies, where the engine holds the tree list (DSpine): the draft on its own, then a tree or
+    // the chain (tree_round)
+    if (live_ && eng.tree_built() && k >= runtime::DecodeBuffers::kM) return step_dflash_stopped(sampling, k, false);
     ++mtp_iters_at_k[k];
     if (k == 0) return {step(sampling)};
     const uint32_t n = eng.pos();
@@ -419,17 +433,31 @@ struct EngineAdapter : server::EngineIface {
     const uint32_t x = control->cur_token[0];
     server::AcceptResult a{};
     std::vector<uint32_t> drafts;
-    // The drafter's draft pass and the verify are one submission (the verify rides inside draft_with).
+    // The drafter's draft pass and the verify are one submission (the verify rides inside draft_with): the round
+    // times count both as the verify.
+    rt_.begin();
+    rt_.drafted();
     if (sampling.greedy) {
       const runtime::dflash::DFlashDraftOut& o =
           df_->draft_with([&](l0::CmdList& list) { eng.verify(k, &list); }, k, 0.0f, 0);
-      drafts.assign(o.ids, o.ids + k);
+      rt_.verified(k + 1);
+      for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
       a = server::accept_greedy(eng.verify_ids(), drafts.data(), k);
     } else {
       a = dflash_sampled(sampling, x, k, drafts);
     }
+    rt_.checked();
     pending_pos_ = n;
     return spec_run(n, x, k, a, drafts);
+  }
+
+  // Row j's draft distribution at T over its 16 candidates (server::dflash_q): DSpine's scores are in the raw row's
+  // units, its walk draws from softmax(score / rms / T) (df_select.cl DSPINE, DFlashDraftOut::pair_rms), so its q is
+  // taken over score / rms; every other drafter's scores as read back.
+  server::SparseQ draft_q(const runtime::dflash::DFlashDraftOut& o, uint32_t j, float T) const {
+    constexpr uint32_t n = runtime::dflash::DFlashDraftOut::kTopK;
+    return df_->wide_block() ? server::dflash_q(o.cand_row(j), o.scores_row(j), o.pair_rms[j], n, T)
+                             : server::dflash_q(o.cand_row(j), o.scores_row(j), n, T);
   }
 
   // The sampled half: one 64-bit draw from the request's RNG keys the drafter's Gumbel walk
@@ -443,11 +471,12 @@ struct EngineAdapter : server::EngineIface {
     const float T = server::dflash_temperature(sampling);
     const runtime::dflash::DFlashDraftOut& o =
         df_->draft_with([&](l0::CmdList& list) { eng.verify(k, &list); }, k, T, seed);
-    drafts.assign(o.ids, o.ids + k);
+    rt_.verified(k + 1);
+    for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
     // q_j = softmax(scores_j / T) over row j's 16 candidates - what the walk drew d_j from
     server::SparseQ q[kMaxIterK];
     for (uint32_t j = 0; j < k; ++j)
-      q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T);
+      q[j] = draft_q(o, j, T);
     if (const auto top = read_top(sampling, k + 1))
       return server::accept_sparse(*top, q, drafts.data(), k, vocab_used, sampling, rng);
     constexpr size_t V = model::Qwen35::kVocab;
@@ -462,8 +491,9 @@ struct EngineAdapter : server::EngineIface {
   // the same submission, Engine::replay_aux), then of its k drafts the count with the most expected ids per cost
   // verified (server::dflash_stop, as PipelineEngineAdapterT::stop_count): draft j kept with its selector probability
   // (softmax of its 16 scores at the walk's temperature, T 1 greedy) calibrated at its position by the drafts verified
-  // so far, priced on the round costs (set_live_costs).
-  std::vector<uint32_t> step_dflash_stopped(const server::Sampling& sampling, uint32_t k) {
+  // so far, priced on the round costs (set_live_costs). Without it (`stop` false) the same two submissions verify all k
+  // drafts or a tree.
+  std::vector<uint32_t> step_dflash_stopped(const server::Sampling& sampling, uint32_t k, bool stop) {
     const uint32_t n = eng.pos();
     const uint32_t x = eng.control()->cur_token[0];
     float T = 0.0f;
@@ -473,15 +503,21 @@ struct EngineAdapter : server::EngineIface {
       seed = rng();
       T = server::dflash_temperature(sampling);
     }
+    rt_.begin();
     const runtime::dflash::DFlashDraftOut& o = df_->draft(eng, k, T, seed);
+    const uint32_t drafted = k;
     float p[kMaxIterK];
-    for (uint32_t j = 0; j < k; ++j)
-      p[j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T > 0 ? T : 1.0f)
-                       .prob(o.ids[j]));
-    k = verified_ = server::dflash_stop(calib_, live_->at(n), p, k);
+    for (uint32_t j = 0; j < k; ++j) p[j] = float(draft_q(o, j, T > 0 ? T : 1.0f).prob(o.id(j)));
+    const server::MtpCost cost = live_->at(n);
+    if (stop) k = verified_ = server::dflash_stop(calib_, cost, p, k);
+    if (eng.tree_built() && eng.max_verify_k() >= runtime::Engine::kWideK && drafted >= 2)
+      if (auto ids = tree_round(sampling, o, n, x, k, drafted, cost)) return *ids;
     ++mtp_iters_at_k[k];
-    std::vector<uint32_t> drafts(o.ids, o.ids + k);
+    std::vector<uint32_t> drafts;
+    for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
+    rt_.drafted();
     eng.verify(k);
+    rt_.verified(k + 1);
     pending_pos_ = n;
     server::AcceptResult a{};
     if (sampling.greedy) {
@@ -489,7 +525,7 @@ struct EngineAdapter : server::EngineIface {
     } else {
       server::SparseQ q[kMaxIterK];
       for (uint32_t j = 0; j < k; ++j)
-        q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T);
+        q[j] = draft_q(o, j, T);
       if (const auto top = read_top(sampling, k + 1)) {
         a = server::accept_sparse(*top, q, drafts.data(), k, vocab_used, sampling, rng);
       } else {
@@ -501,8 +537,67 @@ struct EngineAdapter : server::EngineIface {
         a = server::accept_sparse(pl, q, drafts.data(), k, vocab_used, V, sampling, rng, hist);
       }
     }
-    for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib_.observe(j, p[j], j < a.accepted);   // to the first rejection
+    rt_.checked();
+    if (stop)
+      for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib_.observe(j, p[j], j < a.accepted);   // to the first rejection
     return spec_run(n, x, k, a, drafts);
+  }
+  // A draft tree in place of the chain (where the engine holds the tree list: DSpine): a best-first tree of 15 nodes
+  // from the draft's pairwise table (runtime/draft_tree.h) when its expected ids a round cost beat the chain's of k -
+  // both by the drafter's own probabilities (the chain: 1 + its picks' cumulative probabilities), both rounds priced on
+  // the round costs (the 16-row list and the tree's own work against k + 1 rows, the same draft). Greedy, the accepted
+  // path's ids are the target's argmax down the tree; sampled, the tree's nodes are fixed before the target's rows
+  // (the pairwise table's best-first nodes, whatever the walk drew), so the path is the point-mass rule's
+  // (server::accept_point_mass_tree: the output distributed as the plain steps'). The commit (deferred as the chain's)
+  // moves the path's rows to the chain's places. Empty: the chain.
+  std::optional<std::vector<uint32_t>> tree_round(const server::Sampling& sampling,
+                                                  const runtime::dflash::DFlashDraftOut& o, uint32_t n, uint32_t x,
+                                                  uint32_t k, uint32_t drafted, const server::MtpCost& cost) {
+    const uint32_t rows = runtime::DecodeScratchDims::kWideM;
+    if (cost.verify.size() < rows || cost.draft.size() < drafted) return std::nullopt;
+    double chain = 1.0, cum = 0.0, lp[16];
+    for (uint32_t j = 0, s = 0; j < k; s = o.chosen_at(j), ++j) {
+      runtime::draft_row_logp(o, j, s, lp);
+      cum += lp[o.chosen_at(j)];
+      chain += std::exp(cum);
+    }
+    const runtime::DraftTree t = runtime::draft_tree(o, rows - 1, drafted);
+    const double draft = cost.draft[drafted - 1];
+    if (runtime::tree_expected(t) / (cost.verify[rows - 1] + server::MtpCost::kDSpineTree + draft) <=
+        chain / (cost.verify[k] + draft))
+      return std::nullopt;
+    runtime::tree_desc(eng.control()->tree, t);
+    for (uint32_t r = 1; r < rows; ++r) eng.control()->wide_cur[r] = r < t.rows ? t.id[r] : x;
+    rt_.drafted();
+    eng.verify_tree();
+    rt_.verified(rows);
+    std::vector<uint8_t> path;
+    uint32_t next = 0;
+    if (sampling.greedy) {
+      path = runtime::tree_accept(t, eng.verify_ids());
+      next = eng.verify_ids()[path.back()];
+    } else {
+      server::TreeAcceptResult r;
+      if (const auto top = read_top(sampling, t.rows)) {
+        r = server::accept_point_mass_tree(*top, t.rows, t.parent, t.id, vocab_used, sampling, rng);
+      } else {
+        constexpr size_t V = model::Qwen35::kVocab;
+        float* pl = spec_logits_->as<float>();
+        imm.copy(pl, eng.verify_logits_device(), t.rows * V * sizeof(float));
+        r = server::accept_point_mass_tree(pl, t.rows, t.parent, t.id, vocab_used, V, sampling, rng, x);
+      }
+      path = std::move(r.path);
+      next = r.next_token;
+    }
+    std::vector<uint32_t> drafts;
+    for (size_t d = 1; d < path.size(); ++d) drafts.push_back(t.id[path[d]]);
+    const server::AcceptResult a{uint32_t(drafts.size()), next};
+    rt_.checked();
+    ++tree_rounds_;
+    std::vector<uint32_t> out = spec_run(n, x, uint32_t(drafts.size()), a, drafts);
+    mtp_drafted += t.rows - 1 - drafts.size();   // spec_run counted the path; the tree drafted every node
+    pending_path_ = path;
+    return out;
   }
   // the drafts the last round verified (the policy observes those)
   uint32_t drafted(uint32_t k) override { return df_ && stop_ ? std::min(k, verified_) : k; }
@@ -725,14 +820,22 @@ struct EngineAdapter : server::EngineIface {
     if (pending_lookup_) lk_ids_ -= pending_j_ - m;   // the lookup share counts kept ids only
     pending_ = false;
     pending_lookup_ = false;
-    eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
+    if (!pending_path_.empty())
+      eng.commit_tree({pending_path_.begin(), pending_path_.begin() + m + 1}, m < pending_j_ ? pending_drafts_[m] : pending_next_);
+    else
+      eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
+    pending_path_.clear();
   }
 
   void flush_commit(bool defer_projection = false) {
     if (pending_) {
       pending_ = false;
       pending_lookup_ = false;
-      eng.commit(pending_j_, pending_next_, defer_projection);
+      if (!pending_path_.empty())
+        eng.commit_tree(pending_path_, pending_next_, defer_projection);
+      else
+        eng.commit(pending_j_, pending_next_, defer_projection);
+      pending_path_.clear();
     }
     if (!defer_projection) eng.flush_projection();
   }
@@ -884,8 +987,11 @@ struct EngineAdapter : server::EngineIface {
   bool pending_ = false;
   uint32_t pending_pos_ = 0, pending_j_ = 0, pending_next_ = 0;
   std::vector<uint32_t> pending_drafts_;
+  std::vector<uint8_t> pending_path_;   // a draft tree's committed path (tree_round), empty after a chain
+  uint64_t tree_rounds_ = 0;
   uint64_t mtp_iters = 0, mtp_drafted = 0, mtp_accepted = 0;   // since the last prefill
   uint64_t mtp_iters_at_k[kMaxIterK + 1] = {};  // step_many calls per K
+  cli::RoundTimes rt_;                           // step_dflash's parts, since the last prefill
   server::LiveCost* live_ = nullptr;   // set_live_costs
 };
 

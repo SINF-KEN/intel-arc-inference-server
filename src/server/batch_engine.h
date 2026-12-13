@@ -193,9 +193,11 @@ struct BatchEngineIface {
   // rows' K to it - every row keeps its pending id, the drafts go to the longest-running requests first - and feeds
   // each request's policy the K it was given.
   virtual uint32_t row_budget(uint32_t /*active*/) { return 0; }
-  // a step's cost in plain steps when its rows draft `ks` (one entry a row; server::RowCost) - the
-  // scheduler then deals the drafts for the most expected ids per cost within the budget; 0: no table (the deal above).
-  virtual double row_cost(const std::vector<uint32_t>& /*ks*/) { return 0; }
+  // a step's cost when its rows, of the requests in `slots`, draft `ks` (one entry a row each, the same order; plain
+  // steps in server::RowCost, the measured ms of the lists that run beside Qwen4's drafter, where a request's slot
+  // picks its row group) - the scheduler then deals the drafts for the most expected ids per cost within the budget;
+  // 0: no table (the deal above).
+  virtual double row_cost(const std::vector<uint32_t>& /*slots*/, const std::vector<uint32_t>& /*ks*/) { return 0; }
   // Replica x slots: the budget of one card's step when `active` of its rows decode - with overlaps_prefill() the
   // scheduler deals each card's rows their drafts against that card's own budget (each card runs its own step).
   virtual uint32_t card_row_budget(uint32_t /*card*/, uint32_t active) { return row_budget(active); }

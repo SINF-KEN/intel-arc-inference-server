@@ -38,6 +38,8 @@
 //   GEMV_KMAJOR  LAYOUT 2: the 256-byte [16 k][16 n] tiles ordered [K/16][N/16] instead of
 //                [N/16][K/16] (gemv_i8w.cl's knob of the same name; set at an output head's width while
 //                loader::kInt8HeadKMajor holds) - the same tiles and arithmetic in the same order: bitwise
+//   COLS_SG, NT, WPF, XA2D  the column sub-groups a work-group, the column tiles a sub-group, the weights a group
+//                ahead, the rows by 2D block reads (at their defines below): thread shape and load path only - bitwise
 //   (256 GRF is the ocloc option -cl-intel-256-GRF-per-thread on the variant's line, not a define)
 //
 // **Property R (held by tests/kernels/gemm_sm_test.cc at every built M):** a DPAS output
@@ -114,6 +116,32 @@
 #endif
 #define KSL WG_KSL
 #endif
+// COLS_SG n: the column sub-groups a work-group when not the form's own (4 grid split-K, 2 in-work-group); NT n: the
+// 16-column tiles a sub-group (the group's A operands read once for all n, each tile's chain as at NT 1); WPF 1 (LAYOUT
+// 1): the next group's tiles read one iteration ahead into registers; XA2D 1: a row block's A operands by two 2D block
+// reads of the rows (8 rows x 16 k x 2 blocks, height M: rows past M read zero) the DPAS take in place, for 8 block
+// reads and the moves into the operand. Each is a thread shape or a load path: every column's arithmetic is the same
+// in the same order, so the output is bitwise the form without them.
+#ifdef COLS_SG
+#undef NSGN
+#define NSGN COLS_SG
+#endif
+#ifndef NT
+#define NT 1
+#endif
+#ifndef WPF
+#define WPF 0
+#endif
+#ifndef XA2D
+#define XA2D 0
+#endif
+#if (NT != 1 || defined(COLS_SG)) && (LAYOUT > 1 || SPLITK == 2 || defined(QKV_NKV) || INK_ATTN_POST || TP_FOLD_SEND || \
+                                       GEMV_TP_SEND)
+#error "gemm_sm: COLS_SG and NT are the int4 grid and in-work-group split-K forms'"
+#endif
+#if WPF && (LAYOUT != 1 || SPLITK == 2)
+#error "gemm_sm: WPF is layout 1's (grid or in-work-group split-K)"
+#endif
 
 #define SG 16
 #define WG (SG * NSGN * KSL)
@@ -134,8 +162,8 @@
 #if QKV_NKV && (LAYOUT != 2 || QKV_NKV % (SG * NSGN) != 0)
 #error "gemm_sm: grouped Q/K/V requires int8 weights and whole work-group widths"
 #endif
-#if (N % (SG * NSGN)) != 0
-#error "gemm_sm: N must be a multiple of 16 x NSGN"
+#if (N % (SG * NSGN * NT)) != 0
+#error "gemm_sm: N must be a multiple of 16 x NSGN x NT"
 #endif
 // ORD_ROUNDS (SPLITK 2, on where a sub-group has at least 4 groups of the slice): the ordered sum a round at a time -
 // round i's KSL groups (sub-group ks's i-th, groups i KSL + ks) to SLM, a barrier, and the column's first sub-group adding
@@ -209,6 +237,49 @@ inline void tp_send_stamps(__global uint* land, __local const uint* s_n, uint c)
   }
 }
 #endif
+// NORM_X (Qwen3.8's linears after a residual norm - qkv||z, q||k||v, gate||up, one card's and a tp card's rows): the
+// norm's finish (prep.cl prep_norm_finish) in the activation load. `x` is then the folded residual rows (prep_res_fold's
+// or tp_res_fold's `resid`) and two arguments follow `out`: the fold's NORM_G sums of squares a row ([NORM_G][M]) and
+// the fp32 (1 + w) weight. Every lane takes a row's rstd as the finish does (the NORM_G sums in ascending order,
+// 1 / sqrt(mean + 1e-6)) and loads x as rne_bf16(f32(resid) x rstd x w), the finish's chain, so the DPAS operands - and
+// the output - are bitwise the plain build's over the finish's x.
+// NORM_X_OUT (qkv||z, whose x a||b reads next): a third argument, the x rows, written as the finish writes them - k-group
+// g's 64 columns by the first column sub-group of work-group g (a work-group for every k-group).
+// SILU_OUT (one card's gate||up, the 2x8 work-group): prep_silu_mul's chain at SILU_S 1 as the epilogue. The work-group's
+// two column sub-groups hold a 16-column gate block and its up block (the loader's 16-column interleave), so it writes
+// the block's 16 bf16 activations silu(g) x u into `out`, read as ushort [M][N / 2], in place of the one slice.
+#ifndef NORM_X
+#define NORM_X 0
+#endif
+#ifndef NORM_X_OUT
+#define NORM_X_OUT 0
+#endif
+#ifndef SILU_OUT
+#define SILU_OUT 0
+#endif
+#ifndef NORM_G
+#define NORM_G 20
+#endif
+#if NORM_X && (LAYOUT > 1 || XA2D || defined(QKV_NKV) || defined(GATE) || TP_FOLD_SEND || GEMV_TP_SEND)
+#error "gemm_sm NORM_X: the int4 forms with the plain row read"
+#endif
+#if (NORM_X_OUT || SILU_OUT) && !NORM_X
+#error "gemm_sm NORM_X_OUT / SILU_OUT: with NORM_X"
+#endif
+#if NORM_X_OUT && (N / (SG * NSGN * NT)) < G
+#error "gemm_sm NORM_X_OUT: a work-group for every k-group"
+#endif
+#if SILU_OUT && (SPLITK != 1 || NSGN != 2 || NT != 1)
+#error "gemm_sm SILU_OUT: the 2x8 work-group, one gate and one up tile"
+#endif
+#if NORM_X
+#include "bf16.h"
+#endif
+#if SILU_OUT
+// prep.cl's silu_f32, token for token
+inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
+#endif
+
 #if SPLITK && LAYOUT == 3
 #error "gemm_sm: the 2-bit form has no in-work-group split-K"
 #endif
@@ -311,6 +382,12 @@ __kernel void gemm_sm(__global const uint* restrict w,
 #if GEMV_TP_SEND
                       , __global uint* land, __global uint* ctr
 #endif
+#if NORM_X
+                      , __global const float* restrict sumsq, __global const float* restrict norm_w
+#endif
+#if NORM_X_OUT
+                      , __global ushort* restrict x_out
+#endif
                       ) {
 #endif
   GATE_RETURN
@@ -356,15 +433,28 @@ __kernel void gemm_sm(__global const uint* restrict w,
 #if QKV_NKV
   const uint n_tile = group * NSGN + col_sg;
 #else
-  const uint n_tile = get_group_id(0) * NSGN + col_sg;
+  const uint n_tile = (get_group_id(0) * NSGN + col_sg) * NT;   // this sub-group's first tile (NT of them)
 #endif
   const uint n0 = n_tile * SG;
   const uint n = n0 + lane;
   const uint s = get_group_id(1);
   const uint gbase = s * G_PER_S + ks;
+#if NORM_X
+  // prep_norm_finish's rstd of each row
+  float rstd[ROWS];
+  for (int r = 0; r < ROWS; ++r) {
+    rstd[r] = 0.f;
+    if (r < M) {
+      float total = 0.f;
+      for (uint q = 0; q < NORM_G; ++q) total += sumsq[(size_t)q * M + r];
+      const float mean = total / (float)K;
+      rstd[r] = 1.0f / sqrt(mean + 1e-6f);
+    }
+  }
+#endif
 
-  float8 acc[RB];
-  for (int rb = 0; rb < RB; ++rb) acc[rb] = (float8)0.0f;
+  float8 acc[NT * RB];   // tile t's row block rb at t RB + rb
+  for (int e = 0; e < NT * RB; ++e) acc[e] = (float8)0.0f;
 #if SPLITK == 2 && ORD_ROUNDS
   // [round parity][K-slice sub-group][column sub-group][row block][lane]: a round's KSL groups (header, ORD_ROUNDS)
   __local float8 term[2][KSL][NSGN][RB][SG];
@@ -378,16 +468,58 @@ __kernel void gemm_sm(__global const uint* restrict w,
   char16 wn[4];
   for (int d = 0; d < 4; ++d) wn[d] = as_char16(intel_sub_group_block_read_uc16(I8_G(gbase, d)));
 #endif
+#if WPF
+  // the tiles of the sub-group's first group; the walk reads each next group's while this one's DPAS run
+  uint8 wnb[NT];
+  ushort wns[NT];
+  for (int t = 0; t < NT; ++t) {
+    __global const uint* tile = w + ((size_t)(n_tile + t) * G + gbase) * TILE_U32;
+    wnb[t] = intel_sub_group_block_read8(tile);
+    wns[t] = intel_sub_group_block_read_us((__global const ushort*)(tile + 128));
+  }
+#endif
 
   for (uint i = 0; i < G_PER_SG; ++i) {
     const uint g = gbase + i * KSL;
+#if XA2D
+    // ---- the activation rows of this group: [row block][8 d + r], row rb 8 + r of k16 step d, this lane's k ------
+    ushort xr[RB][32];
+    for (int rb = 0; rb < RB; ++rb) {
+      intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)x, (int)(K * 2u), (int)M, (int)(K * 2u),
+                                                (int2)((int)(g * GROUP), rb * 8), &xr[rb][0]);
+      intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)x, (int)(K * 2u), (int)M, (int)(K * 2u),
+                                                (int2)((int)(g * GROUP + 32u), rb * 8), &xr[rb][16]);
+    }
+#define A_OP(a, rb, d) a = as_short8(vload8(d, xr[rb]));
+#else
     // ---- the activation rows of this group: [row][k16 step], lane l = element 16 d + l -------
     ushort xa[ROWS][4];
+#if NORM_X
+    // the norm weight of this lane's four k (16 d + lane), the same for every row
+    float nw[4];
+    for (int d = 0; d < 4; ++d) nw[d] = norm_w[g * GROUP + d * SG + lane];
+#endif
     for (int r = 0; r < ROWS; ++r) {
       ushort4 v = (ushort4)0;
       if (r < M) v = intel_sub_group_block_read_us4(x + (size_t)r * K + g * GROUP);
+#if NORM_X
+      if (r < M) {
+        v.s0 = rne_bf16(bf16f(v.s0) * rstd[r] * nw[0]);
+        v.s1 = rne_bf16(bf16f(v.s1) * rstd[r] * nw[1]);
+        v.s2 = rne_bf16(bf16f(v.s2) * rstd[r] * nw[2]);
+        v.s3 = rne_bf16(bf16f(v.s3) * rstd[r] * nw[3]);
+      }
+#endif
       xa[r][0] = v.s0; xa[r][1] = v.s1; xa[r][2] = v.s2; xa[r][3] = v.s3;
     }
+#if NORM_X_OUT
+    if (col_sg == 0 && g == get_group_id(0))
+      for (int r = 0; r < M; ++r)
+        intel_sub_group_block_write_us4(x_out + (size_t)r * K + g * GROUP,
+                                        (ushort4)(xa[r][0], xa[r][1], xa[r][2], xa[r][3]));
+#endif
+#define A_OP(a, rb, d) A_OPERAND(a, xa, rb, d)
+#endif
 #if LAYOUT == 2
     // ---- int8: four 256-byte [16 k][16 n] tiles, k16 steps 4 g .. 4 g + 3 -------------------
 #if GEMV_KMAJOR
@@ -414,7 +546,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
       b.s7 = (int)(int_bf16_hi(c.sf) | int_bf16_lo(c.se));
       for (int rb = 0; rb < RB; ++rb) {
         short8 a;
-        A_OPERAND(a, xa, rb, d)
+        A_OP(a, rb, d)
         acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, acc[rb]);
       }
     }
@@ -436,7 +568,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
       b.s4 = PAIR2(w0, 4); b.s5 = PAIR2(w0, 5); b.s6 = PAIR2(w0, 6); b.s7 = PAIR2(w0, 7);
       for (int rb = 0; rb < RB; ++rb) {
         short8 a;
-        A_OPERAND(a, xa, rb, d)
+        A_OP(a, rb, d)
         gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
 #if DEQ
         sacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, (int8)(0x3F803F80), sacc[rb]);
@@ -449,54 +581,67 @@ __kernel void gemm_sm(__global const uint* restrict w,
     for (int rb = 0; rb < RB; ++rb) acc[rb] += gacc[rb] * scale;
 #endif
 #else
-    // ---- int4: the group's eight u32 rows of this lane's column and its scale -----------------
-    uint wv[8];
-    float scale;
+    // ---- int4: per tile of the sub-group (n_tile + t, column n + 16 t), the group's eight u32 rows of this lane's
+    // column and its scale
+    for (int t = 0; t < NT; ++t) {
+      uint wv[8];
+      float scale;
 #if LAYOUT == 0
 #if BLK2D
-    intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
-                                              (int)(N * 4u), (int2)((int)n0, (int)(g * 8u)), wv);
+      intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)w, (int)(N * 4u), (int)(K / 8u),
+                                                (int)(N * 4u), (int2)((int)(n0 + t * SG), (int)(g * 8u)), wv);
 #else
-    for (int j = 0; j < 8; ++j) wv[j] = w[(size_t)(g * 8 + j) * N + n];
+      for (int j = 0; j < 8; ++j) wv[j] = w[(size_t)(g * 8 + j) * N + n + t * SG];
 #endif
-    scale = (float)scales[(size_t)g * N + n];
+      scale = (float)scales[(size_t)g * N + n + t * SG];
 #else
-    __global const uint* tile = w + ((size_t)n_tile * G + g) * TILE_U32;
-    const uint8 blk = intel_sub_group_block_read8(tile);
-    wv[0] = blk.s0; wv[1] = blk.s1; wv[2] = blk.s2; wv[3] = blk.s3;
-    wv[4] = blk.s4; wv[5] = blk.s5; wv[6] = blk.s6; wv[7] = blk.s7;
-    scale = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tile + 128)));
-#endif
-    // Dequantised once into the B operand, used by every row block; the group's DPAS chain from
-    // zero, then the g64 scale in fp32 (the checkpoint's semantics - no scale folded into bf16).
-    float8 gacc[RB];
-    for (int rb = 0; rb < RB; ++rb) gacc[rb] = (float8)0.0f;
-    for (int d = 0; d < 4; ++d) {
-      const uint w0 = wv[2 * d], w1 = wv[2 * d + 1];
-      int8 b;
-      b.s0 = pair_bf16(w0, 0); b.s1 = pair_bf16(w0, 1); b.s2 = pair_bf16(w0, 2); b.s3 = pair_bf16(w0, 3);
-      b.s4 = pair_bf16(w1, 0); b.s5 = pair_bf16(w1, 1); b.s6 = pair_bf16(w1, 2); b.s7 = pair_bf16(w1, 3);
-      for (int rb = 0; rb < RB; ++rb) {
-        short8 a;
-        A_OPERAND(a, xa, rb, d)
-        gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
+#if WPF
+      const uint8 blk = wnb[t];
+      scale = (float)as_half(wns[t]);
+      if (i + 1 < G_PER_SG) {
+        __global const uint* next = w + ((size_t)(n_tile + t) * G + g + KSL) * TILE_U32;
+        wnb[t] = intel_sub_group_block_read8(next);
+        wns[t] = intel_sub_group_block_read_us((__global const ushort*)(next + 128));
       }
-    }
+#else
+      __global const uint* tile = w + ((size_t)(n_tile + t) * G + g) * TILE_U32;
+      const uint8 blk = intel_sub_group_block_read8(tile);
+      scale = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tile + 128)));
+#endif
+      wv[0] = blk.s0; wv[1] = blk.s1; wv[2] = blk.s2; wv[3] = blk.s3;
+      wv[4] = blk.s4; wv[5] = blk.s5; wv[6] = blk.s6; wv[7] = blk.s7;
+#endif
+      // Dequantised once into the B operand, used by every row block; the group's DPAS chain from
+      // zero, then the g64 scale in fp32 (the checkpoint's semantics - no scale folded into bf16).
+      float8 gacc[RB];
+      for (int rb = 0; rb < RB; ++rb) gacc[rb] = (float8)0.0f;
+      for (int d = 0; d < 4; ++d) {
+        const uint w0 = wv[2 * d], w1 = wv[2 * d + 1];
+        int8 b;
+        b.s0 = pair_bf16(w0, 0); b.s1 = pair_bf16(w0, 1); b.s2 = pair_bf16(w0, 2); b.s3 = pair_bf16(w0, 3);
+        b.s4 = pair_bf16(w1, 0); b.s5 = pair_bf16(w1, 1); b.s6 = pair_bf16(w1, 2); b.s7 = pair_bf16(w1, 3);
+        for (int rb = 0; rb < RB; ++rb) {
+          short8 a;
+          A_OP(a, rb, d)
+          gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
+        }
+      }
 #if SPLITK == 2 && ORD_ROUNDS
-    for (int rb = 0; rb < RB; ++rb) term[i & 1][ks][col_sg][rb][lane] = gacc[rb];
-    term_scale[i & 1][ks][col_sg][lane] = scale;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (ks == 0)   // round i's groups i KSL .. i KSL + KSL - 1, in group order
-      for (uint j = 0; j < KSL; ++j) {
-        const float sc = term_scale[i & 1][j][col_sg][lane];
-        for (int rb = 0; rb < RB; ++rb) acc[rb] += term[i & 1][j][col_sg][rb][lane] * sc;
-      }
+      for (int rb = 0; rb < RB; ++rb) term[i & 1][ks][col_sg][rb][lane] = gacc[rb];
+      term_scale[i & 1][ks][col_sg][lane] = scale;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      if (ks == 0)   // round i's groups i KSL .. i KSL + KSL - 1, in group order
+        for (uint j = 0; j < KSL; ++j) {
+          const float sc = term_scale[i & 1][j][col_sg][lane];
+          for (int rb = 0; rb < RB; ++rb) acc[rb] += term[i & 1][j][col_sg][rb][lane] * sc;
+        }
 #elif SPLITK == 2
-    for (int rb = 0; rb < RB; ++rb) term[g - s * G_PER_S][col_sg][rb][lane] = gacc[rb];
-    term_scale[g - s * G_PER_S][col_sg][lane] = scale;
+      for (int rb = 0; rb < RB; ++rb) term[g - s * G_PER_S][col_sg][rb][lane] = gacc[rb];
+      term_scale[g - s * G_PER_S][col_sg][lane] = scale;
 #else
-    for (int rb = 0; rb < RB; ++rb) acc[rb] += gacc[rb] * scale;
+      for (int rb = 0; rb < RB; ++rb) acc[t * RB + rb] += gacc[rb] * scale;
 #endif
+    }
 #endif
   }
 #if SPLITK == 2 && ORD_ROUNDS
@@ -510,25 +655,44 @@ __kernel void gemm_sm(__global const uint* restrict w,
   }
 #endif
 
-  // ---- the end of the K walk: acc[rb].s(r) = row rb*8 + r, column n ---------------------------
+  // ---- the end of the K walk: acc[t RB + rb].s(r) = row rb*8 + r, column n + 16 t -------------
 #if SPLITK == 1
-  __local float red[KSL][NSGN][ROWS][SG];
+  __local float red[KSL][NSGN * NT][ROWS][SG];
 #if GEMV_TP_SEND
   const uint c = s * (N / (SG * NSGN)) + get_group_id(0);
   __local uint s_n[M];
   if (get_local_id(0) == 0)
     for (uint m = 0; m < M; ++m) s_n[m] = tp_next(ctr, c, m);
 #endif
-  for (int rb = 0; rb < RB; ++rb)
-    for (int r = 0; r < 8; ++r) red[ks][col_sg][rb * 8 + r][lane] = f8(acc[rb], r);
+  for (int t = 0; t < NT; ++t)
+    for (int rb = 0; rb < RB; ++rb)
+      for (int r = 0; r < 8; ++r) red[ks][col_sg * NT + t][rb * 8 + r][lane] = f8(acc[t * RB + rb], r);
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint e = ks; e < M; e += KSL) {
-    float v = red[0][col_sg][e][lane];
-    for (uint j = 1; j < KSL; ++j) v += red[j][col_sg][e][lane];
+#if SILU_OUT
+  // a row a sub-group: the gate column (column sub-group 0's) and the up column (1's) summed over the K slices as below,
+  // then prep_silu_mul's chain at SILU_S 1, its 0.f + the slice included
+  for (uint e = sg; e < M; e += KSL * NSGN) {
+    float vg = red[0][0][e][lane], vu = red[0][1][e][lane];
+    for (uint j = 1; j < KSL; ++j) {
+      vg += red[j][0][e][lane];
+      vu += red[j][1][e][lane];
+    }
+    float ga = 0.f, ua = 0.f;
+    ga += vg;
+    ua += vu;
+    const ushort g_b = rne_bf16(ga), u_b = rne_bf16(ua);
+    const ushort s_b = rne_bf16(silu_f32(bf16f(g_b)));
+    ((__global ushort*)out)[(size_t)e * (N / 2) + get_group_id(0) * SG + lane] = rne_bf16(bf16f(s_b) * bf16f(u_b));
+  }
+#else
+  for (uint e = ks; e < M; e += KSL)
+  for (int t = 0; t < NT; ++t) {
+    float v = red[0][col_sg * NT + t][e][lane];
+    for (uint j = 1; j < KSL; ++j) v += red[j][col_sg * NT + t][e][lane];
 #if LAYOUT == 2
     v *= scales[n];
 #endif
-    out[((size_t)s * M + e) * N + n] = v;
+    out[((size_t)s * M + e) * N + n + t * SG] = v;
 #if GEMV_TP_SEND
     land[(s_n[e] & 1u) * DATA_WORDS + ((size_t)s * M + e) * N + n] = as_uint(v);
 #endif
@@ -544,6 +708,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
     }
 #endif
   }
+#endif
 #if GEMV_TP_SEND
   tp_send_stamps(land, s_n, c);
 #endif
@@ -582,7 +747,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
         out[(size_t)m * N + n] = f8(acc[rb], r) * cs;
 #endif
 #else
-        out[((size_t)s * M + m) * N + n] = f8(acc[rb], r);
+        for (int t = 0; t < NT; ++t) out[((size_t)s * M + m) * N + n + t * SG] = f8(acc[t * RB + rb], r);
 #endif
       }
     }

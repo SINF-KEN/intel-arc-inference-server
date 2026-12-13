@@ -20,7 +20,9 @@ On Qwen3.8-27B, one card, served by `b70-serve` with MTP on, it reads a prompt 1
 | 60,609 | 1,395 | 1,687 | 1,985 | 1.42x |
 | 122,435 | 1,072 | 1,234 | 1,500 | 1.40x |
 
-Two cards (`tp`) run the same form; they have not been timed or gated with it yet (see "Tensor parallel").
+The prompt pass alone (`b70-decode --bench`, no drafter, no prefix cache) reads a 4k prompt at 3,276 t/s on one
+card and 4,968 on two cards (`tp`), which run the same form (see "Tensor parallel");
+[benchmarks.md](benchmarks.md#qwen38-27b) has the 32k figures.
 
 What it costs, measured against the bf16 prompt pass on the same server: none of 12 long tool calls that copy exact
 text (8k to 99k tokens) came out different; the most likely next token differed at 3 of 585 positions over 4k to
@@ -46,7 +48,9 @@ PREFILL, per linear layer, per chunk, on the fly:
 
 Nothing new is quantised. The file is the original `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ`: W4A16 (4-bit
 weights, 16-bit activations) is what is stored, and W8A8 is what prefill computes, rebuilt from the stored weights
-on the fly for every 1024-column slab of every chunk. XMX is Intel's name for the matrix engines that run the DPAS
+on the fly for every 1024-column slab of every chunk. Where the memory plan leaves room on the card, the int8 slabs
+of as many layers as fit are built once and held for the session instead, so those linears skip the rebuild; the
+planned context does not change. XMX is Intel's name for the matrix engines that run the DPAS
 (dot-product-accumulate-systolic) instruction.
 
 The rotation is R = D x blockdiag(H_1024) / 32: random signs times a Walsh-Hadamard transform over each block of
@@ -65,8 +69,8 @@ gated delta-net's input and output projections, and attention's q‖k‖v and o_
 rotation. Only the gated delta-net's small a‖b projection and the output head stay bf16.
 
 On one card, a short chunk (640 rows or fewer) runs every linear in bf16 instead;
-under `tp` it stays h8. The h8 path rebuilds every weight as rotated int8 on each chunk, whatever its length, so a
-30-row chunk paid a full chunk's weight rebuild. The bf16 short-chunk GEMMs read the int4 weights directly and
+under `tp` it stays h8. The h8 path rebuilds every weight it does not hold as rotated int8 on each chunk, whatever
+its length, so a 30-row chunk pays a full chunk's weight rebuild. The bf16 short-chunk GEMMs read the int4 weights directly and
 spread the few rows over every core. The MLP of a 16-row chunk then takes 46 ms instead of 244 ms (all 64 layers),
 and a 512-row chunk takes 239 to 256 ms instead of 257 to 268. At 768 rows the two paths tie, and above that h8 is
 faster. The 640-row bound was measured on the MLP; the mixer linears follow it. This matters because the prefix
@@ -80,13 +84,14 @@ passes that gate 32 of 32 and the measurements in "Quality" below, so it is the 
 
 Mixture-of-experts models (MoE: each token is routed to a few of many expert MLPs) run no h8
 linears at all. Under `l0-int8` their dense linears, router and GDN a‖b projection stay bf16 as on `l0`, and only
-the routed experts take an int8 form: W4A8, the int4 weights against activations quantised to int8 per token and
-per 64-wide group of k, with no rotation. The dense linears stay bf16 because an int8 dense linear could flip a
+the experts take an int8 form: W4A8, the int4 weights against activations quantised to int8 per token and per
+64-wide group of k, with no rotation. Gate‖up and down both run on the int8 matrix engine (`pf_moe_i8.cl`), reading
+the chunk's rows in place through the sort's row table; the shared expert's hidden row stays bf16 for its down. The dense linears stay bf16 because an int8 dense linear could flip a
 near-tie between two experts in the router.
 
 Qwen3.8-Flash-Next and Qwen4-35B-A3B run `l0-int8` on the same kernels, in the MoE form: the four int4 dense
 linears of the mixers (the GDN projections and the sparse-attention projections) run h8, with K zero-extended to whole
-1024-column blocks (as under `tp`), and the routed experts' gate‖up run W4A8. Everything else
+1024-column blocks (as under `tp`), and the experts run W4A8 as above. Everything else
 keeps the `l0` kernels. On an int8 KV cache, a
 sparse-attention layer scores a chunk's rows in int8 when the chunk has no dense rows. Inkling 2 Mini runs its
 linears in int8 as well, at a 256-wide rotation (`ink_int8.cl`): its hidden size 2304 is nine 256 blocks, not whole
@@ -204,7 +209,8 @@ Measured idle on both cards with an earlier build of this all-linears form, inte
 | 16384 | 2673.31 | 3047.73 (+14.0 %) |
 
 On that build the TP gate's one differing row, `t2_explain-loader` row 32, picked a token 2.55 bf16 ulps below the
-f32 top, inside the near-miss bar. The current build has not been timed or gated on two cards yet, under `tp`.
+f32 top, inside the near-miss bar. The current build reads a 4k prompt at 4,968 t/s and a 32k one at 4,111 on two
+cards (`b70-decode --bench`), each card holding its int8 slabs in the memory its plan leaves free.
 
 ## Limits
 
@@ -225,8 +231,8 @@ reference than bf16's, which is why it is never the default.
 Everything else works on either prefill backend: flash attention and 128k context, prefix caching, MTP and the other
 proposers (DFlash, prompt lookup). On one card Qwen3.8 prefills in 4096-row chunks where the memory plan has room (`--max-len auto` sizes the
 context for them on both backends), and both passes run them to the prompt's end, so a follow-up turn restarts at
-most 4095 positions back. `l0-int8` requantises the weights once a chunk, so a 4k prompt in two 2048-row chunks paid
-it twice (a cold 4k prompt's first token 1.49 -> 1.33 s, 32k 13.61 -> 12.45 s at 4096 rows); the bf16 pass gains less
+most 4095 positions back. `l0-int8` requantises the weights it does not hold once a chunk, so a 4k prompt in two
+2048-row chunks paid it twice (a cold 4k prompt's first token 1.49 -> 1.33 s, 32k 13.61 -> 12.45 s at 4096 rows); the bf16 pass gains less
 (4k 2.18 -> 2.04 s, 16k and 32k level).
 
 Short prompts have their own kernels on both backends: prefix caching and the short-chunk kernels remove the fixed

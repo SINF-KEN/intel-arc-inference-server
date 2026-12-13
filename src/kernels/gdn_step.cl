@@ -366,11 +366,14 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 
 // RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS requests in one launch, grid
-// dimension 2 the request. Request z's rows are rows z M .. z M + M - 1 of the partials, a||b and gdn_o (the row lists'
-// kVerifyRows rows a request, back to back), its Control, conv ring, state and pending rows the z-th of the pointer
+// dimension 2 the request. The segment table is two words after the pointers: byte z of `run_r0` is request z's first
+// row in the list and byte z of `run_n` its rows (the list's runs, back to back: 4 rows each, or beside the drafter 8
+// and 4); request z's rows are rows run_r0 .. run_r0 + run_n - 1 of the partials, a||b and gdn_o, at most M (the
+// build's rows: the widest run's), and its Control, conv ring, state and pending rows are the z-th of the pointer
 // arguments (request 0 the plain arguments, 1.. the RUNS - 1 after them). A work-group runs exactly the one-sequence
-// kernel's code on its request's buffers, so every request is bitwise its own launch; the requests' work-groups share
-// nothing. One launch a layer in place of one a request: q4m's row list ran 4 x 30 launches of 192 work-groups.
+// kernel's code on its request's buffers at its run's rows, so every request is bitwise its own launch at its rows;
+// the requests' work-groups share nothing. One launch a layer in place of one a request: q4m's row list ran 4 x 30
+// launches of 192 work-groups.
 #ifdef RUNS
 #if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0) || RUNS < 2 || RUNS > 4
 #error "gdn_step RUNS: the one-sequence DEFERRED build, 2..4 requests"
@@ -378,16 +381,18 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 
 // GDN_COLS (with DEFERRED, not BATCH_ROWS or ROW0): a work-item a whole state column. Work-group (h, c) owns columns
-// [GDN_COLS c, GDN_COLS c + GDN_COLS) of head h, the grid (HEADS, DIM / GDN_COLS); work-item lid < GDN_COLS holds its
-// column's 128 k-rows in registers (the 256-register file) and takes both contractions alone: the 16 bands' ascending-kk
-// fma chains side by side, then band_sum's pairwise tree over them in registers - the band-tree kernel's values, bit
-// for bit, with no SLM and no barrier a row. A row's kf and qf reach the column work-items a word a lane and every lane
-// by sub_group_broadcast; row m's update, its o and row m + 1's decay and kv are one pass over the column. The column
-// work-items read their columns and replay the committed rows (kf, v and scalars straight from the pending rows) while
-// the other work-items convolve; each row's two l2norms are then a sub-group's (section 3a's tree, its last strides by
-// xor shuffle) and its decay and beta one lane's, shared through SLM - two barriers a step. The band-tree build at 8
-// rows spent a barrier, two SLM trees and every work-item's head scalars a row: qwen4exp_kernels_test --bench-gdn-cols,
-// Qwen4-35B-A3B's 16 / 32 heads, 8 rows 39.9 -> 17.4 us a layer, the tp card's 8 / 16 21.4 -> 11.1.
+// [GDN_COLS c, GDN_COLS c + GDN_COLS) of head h, the grid (HEADS, DIM / GDN_COLS) - 64 or 128 columns, whichever keeps
+// the grid in one wave (kernels::gdn_defer_cols; a column's arithmetic is the same at both); work-item lid < GDN_COLS
+// holds its column's 128 k-rows in registers (the 256-register file) and takes both contractions alone: the 16 bands'
+// ascending-kk fma chains side by side, then band_sum's pairwise tree over them in registers - the band-tree kernel's
+// values, bit for bit, with no SLM and no barrier a row. A row's kf and qf reach the column work-items a word a lane
+// and every lane by sub_group_broadcast; row m's update, its o and row m + 1's decay and kv are one pass over the
+// column. The column work-items read their columns and replay the committed rows (kf, v and scalars straight from the
+// pending rows) while the other work-items convolve; each row's two l2norms are then a sub-group's (section 3a's tree,
+// its last strides by xor shuffle) and its decay and beta one lane's, shared through SLM - two barriers a step. The
+// band-tree build at 8 rows spent a barrier, two SLM trees and every work-item's head scalars a row:
+// qwen4exp_kernels_test --bench-gdn-cols, Qwen4-35B-A3B's 16 / 32 heads, 8 rows 39.9 -> 17.4 us a layer, the tp card's
+// 8 / 16 21.4 -> 11.1.
 // With BATCH_ROWS (the 2..8-row lists of several sequences): the first run's sequence is read and replayed before
 // section 1 as the one sequence's is, each later run's at its turn in section 3 (its state from `src`, its pending rows
 // from its slot's), and every run's rows go through the same column chain - no barrier between runs, the rows' SLM
@@ -402,6 +407,28 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #define NBAND (DIM / BAND_K)
+#endif
+
+// TREE (with GDN_COLS, the one-sequence DEFERRED build, not BATCH_ROWS / ROW0 / RUNS / GDN_PREP): the list's rows are a
+// draft tree (src/kernels/tree_desc.h, in ctrl's words from CTRL_TREE) - row 0 the anchor, each other row a child of
+// an earlier one. The kernel takes a ninth argument after `pend`: `tree_x`, fp32 [TREE_SLOTS][HEADS][DIM][DIM], the
+// saved states (reused by every layer: the layers run in order). The committed rows' replay is the DEFERRED build's
+// (the commit leaves the accepted path in rows 0..j). Then only the tree's TREE_ROWS rows run: each row's conv window
+// is its ancestors - the rows at depth d - 3 .. d - 1, TREE_ANC's bits (their raw bf16 from the partials), the ring
+// at position pos + d - k where that is below the anchor's depth (below position 0: 0) - and its recurrence starts
+// from its parent's state after the parent's row. The column chain follows TREE_SCHED: a step with a restore slot
+// first loads the column saved there, a step with a save slot stores the column after its row (heavy-last
+// depth-first order, runtime::tree_schedule: at most TREE_SLOTS saved at once). Each row's outputs - gdn_o, its
+// pending recurrence inputs and its conv input to the ring at (pos + m) % RING - stay at its list index m. A row's
+// operations are the chain's: its decay and kv on the carried column, then its update and o (col_rows fuses the
+// next row's decay and kv into the same pass over the column; per cell the same operations in the same order), so a
+// chain tree (parent m - 1, depth m, steps 0..n - 1 with no save or restore) is bitwise gdn_step_defer_M<M>.
+#ifdef TREE
+#if !defined(GDN_COLS) || !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0) || defined(RUNS) || \
+    defined(GDN_PREP) || !defined(CTRL_TREE) || M > 16
+#error "gdn_step TREE: the one-sequence DEFERRED column build at up to 16 rows, with CTRL_TREE"
+#endif
+#include "tree_desc.h"
 #endif
 
 // GDN_PREP (with WIDE_ROWS): the 16- and 32-row steps in two launches. gdn_rows_prep - a work-group a (k-head, row) -
@@ -422,6 +449,28 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #define PREP_V (2 * (PREP_S + WIDE_ROWS * HEADS * 2))   /* in ushorts */
 #endif
 
+// GDN_ROW1 (default on in the one-row plain step: M 1, not DEFERRED, SPEC_SLOTS, BATCH_ROWS or ROW0 - every model's
+// plain decode list, one card and tp): the step's barriers and memory waits cut the way the column builds cut them,
+// every value the per-row form's. (1) The state tile is read before section 1, so its loads are in flight under the
+// conv's reads of the partials and the ring instead of after section 1's barrier. (2) The q and k l2norms are a
+// sub-group each (GDN_COLS' section 3a: word strides 64 .. 16, then lanes by xor - the same tree), one barrier in place
+// of nine. (3) The kv and o trees are band_sum's in registers (NORMS_BATCHED), one barrier each in place of five. The
+// recurrence and its rounding are unchanged: bitwise (GDN_ROW1 0 is the form before, the _T0 twins of
+// qwen4exp_kernels_test --bench-gdn-row1).
+#ifndef GDN_ROW1
+#if M == 1 && !defined(DEFERRED) && !defined(SPEC_SLOTS) && !defined(BATCH_ROWS) && !defined(ROW0)
+#define GDN_ROW1 1
+#else
+#define GDN_ROW1 0
+#endif
+#endif
+#if GDN_ROW1
+#if M != 1 || defined(DEFERRED) || defined(SPEC_SLOTS) || defined(BATCH_ROWS) || defined(ROW0) || defined(GDN_COLS)
+#error "gdn_step GDN_ROW1: the one-row plain step"
+#endif
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#endif
+
 // ---------------------------------------------------------------------------
 // NORMS_BATCHED: the SPEC_SLOTS builds at M >= 2, and (verify-cost-m8) every DEFERRED build
 // ---------------------------------------------------------------------------
@@ -432,7 +481,7 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 // has passed row m - 1's barriers - after its last read of row m - 2's - before that write. Arithmetic, and so every
 // row's state, gdn_o and ring, is bitwise the per-row form's (gdn_step_slots_test). Every other build (M = 1 but
 // DEFERRED's, the plain and BATCH_ROWS builds) preprocesses to the tokens it always had: QF / KF / KVR / OR expand to the old names.
-#if (defined(SPEC_SLOTS) && M > 1) || defined(DEFERRED)
+#if (defined(SPEC_SLOTS) && M > 1) || defined(DEFERRED) || GDN_ROW1
 #define NORMS_BATCHED 1
 #define QF(i) rq[m][i]
 #define KF(i) rk[m][i]
@@ -570,6 +619,51 @@ inline void col_rows(float* S, uint m0, uint m1, __local const float (*rk)[DIM],
     gdn_o[((size_t)m * HEADS + h) * DIM + col] = o;
   }
 }
+#ifdef TREE
+// The tree's rows on a column in the schedule's order (header, TREE): a restore loads the column saved in its slot,
+// then the row's decay and kv, its update and o, and a save stores the column after it. Where the next step continues
+// on this row's column (no save here, no restore there) its decay and kv ride in this row's pass, as col_rows' do: a
+// pass a row, not two.
+inline void col_tree(float* S, __global const uchar* restrict tr, uint n, __local const float (*rk)[DIM],
+                     __local const float (*rq)[DIM], __local const ushort (*xv)[DIM], __local const float (*hs)[M],
+                     __global float* restrict gdn_o, __global float* restrict tree_x, uint h, uint col, uint lane) {
+  float kd[DIM / SG], qd[DIM / SG], kd1[DIM / SG], kv, o;
+  bool have_kv = false;   // this row's decay and kv already applied (the previous step's pass)
+  for (uint s = 0; s < n; ++s) {
+    const uint m = tr[TREE_SCHED + 4 * s], rs = tr[TREE_SCHED + 4 * s + 1], sv = tr[TREE_SCHED + 4 * s + 2];
+    if (rs != TREE_NONE) {
+      __global const float* restrict x = tree_x + ((size_t)rs * HEADS + h) * DIM * DIM + col;
+      __attribute__((opencl_unroll_hint))
+      for (uint k = 0; k < DIM; ++k) S[k] = x[(size_t)k * DIM];
+    }
+    __attribute__((opencl_unroll_hint))
+    for (uint j = 0; j < DIM / SG; ++j) qd[j] = rq[m][j * SG + lane];
+    if (!have_kv) {
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) kd[j] = rk[m][j * SG + lane];
+      col_pass(S, false, kd, 0.0f, false, kd, &o, true, hs[0][m], kd, &kv);
+    }
+    const float dl = (bf16f(xv[m][col]) - kv) * hs[1][m];
+    const uint m1 = s + 1 < n ? tr[TREE_SCHED + 4 * (s + 1)] : 0u;
+    have_kv = s + 1 < n && sv == TREE_NONE && tr[TREE_SCHED + 4 * (s + 1) + 1] == TREE_NONE;
+    if (have_kv) {
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) kd1[j] = rk[m1][j * SG + lane];
+      col_pass(S, true, kd, dl, true, qd, &o, true, hs[0][m1], kd1, &kv);
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
+    } else {
+      col_pass(S, true, kd, dl, true, qd, &o, false, 0.0f, kd, &kv);
+    }
+    gdn_o[((size_t)m * HEADS + h) * DIM + col] = o;
+    if (sv != TREE_NONE) {
+      __global float* restrict x = tree_x + ((size_t)sv * HEADS + h) * DIM * DIM + col;
+      __attribute__((opencl_unroll_hint))
+      for (uint k = 0; k < DIM; ++k) x[(size_t)k * DIM] = S[k];
+    }
+  }
+}
+#endif
 #endif
 
 // silu(x) = x / (1 + exp(-x)), plain `exp` (not `native_exp`) - prep.cl's.
@@ -598,6 +692,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #ifdef DEFERRED
                        , __global uchar* restrict pend
 #endif
+#ifdef TREE
+                       , __global float* restrict tree_x
+#endif
 #ifdef GDN_PREP
                        , __global const float* restrict prep
 #endif
@@ -610,18 +707,21 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
                        __global const uint* restrict ctrl2, __global ushort* restrict conv_ring2,
                        __global float* restrict state2, __global uchar* restrict pend2,
                        __global const uint* restrict ctrl3, __global ushort* restrict conv_ring3,
-                       __global float* restrict state3, __global uchar* restrict pend3
+                       __global float* restrict state3, __global uchar* restrict pend3,
+                       const uint run_r0, const uint run_n
 #endif
                        ) {
 #ifdef RUNS
-  {   // request z's buffers and rows (header, RUNS); uniform across the work-group
-    const uint z = get_group_id(2);
-    if (z == 1) ctrl = ctrl1, conv_ring = conv_ring1, state = state1, pend = pend1;
-    if (z == 2) ctrl = ctrl2, conv_ring = conv_ring2, state = state2, pend = pend2;
-    if (z == 3) ctrl = ctrl3, conv_ring = conv_ring3, state = state3, pend = pend3;
-    qkvz_partials += (size_t)z * M * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
-    ab_out += (size_t)z * M * AB_STRIDE;
-    gdn_o += (size_t)z * M * HEADS * DIM;
+  // request z's buffers and rows (header, RUNS); uniform across the work-group
+  const uint run_z = get_group_id(2), run_rows = (run_n >> (8 * run_z)) & 0xFFu;
+  {
+    const uint r0 = (run_r0 >> (8 * run_z)) & 0xFFu;
+    if (run_z == 1) ctrl = ctrl1, conv_ring = conv_ring1, state = state1, pend = pend1;
+    if (run_z == 2) ctrl = ctrl2, conv_ring = conv_ring2, state = state2, pend = pend2;
+    if (run_z == 3) ctrl = ctrl3, conv_ring = conv_ring3, state = state3, pend = pend3;
+    qkvz_partials += (size_t)r0 * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
+    ab_out += (size_t)r0 * AB_STRIDE;
+    gdn_o += (size_t)r0 * HEADS * DIM;
   }
 #endif
   const uint h = get_group_id(0);          // v-head
@@ -652,6 +752,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #endif
 #ifdef GDN_COLS
   __local float hs[2][M];                  // the rows' decay and beta (header, GDN_COLS)
+#endif
+#ifdef TREE
+  __local ushort raw_s[M][CH_PER_WG];      // the rows' raw conv inputs, each channel's by its work-item (header, TREE)
 #endif
 
 #if defined(ROW0)
@@ -696,6 +799,18 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   }
 #endif
   if (n_act > M) n_act = M;                // the compiled variant is the ceiling
+#ifdef RUNS
+  if (n_act > run_rows) n_act = run_rows;  // and the run's rows (header, RUNS)
+#endif
+#ifdef TREE
+  __global const uchar* restrict tr = (__global const uchar*)(ctrl + CTRL_TREE);
+  n_act = min(n_act, *(__global const uint*)(tr + TREE_ROWS));   // the tree's rows only (header, TREE)
+  uint td[4], ta[8];                       // its depths and ancestor masks, in registers for the conv
+  __attribute__((opencl_unroll_hint))
+  for (uint i = 0; i < 4; ++i) td[i] = ((__global const uint*)(tr + TREE_DEPTH))[i];
+  __attribute__((opencl_unroll_hint))
+  for (uint i = 0; i < 8; ++i) ta[i] = ((__global const uint*)(tr + TREE_ANC))[i];
+#endif
 #ifndef DEFERRED
   if (n_act == 0) return;                  // uniform across the work-group
 #endif
@@ -706,6 +821,15 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   // are its own registers and only the pre-step history touches the ring.
   // -------------------------------------------------------------------------
   const uint kh = h / V_PER_K;             // repeat_interleave(·, V_PER_K): v-head -> k-head
+#if GDN_ROW1
+  // the state tile now, under section 1's reads (header, GDN_ROW1); section 2's cells
+  const size_t sbase = (size_t)h * DIM * DIM + (size_t)(sgid * BAND_K) * DIM + (c * CHUNK_V + lane);
+  float S[BAND_K][VPW];
+  for (uint kk = 0; kk < BAND_K; ++kk) {
+    S[kk][0] = state[sbase + (size_t)kk * DIM];
+    S[kk][1] = state[sbase + (size_t)kk * DIM + SG];
+  }
+#endif
 #if defined(DEFERRED) && !defined(BATCH_ROWS)
   // The previous step's committed rows (header, DEFERRED): their kf into SLM now, read after section 1's barrier.
   const uint pend_word = ctrl[CTRL_PEND];
@@ -787,6 +911,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     float win2 = p1 < 0 ? 0.0f : bf16f(conv_ring[((size_t)((uint)p1 % RING)) * CONV_ROWS + ch]);
 #endif
 
+#ifdef TREE
+    const float ring3 = win0, ring2 = win1, ring1 = win2;   // positions pos - 3 .. pos - 1 (header, TREE)
+#endif
 #ifdef GDN_COLS
     // every row's partial read before the chain (header, GDN_COLS): the list binds M rows, so rows past n_active are
     // in bounds; a read a row inside the loop waited out its latency once a row
@@ -797,6 +924,32 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     for (uint m = 0; m < M; ++m) {
       if (m >= n_act) break;
       const ushort raw_b = rne_bf16(rawp[m]);
+#ifdef TREE
+      raw_s[m][cid] = raw_b;   // read back by this work-item alone: no barrier
+      {   // the row's ancestors at depth d - 3 .. d - 1 (header, TREE): win2 the parent, win0 the great-grandparent.
+          // Its ancestors are anc[m]'s other bits, deepest the highest; their raw bf16 from SLM, where this work-item
+          // left its channel's rows; below the anchor the ring's three positions read before the rows. The tree's
+          // words come from registers (td / ta, read once): a load a row and a ring read a position took the chain
+          // tree's step from 24.9 to 32.9 us a layer, its recurrence alone ~2.
+        const int dm = (int)((td[m / 4] >> (8 * (m % 4))) & 0xFFu);
+        uint an = ((ta[m / 2] >> (16 * (m % 2))) & 0xFFFFu) & ~(1u << m);
+        float w[3];
+        __attribute__((opencl_unroll_hint))
+        for (int k = 1; k <= 3; ++k) {
+          if (dm - k >= 0) {
+            const uint a = 31u - clz(an);
+            an &= ~(1u << a);
+            w[3 - k] = bf16f(raw_s[a][cid]);
+          } else {
+            const int b = dm - k + 3;   // 0, 1, 2: positions pos - 3, pos - 2, pos - 1
+            w[3 - k] = b == 0 ? ring3 : b == 1 ? ring2 : ring1;
+          }
+        }
+        win0 = w[0];
+        win1 = w[1];
+        win2 = w[2];
+      }
+#endif
 #else
     for (uint m = 0; m < n_act; ++m) {
       // The qkv linear's bf16 output (gdn_ref.h: `raw_b`). The slice index is
@@ -858,10 +1011,10 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   // -------------------------------------------------------------------------
 #if defined(LANE_BANDS)
   const size_t sbase = (size_t)h * DIM * DIM + (size_t)(lane * BAND_K) * DIM + (c * CHUNK_V + sgid);
-#elif !defined(GDN_COLS)   // (GDN_COLS read its columns before section 1)
+#elif !defined(GDN_COLS) && !GDN_ROW1   // (GDN_COLS and GDN_ROW1 read theirs before section 1)
   const size_t sbase = (size_t)h * DIM * DIM + (size_t)(sgid * BAND_K) * DIM + (c * CHUNK_V + lane);
 #endif
-#ifndef GDN_COLS
+#if !defined(GDN_COLS) && !GDN_ROW1
   float S[BAND_K][VPW];
 #ifdef SPEC_SLOTS
   const uint live = ctrl[CTRL_LIVE] % N_SLOTS;
@@ -929,12 +1082,15 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   __global ushort* restrict pw = pend_at(pend, par ^ 1u);   // this step's rows' inputs
 #endif
 
-#if defined(GDN_COLS) && !defined(GDN_PREP)
+#if (defined(GDN_COLS) || GDN_ROW1) && !defined(GDN_PREP)
   // 3a. Every row's two l2norms, a sub-group a (row, q or k) (header, GDN_COLS): element i's square at lane i % SG,
   // word i / SG; the tree's strides 64, 32 and 16 add words within the lane, 8 .. 1 lanes by xor (lane i < stride adds
   // i + stride, the others the commuted sum, unread) - section 3a's terms, tree and rounding with no SLM between. Then
   // the rows' decay and beta, lane m of the last sub-group row m.
   for (uint t = sgid; t < 2 * n_act; t += WG_GDN / SG) {
+#if GDN_ROW1
+#pragma OPENCL FP_CONTRACT OFF
+#endif
     const uint m = t >> 1, q = (t & 1) == 0;
     float x[DIM / SG], v[DIM / SG];
     __attribute__((opencl_unroll_hint))
@@ -956,6 +1112,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
       else rk[m][j * SG + lane] = bf16f(rne_bf16(x[j] * inv));
     }
   }
+#ifdef GDN_COLS
   if (lid >= WG_GDN - SG && lid - (WG_GDN - SG) < n_act) {
     const uint m = lid - (WG_GDN - SG);
     const ushort a_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + h]);
@@ -963,6 +1120,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     hs[1][m] = 1.0f / (1.0f + exp(-bf16f(b_b)));
     hs[0][m] = exp(negA * softplus_f32(bf16f(a_b) + dt_bias));
   }
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
 #elif defined(NORMS_BATCHED) && !defined(GDN_PREP)
   // 3a. Every row's l2norm (header, NORMS_BATCHED): section 3's terms, tree and rounding, row by row in SLM.
@@ -1266,7 +1424,11 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
         psw[1] = hs[1][m];
       }
     }
+#ifdef TREE
+  if (own_col && n_act) col_tree(S, tr, n_act, rk, rq, xs[2], hs, gdn_o, tree_x, h, col, lane);
+#else
   if (own_col && n_act) col_rows(S, 0, n_act, rk, rq, xs[2], hs, gdn_o, h, col, lane);
+#endif
 #elif defined(DEFERRED)
   // The DEFERRED builds (M = 1 too): the same operations on S in the same order, one barrier a row instead of two. Row m's
   // o partials (from S after its update) and row m + 1's kv partials (from S after row m + 1's decay - the next

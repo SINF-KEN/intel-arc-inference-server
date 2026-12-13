@@ -9,13 +9,15 @@
 //                          HF cache - urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound (our AutoRound int4 export of
 //                          z-lab's drafter) or z-lab/Qwen3.8-27B-DFlash2 (loads as int8 at load); never downloaded
 //                          here
-//   --spec-max K           the deepest block, 1..7 (default 7: DFlash 2's block of 8 - 1)
+//   --spec-max K           the deepest block, 1..15 up to the drafter's block less one (default: that - 7 for DFlash
+//                          2's block of 8, 15 for DSpine's 16)
 // The drafter's linears are int4 g64 for an AutoRound int4 export, the default (its own packed linears,
 // resolve_format), else int8 (per-row RTN at load; --draft-format went in the zero-config cleanup -
 // Args::format stays the tests' seam). Its AdaptiveK cost table is MtpCost::dflash's (--spec-cost went with it).
 //
 // What is refused by the loader / the capture (with the reason): a target the drafter is not trained for
 // (model::check_dflash_target), an int4 lm_head (the draft head reads int8 or bf16 rows).
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -55,7 +57,15 @@ struct Args {
   loader::DraftFormat format = loader::DraftFormat::Int8;
   uint32_t max_k = 7;
   bool have_model = false;
+  bool have_max = false;   // --spec-max given; else resolve_format sets the drafter's block less one
+  bool dspine = false;     // the drafter's block of 16 (resolve_format)
 };
+
+// The per-round stop (server::dflash_stop) calibrates DFlash 2's 7 positions from its measured seed; a block of 16 is
+// cut by the AdaptiveK policy alone.
+inline bool draft_stop(const Args& a) {
+  return a.on && !a.dspine;
+}
 
 // --draft-model belongs to --spec dflash, and Qwen3.8's --spec dflash needs it (no default drafter).
 inline void check_flags(const Args& a) {
@@ -64,8 +74,8 @@ inline void check_flags(const Args& a) {
     throw std::runtime_error(std::string("--spec dflash needs --draft-model (the drafter's weights take "
                                          "memory from the context, so the model is your choice): --draft-model ") +
                              kPackedDrafter + " (our packed int4 drafter, 1.21 GB)");
-  if (a.on && (a.max_k == 0 || a.max_k > 7))
-    throw std::runtime_error("--spec-max with --spec dflash expects 1..7 (the drafter's block of 8)");
+  if (a.on && (a.max_k == 0 || a.max_k > 15))
+    throw std::runtime_error("--spec-max with --spec dflash expects 1..15 (the drafter's block less one)");
 }
 
 // The drafter's form from its checkpoint: an AutoRound int4 export (loader::DFlashCheckpoint::packed) loads its own
@@ -74,6 +84,8 @@ inline void resolve_format(Args& a, const model::ModelDesc* target = nullptr) {
   if (!a.on) return;
   const loader::DFlashCheckpoint ck(a.model);
   if (ck.packed()) a.format = loader::DraftFormat::Int4G64;
+  a.dspine = ck.desc().dspine();
+  if (!a.have_max) a.max_k = std::max(a.max_k, ck.desc().max_k());
   if (!target) return;
   ck.check_target(*target, target->shape(model::LinearId::LmHead).N);
   if (a.max_k > ck.desc().max_k())
@@ -86,11 +98,13 @@ inline bool candidate_head(bool int8_head) {
   return int8_head;
 }
 
-// The AdaptiveK cost table for the head and drafter forms.
-inline server::MtpCost cost(const Args& a, loader::LmHeadForm head) {
+// The AdaptiveK cost table for the head and drafter forms; `tp`: --parallel tp's (the drafter split over both cards,
+// the int8 head's halves).
+inline server::MtpCost cost(const Args& a, loader::LmHeadForm head, bool tp = false) {
   const bool i8h = head == loader::LmHeadForm::Int8;
   const unsigned format = a.format == loader::DraftFormat::Int4G64 ? 2u : a.format == loader::DraftFormat::Int8 ? 1u : 0u;
-  server::MtpCost c = server::MtpCost::dflash(i8h, format, candidate_head(i8h));
+  server::MtpCost c = tp ? (a.dspine ? server::MtpCost::tp_dspine() : server::MtpCost::tp_dflash())
+                         : a.dspine ? server::MtpCost::dspine() : server::MtpCost::dflash(i8h, format, candidate_head(i8h));
   if (c.max_k() < a.max_k)
     throw std::runtime_error("the drafter's cost table covers K up to " + std::to_string(c.max_k()) +
                              ", below --spec-max " + std::to_string(a.max_k));

@@ -10,7 +10,8 @@
 //                 [--rounds 7]
 //
 // An arm is an ocloc target with the entry pf_gemm_i8, its epilogue's binary the arm's name with _B16, _RES, _SILU or
-// _HCFIN_D<hidden> after it; a name with _M128 in it has 128-row work-groups (grid M / 128).
+// _HCFIN_D<hidden> after it; a name with _M128 in it has 128-row work-groups (grid M / 128). `name:S` (plain epilogue
+// only): an I8_SPLITK binary over S slices of K into int32 partials, then pf_gemm_i8_skred into the out.
 // Activations, weights and scales are random (kernel times do not depend on the values). Timing: each arm is the GPU
 // span between two global timestamps around its launches on the in-order list; a warm-up pass, then `rounds` rounds
 // with the arms in a rotating order. Medians.
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -146,6 +148,7 @@ int main(int argc, char** argv) {
       const uint16_t* sig = silu || hcfin ? kc.silu_table(cx) : nullptr;
       // hcfin: x's four streams, bf16 [max_m][N]
       l0::Mem xn(ctx, l0::MemKind::Device, hcfin ? size_t(max_m) * Np * 2 : 4);
+      std::unique_ptr<l0::Mem> P;   // split-K arms' int32 partials
       if (hcfin) {
         std::vector<uint16_t> h(size_t(max_m) * Np);
         std::uniform_real_distribution<float> g(-1.0f, 1.0f);
@@ -158,14 +161,28 @@ int main(int argc, char** argv) {
         l0::CmdList c = l0::CmdList::immediate(ctx);
         c.copy(xn.ptr(), h.data(), h.size() * 2);
       }
-      auto run = [&](const std::string& arm, uint32_t M) {
+      auto run = [&](const std::string& arm_s, uint32_t M) {
+        const size_t colon = arm_s.find(':');
+        const std::string arm = arm_s.substr(0, colon);
+        const uint32_t S = colon == std::string::npos ? 0 : uint32_t(std::atoi(arm_s.c_str() + colon + 1));
+        if (S != 0 && !f32) throw std::runtime_error("arm " + arm_s + ": split-K has the plain epilogue only");
         l0::Kernel& k = kc(arm + suffix, "pf_gemm_i8");
         const uint32_t wgm = hcfin || arm.find("_M128") != std::string::npos ? 128 : 256;
+        if (S != 0 && (!P || P->size() < size_t(S) * M * Np * 4))
+          P = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(S) * M * Np * 4);
         cx.timestamp(stamp);
         for (const auto& [n0, wn] : slabs) {
           void* c = f32 ? static_cast<void*>(C.as<float>() + n0)
                         : static_cast<void*>(C.as<uint16_t>() + (silu ? n0 / 2 : n0));
-          if (hcfin)
+          if (S != 0) {
+            cx.launch(k, M / wgm, wn / 256, S,
+                      {PtrArg(xq.ptr()), PtrArg(xsd.ptr()), PtrArg(w8.as<uint8_t>() + size_t(L.K) * n0),
+                       PtrArg(wsd.as<float>() + n0), PtrArg(P->ptr()), arg_val(M), arg_val(L.K), arg_val(wn),
+                       arg_val(L.K / 2), arg_val(wn), arg_val(wn)});
+            cx.launch(kc("pf_gemm_i8_skred", "pf_gemm_i8_skred"), wn / 256, M, 1,
+                      {PtrArg(P->ptr()), PtrArg(xsd.ptr()), PtrArg(wsd.as<float>() + n0), PtrArg(c), arg_val(M),
+                       arg_val(wn), arg_val(ldc), arg_val(S)});
+          } else if (hcfin)
             cx.launch(k, M / wgm, wn / 256, 1,
                       {PtrArg(xq.ptr()), PtrArg(xsd.ptr()), PtrArg(w8.ptr()), PtrArg(wsd.ptr()), PtrArg(C.ptr()),
                        arg_val(M), arg_val(L.K), arg_val(wn), arg_val(L.K / 2), arg_val(wn), arg_val(ldc),

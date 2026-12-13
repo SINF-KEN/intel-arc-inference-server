@@ -535,8 +535,12 @@ int main(int argc, char** argv) {
 
   // --- L ------------------------------------------------------------------------------
   {
-    bool l_ok = e.has_drafter() && e.max_draft() == kK && e.gdn_slots() == 8;
-    for (uint32_t M = 1; M <= kK + 1; ++M) l_ok &= e.verify_step(M).kernel_count == runtime::decode_launches(md);
+    // Qwen3.8's lists keep the committed rows pending and read no slot: one state, and the drafter's allocation is
+    // exactly a snapshot's staging (save_state's copy-engine path)
+    bool l_ok = e.has_drafter() && e.max_draft() == kK && e.gdn_slots() == (e.gdn_deferred() ? 1u : 8u);
+    l_ok &= !e.gdn_deferred() || e.drafter_slots()->size() == e.state_bytes();
+    for (uint32_t M = 1; M <= kK + 1; ++M)
+      l_ok &= e.verify_step(M).kernel_count + e.verify_step(M).folded_launches == runtime::decode_launches(md);
     l_ok &= d.draft_step()->kernel_count == runtime::dflash::draft_launches(d.desc());
     l_ok &= d.project_step().kernel_count == runtime::dflash::project_launches(d.desc());
     l_ok &= e.state_bytes() == kGdnBytes + size_t(md.gdn_layers) * 32 * 10240 * 2 + 41943040;   // + the ring

@@ -10,7 +10,8 @@
 // Inside a work-group (kv head kvh, ring block b): sub-group g is q head kvh G + g and its M = 8 rows - one DPAS row
 // block. Per key atom (16 keys, lane = key):
 //   S (8 rows x 16 keys) = sum over the HD / 16 dim atoms of DPAS(q atom, K atom) with q = hi + mid + lo (split3: an
-//     fp32 q's 24 bits in three bf16 terms; hi, mid, lo in that order); K straight from the ring row (a key's
+//     fp32 q's 24 bits in three bf16 terms; hi, mid, lo in that order - the ring forms read them as df_qkv_prep
+//     wrote them after q's fp32 rows, [M / 8][NH][HD / 16][3][8][16], one block read an operand); K straight from the ring row (a key's
 //     16 dims are its lane's 8 packed words, the B operand's layout); s = S * scale, -INF outside the row's window or
 //     the block's live positions, or for a row past K - df_attn.cl's masks.
 // The scores go to SLM; each row's max over the block; then per key atom p = df_exp(s - m) (0 for a dead score),
@@ -30,6 +31,10 @@
 // alone at rows 0.. (the probe probe_df_attn_seqs checks it).
 // M 32 (SEQS only): four blocks of up to 8 rows - block z's DPAS row block is the table rows
 // row0 .. row0 + 7 (the host aligns row0 to 8), the same arithmetic as at M 8 for each.
+// M 16 (the ring form, DSpine's causal block of 16): grid (NKV, TGT, 2), work-group z the DPAS row block of rows
+// 8 z .. 8 z + 7, the same arithmetic as at M 8 for each; a row block past K, or a ring block no row of it sees (before
+// position 0 or before its first row's window), writes (-INF, 0, zeros) - what the walk gives a block with no live key
+// - and stops. RB2: both row blocks in one work-group of 2 x 16 G, grid (NKV, TGT) (below).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL FP_CONTRACT OFF
@@ -62,10 +67,15 @@
 #define KPS (KA / KS)
 #if defined(SEQS) && M == 32
 #define RB 1   // a block's DPAS rows start at its row0
+#define RBG 0
+#elif !defined(SEQS) && !FULL_TARGETS && M == 16
+#define RB 0
+#define RBG 1   // the DPAS row block is the work-group's z
 #elif M != 8
-#error "df_attn_dpas: M 8 (one DPAS row block), or 32 with SEQS (four)"
+#error "df_attn_dpas: M 8 (one DPAS row block), 16 in the ring form (two) or 32 with SEQS (four)"
 #else
 #define RB 0
+#define RBG 0
 #endif
 #if (HD % 16) != 0 || (PB % 16) != 0 || (RING % PB) != 0 || RING < WIN
 #error "df_attn_dpas: HD and PB multiples of 16, RING a multiple of PB and >= WIN"
@@ -83,6 +93,30 @@
 #if BLK2D
 #pragma OPENCL EXTENSION cl_intel_subgroup_2d_block_io : enable
 #define RING_ROW_BYTES (NKV * HD * 2)
+#endif
+// SLMKV (the ring form, one block of rows): the work-group's PB keys' K and V read from the ring once, into SLM in the
+// DPAS operand layouts (a key atom's dim atom: 8 words a lane, as the 2D reads or the per-lane loads give them), and
+// every q head's sub-group reads its operands there - where each of the G sub-groups of a key slice read the ring
+// itself, G times the block's bytes through the cache in 16-row 2D messages (32 of each 64-byte line used). The
+// scores stay in registers (S's layout is P's) and only each row's max over a slice crosses the slices, in SLM. The
+// same operands in the same order, the max exact in any order: bitwise the ring form.
+#ifndef SLMKV
+#define SLMKV 0
+#endif
+#if SLMKV && (FULL_TARGETS || defined(SEQS) || RBG)
+#error "df_attn_dpas: SLMKV is the one-block ring form's at M 8"
+#endif
+// RB2 (the ring form at M 16): both 8-row blocks of a kv head in one work-group, grid (NKV, TGT), WG 2 x 16 G -
+// sub-groups 0 .. G - 1 rows 0..7, G .. 2 G - 1 rows 8..15, each the grid-z form's sub-group on its rows: the same
+// operands in the same order, the same partials, bitwise. Both row blocks read a key atom's K and V on one Xe core,
+// so the second block's reads hit the cache the first's filled (the grid-z form ran them on two cores). A dead row
+// block (past K, or no key of the ring block in its window) writes (-INF, 0, zeros) and waits at the work-group's
+// barrier; a dead row block 0 returns the whole work-group (row block 1's window starts 8 positions later: dead too).
+#ifndef RB2
+#define RB2 0
+#endif
+#if RB2 && (!RBG || KS != 1)
+#error "df_attn_dpas: RB2 is the 16-row ring form's at KS 1"
 #endif
 
 inline ushort f2bf(float f) {
@@ -116,6 +150,19 @@ inline void split3(float x, ushort* hi, ushort* mid, ushort* lo) {
   *mid = f2bf(r1);
   *lo = f2bf(r1 - bf16f(*mid));
 }
+#if !FULL_TARGETS
+// q's rows rb 8 .. rb 8 + 7 of head h as the A operand, hi, mid and lo: df_qkv_prep's split (df_prep.cl) after the
+// fp32 rows - row i of dim atom a at lane = the atom's dim, bitwise split3 of the fp32 row.
+inline void q_split_rows(__global const float* q, uint rb, uint h, short8* qh, short8* qm, short8* ql) {
+  __global const ushort* qs = (__global const ushort*)(q + (size_t)M * NH * HD) + (size_t)(rb * NH + h) * DA * 3 * 8 * SG;
+  for (uint a = 0; a < DA; ++a) {
+    qh[a] = as_short8(intel_sub_group_block_read_us8(qs + (a * 3 + 0) * 8 * SG));
+    qm[a] = as_short8(intel_sub_group_block_read_us8(qs + (a * 3 + 1) * 8 * SG));
+    ql[a] = as_short8(intel_sub_group_block_read_us8(qs + (a * 3 + 2) * 8 * SG));
+  }
+}
+#endif
+
 inline void set8(short8* v, int i, ushort x) {
   switch (i) {
     case 0: v->s0 = x; break; case 1: v->s1 = x; break; case 2: v->s2 = x; break; case 3: v->s3 = x; break;
@@ -248,8 +295,170 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
     for (uint a = 0; a < DA; ++a) dst[2 + a * 16 + lane] = f8(o[a], i);
   }
 }
+#elif SLMKV
+// One SLM buffer, in words: the staged K then V operands; over the K operands, once every slice's S is done, each
+// row's max a slice; over all of it, once every slice's P V is done, the other slices' P V and l (KS > 1). 32 KB at
+// 4 q heads a kv head and KS 2: four work-groups an Xe-core's 128 KB, as the ring form's 24 KB.
+#define KVW (2 * KA * DA * 8 * SG)
+#define OXW (G * (KS - 1) * 8 * HD)
+#if KS > 1 && OXW + G * (KS - 1) * 8 > KVW
+#define SLMW (OXW + G * (KS - 1) * 8)
+#else
+#define SLMW KVW
+#endif
+#if ((2 * KA * DA) % (G * KS)) != 0
+#error "df_attn_dpas: SLMKV stages the block's 2 KA DA operands evenly over the sub-groups"
+#endif
+__attribute__((reqd_work_group_size(SG * G * KS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void df_attn_part(__global const uint* restrict ctrl, __global const uint* restrict dctl,
+                           __global const float* restrict q, __global const ushort* restrict ring_k,
+                           __global const ushort* restrict ring_v, const float scale, __global float* restrict part) {
+  __local uint kv_s[SLMW];   // operand (v, ka, a) - v 0 K, 1 V - at word ((v KA + ka) DA + a) 8 SG
+  const uint kvh = get_group_id(0), b = get_group_id(1);
+  const uint sgi = get_sub_group_id(), g = sgi % G, kq = sgi / G;
+  const uint lane = get_sub_group_local_id(), h = kvh * G + g;
+  const uint p = ctrl[CTRL_POS], K = dctl[DCTL_K];
+
+  // ---- the block's K and V operands into SLM, one (v, ka, a) a sub-group at a time --------------------------------
+#pragma unroll
+  for (uint n = 0; n < (2 * KA * DA) / (G * KS); ++n) {
+    const uint it = n * G * KS + sgi, v = it / (KA * DA), ka = (it / DA) % KA, a = it % DA;
+    const uint slot0 = (uint)(((ulong)p + b * PB + ka * 16) % RING);   // the atom's first slot (uniform)
+    uint w[8];
+#if BLK2D
+    if (slot0 + 16 <= RING) {
+      if (v == 0)
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)ring_k, RING_ROW_BYTES, RING, RING_ROW_BYTES,
+                                                            (int2)((int)((kvh * HD + a * 16) / 2), (int)slot0), w);
+      else
+        intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void*)ring_v, RING_ROW_BYTES, RING, RING_ROW_BYTES,
+                                                             (int2)((int)(kvh * HD + a * 16), (int)slot0), w);
+    } else
+#endif
+    if (v == 0) {   // lane = key: its 16 dims as 8 words
+      vstore8(vload8(0, (__global const uint*)(ring_k + ((size_t)((slot0 + lane) % RING) * NKV + kvh) * HD) + a * 8), 0, w);
+    } else {   // lane = dim: the key pairs a word
+      for (int j = 0; j < 8; ++j) {
+        const ushort v0 = ring_v[((size_t)((slot0 + 2 * j) % RING) * NKV + kvh) * HD + a * 16 + lane];
+        const ushort v1 = ring_v[((size_t)((slot0 + 2 * j + 1) % RING) * NKV + kvh) * HD + a * 16 + lane];
+        w[j] = (uint)v0 | ((uint)v1 << 16);
+      }
+    }
+    intel_sub_group_block_write8(kv_s + it * 8 * SG, vload8(0, w));
+  }
+
+  // ---- q as the A operand, hi, mid and lo ----------------------------------------------------------------------------
+  short8 qh[DA], qm[DA], ql[DA];
+  q_split_rows(q, 0, h, qh, qm, ql);
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  // ---- S: per key atom of the slice, the HD / 16 dim atoms, q hi, mid, lo; the scores kept (row i, lane = key) ---
+  float s[KPS][8];
+  for (uint j = 0; j < KPS; ++j) {
+    const uint ka = kq * KPS + j;
+    const long pos = (long)p - (long)RING + (long)(b * PB + ka * 16 + lane);   // this lane's key's position
+    float8 acc = (float8)0.0f;
+    for (uint a = 0; a < DA; ++a) {
+      const int8 kb = as_int8(intel_sub_group_block_read8(kv_s + (ka * DA + a) * 8 * SG));
+      acc = intel_sub_group_bf16_bf16_matrix_mad_k16(qh[a], kb, acc);
+      acc = intel_sub_group_bf16_bf16_matrix_mad_k16(qm[a], kb, acc);
+      acc = intel_sub_group_bf16_bf16_matrix_mad_k16(ql[a], kb, acc);
+    }
+    for (int i = 0; i < 8; ++i) {
+      const long lo = (long)p + (long)i - (long)(WIN - 1);
+      const bool live = pos >= 0 && pos >= lo && (uint)i <= K;
+      s[j][i] = live ? f8(acc, i) * scale : -INFINITY;
+    }
+  }
+
+  // ---- each row's max over the block: the slice's, then across the slices ------------------------------------------
+  float mrow[8];
+  for (int i = 0; i < 8; ++i) {
+    float m = -INFINITY;
+    for (uint j = 0; j < KPS; ++j) m = fmax(m, s[j][i]);
+    mrow[i] = sub_group_reduce_max(m);
+  }
+#if KS > 1
+  __local float* m_x = (__local float*)kv_s;   // [G][KS][8]
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (lane == 0)
+    for (int i = 0; i < 8; ++i) m_x[(g * KS + kq) * 8 + i] = mrow[i];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < 8; ++i) {
+    float m = m_x[g * KS * 8 + i];
+    for (uint k = 1; k < KS; ++k) m = fmax(m, m_x[(g * KS + k) * 8 + i]);
+    mrow[i] = m;
+  }
+#endif
+
+  // ---- P V: per key atom, p in S's layout (lane = key), V's key pairs per lane (lane = dim) ------------------------
+  float8 o[DA];
+  for (uint a = 0; a < DA; ++a) o[a] = (float8)0.0f;
+  float lsum[8];
+  for (int i = 0; i < 8; ++i) lsum[i] = 0.0f;
+  for (uint j = 0; j < KPS; ++j) {
+    const uint ka = kq * KPS + j;
+    short8 ph, pm, pl;
+    for (int i = 0; i < 8; ++i) {
+      const float sc = s[j][i];
+      const float e = (mrow[i] == -INFINITY || sc == -INFINITY) ? 0.0f : df_exp(sc - mrow[i]);
+      lsum[i] += e;
+      ushort hi, mid, lo;
+      split3(e, &hi, &mid, &lo);
+      set8(&ph, i, hi);
+      set8(&pm, i, mid);
+      set8(&pl, i, lo);
+    }
+    for (uint a = 0; a < DA; ++a) {
+      const int8 vb = as_int8(intel_sub_group_block_read8(kv_s + ((KA + ka) * DA + a) * 8 * SG));
+      o[a] = intel_sub_group_bf16_bf16_matrix_mad_k16(ph, vb, o[a]);
+      o[a] = intel_sub_group_bf16_bf16_matrix_mad_k16(pm, vb, o[a]);
+      o[a] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, vb, o[a]);
+    }
+  }
+
+#if KS > 1
+  // ---- the key slices merged: slices 1.. into SLM (over the staged operands), slice 0 adds them in order ----------
+  __local float* o_x = (__local float*)kv_s;   // [G][KS - 1][8][HD], then l [G][KS - 1][8]
+  __local float* l_x = o_x + OXW;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (kq) {
+    for (int i = 0; i < 8; ++i) {
+      const float l = sub_group_reduce_add(lsum[i]);
+      if (lane == 0) l_x[(g * (KS - 1) + kq - 1) * 8 + i] = l;
+      for (uint a = 0; a < DA; ++a) o_x[((g * (KS - 1) + kq - 1) * 8 + i) * HD + a * 16 + lane] = f8(o[a], i);
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (kq) return;
+#endif
+  // ---- the partials ----------------------------------------------------------------------------------------------
+  for (int i = 0; i < 8; ++i) {
+    float l = sub_group_reduce_add(lsum[i]);
+#if KS > 1
+    for (uint k = 0; k < KS - 1; ++k) l += l_x[(g * (KS - 1) + k) * 8 + i];
+#endif
+    __global float* dst = part + (((size_t)h * TGT + b) * M + i) * PART;
+    if (lane == 0) {
+      dst[0] = mrow[i];
+      dst[1] = l;
+    }
+    for (uint a = 0; a < DA; ++a) {
+      float v = f8(o[a], i);
+#if KS > 1
+      for (uint k = 0; k < KS - 1; ++k) v += o_x[((g * (KS - 1) + k) * 8 + i) * HD + a * 16 + lane];
+#endif
+      dst[2 + a * 16 + lane] = v;
+    }
+  }
+}
+#else
+#if RB2
+__attribute__((reqd_work_group_size(2 * SG * G, 1, 1)))
 #else
 __attribute__((reqd_work_group_size(SG * G * KS, 1, 1)))
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 #ifdef SEQS
 __kernel void df_attn_part(__global const uint* restrict seqs, __global const float* restrict q,
@@ -263,17 +472,26 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
                            __global const float* restrict q, __global const ushort* restrict ring_k,
                            __global const ushort* restrict ring_v, const float scale, __global float* restrict part) {
 #endif
-#if RB
+#if RB2
+  __local float s_all2[2][G][8][PB];   // each row block's scores (s_all below: the sub-group's row block's)
+#elif RB || RBG
   __local float s_all[G][8][PB];   // the scores, then read back by row for the max
 #else
   __local float s_all[G][M][PB];   // the scores, then read back by row for the max
 #endif
-#if KS > 1
+#if KS > 1 && RBG
+  __local float o_x[G][KS - 1][8][HD];   // the other key slices' P V
+  __local float l_x[G][KS - 1][8];
+#elif KS > 1
   __local float o_x[G][KS - 1][M][HD];   // the other key slices' P V
   __local float l_x[G][KS - 1][M];
 #endif
   const uint kvh = get_group_id(0), b = get_group_id(1);
+#if RB2
+  const uint rb = get_sub_group_id() / G, sgi = get_sub_group_id() % G, g = sgi, kq = 0;   // rows rb 8 .. rb 8 + 7
+#else
   const uint sgi = get_sub_group_id(), g = sgi % G, kq = sgi / G;
+#endif
   const uint lane = get_sub_group_local_id(), h = kvh * G + g;
 #ifdef SEQS
   const uint z = get_group_id(2);
@@ -287,21 +505,41 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
 #else
   const uint p = ctrl[CTRL_POS], K = dctl[DCTL_K];
 #endif
-
-  // ---- q as the A operand, hi and lo, once: row i of dim atom a at lane = the atom's dim -------------------------
-  short8 qh[DA], qm[DA], ql[DA];
-  for (uint a = 0; a < DA; ++a)
-    for (int i = 0; i < 8; ++i) {
-      ushort hi, mid, lo;
-#if RB
-      split3(q[((size_t)(i0 + i) * NH + h) * HD + a * 16 + lane], &hi, &mid, &lo);
-#else
-      split3(q[((size_t)i * NH + h) * HD + a * 16 + lane], &hi, &mid, &lo);
-#endif
-      set8(&qh[a], i, hi);
-      set8(&qm[a], i, mid);
-      set8(&ql[a], i, lo);
+#if RB2
+  const uint i0 = rb * 8;
+  __local float (*s_all)[8][PB] = s_all2[rb];
+  const long last = (long)p - (long)RING + (long)(b * PB + PB - 1);   // the block's last key's position
+  const bool dead = i0 > K || last < 0 || last < (long)p + (long)i0 - (long)(WIN - 1);
+  if (dead)
+    for (uint e = sgi * SG + lane; e < G * 8 * PART; e += SG * G) {
+      const uint gh = e / (8 * PART), i = (e / PART) % 8, x = e % PART;
+      part[(((size_t)(kvh * G + gh) * TGT + b) * M + i0 + i) * PART + x] = x == 0 ? -INFINITY : 0.0f;
     }
+  if (last < 0 || last < (long)p - (long)(WIN - 1)) return;   // row block 0 dead: both (uniform in the work-group)
+#elif RBG
+  const uint rb = get_group_id(2), i0 = rb * 8;   // rows i0 .. i0 + 7
+  const long last = (long)p - (long)RING + (long)(b * PB + PB - 1);   // the block's last key's position
+  if (i0 > K || last < 0 || last < (long)p + (long)i0 - (long)(WIN - 1)) {
+    for (uint e = get_local_id(0); e < G * 8 * PART; e += SG * G * KS) {
+      const uint gh = e / (8 * PART), i = (e / PART) % 8, x = e % PART;
+      part[(((size_t)(kvh * G + gh) * TGT + b) * M + i0 + i) * PART + x] = x == 0 ? -INFINITY : 0.0f;
+    }
+    return;
+  }
+#endif
+
+#if RB2
+  if (!dead) {   // a dead row block's sub-groups go straight to the barrier
+#endif
+  // ---- q as the A operand, hi, mid and lo ----------------------------------------------------------------------------
+  short8 qh[DA], qm[DA], ql[DA];
+#if RB
+  q_split_rows(q, i0 / 8, h, qh, qm, ql);   // the host aligns row0 to 8
+#elif RBG
+  q_split_rows(q, rb, h, qh, qm, ql);
+#else
+  q_split_rows(q, 0, h, qh, qm, ql);
+#endif
 
   // ---- S: per key atom, the HD / 16 dim atoms, q hi then lo ----------------------------------------------------
   for (uint ka = kq * KPS; ka < (kq + 1) * KPS; ++ka) {
@@ -341,6 +579,9 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
       const long lo = (long)p + (long)ri - (long)(WIN - 1);
       const bool live = (uint)i >= row0 && ri < rows && pos >= 0 && pos >= lo && ri <= K;
 #endif
+#elif RBG
+      const long lo = (long)p + (long)(i0 + i) - (long)(WIN - 1);
+      const bool live = pos >= 0 && pos >= lo && i0 + (uint)i <= K;
 #else
       const long lo = (long)p + (long)i - (long)(WIN - 1);
       const bool live = pos >= 0 && pos >= lo && (uint)i <= K;
@@ -348,7 +589,13 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
       s_all[g][i][ka * 16 + lane] = live ? f8(acc, i) * scale : -INFINITY;
     }
   }
+#if RB2
+  }
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
+#if RB2
+  if (dead) return;   // after the work-group's one barrier (KS 1)
+#endif
 
   // ---- each row's max over the block ----------------------------------------------------------------------------
   float mrow[8];
@@ -446,7 +693,9 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
 #if KS > 1
     for (uint k = 0; k < KS - 1; ++k) l += l_x[g][k][i];
 #endif
-#if !RB
+#if RBG
+    __global float* dst = part + (((size_t)h * TGT + b) * M + i0 + i) * PART;
+#elif !RB
     __global float* dst = part + (((size_t)h * TGT + b) * M + i) * PART;
 #endif
     if (lane == 0) {

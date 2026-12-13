@@ -48,14 +48,22 @@ DFlashBuffers::DFlashBuffers(l0::Context& ctx, const model::DFlashDesc& d, uint3
       kv(dev(ctx, sz.kv)),
       logits(dev(ctx, sz.logits)),
       tpart(dev(ctx, sz.tpart)),
-      cand(ctx, host_candidates ? l0::MemKind::Shared : l0::MemKind::Device, sz.cand),
-      unary(ctx, host_candidates ? l0::MemKind::Shared : l0::MemKind::Device, sz.unary) {
+      cand(dev(ctx, sz.cand)),
+      unary(dev(ctx, sz.unary)) {
   if (sz.co) co = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.co);
   if (sz.candidate) candidate = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.candidate);
   if (sz.hid) hid = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.hid);
+  for (auto [m, n] : {std::pair{&ds_raw, sz.ds_raw}, {&ds_packed, sz.ds_packed}, {&ds_rms, sz.ds_rms}, {&ds_base, sz.ds_base},
+                      {&ds_tree, sz.ds_tree}})
+    if (n) *m = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, n);
+  if (host_candidates) {
+    cand_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.cand);
+    unary_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.unary);
+    if (sz.ds_base) ds_base_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.ds_base);
+  }
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   zero(imm);
-  const std::vector<float> t = rope_table(desc.theta, desc.head_dim, max_len + kernels::dflash::kM);
+  const std::vector<float> t = rope_table(desc.theta, desc.head_dim, max_len + desc.block);
   imm.copy(rope.ptr(), t.data(), t.size() * 4);
 }
 
@@ -117,7 +125,7 @@ size_t DFlashBuffers::bytes() const {
 // Every zero_on_reset buffer: the first session's and the draft list's scratch (not the RoPE table, a constant).
 void DFlashBuffers::zero(l0::CmdList& imm) {
   gs::zero<l0::Mem, SessionSizes, DFlashSizes, RowsSizes>(*this, [&](l0::Mem& m) { fill(imm, m); });
-  for (l0::Mem* m : {dctl_host.get(), out_host.get()})
+  for (l0::Mem* m : {dctl_host.get(), out_host.get(), cand_host.get(), unary_host.get(), ds_base_host.get()})
     if (m) std::memset(m->ptr(), 0, m->size());
 }
 

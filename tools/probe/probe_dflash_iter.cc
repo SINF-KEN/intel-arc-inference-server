@@ -2,8 +2,13 @@
 // probe_dflash_iter TARGET DRAFTER [--depth 4096] [--calls 16] [--rounds 3]
 // probe_dflash_iter TARGET DRAFTER --verify-profile [--depth 4096]: verify at 1 / 2 / 4 / 8 rows
 //   by kernel family (VPROFILE_* lines); --verify-pairs: only the uninstrumented pairs (VPROFILE_PAIR)
-// probe_dflash_iter TARGET DRAFTER --engine-taps SOURCES.json OUT_DIR [--anchors 16]
+// probe_dflash_iter TARGET DRAFTER --engine-taps SOURCES.json OUT_DIR [--anchors 16] [--generate T [--seed S]] [--tap-layers L,...]
 // SOURCES: [{name, prompt_ids, cont_ids}]. Taps use dump_taps.py's safetensors format.
+//   --generate T: each source's continuation is the target's own, generated up to the source's max_ids (256 when
+//   absent; cont_ids not read) to its first EOS - T 0 greedy (DFlash rounds), T > 0 plain steps sampled at T, top-p
+//   0.95, top-k 20 (--seed S plus the source's index; the first id is the prompt pass's argmax) - and the taps are
+//   dumped over the prompt and that text. --tap-layers L,L,...: the taps after these target layers in place of the
+//   drafter's (as many as it has: a drafter whose taps differ from the loaded one's)
 // probe_dflash_iter TARGET DRAFTER --candidate-head --main-rank SOURCES.json: 2-bit rank of the main argmax
 // --greedy-head: the verify lists take the main head's candidate pass (runtime::Engine::greedy_head)
 // --launches (with --verify-profile): every launch of the last round's lists, its mean device time, in
@@ -25,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -228,7 +234,7 @@ void main_rank(runtime::Engine& e, df::DFlashDrafter& d, const Json& sources) {
 }
 
 void engine_taps(runtime::Engine& e, df::DFlashDrafter& d, const Json& sources, const std::string& dir,
-                 unsigned anchors, RankMargin& rm) {
+                 unsigned anchors, RankMargin& rm, float gen_t, uint64_t seed) {
   std::filesystem::create_directories(dir);
   l0::CmdList imm = l0::CmdList::immediate(e.context());
   const uint32_t hidden = e.model().desc->hidden;
@@ -241,28 +247,41 @@ void engine_taps(runtime::Engine& e, df::DFlashDrafter& d, const Json& sources, 
   live.exceptions(std::ios::failbit | std::ios::badbit);
   records << Json{{"run", {{"format", loader::draft_format_name(d.weights().format)}, {"head", "int8"},
                            {"candidate_head", bool(d.weights().candidate_head)}, {"vocab_used", e.model().desc->vocab_used}}}}.dump() << '\n';
-  for (const auto& source : sources) {
+  const bool generate = gen_t >= 0.0f;
+  server::Sampling sampling;
+  sampling.greedy = false;
+  sampling.temperature = gen_t;
+  const uint32_t vocab = e.model().desc->vocab_used, top = runtime::Engine::kTopLogits;
+  std::vector<uint32_t> top_ids(top);
+  std::vector<float> top_logits(top);
+  for (size_t si = 0; si < sources.size(); ++si) {
+    const auto& source = sources[si];
     const std::string name = source.at("name");
     const auto prompt = source.at("prompt_ids").get<std::vector<uint32_t>>();
-    const auto cont = source.at("cont_ids").get<std::vector<uint32_t>>();
-    std::vector<int32_t> ids(prompt.begin(), prompt.end());
-    ids.insert(ids.end(), cont.begin(), cont.end());
-    const uint32_t n = ids.size(), np = prompt.size(), from = np > d.window() ? np - d.window() : 0;
-    if (np == 0 || cont.size() < 8 || n + 8 > e.max_len())
-      throw std::runtime_error(name + ": need a prompt, at least 8 continuation ids, and room in max_len");
+    const uint32_t limit = generate ? source.value("max_ids", 256u) : 256u;
     const auto eos = source.at("eos_ids").get<std::vector<uint32_t>>();
     e.reset();
     e.prefill(prompt);
     std::vector<uint32_t> generated;
     uint32_t iterations = 0;
     bool ended = false;
-    while (generated.size() < 256 && !ended) {
+    std::mt19937_64 rng(seed + si);
+    while (gen_t > 0.0f && generated.size() < limit && !ended) {   // plain sampled steps
+      const uint32_t token = e.control()->cur_token[0];
+      generated.push_back(token);
+      ++iterations;
+      if (std::find(eos.begin(), eos.end(), token) != eos.end()) { ended = true; break; }
+      e.verify(0);
+      e.read_top_logits_into(top_ids.data(), top_logits.data(), 1);
+      e.commit(0, server::draw(server::TopRows{top_ids.data(), top_logits.data(), top, top}, 0, vocab, sampling, rng));
+    }
+    while (gen_t <= 0.0f && generated.size() < limit && !ended) {
       const uint32_t anchor = e.control()->cur_token[0];
       const auto out = d.draft(e, 7, 0.0f, 0);
       e.verify(7);
       const auto accepted = server::accept_greedy(e.verify_ids(), out.ids, 7);
       ++iterations;
-      for (uint32_t j = 0; j <= accepted.accepted && generated.size() < 256; ++j) {
+      for (uint32_t j = 0; j <= accepted.accepted && generated.size() < limit; ++j) {
         const uint32_t token = j ? out.ids[j - 1] : anchor;
         generated.push_back(token);
         if (std::find(eos.begin(), eos.end(), token) != eos.end()) { ended = true; break; }
@@ -272,6 +291,12 @@ void engine_taps(runtime::Engine& e, df::DFlashDrafter& d, const Json& sources, 
     live << Json{{"name", name}, {"ids", generated}, {"iterations", iterations}, {"eos", ended}}.dump() << '\n';
     std::printf("DFLASH_EOS %s ids=%zu iterations=%u ids_per_iteration=%.5f eos=%u\n", name.c_str(),
                 generated.size(), iterations, double(generated.size()) / iterations, unsigned(ended));
+    const auto cont = generate ? generated : source.at("cont_ids").get<std::vector<uint32_t>>();
+    std::vector<int32_t> ids(prompt.begin(), prompt.end());
+    ids.insert(ids.end(), cont.begin(), cont.end());
+    const uint32_t n = ids.size(), np = prompt.size(), from = np > d.window() ? np - d.window() : 0;
+    if (np == 0 || cont.size() < 8 || n + 8 > e.max_len())
+      throw std::runtime_error(name + ": need a prompt, at least 8 continuation ids, and room in max_len");
     std::vector<uint32_t> ps;
     for (unsigned i = 0; i < anchors; ++i) ps.push_back(np + uint64_t(i) * (n - 8 - np) / std::max(1u, anchors - 1));
     std::sort(ps.begin(), ps.end());
@@ -371,7 +396,7 @@ void costs(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, unsigned ca
   auto empty = l0::CmdList::regular(e.context());
   empty.close();
   std::vector<std::string> names = {"draft"};
-  std::vector<std::function<void()>> arms = {[&]() { d.draft(e, 7, 0.0f, 0); }};
+  std::vector<std::function<void()>> arms = {[&]() { d.draft(e, d.max_k(), 0.0f, 0); }};
   for (uint32_t m = 1; m <= 8; ++m) {
     names.push_back("verify" + std::to_string(m));
     arms.push_back([&, m]() {
@@ -433,7 +458,7 @@ void costs(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, unsigned ca
     std::vector<double> device, walls;
     for (unsigned r = 0; r <= rounds; ++r) {
       restore();
-      d.buffers().ctl()->k = 7;
+      d.buffers().ctl()->k = d.max_k();
       d.projection(depth - 1, 1);
       for (auto& event : prof.events) event.reset();
       const double wall = timed([&]() { e.replay_aux(list.list); });
@@ -566,15 +591,19 @@ void verify_profile(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, un
     e.verify(0);
     e.commit(0, e.verify_ids()[0]);
   };
-  auto verify = [&](uint32_t m) {
-    for (uint32_t j = 1; j < m; ++j) e.control()->cur_token[j] = file[j % file.size()];
+  auto verify = [&](uint32_t m) {   // a block of 16's 16-row list reads its ids from wide_cur
+    for (uint32_t j = 1; j < m; ++j)
+      (m > runtime::DecodeScratchDims::kM ? e.control()->wide_cur : e.control()->cur_token)[j] = file[j % file.size()];
     e.verify(m - 1);
   };
   // The sites after which build_verify_taps appends the tap copies: layer t + 1's input norm, or the final norm.
   std::vector<std::string> tap_sites;
   for (uint32_t t : d.tap_layers())
     tap_sites.push_back(t + 1 < e.model().desc->layers ? "L" + std::to_string(t + 1) + " " : std::string("-- "));
-  const std::vector<uint32_t> widths = {1, 2, 4, 8};
+  // and the 16-row list where the engine built it (a drafter's block of 16)
+  const bool wide = e.max_draft() > runtime::DecodeScratchDims::kM - 1;
+  std::vector<uint32_t> widths = {1, 2, 4, 8};
+  if (wide) widths.push_back(16);
   std::map<uint32_t, std::map<std::string, std::vector<double>>> fam;   // width -> family -> per-round ms
   std::map<uint32_t, std::vector<double>> walls, devices, gaps, spans;
   std::map<uint32_t, size_t> launches;
@@ -660,7 +689,9 @@ void verify_profile(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, un
               median(walls[8]) - median(walls[1]),
               median(devices[8]) + median(gaps[8]) - median(devices[1]) - median(gaps[1]));
   // Uninstrumented: each width against verify at 1 row, interleaved pairs, the order flipped every round.
-  for (uint32_t m : {2u, 4u, 8u}) {
+  std::vector<uint32_t> pair_widths = {2, 3, 4, 5, 6, 7, 8};
+  if (wide) pair_widths.push_back(16);
+  for (uint32_t m : pair_widths) {
     std::vector<double> one_ms, m_ms, excess, ratio;
     for (unsigned r = 0; r <= rounds; ++r) {
       double a = 0, b = 0;
@@ -679,6 +710,32 @@ void verify_profile(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, un
     }
     std::printf("VPROFILE_PAIR depth=%u m=%u ms=%.4f m1_ms=%.4f excess=%.4f ratio=%.4f (uninstrumented)\n", depth, m,
                 median(m_ms), median(one_ms), median(excess), median(ratio));
+  }
+  // the draft pass at the drafter's deepest K (and, for a block of 16, at K 7: the 8-row lists' deepest) against verify
+  // at 1 row (the plain step), the same interleaved pairs
+  std::vector<uint32_t> draft_ks = {d.max_k()};
+  if (d.max_k() > 7) draft_ks.insert(draft_ks.begin(), 7);
+  for (uint32_t k : draft_ks) {
+    std::vector<double> one_ms, d_ms, ratio;
+    for (unsigned r = 0; r <= rounds; ++r) {
+      double a = 0, b = 0;
+      for (unsigned c = 0; c < calls; ++c)
+        for (unsigned side = 0; side < 2; ++side) {
+          const bool one = (side == 0) == (r % 2 == 0);
+          restore();
+          (one ? a : b) += timed([&]() {
+            if (one) verify(1);
+            else d.draft(e, k, 0.0f, 0);
+          });
+        }
+      if (r) {
+        one_ms.push_back(a / calls);
+        d_ms.push_back(b / calls);
+        ratio.push_back(b / a);
+      }
+    }
+    std::printf("VPROFILE_DRAFT depth=%u k=%u ms=%.4f m1_ms=%.4f ratio=%.4f (uninstrumented)\n", depth, k,
+                median(d_ms), median(one_ms), median(ratio));
   }
 }
 // the one-sequence verify lists' DPAS attention at each key-block count of `ts` (CaptureOptions::
@@ -777,9 +834,12 @@ struct TapEngine {
 
 int main(int argc, char** argv) {
   try {
-    if (argc < 3) throw std::runtime_error("usage: probe_dflash_iter TARGET DRAFTER [--format int8|bf16|int4] [--candidate-head [--candidate-int4] [--candidates-64]] [--attn-ks N] [--depth N] [--calls N] [--rounds N] [--verify-profile | --verify-pairs] [--greedy-head] | --engine-taps SOURCES OUT [--anchors N] [--rank-margin] | --main-rank SOURCES");
+    if (argc < 3) throw std::runtime_error("usage: probe_dflash_iter TARGET DRAFTER [--format int8|bf16|int4] [--candidate-head [--candidate-int4] [--candidates-64]] [--attn-ks N] [--depth N] [--calls N] [--rounds N] [--verify-profile | --verify-pairs] [--greedy-head] | --engine-taps SOURCES OUT [--anchors N] [--rank-margin] [--generate T [--seed S]] [--tap-layers L,...] | --main-rank SOURCES");
     uint32_t depth = 4096;
     unsigned calls = 16, rounds = 3, anchors = 16;
+    float gen_t = -1.0f;   // --generate T (off)
+    uint64_t seed = 0;
+    std::vector<uint32_t> tap_layers;
     std::string sources_path, out, list;
     bool candidate_head = false, vprofile = false, vpairs = false, mrank = false, greedy_head = false, launches = false;
     std::vector<uint32_t> tgt_ab;
@@ -818,6 +878,12 @@ int main(int argc, char** argv) {
       else if (arg == "--engine-taps" && i + 2 < argc) { sources_path = argv[++i]; out = argv[++i]; }
       else if (arg == "--main-rank") { sources_path = argv[++i]; mrank = true; }
       else if (arg == "--list") list = argv[++i];
+      else if (arg == "--generate") gen_t = std::stof(argv[++i]);
+      else if (arg == "--seed") seed = std::stoull(argv[++i]);
+      else if (arg == "--tap-layers") {
+        std::stringstream list(argv[++i]);
+        for (std::string t; std::getline(list, t, ',');) tap_layers.push_back(std::stoul(t));
+      }
       else throw std::runtime_error("unknown option: " + arg);
     }
     if (!calls || !rounds || !anchors) throw std::runtime_error("calls, rounds and anchors must be positive");
@@ -827,14 +893,22 @@ int main(int argc, char** argv) {
       std::ifstream in(sources_path);
       in >> sources;
       for (const auto& s : sources)
-        max_len = std::max(max_len, uint32_t(s.at("prompt_ids").size() + s.at("cont_ids").size() + 8));
+        max_len = std::max(max_len, uint32_t(s.at("prompt_ids").size() +
+                                             (gen_t >= 0.0f ? s.value("max_ids", 256u) : s.at("cont_ids").size()) + 8));
       max_len = (max_len + 7) & ~7u;   // the prefill's row pitch needs a multiple of 8
     }
     l0::Context ctx(0);
     auto model = loader::load(ctx, argv[1], max_len, false, loader::LmHeadForm::Int8);
     auto weights = loader::load_drafter(ctx, argv[2], model, format, 0, candidate_head, candidate_bits, candidates);
+    if (!tap_layers.empty()) {
+      if (tap_layers.size() != weights.desc.taps.size())
+        throw std::runtime_error("--tap-layers names " + std::to_string(tap_layers.size()) + " layers, the drafter taps " +
+                                 std::to_string(weights.desc.taps.size()));
+      weights.desc.taps = tap_layers;
+    }
     const auto rows = model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
-    df::DFlashDrafter drafter(ctx, std::move(weights), rows, max_len, 7);
+    const uint32_t block_k = weights.desc.max_k();   // the drafter's block less one: 7, or 15 for a block of 16
+    df::DFlashDrafter drafter(ctx, std::move(weights), rows, max_len, block_k);
     const runtime::KvCache kv = runtime::default_kv_cache();
     runtime::Engine e(ctx, std::move(model), max_len, false, kv, &drafter);
     std::printf("DFLASH_KV cache=%s\n", kv == runtime::KvCache::Int8 ? "int8" : "bf16");
@@ -862,7 +936,7 @@ int main(int argc, char** argv) {
     else if (vprofile) verify_profile(e, drafter, depth, calls, rounds, vpairs, vbase, launches);
     else if (sources_path.empty()) costs(e, drafter, depth, calls, rounds, attn_ks);
     else if (mrank) main_rank(e, drafter, sources);
-    else engine_taps(e, drafter, sources, out, anchors, rm);
+    else engine_taps(e, drafter, sources, out, anchors, rm, gen_t, seed);
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "probe_dflash_iter: %s\n", ex.what());
     return 2;

@@ -44,6 +44,7 @@
 
 #include "runtime/buffer_sizes.h"   // runtime::KvCache (device-free)
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut (a plain struct)
+#include "cli/round_times.h"
 #include "server/adaptive_k.h"
 #include "server/deps.h"
 #include "server/spec_accept.h"
@@ -115,7 +116,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   // `vocab` (the sampler's mask: the tokenizer's count) and `V` (the logits row's width: the
   // model's whole vocabulary, model::Qwen35::kVocab). `mtp_k` > 0 needs the head loaded;
   // `lookup` verifies prompt-lookup drafts through the same verify lists.
-  // `dflash`: draft with the engine's drafter on device 1, `mtp_k` its deepest K (--spec-max, 1..7).
+  // `dflash`: draft with the engine's drafter on device 1, `mtp_k` its deepest K (--spec-max, 1..7; DSpine 1..15).
   // `dflash_lookup` (an engine with HasDrafterWindow): prompt lookup inside DFlash -
   // EngineAdapter::step_drafts_or_many line for line.
   PipelineEngineAdapterT(Engine& engine, uint32_t vocab, uint32_t V, uint32_t mtp_k = 0, bool lookup = false,
@@ -154,7 +155,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
 
   // The deepest K any proposer runs (DFlash's 7) - the per-K counters' size.
-  static constexpr uint32_t kMaxIterK = 7;
+  static constexpr uint32_t kMaxIterK = 15;   // a block of 16 (DSpine under tp): drafts 8..15 on the 16-row list
 
   // A sampled acceptance's p rows [0, rows) of the last verify as candidates (server::TopRows: each row's best
   // Engine::kTopLogits ids and their logits, ~0.5 KB a row read back instead of ~1 MB) where the engine reads them and
@@ -276,11 +277,18 @@ struct PipelineEngineAdapterT : server::EngineIface {
         std::print(stderr, ", K 4/5/6/7: {:d}/{:d}/{:d}/{:d}", (unsigned long long)mtp_iters_at_k[4],
                    (unsigned long long)mtp_iters_at_k[5], (unsigned long long)mtp_iters_at_k[6],
                    (unsigned long long)mtp_iters_at_k[7]);
+      if constexpr (kTap)
+        if (df_ && eng.max_draft() > 7) {   // a block of 16's K 8..15
+          std::print(stderr, ", K 8..15:");
+          for (uint32_t k = 8; k <= kMaxIterK; ++k)
+            std::print(stderr, "{}{:d}", k == 8 ? " " : "/", (unsigned long long)mtp_iters_at_k[k]);
+        }
       if (df_) {   // per draft position: kept / verified (the earlier drafts kept), DFlash's acceptance by depth
         std::print(stderr, ", kept by draft position:");
         for (uint32_t i = 0; i < kMaxIterK && pos_tested_[i] > 0; ++i)
           std::print(stderr, " {:d}/{:d}", (unsigned long long)pos_kept_[i], (unsigned long long)pos_tested_[i]);
       }
+      if (df_) rt_.print();
       if (dflash_lookup_ || lk_iters_ > 0)   // the lookup iterations (not in the counts above) and the ids they produced
         std::print(stderr, "; lookup: {:d} iterations ({:d} of them 16 rows wide), {:d}/{:d} drafts accepted, {:d} of "
                    "{:d} ids", (unsigned long long)lk_iters_, (unsigned long long)lk_wide_,
@@ -292,6 +300,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     lk_iters_ = lk_drafted_ = lk_accepted_ = lk_ids_ = lk_wide_ = 0;
     for (auto& n : mtp_iters_at_k) n = 0;
     for (uint32_t i = 0; i < kMaxIterK; ++i) pos_tested_[i] = pos_kept_[i] = 0;
+    rt_ = {};
     gen_tokens_ = 0;
     flush_commit();
   }
@@ -489,12 +498,15 @@ struct PipelineEngineAdapterT : server::EngineIface {
     // the readback is read after verify(k) - under TP the drafter's tails (the selector) ride with it.
     // The draft pass and the verify are two calls here.
     float p[kMaxIterK];
+    rt_.begin();
     if (sampling.greedy) {
       const runtime::dflash::DFlashDraftOut& o = eng.draft_tap(k, 0.0f, 0);
       k = stop_count(n, o, k, 1.0f, p);
+      rt_.drafted();
       eng.verify(k);
+      rt_.verified(k + 1);
       pending_pos_ = n;
-      drafts.assign(o.ids, o.ids + k);
+      for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
       a = server::accept_greedy(eng.verify_ids(), drafts.data(), k);
     } else {
       // EngineAdapter::dflash_sampled's RNG order: the walk's Gumbel key, the uniforms, the correction draw.
@@ -503,12 +515,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
       const float T = server::dflash_temperature(sampling);
       const runtime::dflash::DFlashDraftOut& o = eng.draft_tap(k, T, seed);
       k = stop_count(n, o, k, T, p);
+      rt_.drafted();
       eng.verify(k);
+      rt_.verified(k + 1);
       pending_pos_ = n;
-      drafts.assign(o.ids, o.ids + k);
+      for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
       server::SparseQ q[kMaxIterK];
       for (uint32_t j = 0; j < k; ++j)
-        q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T);
+        q[j] = draft_q(o, j, T);
       if (const auto top = read_top(sampling, k + 1)) {
         a = server::accept_sparse(*top, q, drafts.data(), k, vocab_used, sampling, rng);
       } else {
@@ -519,6 +533,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
         a = server::accept_sparse(pr, q, drafts.data(), k, vocab_used, V_, sampling, rng, hist);
       }
     }
+    rt_.checked();
     if (stop_ && live_)   // the verified drafts up to the first rejection
       for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib_.observe(j, p[j], j < a.accepted);
     ++mtp_iters_at_k[k];
@@ -532,9 +547,17 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint32_t stop_count(uint32_t pos, const runtime::dflash::DFlashDraftOut& o, uint32_t k, float T, float* p) {
     if (!stop_ || live_ == nullptr) return k;
     for (uint32_t j = 0; j < k; ++j)
-      p[j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T).prob(o.ids[j]));
+      p[j] = float(draft_q(o, j, T).prob(o.id(j)));
     verified_ = server::dflash_stop(calib_, live_->at(pos), p, k);
     return verified_;
+  }
+  // Row j's draft distribution at T over its 16 candidates (EngineAdapter::draft_q's rule): a block of 16's (DSpine's)
+  // over score / rms, every other drafter's scores as read back.
+  server::SparseQ draft_q(const runtime::dflash::DFlashDraftOut& o, uint32_t j, float T) const {
+    constexpr uint32_t n = runtime::dflash::DFlashDraftOut::kTopK;
+    if constexpr (requires { eng.tap_wide(); })
+      if (eng.tap_wide()) return server::dflash_q(o.cand_row(j), o.scores_row(j), o.pair_rms[j], n, T);
+    return server::dflash_q(o.cand_row(j), o.scores_row(j), n, T);
   }
   // the drafts the last round verified (the policy observes those)
   uint32_t drafted(uint32_t k) override { return df_ ? std::min(k, verified_) : k; }
@@ -869,6 +892,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   bool stop_ = false;                                             // set_draft_stop
   server::DraftCalib calib_;                                      // the stop's calibration (set_draft_stop's seed)
   uint32_t verified_ = 0;                                         // the last DFlash round's verified drafts
+  RoundTimes rt_;                                                 // step_dflash's parts, since the last prefill
 };
 
 }  // namespace cli::pp

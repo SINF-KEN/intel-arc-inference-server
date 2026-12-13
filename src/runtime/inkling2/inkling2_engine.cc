@@ -16,6 +16,7 @@
 #include "loader/dflash_repack.h"
 #include "loader/lm_head_int8.h"
 #include "runtime/dflash/dflash_control.h"
+#include "runtime/dflash/dflash_sizes.h"
 #include "runtime/inkling2/inkling2_media.h"
 
 namespace runtime::inkling2 {
@@ -343,20 +344,22 @@ void Engine::linear(l0::CmdList& list, const std::string& name, uint32_t rows, c
     const auto kind = kernels::gemv_kind(rows);
     const auto* t = kind == kernels::LinearKind::SmallM ? kernels::small_m_tuning(w.K, w.N, slices, 1) : nullptr;
     launch(list, kd::linear_variant(2, rows, w.K, w.N, kind), t ? kernels::gemm_sm_entry(rows, *t) : "gemv",
-           t ? kernels::gemm_sm_wg_size(rows, *t) : 64, w.N / 64, slices, packed, packed, input, output);
+           t ? kernels::gemm_sm_wg_size(rows, *t) : 64, w.N / (t ? kernels::gemm_sm_cols(rows, *t) : 64), slices, packed,
+           packed, input, output);
   } else if (!w.scales) {
     const auto t = k::bf16_tiling(w.N);
     launch(list, k::bf16_linear(rows, w.K, w.N), "gemv_bf16", t.cols * t.ksplit, w.N / t.cols, 1, at(mem, w.offset),
            input, output);
-  } else if (rows == 1 || w.N == k::kTapColumns) {
+  } else if (w.N == k::kTapColumns || (rows == 1 && !kernels::pool_plain_tuning(w.K, w.N, 1, 2))) {
     // The full visits' 64-column tap projections stay on gemv_i8w at every width (one gemm_sm work-group took 52 us
-    // at 2 rows), their K split in 16 (kTapKSplit) at every row count.
+    // at 2 rows), their K split in 16 (kTapKSplit) at every row count. One row elsewhere: the row lists' gemm_sm where
+    // it is built at M 1 (the head), so a row's bits do not depend on the list.
     const bool tap = w.N == k::kTapColumns;
     const uint32_t wg = tap ? 64 * k::kTapKSplit : 64;
     launch(list, kernels::gemv_i8w_variant(rows, w.K, w.N) + (tap && rows == 1 ? "_KS" : ""), "gemv_i8w", wg,
            w.N / 64, 1, at(mem, w.offset), at(mem, w.scales), input, output);
   } else {
-    const auto& t = *kernels::small_m_tuning(w.K, w.N, 1, 2);
+    const auto& t = rows == 1 ? *kernels::pool_plain_tuning(w.K, w.N, 1, 2) : *kernels::small_m_tuning(w.K, w.N, 1, 2);
     launch(list, k::int8(rows, w.K, w.N), "gemm_sm_i8w", kernels::gemm_sm_wg_size(t), w.N / kernels::gemm_sm_cols(t),
            1, at(mem, w.offset), at(mem, w.scales), input, output);
   }
@@ -474,7 +477,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const auto& wr = weights_.weights.at(a + "wr_du.weight");
     const auto& ws = weights_.weights.at(a + "attn_sink_proj.weight");
     stage("qkv");
-    launch(list, tp_.on() ? k::tp_qkv(m) : k::qkv(m), m == 1 ? "gemv_i8w" : "gemm_sm_i8w", 64,
+    // one card's one row binds the verify rows' gemm_sm (a row's bits do not depend on the list); tp's on gemv_i8w
+    launch(list, tp_.on() ? k::tp_qkv(m) : k::qkv(m), m == 1 && tp_.on() ? "gemv_i8w" : "gemm_sm_i8w", 64,
            (2 * tp_.q_n() + 2 * tp_.kv_n() + tp_.rel_n() + 64) / 64, 1,
            at(qkv_arena, wq.offset), at(qkv_arena, wq.scales), activ(0), q,
            at(qkv_arena, wk.offset), at(qkv_arena, wk.scales), ak, fresh.k,
@@ -775,8 +779,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
 }
 
 // on a greedy step: the 2-bit head over the rows into `logits`, the top kCandidates of each row, those columns
-// of the int8 head gathered and rescored with the full head's own kernel (gemv_i8w at one row, gemm_sm_i8w at more:
-// a column's score does not depend on the width, so each is bitwise the full head's), then the best of them into
+// of the int8 head gathered and rescored with the full head's own kernel (gemm_sm_i8w at every width: a column's
+// score does not depend on the width, so each is bitwise the full head's), then the best of them into
 // argmax_parts for argmax_stage2. The pick equals the full head's whenever its winner is among the candidates.
 void Engine::record_candidate_head(l0::CmdList& list, uint32_t m) {
   const auto& s = buffers_.scratch;
@@ -797,14 +801,9 @@ void Engine::record_candidate_head(l0::CmdList& list, uint32_t m) {
   launch(list, std::string(k::kHeadCandidates), "df_candidate_stage2", 256, m, 1, part, cand);
   launch(list, k::head_candidates(), "head_cand_gather", 256, m * kCandidates * (D::hidden / 16) / 256, 1,
          at(head_arena, head.offset), at(head_arena, head.scales), cand, cw, cs);
-  if (m == 1) {
-    launch(list, k::int8(1, D::hidden, kCandidateColumns), "gemv_i8w", 64, kCandidateColumns / 64, 1, cw, cs, activ,
-           score);
-  } else {
-    const auto& tx = *kernels::small_m_tuning(D::hidden, kCandidateColumns, 1, 2);
-    launch(list, k::int8(m, D::hidden, kCandidateColumns), "gemm_sm_i8w", kernels::gemm_sm_wg_size(tx),
-           kCandidateColumns / kernels::gemm_sm_cols(tx), 1, cw, cs, activ, score);
-  }
+  const auto& tx = *kernels::small_m_tuning(D::hidden, kCandidateColumns, 1, 2);
+  launch(list, k::int8(m, D::hidden, kCandidateColumns), "gemm_sm_i8w", kernels::gemm_sm_wg_size(tx),
+         kCandidateColumns / kernels::gemm_sm_cols(tx), 1, cw, cs, activ, score);
   launch(list, k::head_candidates(), "head_cand_argmax", 256, m, 1, score, cand, s.argmax_parts->ptr());
 }
 
@@ -1101,7 +1100,7 @@ void Engine::record_draft(l0::CmdList& list) {
     // The full layer's part on DPAS (a work-group of one sub-group a q head), its reduce the scalar binary's.
     const auto part = local ? module : std::string(split ? k::kTpDraftGlobalDpas : k::kDraftGlobalDpas);
     launch(list, part, "df_attn_part", local ? 128 : 16 * D::q_heads / D::kv_heads, tp_.draft_kv_heads(),
-           local ? kDraftRing / 128 : kDraftPartitions,
+           local ? kDraftRing / kd::kAttnPb : kDraftPartitions,
            ctrl_, dctl, q, at(local ? *d.draft_ring_k : *d.draft_full_k, off),
            at(local ? *d.draft_ring_v : *d.draft_full_v, off), scale, d.draft_parts->ptr());
     launch(list, module, "df_attn_reduce", 128, tp_.draft_q_heads(), m,
@@ -1185,7 +1184,7 @@ struct Df2Scratch {
 Df2Scratch df2_scratch(const DraftBuffers& d, const model::DFlashDesc& f, bool int4, size_t m = kRows) {
   const size_t H = f.hidden, wide = std::max({H, size_t(f.q_n()), size_t(f.inter)});
   const size_t HR = m * H * f32, XR = m * H * bf16, AR = m * wide * bf16;
-  const size_t QR = m * f.q_n() * f32, KR = m * f.kv_n() * f32;
+  const size_t QR = dflash::q_bytes(m, f.q_n()), KR = m * f.kv_n() * f32;
   const size_t GR = d.block_projections->size() - QR - 2 * KR, CR = (m - 1) * kd::kTopK * f32;
   const size_t RR = m * f.sel_rank * f32 * (int4 ? kd::int4_slices(f.hidden, f.sel_rank) : 1);
   return {at(*d.block_hidden), at(*d.block_hidden, HR), at(*d.block_hidden, 2 * HR), at(*d.block_hidden, 2 * HR + XR),
@@ -1258,8 +1257,10 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
            d.draft_logits->ptr(), cpart);
     launch(list, cands, "df_candidate_select2", 256, m - 1, 1, cpart, ids);
     const auto [w, sc] = head_half(root + "unembed.weight");
-    launch(list, kd::inkling_tp_rerank_variant(tp_.rank), "df_rerank", kd::rerank_wg(kCandidates), m - 1, 1, w, sc, rows, ids,
-           1.f, 0.f, s.cand, s.unary);
+    const std::string rr = kd::inkling_tp_rerank_variant(tp_.rank);   // the scores into the spent parts
+    launch(list, rr, "df_rerank", kd::kRerankCands * 16, kCandidates / kd::kRerankCands, m - 1, w, sc, rows, ids,
+           cpart);
+    launch(list, rr, "df_rerank_top", kCandidates, m - 1, 1, ids, cpart, 1.f, 0.f, s.cand, s.unary);
     const std::string recurrent = k::tp_draft_recurrent(tp_.rank);
     auto* part = buffers_.tp.tp_part->ptr();
     launch(list, recurrent, "ink_df_topk_tp", 256, D::hidden / 256, 1, s.cand, s.unary, part);
@@ -1280,8 +1281,10 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
            d.draft_logits->ptr(), part);
     // the chunks' lists merged by the radix select (df_rerank does not read their order)
     launch(list, std::string(k::kHeadCandidates), "df_candidate_select2", 256, m - 1, 1, part, ids);
-    launch(list, kd::inkling_rerank_variant(), "df_rerank", kd::rerank_wg(kCandidates), m - 1, 1, at(head_arena, head.offset),
-           at(head_arena, head.scales), rows, ids, f.out_mult, 0.f, s.cand, s.unary);
+    const std::string rr = kd::inkling_rerank_variant();   // the scores into the spent parts
+    launch(list, rr, "df_rerank", kd::kRerankCands * 16, kCandidates / kd::kRerankCands, m - 1,
+           at(head_arena, head.offset), at(head_arena, head.scales), rows, ids, part);
+    launch(list, rr, "df_rerank_top", kCandidates, m - 1, 1, ids, part, f.out_mult, 0.f, s.cand, s.unary);
   }
   profile_stage_ = "draft selector";
   linear(list, "candidate_selector.hidden_projection.weight", m, s.x, s.hid);
@@ -1731,8 +1734,10 @@ void Engine::record_dflash_draft_seqs(l0::CmdList& list) {
            d.draft_logits->ptr(), cpart);
     launch(list, cands, "df_candidate_select2", 256, m - 1, 1, cpart, ids);
     const auto [w, sc] = head_half(root + "unembed.weight");
-    launch(list, kd::inkling_tp_rerank_variant(tp_.rank), "df_rerank", kd::rerank_wg(kCandidates), m - 1, 1, w, sc, rows, ids,
-           1.f, 0.f, s.cand, s.unary);
+    const std::string rr = kd::inkling_tp_rerank_variant(tp_.rank);   // the scores into the spent parts
+    launch(list, rr, "df_rerank", kd::kRerankCands * 16, kCandidates / kd::kRerankCands, m - 1, w, sc, rows, ids,
+           cpart);
+    launch(list, rr, "df_rerank_top", kCandidates, m - 1, 1, ids, cpart, 1.f, 0.f, s.cand, s.unary);
     const std::string recurrent = k::tp_draft_recurrent_seqs(tp_.rank);
     auto* part = buffers_.tp.tp_part->ptr();
     launch(list, recurrent, "ink_df_topk_tp", 256, D::hidden / 256, 1, s.cand, s.unary, part);
@@ -1757,8 +1762,10 @@ void Engine::record_dflash_draft_seqs(l0::CmdList& list) {
   launch(list, std::string(k::kHeadCandidates), "df_candidate_select1", 256, uint32_t(kCandidateChunks), m - 1,
          d.draft_logits->ptr(), part);
   launch(list, std::string(k::kHeadCandidates), "df_candidate_select2", 256, m - 1, 1, part, ids);
-  launch(list, kd::inkling_rerank_variant(), "df_rerank", kd::rerank_wg(kCandidates), m - 1, 1, at(head_arena, head.offset),
-         at(head_arena, head.scales), rows, ids, f.out_mult, 0.f, s.cand, s.unary);
+  const std::string rr = kd::inkling_rerank_variant();   // the scores into the spent parts
+  launch(list, rr, "df_rerank", kd::kRerankCands * 16, kCandidates / kd::kRerankCands, m - 1,
+         at(head_arena, head.offset), at(head_arena, head.scales), rows, ids, part);
+  launch(list, rr, "df_rerank_top", kCandidates, m - 1, 1, ids, part, f.out_mult, 0.f, s.cand, s.unary);
   profile_stage_ = "draft selector";
   linear(list, "candidate_selector.hidden_projection.weight", m, s.x, s.hid);
   launch(list, kd::inkling_select_seqs_variant(), "df_select", 256, n, 1, seqs, ctrl_of(0), ctrl_of(1), ctrl_of(2),

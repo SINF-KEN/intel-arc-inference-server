@@ -27,9 +27,17 @@ int main() {
     for (const char* k : {"3072", "8704"})
       u.emplace(std::string("gemv_M1_K") + k + "_N5120_S4_L0",
                 "tp_fold_send_test's control: the folded lists bind the linear with tp_send as its tail");
-    for (const char* kv : {"", "_KV8"})
+    for (const char* kv : {"", "_KV8"}) {
       u.emplace(std::string("attn_verify_dpas_M8_T32_Q12KV2") + kv,
                 "a probe's: 32 key blocks at 8 rows (CaptureOptions::probe_attn_tgt); the lists bind 8 there");
+      for (const char* pg : {"", "_PG2048"})
+        u.emplace(std::string("attn_verify_dpas_M8_T8_Q12KV2") + kv + pg,
+                  "attn_slice_wg_test's reference: the 8-row lists bind its _SW2 twin (kernels::attn_verify_slice_wgs)");
+    }
+    for (const char* n : {"gemv_M1_K5120_N7168_S2_L0", "gemv_M1_K5120_N17408_S8_L0", "gemv_M1_K3072_N5120_S4_L0_TF"})
+      u.emplace(n, "probe_small_m m1's gemv side: the one-row lists bind gemm_sm (kernels::pool_plain_tuning)");
+    u.emplace("gemv_M1_K5120_N8192_S1_L1_KS4",
+              "gemv_test's: the decode lists bind qkv||z's gemm_sm at one row (kernels::pool_plain_tuning)");
     u.emplace("pf_gdn_scan_GK8V24", "qwen4exp_pf_gdn_bundle_test's plain walk, the bitwise reference of the _OB scans");
     return u;
   }();
@@ -57,12 +65,11 @@ int main() {
   // A few names spelled out, so a change in a helper is seen here and not only as a missing file on the cards.
   for (const char* n : {"tp_cross_M1_K5120_G20_S2_X_R1", "tp_cross_M4_K5120_G20_S4_F_R0", "gdn_step_M1_GK8V24",
                         "gdn_step_slots_M3_GK8V24", "gdn_step_slots_M8_N8_GK8V24", "attn_v2_M8_T8_Q12KV2_KV8",
-                        "attn_verify_dpas_M8_T8_Q12KV2", "tp_argmax_M1_N124160_U123917_B124160",
-                        "draft_prob_N124160_U123917", "gemv_M1_K8704_N5120_S4_L0_TF", "prep_silu_mul_M1_I8704",
-                        "attn_prep_M1_Q12KV2_MR_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_PG2048",
+                        "attn_verify_dpas_M8_T8_Q12KV2_SW2", "tp_argmax_M1_N124160_U123917_B124160",
+                        "draft_prob_N124160_U123917", "prep_silu_mul_M1_I8704",
+                        "attn_prep_M1_Q12KV2_MR_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_SW2_PG2048",
                         "gdn_step_rows_M8_GK8V24", "attn_v2_M5_T32_Q12KV2_KV8_ROWS_PG2048",
-                        "attn_prep_M3_S1_ROWS_PG2048",
-                        "attn_prep_M3_Q12KV2_MR_KV8_ROWS_PG2048"})
+                        "attn_prep_M3_S1_ROWS_PG2048", "attn_prep_M3_Q12KV2_MR_KV8_ROWS_PG2048"})
     CHECK(decode.contains(n));
   for (const char* n : {"pf_tp_res_fold_K5120_G20", "pf_gdn_scan_GK8V24_OB_V16",
                         "pf_flash_attn_kv8_raw_split_own_Q12KV2", "pf_dequant_slab_K8704_N5120_L0_BS",

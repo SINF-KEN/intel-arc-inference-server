@@ -14,6 +14,9 @@
 //   L3  the row lists, bitwise: slots 0 and 1 at K = 1 in ONE verify_rows step (4 rows) against each run alone
 //       (verify_rows of its own 2 rows) from the same state - every row's id and full logits row; and the commit after
 //       the batched step leaves each slot as after its run alone (the next lone step's ids equal).
+//   L6  a slot's plain step against its row: slots 0 and 1 from the same state, 8 plain steps each alone (its own
+//       plain list) against 8 two-row steps together (verify_rows at K 0) - the ids and each slot's GDN state bitwise
+//       (a pool's plain step binds the row lists' linears, kernels::pool_plain_tuning).
 //   L4  the crossings' counters across the list widths: 8-row, 3-row, plain and 5-row steps in alternation, every step
 //       completing (a counter mismatch throws at its bound); then 8-, 32-, 3-, 16-, plain, 20- (on the 32-row list)
 //       and 8-row steps the same, both landings in turn.
@@ -27,15 +30,18 @@
 //   L5  the batched drafts (draft_rows: one head pass per draft index for slots 0..2) against each slot's own draft
 //       lists from the same state: the drafts printed (equal unless a near-tie: the small-batch lm_head rounds
 //       differently from the M = 1 GEMV).
-//   P1  the prompt pass into a slot's pages: long32k's first kLong ids (three pages) prefilled and 16 greedy ids in
-//       slot 1, then in slot 0, give the one-sequence engine's ids (the paged writers and flash forms are bitwise their
-//       twins).
+//   P1  the prompt pass into a slot's pages: long32k's first kLong ids (three pages) prefilled in slot 2, 1, then 0
+//       give the one-sequence engine's first id (the paged writers and flash forms are bitwise their twins) and the
+//       same 16 greedy ids in every slot (the pool's one-row lists bind their own linears' forms, so its later ids
+//       may part from the one-sequence engine's at a near tie: the count that agree is printed).
 //   S1  a snapshot per slot: slot 2's state and KV (save_state / save_kv through its pages, the one-card host layout)
 //       at the prompt's last position but one, restored into slot 0 (load_kv / load_state through slot 0's pages) and
 //       the last id prefilled, decodes slot 2's 16 ids.
 // `dflash [drafter]` (tp_slots_dflash_test; z-lab/Qwen3.8-27B-DFlash2 by default): the engine with the DFlash drafter split over the cards, 2 slots, no MTP head:
-//   D1  a slot alone is today's tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a one-sequence
-//       engine and in slot 1 give the same ids;
+//   D1  a slot alone against today's tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a one-sequence
+//       engine and in slot 1 give the same first id (the pool's lists bind their own linear and
+//       attention forms and its drafter's rows projection another form, so its ids may part from the one-sequence
+//       engine's at a near tie and its rounds accept other counts: the ids that agree are printed);
 //   D2  two slots' rounds at K 3 together (draft_tap_rows, then one 8-row verify_rows) give each slot the ids of its
 //       rounds alone (its own 4-row steps) and of its rounds on its own lists (draft_tap, verify), bitwise - the int4
 //       drafter's batched draft (every slot its block of the 32-row list) alone or beside another; each slot's state
@@ -61,6 +67,7 @@
 // Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -232,8 +239,11 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
   e.reset();
   e.ingest(prose);
   dflash_rounds(e, {1}, 6, 7, true, got);
-  CHECK(got[1] == ref[0]);
-  std::printf("D1 ok: slot 1's DFlash session = the one-sequence engine's (%zu ids)\n", got[1].size());
+  CHECK_EQ(got[1].front(), ref[0].front());
+  size_t agree = 0;
+  while (agree < std::min(got[1].size(), ref[0].size()) && got[1][agree] == ref[0][agree]) ++agree;
+  std::printf("D1 ok: slot 1's DFlash session (%zu ids) against the one-sequence engine's (%zu): the first %zu agree\n",
+              got[1].size(), ref[0].size(), agree);
   // D2: each slot alone (its 4-row steps), then both together (8 rows), from the same prompts.
   const auto prepare = [&] {
     for (uint32_t s : {0u, 1u}) {
@@ -243,14 +253,25 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
     }
   };
   std::vector<std::vector<uint32_t>> alone(2), together(2), own(2);
-  std::vector<std::vector<uint8_t>> alone_state(2);
+  std::vector<std::vector<uint8_t>> alone_state(2), own_state(2);
   for (uint32_t s : {0u, 1u}) {
     prepare();
     dflash_rounds(e, {s}, 4, 3, false, alone);
     alone_state[s] = gdn_state_replayed(e, 3);
     prepare();
     dflash_rounds(e, {s}, 4, 3, true, own);
+    own_state[s] = gdn_state_replayed(e, 3);
   }
+  for (uint32_t s : {0u, 1u})
+    if (own_state[s] != alone_state[s]) {
+      const model::ModelDesc& d = model::qwen38();
+      const size_t layer = size_t(d.gdn_v_heads) * model::Qwen35::kGdnHeadDim * model::Qwen35::kGdnHeadDim * 4;
+      size_t i = 0;
+      while (std::memcmp(own_state[s].data() + i * layer, alone_state[s].data() + i * layer, layer) == 0) ++i;
+      std::fprintf(stderr, "D2: slot %u's state after its rounds on its own lists differs from its row steps' from "
+                   "GDN layer %zu on\n", s, i);
+      CHECK(false);
+    }
   prepare();
   dflash_rounds(e, {0, 1}, 4, 3, false, together);
   CHECK(together == alone);
@@ -612,9 +633,13 @@ int main(int argc, char** argv) {
   // L1
   e.select(2);
   const Session got = session(e, prose);
+  // the pool's attention is its one form (runtime/verify_attn.h, pool_attn), the one-sequence engine's the measured
+  // table: the same ids, the rows a rounding apart
   CHECK(got.ids == ref.ids);
-  CHECK(std::memcmp(got.last.data(), ref.last.data(), V * sizeof(float)) == 0);
-  std::printf("L1 ok: slot 2's session = the one-sequence engine's (%zu ids, the last row bitwise)\n", got.ids.size());
+  float worst = 0.0f;
+  for (size_t i = 0; i < V; ++i) worst = std::max(worst, std::fabs(got.last[i] - ref.last[i]));
+  std::printf("L1 ok: slot 2's session = the one-sequence engine's ids (%zu ids; the last row %.3g apart at most)\n",
+              got.ids.size(), double(worst));
   tables_equal(e, "slot 2's session");
 
   // L3: slots 0 and 1 from the same state, batched against alone.
@@ -659,6 +684,37 @@ int main(int argc, char** argv) {
     CHECK_EQ(e.generate(2).back(), alone_next[s]);
   }
   std::printf("L3 ok: a 4-row step = each run's 2-row step, ids and logits bitwise; the commits continue alike\n");
+
+  // L6: plain steps alone against the same rows beside another slot.
+  {
+    std::vector<uint32_t> plain[2], rows[2];
+    std::vector<uint8_t> plain_state[2];
+    for (uint32_t s : {0u, 1u}) {
+      prepare();
+      e.select(s);
+      plain[s] = e.generate(8);
+      plain_state[s] = gdn_state(e);
+    }
+    prepare();
+    for (uint32_t i = 0; i < 8; ++i) {
+      for (uint32_t s : {0u, 1u}) {   // generate's ids: each step's input id
+        e.select(s);
+        rows[s].push_back(e.slot_control(0)->cur_token[0]);
+      }
+      e.verify_rows({{0, 0}, {1, 0}});
+      const uint32_t got[2] = {e.rows_ids()[0], e.rows_ids()[1]};
+      for (uint32_t s : {0u, 1u}) {
+        e.select(s);
+        e.commit(0, got[s]);
+      }
+    }
+    for (uint32_t s : {0u, 1u}) {
+      e.select(s);
+      CHECK(rows[s] == plain[s]);
+      CHECK(gdn_state(e) == plain_state[s]);
+    }
+    std::printf("L6 ok: 8 plain steps = 8 two-row steps beside another slot, ids and GDN state bitwise\n");
+  }
 
   // L2: a shared page and its private copy, a reset.
   {
@@ -805,15 +861,22 @@ int main(int argc, char** argv) {
     }
   }
   // P1
-  for (uint32_t s : {1u, 0u}) {
+  std::vector<uint32_t> pool_pf;
+  for (uint32_t s : {2u, 1u, 0u}) {
     e.select(s);
     e.reset();
     e.prefill(long_ids);
-    CHECK(e.generate(16) == ref_pf);
+    const std::vector<uint32_t> ids = e.generate(16);
+    CHECK_EQ(ids.front(), ref_pf.front());
+    if (pool_pf.empty()) pool_pf = ids;
+    CHECK(ids == pool_pf);
   }
   tables_equal(e, "the prompt passes");
-  std::printf("P1 ok: a %zu-id prompt prefilled into slots 1 and 0 decodes as the one-sequence engine (%s)\n",
-              long_ids.size(), runtime::prefill_backend_name(backend));
+  uint32_t agree = 0;
+  while (agree < pool_pf.size() && pool_pf[agree] == ref_pf[agree]) ++agree;
+  std::printf("P1 ok: a %zu-id prompt prefilled into slots 2, 1 and 0 gives the one-sequence engine's first id and the "
+              "same ids in every slot; %u of 16 ids as the one-sequence engine's (%s)\n",
+              long_ids.size(), agree, runtime::prefill_backend_name(backend));
   snapshot(e, long_ids);
   std::printf("tp_slots_test OK\n");
   return 0;

@@ -52,8 +52,7 @@ About 6,000 lines of SYCL for exactly the layer `sycl-tla` lacks:
 | `xe_2/l2norm_kernel.hpp` | The q and k L2 norm GDN applies before the recurrence |
 
 Read the recurrent kernel for the math and the index arithmetic; do not lift its torch and ATen plumbing. Two of
-the twelve patches in the postmortem ([09-vllm-patch-postmortem.md](09-vllm-patch-postmortem.md)) touched these
-files, so their failure modes are already known.
+the twelve earlier vLLM patches touched these files, so their failure modes are already known.
 
 ## The other checkouts worth having
 

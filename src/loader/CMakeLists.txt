@@ -41,3 +41,8 @@ target_link_libraries(b70_dflash_loader PUBLIC b70_loader b70_dflash_model b70_l
 
 add_library(b70_inkling2_loader STATIC inkling2_loader.cc)
 target_link_libraries(b70_inkling2_loader PUBLIC b70_loader b70_inkling2_model b70_dflash_loader)
+
+# LFM3 (d1-Omni-2B's text model): the checkpoint's text tensors and their host layouts (lfm3_loader.h) - no Level Zero.
+add_library(b70_lfm3_loader STATIC lfm3_loader.cc)
+target_include_directories(b70_lfm3_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_lfm3_loader PUBLIC b70_loader b70_lfm3_model)

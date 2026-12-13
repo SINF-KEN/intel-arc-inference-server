@@ -45,12 +45,19 @@ floor against --tps (Qwen3.8-27B's tp pass has no profile).
 
 usage: step_budget.py --prompt <bench.log> --model qwen4-35b-a3b [--tp] [--int8] [--tps N=t/s,...] [--ghz 2.8]
 
+d1-Omni-2B (--model d1-omni-2b): b70-decode <d1> --bench --prefill-length 200,1024,4096,16384 with
+B70_PREFILL_PROFILE=2 prints each length's launches by stage (one pass, one chunk); each linear shape is its own
+group, the int8 pass's rotation + quantisation of the linears no norm or conv feeds another, the norms as fused
+sandwiches.
+
 --draft: the DFlash drafter's lists instead, from qwen4_dflash_rounds --launches ("launch draft <list> <us> us <layer>
 <entry> <variant>" and each list's "draft <list>: <ms> ms wall"): per list and kernel group its launches, bytes, floor
 at --gbs and measured ms. The widths come from the variant names: gemm_sm LAYOUT 1 int4 g64 (K N / 2 + an f16 scale a
 64-k group), LAYOUT 3 the 2-bit candidate head (288-byte tiles a 16 x 64 block), the rows in and fp32 out; the
 candidates' top 64 reads the rows' logits; the rescore reads each candidate's int8 column in whole 256-byte
-[16 k][16 n] tiles (K x 16 bytes a candidate); the attention its window's bf16 K and V (R positions).
+[16 k][16 n] tiles (K x 16 bytes a candidate); the attention its window's bf16 K and V (R positions); DSpine's bridge
+linears (gemv_bf16) their bf16 weights; a tp card's all-reduces (tp_send / tp_sum) --cross-us a crossing plus its rows'
+fp32 sums at --link-gbs. Qwen3.8-27B's tp drafter: tp_dflash_test <model> <drafter> cost <depth> with B70_TP_LAUNCHES.
 
 usage: step_budget.py --draft <rounds.out> [--gbs 600]
 """
@@ -73,6 +80,7 @@ MODELS = {
 }
 HIDDEN = HC = LOW = INTER = HEAD_DIM = IDX_DIM = IDX_HEADS = TOPB = VOCAB = GROUP = 0
 LIST = 2048   # the positions a QSA row attends (the 4k prompt: kernels::qwen4exp::kListMax's 2048 at most)
+DEPTH = 4096  # the positions the indexer scores (the prompt's length)
 
 
 def use_model(name):
@@ -134,10 +142,11 @@ def launch_bytes(entry, v, rows, tp, experts):
         if entry == "gemv_bf16" and n in (272, 528):
             return "MoE (routed + shared)", b   # the router + the shared expert's gate (256 / 512 experts + 16)
         return "linear", b   # placed by its layer below
-    # the GDN value heads: the variant's V<n> (Qwen3.8-27B's builds name none on one card: its 48)
+    # the GDN value heads: the variant's V<n> (Qwen3.8-27B's builds name none on one card: its 48); a RUNS<r> build
+    # steps r requests in one launch, each its own state and its M rows
     if entry in ("gdn_step",):
-        gv = num(r"V(\d+)", v, 48)
-        return "GDN core", gv * 128 * 128 * 4 * 2 + M * gv * 128 * 2 * 4
+        gv, runs = num(r"V(\d+)", v, 48), num(r"_RUNS(\d+)", v, 1)
+        return "GDN core", runs * (gv * 128 * 128 * 4 * 2 + M * gv * 128 * 2 * 4)
     if entry in ("prep_gated_head", "gdn_rows_prep"):
         gv = num(r"V(\d+)", v, 48)
         return "GDN core", M * gv * 128 * 2 * 3
@@ -148,6 +157,8 @@ def launch_bytes(entry, v, rows, tp, experts):
         return "attention core", LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 2 * 2
     if entry in ("attn_prep", "attn_reduce_v2"):
         return "attention core", M * num(r"Q(\d+)", v, 24) * HEAD_DIM * 2 * 2
+    if entry == "attn_verify_slice_merge":   # a tp card's split walk: the partial and two slices read, the partial written
+        return "attention core", 4 * num(r"_T(\d+)", v, 8) * M * num(r"Q(\d+)", v, 24) * (HEAD_DIM + 2) * 4
     if entry in ("tp_send", "tp_res_fold"):
         return "tp exchange", M * HIDDEN * 4 * 3
     if entry in ("prep_res_fold", "prep_norm_finish"):
@@ -158,11 +169,12 @@ def launch_bytes(entry, v, rows, tp, experts):
         return "head", M * 1024
     if entry in ("q4_qsa_attn", "q4_qsa_reduce", "attn_prep_kv8", "attn_prep") or entry.startswith("q4_qsa_"):
         kv = num(r"KV(\d+)", v, 2)
-        reqs = max(1, rows // 8)
         if entry == "q4_qsa_attn":   # each row its own list of up to LIST positions: int8 K and V with their scales
             return "QSA core", M * LIST * kv * (HEAD_DIM * 2 + 4) + M * 16 * HEAD_DIM * 2 * 2
-        if entry == "q4_qsa_score":
-            return "QSA core", reqs * 4096 * IDX_HEADS * IDX_DIM / 2
+        if entry == "q4_qsa_score":   # each request's int4 index keys of the depth once (a block of 4 positions: the
+            # nibbles and an fp32 scale a 64-dim group); a RUNS build scores every request of the list (runs of 4 rows)
+            reqs = rows // 4 if "_RUNS" in v else 1
+            return "QSA core", reqs * DEPTH // 4 * (IDX_DIM // 2 + IDX_DIM // 64 * 4)
         return "QSA core", M * 16 * HEAD_DIM * 2 * 2
     if "argmax" in entry:
         return "head", M * num(r"_N(\d+)", v, VOCAB) * 4
@@ -251,10 +263,19 @@ PROMPT = {
                         vocab=248320),
     "inkling-2-mini": dict(kind="ink", H=2304, layers=48, attn=8, q=24, kv=8, hd=128, window=1024, E=128, k=8, I=1152,
                            vocab=201024),
+    "d1-omni-2b": dict(kind="lfm3", H=2048, layers=24, attn=11, conv=13, full=6, sliding=5, window=256, q=16, kv=4, hd=128,
+                       qkvg=3088, inter=7680, vocab=128000, asked=52),
 }
-GROUPS = ["dense linears + HC GEMMs", "dense linears", "experts", "MoE glue", "GDN core", "attention core",
-          "QSA indexer + select", "HC combine + norm", "norms, residual, SiLU", "glue (mixes, controllers, norms)",
-          "PLE, embed", "head", "other"]
+LFM3_LINEARS = {"conv_in": "conv in_proj (2048 -> 6144)", "qkvg": "q||k||v||gate (2048 -> 3088)",
+                "conv_out": "out_proj + o_proj (2048 -> 2048)", "o_proj": "out_proj + o_proj (2048 -> 2048)",
+                "w13": "gate||up (2048 -> 15360)", "w2": "down (7680 -> 2048)"}
+LFM3_STAGES = {"conv": "short conv", "attn_prep": "attention prep", "flash_full": "attention core (full, set)",
+               "flash_sliding": "attention core (sliding 256)", "sandwich": "norms + sandwich", "norm": "norms + sandwich",
+               "head": "head", "embed": "PLE, embed"}
+GROUPS = ["dense linears + HC GEMMs", "dense linears", *dict.fromkeys(LFM3_LINEARS.values()), "rotation + quantisation",
+          "experts", "MoE glue", "GDN core", "short conv", "attention prep", "attention core",
+          "attention core (full, set)", "attention core (sliding 256)", "QSA indexer + select", "HC combine + norm",
+          "norms, residual, SiLU", "norms + sandwich", "glue (mixes, controllers, norms)", "PLE, embed", "head", "other"]
 
 
 def span(n, cap):
@@ -291,6 +312,12 @@ def prompt_work(name, n, chunk, tp, int8):
         K, V = gk * dh * 2, gv * dh * 2
         add(g, n * layers * gv * (2 * 64 * dh * 3 + 6 * dh * dh), "bf16", n * layers * (7 * K + 13 * V + 2 * gv * 4))
 
+    def prep(layers):   # the writer a row and layer: q, k and v's fp32 sums in; q out (int8 + its scale, or bf16), K and V
+        # into the cache (int8 + an fp16 scale a head, or bf16)
+        q, kv, hd = m["q"] // t, max(1, m["kv"] // t), m["hd"]
+        out = q * (hd + 4) + 2 * kv * (hd + 2) if int8 else (q + 2 * kv) * hd * 2
+        add("attention prep", 0.0, "bf16", n * layers * ((q + 2 * kv) * hd * 4 + out))
+
     def attention(g, layers, cap, kv_bytes, int8_scores):   # QK^T and PV over each row's positions, K and V once a chunk
         q, kv, hd = m["q"] // t, max(1, m["kv"] // t), m["hd"]
         f = 2 * q * hd * span(n, cap) * layers
@@ -311,6 +338,7 @@ def prompt_work(name, n, chunk, tp, int8):
             chunks * L * (E + 1) * 3 * H * I * 0.53 / t + n * L * H * 2 * 2)
         add("MoE glue", n * L * 2 * H * E, "bf16", n * L * (H * 2 + E * 4 * 2))
         gdn("GDN core", G)
+        prep(A)
         attention("attention core", A, m["budget"], 2, False)
         add("QSA indexer + select", 2 * m["idxh"] * m["idxd"] * span(n, n) / m["comp"] * A, "bf16",
             A * (span(n, n) / m["comp"] * 4 * 2 + n * m["budget"] * 4))
@@ -324,16 +352,50 @@ def prompt_work(name, n, chunk, tp, int8):
                                   (H, (2 * q * hd + 2 * kv * hd) // t, A), (q * hd // t, H, A),
                                   (H, 2 * I // t, L), (I // t, H, L)], lin, 1 if int8 else 0.5)
         gdn("GDN core", G)
+        prep(A)
         attention("attention core", A, n, 1 if int8 else 2, int8)
         add("norms, residual, SiLU", 0.0, "bf16", n * L * 2 * (H * 4 * 2 + H * 2))   # SiLU: the gate||up's epilogue
         add("PLE, embed", 0.0, "bf16", n * H * 2)
         add("head", 2 * H * m["vocab"] / t, "bf16", H * m["vocab"] * 2 / t)
+    elif m["kind"] == "lfm3":
+        # d1's one pass (n rows, one chunk): every linear's weights once, its rows in (int8 + a scale, or bf16) and its
+        # output out (fp32 sums, the int8 pass's bf16 store of them; gate||up: the SiLU epilogue's bf16 half); the int8
+        # pass's rotation + quantisation of the linears whose input no norm or conv writes (o_proj, down: bf16 in,
+        # int8 over K rounded to 1024 out; the int8 pass's conv writes out_proj's int8 rows + scales); the norms as fused sandwiches (the partials, the residual in and out, the next linear's rows out); attention's
+        # useful work (the full layers' `set` mask: about every row against every row; the sliding window of 256)
+        C, F, S, q, kv, hd, I, N3 = m["conv"], m["full"], m["sliding"], m["q"], m["kv"], m["hd"], m["inter"], m["qkvg"]
+        wb, xb, pb = (1, 1, 2) if int8 else (2, 2, 4)
+        for g, k, c, cnt, silu in ((LFM3_LINEARS["conv_in"], H, 3 * H, C, False),
+                                   (LFM3_LINEARS["qkvg"], H, N3, F + S, False),
+                                   (LFM3_LINEARS["o_proj"], q * hd, H, L, False),
+                                   (LFM3_LINEARS["w13"], H, 2 * I, L, True),
+                                   (LFM3_LINEARS["w2"], I, H, L, False)):
+            add(g, 2 * n * k * c * cnt, lin, cnt * (k * c * wb + (c * 4 if int8 else 0) + n * k * xb +
+                                                    n * (c if silu else c * pb)))
+        if int8:
+            add("rotation + quantisation", 0.0, "bf16", (F + S) * n * (H * 2 + H + 4) + L * n * (I * 2 + 8192 + 4))
+        add("norms + sandwich", 0.0, "bf16", n * H * (2 + xb) + 2 * L * n * H * (pb + 4 + xb) + n * H * (2 - xb))
+        add("short conv", 0.0, "bf16", C * n * (3 * H * pb + (H + 4 if int8 else H * 2)))
+        add("attention prep", 0.0, "bf16", (F + S) * n * (3328 * pb + q * hd * 2 + 2 * kv * hd * 2 + q * 4))   # q bf16
+        per_row = n * (2 * kv * hd * 2 + q * hd * 2 + q * hd * 2)
+        add("attention core (full, set)", 4 * q * hd * n * n * F, "bf16", F * per_row)
+        add("attention core (sliding 256)", 4 * q * hd * span(n, m["window"]) * S, "bf16", S * per_row)
+        add("PLE, embed", 0.0, "bf16", n * H * 2 * 2)
+        # the head at the bench's asked ids (cli/d1.h kAsked): their embedding rows gathered (read and written), read
+        # by the GEMM, the slot's row in, fp32 logits out
+        add("head", 2 * H * m["asked"], "bf16", m["asked"] * H * 2 * 3 + H * 2 + m["asked"] * 4)
     else:
         q, kv, hd, E, k, I = m["q"], m["kv"], m["hd"], m["E"], m["k"], m["I"]
         linears("dense linears", [(H, (2 * q + 2 * kv) * hd // t, L), (q * hd // t, H, L)], "int8", 1)   # q, gate, k, v; o
         add("experts", n * L * k * 6 * H * I / t, lin,
             chunks * L * E * 3 * H * I * 0.6 / t + n * L * H * 2 * 2)
         add("MoE glue", n * L * 2 * H * E, "bf16", n * L * (H * 2 + E * 4 * 2))
+        # the prep a row and visit: q and relative read and written (fp32), k and v's projections in (fp32), K and V
+        # into the cache (the window visits bf16, the full ones int8 + an fp16 scale a head on the int8 pass)
+        qh, kvh, hd = q // t, kv // t, m["hd"]
+        full = 2 * kvh * (hd + 2) if int8 else 2 * kvh * hd * 2
+        add("attention prep", 0.0, "bf16",
+            n * (L * (qh * hd * 8 + qh * 16 * 8 + 2 * kvh * hd * 4) + (L - A) * 2 * kvh * hd * 2 + A * full))
         attention("attention core", L - A, m["window"], 2, False)
         attention("attention core", A, n, 1 if int8 else 2, int8)
         add("glue (mixes, controllers, norms)", 0.0, "bf16", n * L * H * 2 * 8)
@@ -344,13 +406,19 @@ def prompt_work(name, n, chunk, tp, int8):
 
 def prompt_group(model, stage, entry):
     kind = PROMPT[model]["kind"]
+    if kind == "lfm3":
+        if entry == "pf_quant_had":
+            return "rotation + quantisation"
+        return LFM3_LINEARS.get(stage) or LFM3_STAGES.get(stage, "other")
     if kind == "ink":
         if stage.startswith(("fp4", "fp8")):
             return "experts"
         if stage.startswith("linear") or entry in ("pf_gemm", "pf_gemm_i8", "pf_gemm_small", "ink_quant_rot") or \
                 entry.startswith("pf_ink_"):
             return "dense linears"
-        if stage in ("window", "full") or entry.startswith("kol_pf_flash") or entry == "ink_qkv_prep":
+        if entry == "ink_qkv_prep":
+            return "attention prep"
+        if stage in ("window", "full") or entry.startswith("kol_pf_flash"):
             return "attention core"
         if entry in ("kol_route", "kol_pf_gather", "pf_moe_hist", "pf_moe_scan", "pf_moe_scatter", "pf_moe_gather_i8g",
                      "ink_prefill_moe_combine") or entry.startswith("pf_moe_"):
@@ -371,6 +439,8 @@ def prompt_group(model, stage, entry):
         return "GDN core"
     if entry.startswith("q4_qsa_"):
         return "QSA indexer + select"
+    if entry in ("attn_prep_kv8", "pf_attn_prep"):
+        return "attention prep"
     if entry.startswith(("pf_flash_attn", "q4_pf_sparse_attn", "pf_attn", "attn_prep", "pf_softmax")):
         return "attention core"
     if entry.startswith(("q4_hc_combine_norm", "q4_hc_up_act", "q4_hc_up_fin")):
@@ -531,9 +601,11 @@ def draft_bytes(entry, v):
     if entry in ("df_candidate_select1", "df_candidate_select2"):
         n, c = num(r"_N(\d+)", v), num(r"_K(\d+)", v, 64)
         return "top-64", M * n * 4 if entry.endswith("1") else M * ((n + 4095) // 4096) * c * 8 + M * c * 4
-    if entry in ("df_rerank", "df_rerank_merge", "df_select"):
+    if entry in ("df_rerank", "df_rerank_top", "df_rerank_merge", "df_select"):
         if entry == "df_rerank":
             return "rescore, top-16, selector", M * num(r"_C(\d+)", v, 64) * (num(r"_K(\d+)", v) * 16 + 4)
+        if entry == "df_rerank_top":
+            return "rescore, top-16, selector", M * num(r"_C(\d+)", v, 64) * 8 + M * 16 * 8
         return "rescore, top-16, selector", M * 16 * 8 * 2
     if entry in ("df_attn_part", "df_attn_reduce"):
         q, kv, d, r = num(r"Q(\d+)", v), num(r"KV(\d+)", v), num(r"_D(\d+)", v), num(r"_R(\d+)", v)
@@ -542,6 +614,11 @@ def draft_bytes(entry, v):
         return "attention + reduce", M * q * d * 4 * 2
     if entry == "df_norm":
         return "norms", M * H * (4 + 4 + 2)
+    if entry == "gemv_bf16":   # DSpine's code bridge (a ROWG build's M is its group's rows; the weights read once)
+        k, n = num(r"_K(\d+)", v), num(r"_N(\d+)", v)
+        return "bridge linears (bf16)", k * n * 2 + M * k * 2 + M * n * 4
+    if entry in ("tp_send", "tp_sum"):   # a tp card's all-reduce: its rows' fp32 sums over the link (tp_send's bytes)
+        return "tp all-reduces", M * num(r"_K(\d+)", v) * 4 if entry == "tp_send" else 0
     I = num(r"_I(\d+)", v, 3 * H)
     if entry == "df_silu_mul":
         return "conv, q/k prep, SiLU, embed", M * I * 2 * 4 + M * I * 2
@@ -564,7 +641,7 @@ def draft(a):
         if m:
             walls[m.group(1)] = float(m.group(2))
     order = ["candidate pass (2-bit head)", "top-64", "rescore, top-16, selector", "attention + reduce",
-             "layer linears", "norms", "conv, q/k prep, SiLU, embed"]
+             "layer linears", "bridge linears (bf16)", "tp all-reduces", "norms", "conv, q/k prep, SiLU, embed"]
     print(f"{a.profile}: the drafter's lists, floor at {a.gbs:g} GB/s")
     print("| list | group | launches | MB | floor ms | measured ms | floor / measured |")
     print("|---|---|---|---|---|---|---|")
@@ -580,6 +657,8 @@ def draft(a):
             if g not in us:
                 continue
             floor = by[g] / (a.gbs * 1e6)
+            if g == "tp all-reduces":   # a crossing's fixed cost each (the send's launches), the bytes at the link's rate
+                floor = sum(1 for _, _, e, _ in ls if e == "tp_send") * a.cross_us / 1000 + by[g] / (a.link_gbs * 1e6)
             fl_sum += floor
             print(f"| {name} | {g} | {n[g]} | {by[g] / 1e6:.1f} | {floor:.3f} | {us[g] / 1000:.3f} | "
                   f"{floor / (us[g] / 1000) * 100:.0f} % |")
@@ -595,12 +674,13 @@ def draft(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("profile")
-    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(MODELS))
+    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(set(MODELS) | set(PROMPT)))
     ap.add_argument("--device", default="0")
     ap.add_argument("--wall", type=float, help="the list's wall ms when the file has no wall line")
     ap.add_argument("--experts", type=float, help="distinct routed experts a layer")
     ap.add_argument("--gbs", type=float, default=600.0)
     ap.add_argument("--list", type=int, default=2048, help="the positions a QSA row attends")
+    ap.add_argument("--depth", type=int, default=4096, help="the positions the QSA indexer scores (the prompt's length)")
     ap.add_argument("--cross-us", type=float, default=5.0,
                     help="a crossing's fixed cost (the P2P writes' latency, measured ~5 us)")
     ap.add_argument("--link-gbs", type=float, default=8.0, help="the P2P link's rate (measured 6.5-9 GB/s)")
@@ -625,8 +705,8 @@ def main():
     if a.model == "inkling-2-mini":
         return inkling(a)
     model = use_model(a.model)
-    global LIST
-    LIST = a.list
+    global LIST, DEPTH
+    LIST, DEPTH = a.list, a.depth
     lines = open(a.profile).read().splitlines()
     rx = re.compile(r"^launch (\d+)-row\s+([\d.]+) us\s+d(\d+) (\S+) (\S+) (\S+)")
     launches = [m.groups() for m in map(rx.match, lines) if m]

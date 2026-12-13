@@ -185,8 +185,8 @@ size_t PrefillScratch::lazy_bytes() const {
 // --- MtpBuffers -----------------------------------------------------
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
-                       KvCache kv, uint32_t n_slots, uint32_t n_seqs)
-    : MtpBuffers(ctx, max_len, sizes(max_len, desc, kv, n_slots, n_seqs),
+                       KvCache kv, uint32_t n_slots, uint32_t n_seqs, bool pending)
+    : MtpBuffers(ctx, max_len, sizes(max_len, desc, kv, n_slots, n_seqs, pending),
                  kv_layout(max_len, desc, 1, kv), n_slots, n_seqs) {}
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& card,
@@ -197,7 +197,7 @@ MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDes
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const MtpSizes& s,
                        const KvLayout& kv, uint32_t n_slots, uint32_t n_seqs)
     : hctl(ctx, l0::MemKind::Shared, s.hctl),
-      gdn_spec(ctx, l0::MemKind::Device, s.gdn_spec),
+      gdn_spec(s.gdn_spec ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, s.gdn_spec) : nullptr),
       kv_k(ctx, l0::MemKind::Device, s.kv_k),
       kv_v(ctx, l0::MemKind::Device, s.kv_v),
       hh(ctx, l0::MemKind::Device, s.hh),

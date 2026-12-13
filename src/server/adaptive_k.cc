@@ -146,6 +146,24 @@ MtpCost MtpCost::dflash(bool i8_head, unsigned drafter_format, bool candidate_he
   return c;
 }
 
+MtpCost MtpCost::dspine() {
+  MtpCost c;
+  c.verify = {1.0, 1.0139, 1.0238, 1.0371, 1.0526, 1.0665, 1.0783, 1.0883};
+  while (c.verify.size() < kMaxRows) c.verify.push_back(kDSpineVerify16);
+  c.draft.assign(kListRows - 1, kDSpineDraft8);
+  while (c.draft.size() < kMaxRows - 1) c.draft.push_back(kDSpineDraft);
+  return c;
+}
+
+MtpCost MtpCost::tp_dspine() {
+  MtpCost c;
+  c.verify = {1.0, 1.0657, 1.0872, 1.1267, 1.1891, 1.2353, 1.2780, 1.2779};
+  while (c.verify.size() < kMaxRows) c.verify.push_back(kTpDSpineVerify16);
+  c.draft.assign(kListRows - 1, kTpDSpineDraft8);
+  while (c.draft.size() < kMaxRows - 1) c.draft.push_back(kTpDSpineDraft);
+  return c;
+}
+
 MtpCost MtpCost::kolibri_dspark(bool i8_head) {
   const double plain = kKolPlainGB + (i8_head ? kKolHeadInt8GB : kKolHeadBf16GB);
   MtpCost c;
@@ -205,11 +223,11 @@ MtpCost MtpCost::padded() const {
   MtpCost c = *this;
   if (c.verify.size() >= 2) {
     const double dv = c.verify.back() - c.verify[c.verify.size() - 2];
-    while (c.verify.size() < kMaxRows) c.verify.push_back(c.verify.back() + dv);
+    while (c.verify.size() < kListRows) c.verify.push_back(c.verify.back() + dv);
   } else {
-    while (c.verify.size() < kMaxRows) c.verify.push_back(c.verify.empty() ? 1.0 : c.verify.back());
+    while (c.verify.size() < kListRows) c.verify.push_back(c.verify.empty() ? 1.0 : c.verify.back());
   }
-  while (c.draft.size() < kMaxRows - 1) c.draft.push_back(c.draft.empty() ? 0.0 : c.draft.back());
+  while (c.draft.size() < c.verify.size() - 1) c.draft.push_back(c.draft.empty() ? 0.0 : c.draft.back());
   return c;
 }
 
@@ -363,8 +381,13 @@ void AdaptiveK::observe(uint32_t k, uint32_t accepted) {
 
 LiveCost::LiveCost(std::vector<std::pair<uint32_t, MtpCost>> prior, RowCost row_prior)
     : prior_(std::move(prior)), row_prior_(row_prior) {
-  if (prior_.empty() || prior_.front().second.verify.size() != kRows || prior_.front().second.draft.size() != kRows - 1)
-    throw std::invalid_argument("LiveCost: the prior is a table by depth of 8 verify widths and 7 drafts");
+  const auto rows = [](const MtpCost& c) { return c.verify.size(); };
+  if (prior_.empty() || (rows(prior_.front().second) != kRows && rows(prior_.front().second) != MtpCost::kMaxRows) ||
+      std::ranges::any_of(prior_, [&](const auto& p) {
+        return rows(p.second) != rows(prior_.front().second) || p.second.draft.size() != rows(p.second) - 1;
+      }))
+    throw std::invalid_argument("LiveCost: the prior is a table by depth of 8 verify widths and 7 drafts (16 and 15 "
+                                "for a drafter's block of 16)");
 }
 
 namespace {
@@ -459,8 +482,8 @@ MtpCost LiveCost::cost(uint32_t i) const {
   MtpCost c = p;
   for (uint32_t m = 1; m < kRows; ++m)
     if (d.fresh(d.verify[m])) c.verify[m] = d.verify[m].ms / plain;
-  for (uint32_t k = 0; k + 1 < kRows; ++k)
-    if (d.fresh(d.draft[k])) c.draft[k] = d.draft[k].ms / plain;
+  for (uint32_t k = 0; k < c.draft.size(); ++k)
+    if (k + 1 < kRows && d.fresh(d.draft[k])) c.draft[k] = d.draft[k].ms / plain;
     else if (drafts) c.draft[k] = p.draft[k] * ratio / drafts / plain;
   return c;
 }

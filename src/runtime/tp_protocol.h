@@ -9,15 +9,18 @@
 //
 //   [slot 0 data | slot 1 data | trailers [2][J] x 16 words | pad to 4 KiB | flags [2][J] x 16 words | pad to 4 KiB]
 //
-// data = s_msg x kMRows x hidden words (a call at M rows uses [s_msg][M][hidden]); J = fold_g x kMRows chunks, chunk
-// j = g x kMRows + m (the K range [g chunk, + chunk) of row m, every slice). Call n uses slot n & 1. Per chunk:
+// data = s_msg x mrows x hidden words (a call at M rows uses [s_msg][M][hidden]); J = fold_g x mrows chunks, chunk
+// j = g x mrows + m (the K range [g chunk, + chunk) of row m, every slice). Call n uses slot n & 1. Per chunk:
 //   send  the part's words, the trailer's line = n (every word), a release fence, flag = n (a plain store, then a fence);
 //   fold  spin (bounded) on flag == n with acquire loads unless a failure is already recorded; trailer must be n,
 //         read again (bounded) while it is not (else STALE: the flag came without its data); the data read; the
 //         parts summed from 0 in one fixed order -
 //         card 0's part first, so both cards compute the same bits (and, with slices, one card's chain).
 // Counters: one per chunk, per kernel (send's and fold's), in the card's memory, advanced by the kernels; chunk
-// (g, 0) also sets rows M .. kMRows - 1 to n.
+// (g, 0) also sets rows M .. mrows - 1 to n.
+// chunk_flag (tp.cl TP_CHUNK_FLAG, the 32-row landing's folded crossings: the bf16 wire and the drafter's fp32 sums):
+// send's work-group g writes the K range of all M rows, then one trailer line and one flag, both at row 0's j, and sets
+// every row's counter to n; fold's (g, m) - tp_res_fold's or tp_sum's - waits on that flag and trailer.
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -47,9 +50,10 @@ constexpr uint32_t kDefaultSpinLimit = 1u << 22;
 inline size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
 // mrows: the rows the landing is laid out for (tp.cl TP_MROWS) - kMRows, or 16 for Qwen3.8-Flash-Next's 16-row
-// verify list's own landing (the host mirror below runs kMRows).
+// verify list's own landing, 32 for Qwen3.8's 16- and 32-row lists' (kernels::kTpWideMRows, with chunk_flag).
 struct Layout {
   uint32_t hidden = 0, s_msg = 0, fold_g = kFoldG, mrows = kMRows;
+  bool chunk_flag = false;
   uint32_t chunks() const { return fold_g * mrows; }
   uint32_t chunk_words() const { return (hidden + fold_g - 1) / fold_g; }   // tp.cl CHUNK
   size_t data_words() const { return size_t(s_msg) * mrows * hidden; }
@@ -85,12 +89,12 @@ inline void store_rel(uint32_t* p, uint32_t v) {
   reinterpret_cast<std::atomic<uint32_t>*>(p)->store(v, std::memory_order_release);
 }
 
-inline uint32_t next(uint32_t* ctr, uint32_t g, uint32_t m, uint32_t M) {
-  const uint32_t j = g * kMRows + m;
+inline uint32_t next(const Layout& L, uint32_t* ctr, uint32_t g, uint32_t m, uint32_t M) {
+  const uint32_t j = g * L.mrows + m;
   const uint32_t n = ctr[j] + 1;
   ctr[j] = n;
   if (m == 0)
-    for (uint32_t r = M; r < kMRows; ++r) ctr[g * kMRows + r] = n;
+    for (uint32_t r = M; r < L.mrows; ++r) ctr[g * L.mrows + r] = n;
   return n;
 }
 
@@ -98,7 +102,7 @@ inline uint32_t next(uint32_t* ctr, uint32_t g, uint32_t m, uint32_t M) {
 // `drop` skips everything (a lost send), `skip_data` publishes the flag without data or trailer (a stale chunk).
 inline void send_chunk(const Layout& L, uint32_t* land, uint32_t* ctr, const float* part, uint32_t M, uint32_t g,
                        uint32_t m, bool drop = false, bool skip_data = false) {
-  const uint32_t n = next(ctr, g, m, M), slot = n & 1u, j = g * kMRows + m;
+  const uint32_t n = next(L, ctr, g, m, M), slot = n & 1u, j = g * L.mrows + m;
   if (drop) return;
   const uint32_t k0 = g * L.chunk_words(), k1 = std::min(L.hidden, k0 + L.chunk_words());
   if (!skip_data) {
@@ -113,11 +117,32 @@ inline void send_chunk(const Layout& L, uint32_t* land, uint32_t* ctr, const flo
   store_rel(&land[L.flag(slot, j)], n);
 }
 
+// tp_send's work-group g under chunk_flag: the chunk's K range for all M rows, one trailer line and one flag at row
+// 0's j, every row's counter set to the call; `drop` / `skip_data` as send_chunk's.
+inline void send_chunk_rows(const Layout& L, uint32_t* land, uint32_t* ctr, const float* part, uint32_t M, uint32_t g,
+                            bool drop = false, bool skip_data = false) {
+  const uint32_t j = g * L.mrows, n = ctr[j] + 1, slot = n & 1u;
+  for (uint32_t r = 0; r < L.mrows; ++r) ctr[j + r] = n;
+  if (drop) return;
+  const uint32_t k0 = g * L.chunk_words(), k1 = std::min(L.hidden, k0 + L.chunk_words());
+  if (!skip_data) {
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t s = 0; s < L.s_msg; ++s)
+        for (uint32_t k = k0; k < k1; ++k) {
+          const size_t e = (size_t(s) * M + m) * L.hidden + k;
+          std::memcpy(&land[L.data(slot) + e], &part[e], 4);
+        }
+    for (uint32_t w = 0; w < kTrailerStride; ++w) land[L.trailer(slot, j) + w] = n;
+  }
+  std::atomic_thread_fence(std::memory_order_release);
+  store_rel(&land[L.flag(slot, j)], n);
+}
+
 // tp_res_fold's wait and chain for chunk (g, m) of card `rank`: `mine` its own part, the peer's in `land`; `out`
 // receives the fp32 sum per element (the value the kernel rounds into the residual). Returns the status.
 inline uint32_t fold_chunk(const Layout& L, const uint32_t* land, uint32_t* ctr, uint32_t* state, const float* mine,
                            uint32_t rank, uint32_t M, uint32_t g, uint32_t m, uint32_t spin_limit, float* out) {
-  const uint32_t want = next(ctr, g, m, M), slot = want & 1u, j = g * kMRows + m;
+  const uint32_t want = next(L, ctr, g, m, M), slot = want & 1u, j = g * L.mrows + (L.chunk_flag ? 0 : m);
   uint32_t status = kOk;
   if (reinterpret_cast<std::atomic<uint32_t>*>(state)->load(std::memory_order_relaxed) == 0) {
     uint32_t got = 0, i = 0;

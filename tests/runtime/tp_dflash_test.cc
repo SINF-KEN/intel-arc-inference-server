@@ -19,8 +19,9 @@
 //                 again).
 //
 // argv: [1] the checkpoint, [2] the drafter, [3] the mode: "gate" (the above) or "cost <depth>" -
-// table at a depth: verify(k) + commit at M = k + 1 for k = 0..7 in units of the K = 0 iteration, the round's
-// parts (draft_tap, verify, commit) at K = 7, and the crossings' share of a verify at M = 1 and 8 (per-launch events:
+// table at a depth: verify(k) + commit at M = k + 1 for k = 0..7 (0..15 for a block of 16, DSpine: k 8..15 on the
+// 16-row tap list) in units of the K = 0 iteration, the round's parts (draft_tap, verify, commit) at K = 7 (and at
+// K = 15 for a block of 16), and the crossings' share of a verify at M = 1 and 8 (per-launch events:
 // tp_send + tp_res_fold over the list's sum, each card) - interleaved rounds after a warm-up, medians. Exits 77 (SKIP)
 // with fewer than two GPUs or without peer access both ways.
 #include <algorithm>
@@ -80,7 +81,8 @@ std::array<loader::LoadedModel, 2> load_cards(l0::Context& d0, l0::Context& d1, 
 struct Tp {
   std::unique_ptr<runtime::dflash::TpDFlashDrafter> drafter;
   std::unique_ptr<runtime::TpEngine> e;
-  Tp(l0::Context& d0, l0::Context& d1, uint32_t max_len) {
+  // `max_k`: the drafts a round verifies at most (the drafter's block less one for the cost table)
+  Tp(l0::Context& d0, l0::Context& d1, uint32_t max_len, uint32_t max_k = 7) {
     std::array<loader::LoadedModel, 2> cards = load_cards(d0, d1, max_len);
     // The drafter's own form: an AutoRound int4 export's packed linears (int4 g64 layout 1), else int8 at load.
     const loader::DraftFormat f =
@@ -88,7 +90,7 @@ struct Tp {
     std::array<loader::DFlashWeights, 2> halves{loader::load_drafter(d0, g_drafter, cards[0], f, 0, true, 2, 80, 0),
                                                 loader::load_drafter(d1, g_drafter, cards[1], f, 0, true, 2, 80, 1)};
     drafter = std::make_unique<runtime::dflash::TpDFlashDrafter>(std::array<l0::Context*, 2>{&d0, &d1},
-                                                                  std::move(halves), max_len, 7);
+                                                                  std::move(halves), max_len, max_k);
     e = std::make_unique<runtime::TpEngine>(d0, d1, std::move(cards), max_len, runtime::TpOptions{},
                                             runtime::KvCache::Bf16, drafter.get());
     drafter->attach(*e);
@@ -298,6 +300,7 @@ void crossings(runtime::TpEngine& e, uint32_t M) {
   }
   e.recapture_verify(opt);
   std::vector<double> cross[2], all[2];
+  std::array<std::vector<std::vector<double>>, 2> per;   // per launch, its durations (tools/probe/step_budget.py)
   for (int i = 0; i < 9; ++i) {
     for (uint32_t r = 0; r < 2; ++r)
       for (auto& x : ev[r]->events) x.reset();
@@ -311,6 +314,8 @@ void crossings(runtime::TpEngine& e, uint32_t M) {
       for (size_t l = 0; l < s.labels.size(); ++l) {
         const double us = ev[r]->events[l].duration_us();
         a += us;
+        per[r].resize(s.labels.size());
+        per[r][l].push_back(us);
         if (s.labels[l].find(" tp_send ") != std::string::npos || s.labels[l].find(" tp_res_fold ") != std::string::npos)
           c += us;
       }
@@ -321,13 +326,73 @@ void crossings(runtime::TpEngine& e, uint32_t M) {
   for (uint32_t r = 0; r < 2; ++r)
     std::printf("  crossings at M = %u, card %u: %.3f ms of %.3f ms summed launch time (%.1f %%)\n", M, r,
                 median(cross[r]), median(all[r]), 100.0 * median(cross[r]) / median(all[r]));
+  if (std::getenv("B70_TP_LAUNCHES"))   // every launch's median, step_budget.py's line form, each card
+    for (uint32_t r = 0; r < 2; ++r) {
+      const runtime::CapturedStep& s = e.verify_step(r, M);
+      std::printf("%u-row list: %.4f ms summed card %u\n", M, median(all[r]), r);
+      for (size_t l = 0; l < s.labels.size() && l < per[r].size(); ++l)
+        std::printf("launch %u-row %.3f us d%u %s\n", M, median(per[r][l]), r, s.labels[l].c_str());
+    }
   e.recapture_verify({});
+}
+
+// The draft list at K = k, launch by launch (B70_TP_LAUNCHES): each card's draft and projection lists captured again
+// with per-launch events, draft_tap(k) replayed 9 times (the first a warm-up; its deferred projection the one row the
+// verify before it committed), every launch's median in step_budget.py --draft's line form with draft_tap's
+// instrumented wall; then the production lists again.
+void draft_launches(Tp& tp, uint32_t k) {
+  runtime::TpEngine& e = *tp.e;
+  std::array<std::unique_ptr<runtime::ProfileEvents>, 2> ev, pv;
+  for (uint32_t r = 0; r < 2; ++r) {
+    ev[r] = std::make_unique<runtime::ProfileEvents>(e.context(r));
+    pv[r] = std::make_unique<runtime::ProfileEvents>(e.context(r));
+  }
+  tp.drafter->recapture_draft(e, {ev[0].get(), ev[1].get()}, {pv[0].get(), pv[1].get()});
+  std::array<std::vector<std::vector<double>>, 2> per, pper;
+  std::array<std::vector<double>, 2> span_p, span_d, span_all;   // device spans: first launch's start to last's end
+  std::vector<double> wall;
+  for (int i = 0; i < 9; ++i) {
+    for (uint32_t r = 0; r < 2; ++r) {
+      for (auto& x : ev[r]->events) x.reset();
+      for (auto& x : pv[r]->events) x.reset();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    e.draft_tap(k, 0.0f, 0);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    e.verify(0);
+    e.commit(0, e.verify_ids()[0], true);
+    if (i == 0) continue;
+    wall.push_back(ms);
+    for (uint32_t r = 0; r < 2; ++r) {
+      per[r].resize(ev[r]->events.size());
+      for (size_t l = 0; l < ev[r]->events.size(); ++l) per[r][l].push_back(ev[r]->events[l].duration_us());
+      pper[r].resize(pv[r]->events.size());
+      for (size_t l = 0; l < pv[r]->events.size(); ++l) pper[r][l].push_back(pv[r]->events[l].duration_us());
+      span_p[r].push_back(pv[r]->events.back().elapsed_us(pv[r]->events.front()) / 1000.0);
+      span_d[r].push_back(ev[r]->events.back().elapsed_us(ev[r]->events.front()) / 1000.0);
+      span_all[r].push_back(ev[r]->events.back().elapsed_us(pv[r]->events.front()) / 1000.0);
+    }
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    const runtime::CapturedStep& s = tp.drafter->draft_step(r);
+    std::printf("draft K%u-d%u: %.4f ms wall (draft_tap, instrumented: the projection, the draft list, the merge)\n", k,
+                r, median(wall));
+    std::printf("draft K%u-d%u spans: projection %.4f ms, draft list %.4f ms, projection start to draft end %.4f ms\n",
+                k, r, median(span_p[r]), median(span_d[r]), median(span_all[r]));
+    for (size_t l = 0; l < s.labels.size() && l < per[r].size(); ++l)
+      std::printf("launch draft K%u-d%u %.3f us %s\n", k, r, median(per[r][l]), s.labels[l].c_str());
+    const runtime::CapturedStep& p = tp.drafter->project_step(r);
+    for (size_t l = 0; l < p.labels.size() && l < pper[r].size(); ++l)
+      std::printf("launch draft project-d%u %.3f us %s\n", r, median(pper[r][l]), p.labels[l].c_str());
+  }
+  tp.drafter->recapture_draft(e, {nullptr, nullptr});
 }
 
 int cost(l0::Context& d0, l0::Context& d1, uint32_t depth) {
   const uint32_t len = std::max(32768u, (depth + 2048 + 255) / 256 * 256);
-  Tp tp(d0, d1, len);
+  Tp tp(d0, d1, len, loader::DFlashCheckpoint(g_drafter).desc().max_k());
   runtime::TpEngine& e = *tp.e;
+  const uint32_t kmax = e.max_draft();   // 7, or 15 where the 16-row tap list is built (a block of 16)
   const std::vector<uint32_t> prose = golden::read_ids("tests/golden/prompts/prose.ids");
   std::vector<uint32_t> ids;
   while (ids.size() < depth) ids.push_back(prose[ids.size() % prose.size()]);
@@ -337,9 +402,9 @@ int cost(l0::Context& d0, l0::Context& d1, uint32_t depth) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   };
   constexpr int kReps = 16, kRounds = 5;
-  std::vector<double> v[8], dr, dv, dc;
+  std::vector<double> v[16], dr, dv, dc, dw;
   for (int round = 0; round <= kRounds; ++round) {   // round 0 warms up
-    for (uint32_t k = 0; k <= 7; ++k) {
+    for (uint32_t k = 0; k <= kmax; ++k) {
       const auto t0 = Clock::now();
       for (int i = 0; i < kReps; ++i) {
         for (uint32_t m = 0; m < k; ++m) e.set_draft_input(m, e.pending());
@@ -350,7 +415,14 @@ int cost(l0::Context& d0, l0::Context& d1, uint32_t depth) {
     }
     // The round at K = 7: the draft (deferred projection, both cards' draft lists, the host merge), the verify (the
     // tails first), the commit.
-    double a = 0, b = 0, c = 0;
+    double a = 0, b = 0, c = 0, w = 0;
+    for (int i = 0; kmax > 7 && i < kReps; ++i) {   // a block of 16: the draft at K = 15 alone
+      const auto t0 = Clock::now();
+      e.draft_tap(kmax, 0.0f, 0);
+      w += ms(t0);
+      e.verify(0);
+      e.commit(0, e.verify_ids()[0], true);
+    }
     for (int i = 0; i < kReps; ++i) {
       const auto t0 = Clock::now();
       e.draft_tap(7, 0.0f, 0);
@@ -367,19 +439,25 @@ int cost(l0::Context& d0, l0::Context& d1, uint32_t depth) {
       dr.push_back(a / kReps);
       dv.push_back(b / kReps);
       dc.push_back(c / kReps);
+      dw.push_back(w / kReps);
     }
   }
   const double base = median(v[0]);
   std::printf("tp dflash cost at depth %u (bf16 KV): K = 0 iteration %.3f ms (verify M = 1 + commit)\n", depth, base);
-  std::printf("  verify at M = 1..8 (units of the K = 0 iteration):");
-  for (uint32_t k = 0; k <= 7; ++k) std::printf(" %.3f", median(v[k]) / base);
+  std::printf("  verify at M = 1..%u (units of the K = 0 iteration):", kmax + 1);
+  for (uint32_t k = 0; k <= kmax; ++k) std::printf(" %.4f", median(v[k]) / base);
   std::printf("\n  ms:");
-  for (uint32_t k = 0; k <= 7; ++k) std::printf(" %.3f", median(v[k]));
+  for (uint32_t k = 0; k <= kmax; ++k) std::printf(" %.3f", median(v[k]));
   std::printf("\n  the round at K = 7: draft_tap %.3f ms (the deferred projection, both draft lists, the merge), verify "
               "%.3f ms (the tails first), commit %.3f ms; %.3f ms in all (medians of %d rounds of %d)\n",
               median(dr), median(dv), median(dc), median(dr) + median(dv) + median(dc), kRounds, kReps);
+  std::printf("  draft_tap units of the K = 0 iteration: K = 7 %.4f", median(dr) / base);
+  if (kmax > 7) std::printf(", K = %u %.4f (%.3f ms)", kmax, median(dw) / base, median(dw));
+  std::printf("\n");
   crossings(e, 1);
   crossings(e, 8);
+  if (kmax > 7) crossings(e, kmax + 1);
+  if (std::getenv("B70_TP_LAUNCHES")) draft_launches(tp, kmax);
   return 0;
 }
 }  // namespace

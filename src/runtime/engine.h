@@ -71,9 +71,10 @@ class Engine {
   // rows as bf16.
   //
   // `drafter` (`--spec dflash`): a proposer fed by the target's taps (runtime/tap_drafter.h), borrowed - it
-  // must outlive the Engine. The Engine then allocates 8 GDN state slots (TapVerifyDims) and captures the verify
-  // lists at M = 1 .. drafter->max_k() + 1 with the taps (build_verify_taps); ingest(), generate() and commit() keep
-  // the drafter's ring filled. Not with the MTP head (one proposer per engine): throws.
+  // must outlive the Engine. The Engine then allocates 8 GDN state slots (TapVerifyDims) - on Qwen3.8's shapes,
+  // whose lists keep the committed rows pending and read no slot, only a snapshot's staging (EngineSizes::df_slots)
+  // - and captures the verify lists at M = 1 .. drafter->max_k() + 1 with the taps (build_verify_taps); ingest(),
+  // generate() and commit() keep the drafter's ring filled. Not with the MTP head (one proposer per engine): throws.
   //
   // `slot_lens` and `pool_pages` (the KV page pool): empty and 0 (the default) - or one length,
   // max_len - is one sequence of max_len: today's engine, allocation for allocation and list for list. Several
@@ -191,9 +192,9 @@ class Engine {
   // place. Host pointers are l0::MemKind::Host allocations (device-visible). The caller
   // must not have a prefill or a replay in flight -- none of the public calls leaves one.
   // the exception is a mid-prompt block hook (below): there save_kv's device-to-host
-  // copies, and with the MTP head save_state's (from a device copy of the state in the
-  // sequence's verify slots, idle during a prefill), go on the copy engine and run while the
-  // next chunk computes; the host bytes are complete once prefill() returns or throws.
+  // copies, and with the MTP head save_state's (from a device copy of the state in its
+  // staging - EngineSizes::snap_stage on Qwen3.8, else the sequence's verify slots, idle during a prefill), go on the
+  // copy engine and run while the next chunk computes; the host bytes are complete once prefill() returns or throws.
   static constexpr uint32_t kBlock = 2048;
   // with MTP on, the state also carries the
   // head's input hidden h_{pos-1} (MtpBuffers::hh row 0, 10240 B) and the KV the head's
@@ -327,7 +328,9 @@ class Engine {
   void greedy_head(bool on) { greedy_head_ = on; }
   const uint32_t* verify_ids() const {
     const uint32_t k = seq().verify_k;
-    return k == kWideK ? control_->wide_out : k == kDeepK32 || k == kDeepK64 ? control_->deep_out : control_->out_token;
+    return k == kDeepK32 || k == kDeepK64            ? control_->deep_out
+           : k == kWideK || seq().verify_m == 16 ? control_->wide_out
+                                                    : control_->out_token;
   }
   // the one-card wide verify list - prompt lookup's long runs, checked 16 rows at once. Built with the
   // MTP head on one sequence slot (the deferred GDN build), the bf16 KV cache and the int8 head; its drafts are an
@@ -370,6 +373,17 @@ class Engine {
   void read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits);
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model::Qwen35::kVocab);
+  // A draft tree in the 16-row tap list, where the drafter holds its saved states (TapDrafter::tree_scratch: DSpine,
+  // one slot, the bf16 KV cache and the int8 head - tree_built()). The host writes control()->tree (runtime/
+  // draft_tree.h's tree_desc) and wide_cur[1..15] (row r's draft id; rows past the tree any id), then verify_tree();
+  // verify_ids() holds each row's argmax. commit_tree(path, t) commits the path's rows (path[0] = 0, path[d] the row
+  // at depth d) and the next id t: the rows off the chain's places are moved there first (tree_move.cl), so
+  // everything after - the GDN replay, the conv ring, the KV cache, the drafter's projection - is what the chain list
+  // of the same ids leaves. A tree that is a chain is the chain list's rows exactly.
+  bool tree_built() const { return seq().tree != nullptr; }
+  void verify_tree();
+  void commit_tree(const std::vector<uint8_t>& path, uint32_t next_token, bool defer_projection = false)
+    pre(next_token < model::Qwen35::kVocab);
   void flush_projection() const;
   uint64_t queue_submissions() const { return queue_.submissions(); }
   // verify-cost-m8, tests and probes: whether the verify lists commit by replay (gdn_step's DEFERRED build), whether
@@ -401,7 +415,9 @@ class Engine {
   //
   // On iff the Engine was built with a TapDrafter. Then verify(k) / commit(j, t) / max_verify_k() are the MTP verify's
   // contract with three differences:
-  //   - k goes up to max_draft() = drafter->max_k() (7 for DFlash 2's block of 8) and the verify list is
+  //   - k goes up to max_draft() = drafter->max_k() (7 for DFlash 2's block of 8; up to 15 for a block of 16 -
+  //     TapDrafter::wide_block - whose k 8..15 run the 16-row tap list on one slot's pending rows, the bf16 KV cache
+  //     and the int8 head, else 7) and the verify list is
   //     build_verify_taps' at M = k + 1 over TapVerifyDims::kSlots (8) GDN slots: row m's state into slot
   //     (live + m) % 8, so commit(j, t) makes row j's state live by setting Control::gdn_live = (live + j) % 8 -
   //     the GDN state is then exactly the state after the last accepted row, rows past j are stale slots that no
@@ -422,10 +438,11 @@ class Engine {
   // The selected slot's (every slot of several keeps its rows pending, so the drafter's whole block).
   uint32_t max_draft() const;
   // The GDN slot count of the verify lists: MtpBuffers::kSlots (MTP) or TapVerifyDims::kSlots (drafter) - the
-  // selected slot's (1 for a slot of several beside a drafter - its rows pending).
+  // selected slot's (1 with the rows pending: Qwen3.8's every slot with MTP or a drafter).
   uint32_t gdn_slots() const { return seq().states; }
-  // the drafter's GDN state slots 1..7 (slot-major, one gdn_state each) of a one-slot engine; null without a
-  // drafter or with several slots (their rows pending, each slot one state in SlotBuffers).
+  // a one-slot engine's EngineSizes::df_slots: the drafter's GDN state slots 1..7 (slot-major, one gdn_state each),
+  // or with the rows pending (gdn_deferred()) a snapshot's staging; null without a drafter or with several slots
+  // (their rows pending, each slot one state in SlotBuffers).
   const l0::Mem* drafter_slots() const { return own_.df_slots.get(); }
   // Replays a list that is not the Engine's own (the drafter's draft and projection lists) on this engine's queue
   // and waits for it: nothing of the Engine's is in flight before or after. The list must only read Control and
@@ -436,9 +453,9 @@ class Engine {
   //
   // `slot_lens` (the constructor's): the engine's sequence slots (one: today's engine). Slot q is up to slot_len(q)
   // positions of the KV caches (the main one and the MTP head's), with its own GDN states (gdn_slots() of them: the
-  // live one and, with MTP, three speculative), conv ring, Control, head Control and hh rows, and its own copy of every
-  // captured list (plain, verify and draft) bound to them - so a slot alone runs exactly today's arithmetic over its
-  // own state: bitwise what a one-slot engine computes for that session.
+  // live one and, with MTP off the pending rows, three speculative), conv ring, Control, head Control and hh rows, and
+  // its own copy of every captured list (plain, verify and draft) bound to them - so a slot alone runs exactly today's
+  // arithmetic over its own state: bitwise what a one-slot engine computes for that session.
   //
   // with several slots those positions are KV pages of the pool (runtime/buffer_sizes.h, kKvPage):
   // slot q's page p is the cache's page kv_page_table()[slot_base(q) / kKvPage + p] of every FA
@@ -464,10 +481,11 @@ class Engine {
   // most kMaxRows rows (a sequence with pending rows verifies up to kMaxRows - 1 drafts in a row step).
   static constexpr uint32_t kMaxWideRows = DecodeScratchDims::kWideRowsM;   // 32
   uint32_t max_rows() const { return rows_wide_[1] ? kMaxWideRows : kMaxRows; }
-  // the 16- and 32-row lists' attention at 4 key blocks a run (BatchRowsBind::attn_blocks)
-  // - fewer, longer key walks: the 32-row step 67.9 / 74.4 / 86.4 ms at 32 blocks, 59.6 / 64.7 / 76.4 at 8, 55.8 /
-  // 60.8 / 72.4 at 4 (depth 4k / 12k / 30k, 4 sequences, int8 KV, interleaved; 64 and 128 blocks slower still).
-  static constexpr uint32_t kRowsAttnBlocks = 4;
+  // the row lists' attention at the pool's one form's 8 key blocks a run (BatchRowsBind::attn_blocks, kPoolAttnBlocks:
+  // the same blocks as every other list of the pool, so a row's bits do not depend on its list) - the 32-row step
+  // 67.9 / 74.4 / 86.4 ms at 32 blocks, 59.6 / 64.7 / 76.4 at 8, 55.8 / 60.8 / 72.4 at 4 (depth 4k / 12k / 30k, 4
+  // sequences, int8 KV, interleaved; 64 and 128 blocks slower still).
+  static constexpr uint32_t kRowsAttnBlocks = kPoolAttnBlocks;
   // Tests and probes: every step of m..8 rows on the 16-row list (0: a step on the narrowest list that holds it).
   void probe_rows_wide_from(uint32_t m) { rows_wide_from_ = m; }
   uint32_t slots() const { return static_cast<uint32_t>(seqs_.size()); }
@@ -641,7 +659,7 @@ class Engine {
     Control* control = nullptr;
     Control* hctl = nullptr;        // MTP
     uint8_t* state0 = nullptr;      // GDN state 0, one whole-model state
-    uint8_t* spec = nullptr;        // states 1..: MTP's (kSlots - 1) or the drafter's (7 slot 0, 3 a further slot)
+    uint8_t* spec = nullptr;        // states 1..: MTP's (kSlots - 1) or the drafter's (7), off the pending rows
     uint32_t states = 1;            // its GDN states (gdn_slots())
     uint32_t first = 0;             // the GDN index of its state 0 (the row lists' pool numbering, gdn_index)
     TapVerify tv;                   // what its verify lists bind beside a drafter
@@ -663,10 +681,15 @@ class Engine {
     // where one list serves every depth.
     std::vector<std::unique_ptr<CapturedStep>> verify_deep;   // [M - 1], parallel to verify_steps
     std::vector<uint32_t> verify_deep_from;
-    std::unique_ptr<CapturedStep> wide;   // the 16-row list (slot 0 of one slot), null where not built
+    // the 16-row list (slot 0 of one slot), null where not built: the MTP head's, or a drafter's tap list (its block
+    // of 16: verify(k) at k 8..15)
+    std::unique_ptr<CapturedStep> wide;
     std::unique_ptr<CapturedStep> deep32, deep64;   // the 32- and 64-row lists, where the 16-row one is
+    std::unique_ptr<CapturedStep> tree;   // the draft tree's 16-row tap list (one slot, beside a drafter's wide)
+    bool verify_tree = false;             // the last verify was verify_tree()
     std::vector<uint32_t> draft_ids;
     uint32_t verify_k = kNoVerify, verify_pos = 0;
+    uint32_t verify_m = 0;   // the last verify list's rows (16: its ids in Control::wide_out)
     // verify-cost-m8 (every slot of several with the MTP head): its slice of own_.gdn_pend (two
     // parities of kernels::gdn_pend_parity_bytes) its verify lists' DEFERRED build replays, and the list that applies
     // them where the state is read. Null elsewhere: the slot builds, gdn_live moved at commit.
@@ -732,7 +755,7 @@ class Engine {
   void capture_wide(const CaptureOptions& opt);   // the 16-row list where it is built
   // the prefill's own allocations (EnginePrefillSizes: the MTP head's hidden rows, a drafter's tap staging).
   EnginePrefillBuffers pf_own_;
-  // the borrowed drafter (its GDN slots: own_.df_slots), and the prefill's tap staging (bf16
+  // the borrowed drafter (its GDN slots or snapshot staging: own_.df_slots), and the prefill's tap staging (bf16
   // [chunk_cap][taps][hidden], lazy: the first prefill).
   TapDrafter* drafter_ = nullptr;
   // verify-cost-m8: with the pending GDN rows (own_.gdn_pend; a slice for every slot of several
@@ -745,6 +768,12 @@ class Engine {
   bool greedy_head_ = false;   // verify() writes it into own_.head_gate (head_gate.h; 1: the candidate pass)
   std::unique_ptr<l0::Kernel> ring_k_;
   std::unique_ptr<l0::CmdList> ring_list_;
+  // a draft tree's commit: the path's rows to the chain's places (tree_move.cl over the pending GDN rows, the conv
+  // ring, the taps and the KV rows), run by commit() where the path leaves the chain
+  std::unique_ptr<l0::Module> tree_mod_;
+  std::vector<std::unique_ptr<l0::Kernel>> tree_k_;
+  std::unique_ptr<l0::CmdList> tree_list_;
+  void build_tree_move();
   uint32_t deep_rows_ = 64;
   // the commits of verify_rows runs not yet projected - one rows projection replay for all of them.
   mutable std::vector<TapDrafter::RowsCommit> rows_commits_;

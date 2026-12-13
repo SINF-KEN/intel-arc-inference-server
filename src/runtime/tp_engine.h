@@ -81,10 +81,12 @@
 //
 // **DFlash.** With a TpTapDrafter (runtime/tap_drafter.h; runtime::dflash::TpDFlashDrafter) the drafter
 // is split over both cards like the target, and Engine's tap-drafter contract runs on both:
-//   verify(k)        each card's tap verify list at M = k + 1 (runtime::build_tp_verify_taps: the TP walk over the
-//                    drafter's 8 GDN slots, the taps copied from the card's own residual into its drafter half), after
+//   verify(k)        each card's tap verify list at M = k + 1 (runtime::build_tp_verify_taps: the TP walk on the
+//                    pending delta-net rows, the taps copied from the card's own residual into its drafter half), after
 //                    any deferred projection and the drafter's pending tails, as one submit a card; the per-row merge;
-//   commit(j, t)     both cards: gdn_live += j (mod 8), pos, the pending id; each card's projection of rows 0..j into
+//                    a block of 16 (TapSink::wide_block, one sequence, bf16 KV): k 8..15 on the 16-row tap list (ids
+//                    Control::wide_cur, crossings on the 32-row landing, verify_ids() then Control::wide_out);
+//   commit(j, t)     both cards: the pending rows 0..j, pos, the pending id; each card's projection of rows 0..j into
 //                    its half of the ring (deferred with `defer_projection`: it rides at the front of the next submit);
 //   draft_tap(k, T, seed)  the drafter's first phase on both cards (one submit a card, the deferred projection first),
 //                    the host's merge of the two candidate halves; the tails ride with the next verify(k), after which
@@ -252,14 +254,14 @@ class TpEngine {
   TpTapDrafter* tap_drafter() const { return drafter_; }
   const dflash::DFlashDraftOut& draft_tap(uint32_t k, float temperature, uint64_t seed);
   bool tap_samples() const { return drafter_ && drafter_->samples(); }
+  bool tap_wide() const { return drafter_ && drafter_->card(0).wide_block(); }   // a block of 16 (DSpine)
   uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
   uint32_t drafter_window() const { return drafter_ ? drafter_->card(0).window() : 0; }   // lookup policy
   void flush_projection();
   // The crossing a card's lists use (TpDFlashDrafter's draft lists cross through the same landing buffers and
-  // counters), and the drafter's GDN state slots 1..7 of a card (tests).
+  // counters).
   // `wide`: the 16- and 32-row lists' (their own landing; TpDFlashDrafter's batched draft crosses on it).
   const TpLink& link(uint32_t card, bool wide = false) const;
-  const l0::Mem* drafter_slots(uint32_t card) const;
   // Runs one list a card (both submitted back to back, each after its card's deferred projection), bounded as a
   // step, the crossings' state words checked - no head merge (TpDFlashDrafter's draft lists; tests).
   void run_aux(const std::array<l0::CmdList*, model::kTpSize>& lists, const char* what);
@@ -375,7 +377,7 @@ class TpEngine {
     Control* ctl = nullptr;           // its Control as the host reads and writes it (slot 0: the card's host copy)
     Control* hctl = nullptr;          // its head Control (MTP)
     uint8_t* state0 = nullptr;        // GDN state 0, one whole-model state of the card
-    uint8_t* spec = nullptr;          // its states 1..states - 1 (MTP's, or the drafter's)
+    uint8_t* spec = nullptr;          // its states 1..states - 1: none (every list keeps its rows pending)
     uint8_t* ring = nullptr;          // its conv ring
     uint8_t* hh = nullptr;            // MTP: its hidden rows, row 0 = h_{pos-1}
     TapVerify tv;                     // what its tap verify lists bind beside a drafter
@@ -385,6 +387,7 @@ class TpEngine {
     std::vector<CapturedStep> verifies;                        // [M - 1] by the rule at row 0's key 1
     std::vector<std::unique_ptr<CapturedStep>> verify_deep;    // [M - 1]: DPAS bound where the rule switches by depth
     std::vector<uint32_t> verify_deep_from;
+    std::optional<CapturedStep> wide;                          // a block of 16's tap list at 16 rows, where built
     // with the deferred row lists: its slice of the card's pending delta-net rows and the list that replays them
     // into its state 0 (the DEFERRED build at n_active 0).
     uint8_t* pend = nullptr;
@@ -393,9 +396,10 @@ class TpEngine {
   struct Seq {
     std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
     uint32_t base = 0, len = 0;
-    uint32_t states = 1;              // its GDN states (gdn_live's modulus)
+    uint32_t states = 1;              // its GDN states (gdn_live's modulus): one, with a proposer too
     uint32_t first = 0;               // the GDN index of its state 0 (the row lists' pool numbering)
     uint32_t verify_k = kNoVerify, verify_pos = 0;
+    uint32_t verify_m = 0;            // the last verify list's rows (16: its ids in Control::wide_out)
     std::vector<uint32_t> draft_ids;
     bool from_rows = false;           // its last verify was a verify_rows run at rows rows_row0 ..
     uint32_t rows_row0 = 0;
@@ -479,6 +483,7 @@ class TpEngine {
   std::array<std::vector<CapturedStep>, model::kTpSize> draft_rows_steps_;  // M = 2..min(slots, kMaxDraftRows)
   // the 16- and 32-row lists (each card's [0] 16, [1] 32) and what they bind; the last row step's width.
   bool wide_ = false;
+  bool wide_taps_ = false;   // a drafter's block of 16 on one sequence: its 16-row tap list on the 32-row landing
   std::array<BatchRowsBind, model::kTpSize> rows_wide_bind_;
   std::array<std::array<std::optional<CapturedStep>, 2>, model::kTpSize> rows_wide_;
   uint32_t rows_w_ = 0;

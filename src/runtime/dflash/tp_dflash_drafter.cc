@@ -24,6 +24,16 @@ model::DFlashDesc whole_desc(model::DFlashDesc d) {
   d.inter *= 2;
   return d;
 }
+// card r's target as its draft list reads it: the whole embedding, the card's half of the head
+DFlashTarget card_target(const TpEngine& e, uint32_t r) {
+  const loader::LoadedModel& m = e.model(r);
+  DFlashTarget t;
+  t.embed = &m.embed;
+  t.head = &m.linears.at({loader::kTopLevel, model::LinearId::LmHead});
+  t.vocab_rows = model::Qwen35::kVocab;
+  t.vocab_used = m.desc->vocab_used;
+  return t;
+}
 }  // namespace
 
 // Each half's control block and readback in device memory with the host's copies (DFlashBuffers' host_copies, as the
@@ -34,7 +44,7 @@ TpDFlashDrafter::Half::Half(l0::Context& c, loader::DFlashWeights wt, uint32_t m
     : ctx(c),
       w(std::move(wt)),
       b(c, w.desc, w.target_hidden, w.candidate_head ? w.candidate_head->shape.N : 0, max_len, w.format, true, true,
-        seqs > 1 ? seqs_rows(w.format, bool(w.candidate_head)) : kernels::dflash::kM, true),
+        seqs > 1 ? seqs_rows(w.format, bool(w.candidate_head)) : std::max(w.desc.block, kernels::dflash::kM), true),
       k_max(max_k),
       imm(l0::CmdList::immediate(c)) {
   project.push_back(std::make_unique<CapturedStep>(build_dflash_project(c, w, b, opt)));
@@ -48,9 +58,9 @@ uint32_t TpDFlashDrafter::Half::window() const {
 }
 
 l0::CmdList& TpDFlashDrafter::Half::projection(uint32_t pos, uint32_t n) {
-  require(n >= 1 && n <= kernels::dflash::kM, "a projection takes 1.." + std::to_string(kernels::dflash::kM) +
-                                                  " rows, not " + std::to_string(n));
-  require(size_t(pos) + n <= size_t(b.max_len) + kernels::dflash::kM,
+  const uint32_t most = std::max(w.desc.block, kernels::dflash::kM);   // DSpine's block of 16
+  require(n >= 1 && n <= most, "a projection takes 1.." + std::to_string(most) + " rows, not " + std::to_string(n));
+  require(size_t(pos) + n <= size_t(b.max_len) + w.desc.block,
           "positions " + std::to_string(pos) + " + " + std::to_string(n) + " are past the RoPE table");
   b.session(cur).ctl()->proj_pos = pos;
   b.session(cur).ctl()->proj_n = n;
@@ -77,10 +87,11 @@ TpDFlashDrafter::TpDFlashDrafter(std::array<l0::Context*, 2> ctx, std::array<loa
     : opt_(opt) {
   for (uint32_t r = 0; r < 2; ++r) {
     const loader::DFlashWeights& w = halves[r];
-    require(ctx[r] != nullptr && w.desc.v2() && w.candidate_head && w.format != loader::DraftFormat::Bf16,
-            "card " + std::to_string(r) + "'s half is not a DFlash 2 drafter with the candidate head in int8 or int4 "
-            "(the TP lists are built for those)");
-    require(max_k >= 1 && max_k <= w.desc.max_k() && max_k <= kernels::dflash::kR,
+    require(ctx[r] != nullptr && (w.desc.v2() || w.desc.dspine()) && w.candidate_head &&
+                w.format != loader::DraftFormat::Bf16 && (!w.desc.dspine() || seqs == 1),
+            "card " + std::to_string(r) + "'s half is not a DFlash 2 drafter with the candidate head in int8 or int4, "
+            "or DSpine's int4 export on one sequence (the TP lists are built for those)");
+    require(max_k >= 1 && max_k <= w.desc.max_k() && (w.desc.dspine() || max_k <= kernels::dflash::kR),
             "max_k " + std::to_string(max_k) + " is outside 1.." + std::to_string(w.desc.max_k()));
   }
   require(halves[0].desc.q_heads == halves[1].desc.q_heads && halves[0].format == halves[1].format &&
@@ -125,16 +136,11 @@ void TpDFlashDrafter::attach(TpEngine& e) {
   for (uint32_t r = 0; r < 2; ++r) {
     Half& h = *half_[r];
     require(e.max_len() <= h.b.max_len, "the engine's positions are past the drafter's buffers'");
-    const loader::LoadedModel& m = e.model(r);
-    DFlashTarget t;
-    t.embed = &m.embed;
-    t.head = &m.linears.at({loader::kTopLevel, model::LinearId::LmHead});
-    t.vocab_rows = model::Qwen35::kVocab;   // the whole embedding; the head is the card's half
-    t.vocab_used = m.desc->vocab_used;
+    const DFlashTarget t = card_target(e, r);
     // one session: today's lists over the card's Control; several: each slot's over its own Control on this card
     if (e.slots() == 1) {
       h.draft.push_back(std::make_unique<CapturedStep>(
-          build_dflash_draft_tp(h.ctx, h.w, t, h.b, e.buffers(r).control, e.link(r), opt_)));
+          build_dflash_draft_tp(h.ctx, h.w, t, h.b, e.buffers(r).control, e.link(r, h.w.desc.dspine()), opt_)));
       h.tail.push_back(std::make_unique<CapturedStep>(build_dflash_tail(h.ctx, h.w, h.b, e.buffers(r).control, opt_)));
       continue;
     }
@@ -153,6 +159,20 @@ void TpDFlashDrafter::attach(TpEngine& e) {
           build_dflash_draft_tp_seqs(h.ctx, h.w, t, h.b, ctrls, e.link(r, true), opt_));
       h.seqs_tail = std::make_unique<CapturedStep>(build_dflash_tail_seqs(h.ctx, h.w, h.b, ctrls, opt_));
     }
+  }
+}
+
+void TpDFlashDrafter::recapture_draft(TpEngine& e, std::array<ProfileEvents*, 2> prof,
+                                      std::array<ProfileEvents*, 2> project) {
+  require(half_[0]->draft.size() == 1, "recapture_draft: one session, attached");
+  for (uint32_t r = 0; r < 2; ++r) {
+    Half& h = *half_[r];
+    CaptureOptions opt = opt_;
+    opt.profile = prof[r];
+    h.draft[0] = std::make_unique<CapturedStep>(build_dflash_draft_tp(
+        h.ctx, h.w, card_target(e, r), h.b, e.buffers(r).control, e.link(r, h.w.desc.dspine()), opt));
+    opt.profile = project[r];
+    h.project[0] = std::make_unique<CapturedStep>(build_dflash_project(h.ctx, h.w, h.b, opt));
   }
 }
 
@@ -215,7 +235,7 @@ std::array<l0::CmdList*, 2> TpDFlashDrafter::draft_lists(uint32_t k, float tempe
 }
 
 std::array<l0::CmdList*, 2> TpDFlashDrafter::merge() {
-  for (uint32_t j = 0; j < kernels::dflash::kR; ++j) merge_row(j);
+  for (uint32_t j = 0; j + 1 < half_[0]->w.desc.block; ++j) merge_row(j);
   return {&half_[0]->tail.at(half_[0]->cur)->list, &half_[1]->tail.at(half_[1]->cur)->list};
 }
 
@@ -223,23 +243,27 @@ void TpDFlashDrafter::merge_row(uint32_t j) {
   constexpr uint32_t T = kernels::dflash::kTopK;
   struct C {
     uint32_t id;
-    float v;
+    float v, base;   // the exact head score (the order) and DSpine's base logit, which travels with its pick
   };
   const auto better = [](const C& a, const C& b) {
     const bool ra = a.id < model::Qwen35::kVocab, rb = b.id < model::Qwen35::kVocab;   // a real id beats none
     if (ra != rb) return ra;
     return a.v > b.v || (a.v == b.v && a.id < b.id);
   };
-  uint32_t* ids[2] = {half_[0]->b.cand.as<uint32_t>(), half_[1]->b.cand.as<uint32_t>()};
-  float* vals[2] = {half_[0]->b.unary.as<float>(), half_[1]->b.unary.as<float>()};
+  uint32_t* ids[2] = {half_[0]->b.cand_host->as<uint32_t>(), half_[1]->b.cand_host->as<uint32_t>()};
+  float* vals[2] = {half_[0]->b.unary_host->as<float>(), half_[1]->b.unary_host->as<float>()};
+  float* base[2] = {half_[0]->b.ds_base_host ? half_[0]->b.ds_base_host->as<float>() : nullptr,
+                    half_[1]->b.ds_base_host ? half_[1]->b.ds_base_host->as<float>() : nullptr};
   C row[2 * T];
   for (uint32_t r = 0; r < 2; ++r)
-    for (uint32_t i = 0; i < T; ++i) row[r * T + i] = {ids[r][j * T + i], vals[r][j * T + i]};
+    for (uint32_t i = 0; i < T; ++i)
+      row[r * T + i] = {ids[r][j * T + i], vals[r][j * T + i], base[r] ? base[r][j * T + i] : 0.0f};
   std::stable_sort(row, row + 2 * T, better);
   for (uint32_t r = 0; r < 2; ++r)
     for (uint32_t i = 0; i < T; ++i) {
       ids[r][j * T + i] = row[i].id;
       vals[r][j * T + i] = row[i].v;
+      if (base[r]) base[r][j * T + i] = row[i].base;
     }
 }
 

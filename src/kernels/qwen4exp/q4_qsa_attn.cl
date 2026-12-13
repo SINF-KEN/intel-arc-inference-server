@@ -45,6 +45,18 @@
 // int8 scales) are the layer's whole cache of the KV page pool and a last argument `pages` maps its pages - list
 // position p is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The lists stay positions; every value read and
 // every order is the contiguous kernel's.
+//
+// **RUNS** (with KV_PAGED; undefined on every other command line): the list over several requests' runs in one launch
+// of the build at the list's rows (M). The segment table is two words after the other arguments: byte z of `run_r0`
+// is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, at most 4); row m is the
+// last run's whose first row is at or below it. Its Control (n_active) and page table are that request's - request 0's
+// the plain arguments, 1.. the three after them (q4_qsa_attn: ctrl1..3 then pages1..3; q4_qsa_reduce: ctrl1..3) - and
+// it runs while its row in the run is below the run's rows and its n_active; attn_q, the list, the partials, the gate and
+// attn_out are the list's rows. A work-group's code is the one-request kernel's at that row, so every row is bitwise
+// its request's own launch.
+#if defined(RUNS) && !defined(KV_PAGED)
+#error "q4_qsa_attn RUNS: the pool form (KV_PAGED)"
+#endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
@@ -114,17 +126,54 @@
 #define KV8_SCALE_ARGS
 #endif
 // QSA_SYNC: the per-wave form (two barriers a wave, the int8 reads one wave ahead) - the int8 cache's several-row
-// lists' (qwen4exp_kernels_test --bench-qsa-sync, q4m, 2052 positions a row, us a launch pair: 2 rows 28.1 against the
-// three phases' 34.6, 4 rows 45.9 / 56.8, 8 rows 78.1 / 93.7) and the test's reference; else every wave's reads at once,
-// then the dots, the softmax and the values (two barriers a slice): bf16 1 / 2 / 4 / 8 / 16 rows 58.6 -> 29.7, 44.9 ->
-// 37.9, 70.0 -> 59.5, 112.5 -> 96.1, 183.7 -> 173.7; int8 1 row 26.6 -> 21.5. Bitwise either way: the same dots,
-// softmax and sums in the same order.
+// lists' at two kv heads and at 16 rows, and the test's reference; else every wave's reads at once, then the dots, the
+// softmax and the values (two barriers a slice): bf16 1 / 2 / 4 / 8 / 16 rows 58.6 -> 29.7, 44.9 -> 37.9, 70.0 ->
+// 59.5, 112.5 -> 96.1, 183.7 -> 173.7; int8 1 row 26.6 -> 21.5 (qwen4exp_kernels_test --bench-qsa-sync, q4m, 2052
+// positions a row, us a launch pair). Bitwise either way: the same dots, softmax and sums in the same order.
+// QSA_KV8_REG (the int8 cache's 2..8-row lists at one kv head, a tp card's; unset at 1 and 16 rows, at two kv heads
+// and over bf16 KV): the three phases with each wave's cache rows and scales kept in registers as the per-wave form
+// keeps them - a sub-group's K scale, lane l's entry's V scale, the V reads' rows broadcast from the lanes - in place
+// of the slice's rows and scales gathered into SLM behind a barrier and read back one broadcast load a position in the
+// issue and value loops (34 SLM loads a wave a sub-group beside the q reads' 2 x GQA). The held reads take ~10
+// registers a wave (5 waves at 2052 positions): ~50 held, within the 128-register mode Flash-Next's builds run in (no
+// spill). Bitwise the per-wave form: the same scales, dots, softmax and sums in the same order. --bench-qsa-sync
+// flash-next, 2052 positions a row, us a launch pair, per-wave against this form: a tp card's 12 / 1 heads 2 rows
+// 29.25 -> 27.91, 4 rows 31.06 -> 30.75, 8 rows 52.79 -> 52.37; one card's 24 / 2 heads lose (2 rows 31.91 -> 32.66,
+// 4 rows 54.36 -> 55.54, 8 rows 95.05 -> 96.85), where twice the work-groups already hide the per-wave form's serial
+// waves, and keep the per-wave form.
+// QSA_DPAS (the `_DP` binaries: Qwen4-35B-A3B's lists over int8 KV, kernels::qwen4exp::qsa_kv8_dpas; unset in every
+// other list's): the two dot products on the bf16 DPAS, the q heads of
+// the kv head as its rows at every M (a work-group is one row's slice, so M changes nothing in it). QK: a sub-group a
+// wave, lane = the wave's position, K's 256 dims the 16 k16 steps, q rounded to bf16 (rows past GQA zero); the dot
+// comes out fp32 (KV8: the codes exact in bf16, the key's scale after the dot as the scalar form's). The softmax is the
+// scalar form's, fp32. PV: a sub-group 16 dims (lane = dim), a wave's 16 positions the k16 step, the weights rounded to
+// bf16 (KV8: weight x the position's V scale, rounded once - the scale runs along the sum, so it cannot stay outside
+// it); acc = fma(acc, resc, dot) in fp32 as before. LOSSY against the fp32 form - q and the weights lose their low
+// bits, the DPAS sums in its own order: qwen4exp_kernels_test --bench-qsa-dpas prints the output's distance in bf16 ulp.
+#ifndef QSA_DPAS
+#define QSA_DPAS 0
+#endif
+#if QSA_DPAS && GQA > 16
+#error "q4_qsa_attn QSA_DPAS: at most two blocks of 8 q heads"
+#endif
 #ifndef QSA_SYNC
-#if KV8 && M > 1
+#if QSA_DPAS
+#define QSA_SYNC 0
+#elif KV8 && M > 1 && (M > 8 || KV_HEADS > 1)
 #define QSA_SYNC 1
 #else
 #define QSA_SYNC 0
 #endif
+#endif
+#ifndef QSA_KV8_REG
+#if KV8 && !QSA_DPAS && !QSA_SYNC && M > 1
+#define QSA_KV8_REG 1
+#else
+#define QSA_KV8_REG 0
+#endif
+#endif
+#if QSA_KV8_REG && (!KV8 || QSA_DPAS || QSA_SYNC)
+#error "q4_qsa_attn: QSA_KV8_REG is the int8 cache's fp32 three-phase form"
 #endif
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
 #if KV8
@@ -153,10 +202,26 @@ inline float exp_torch(float d) {
   u = u * as_float((uint)((q >> 1) + 127) << 23);
   return u * as_float((uint)((q - (q >> 1)) + 127) << 23);
 }
+#if QSA_DPAS && KV8
+// two int8 codes as the bf16 pair of a DPAS dword (low half the even k): a code is exact in bf16
+inline uint kv8_pair(char lo, char hi) { return (as_uint((float)lo) >> 16) | (as_uint((float)hi) & 0xFFFF0000u); }
+#endif
 inline uint n_rows(__global const uint* restrict ctrl) {
   const uint n = ctrl[CTRL_NACT];
   return n > M ? M : n;
 }
+#ifdef RUNS
+// row m's request in the segment table (header, RUNS)
+inline uint run_of(uint m, uint run_r0) {
+  uint z = 0;
+  for (uint i = 1; i < 4; ++i) {
+    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
+    if (r0 != 0 && m >= r0) z = i;
+  }
+  return z;
+}
+#define RUN_BYTE(w, z) (((w) >> (8 * (z))) & 0xFFu)
+#endif
 // List entries per slice: whole waves, at most TGT slices for any count <= LIST_ROW.
 inline uint slice_len(uint c) {
   uint p = (c + TGT - 1) / TGT;
@@ -172,6 +237,12 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 #ifdef KV_PAGED
                           , __global const uint* restrict pages
 #endif
+#ifdef RUNS
+                          , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
+                          __global const uint* restrict ctrl3, __global const uint* restrict pages1,
+                          __global const uint* restrict pages2, __global const uint* restrict pages3,
+                          const uint run_r0, const uint run_n
+#endif
                           ) {
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
@@ -179,7 +250,15 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   const uint lid = get_local_id(0);
   const uint sgid = lid / SG;
   const uint lane = lid % SG;
+#ifdef RUNS
+  const uint run_z = run_of(m, run_r0);   // the row's request, uniform (header, RUNS)
+  if (run_z == 1) ctrl = ctrl1, pages = pages1;
+  if (run_z == 2) ctrl = ctrl2, pages = pages2;
+  if (run_z == 3) ctrl = ctrl3, pages = pages3;
+  if (m - RUN_BYTE(run_r0, run_z) >= min(n_rows(ctrl), RUN_BYTE(run_n, run_z))) return;
+#else
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   __global const uint* restrict row = list + (size_t)m * LIST_ROW;
   const uint c = row[COUNT_W];
   const uint ppw = slice_len(c);
@@ -190,6 +269,16 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 
   __local float qpack[GQA * HD];          // the 12 q heads of kv head j
   for (uint i = lid; i < GQA * HD; i += WG) qpack[i] = attn_q[((size_t)m * Q_HEADS + j * GQA) * HD + i];
+#if QSA_SYNC && QSA_DPAS
+#error "q4_qsa_attn: QSA_DPAS is the three-phase form's"
+#endif
+#if KV8
+#ifdef KV_PAGED
+#define KV8_ROW(e) kv_row(pages, row[e])
+#else
+#define KV8_ROW(e) row[e]
+#endif
+#endif
 #if QSA_SYNC
   __local float sc[GQA][WAVE_P];          // the wave's raw dots
   __local float wsh[GQA][WAVE_P];         // the wave's weights a head (sub-group qh's lanes)
@@ -208,11 +297,6 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   uchar16 nk;
   uchar nv[WAVE_P];
   float nks, nvs;
-#ifdef KV_PAGED
-#define KV8_ROW(e) kv_row(pages, row[e])
-#else
-#define KV8_ROW(e) row[e]
-#endif
 #define KV8_LOAD(W0)                                                                                                  \
   do {                                                                                                                \
     const uint ek_ = (W0) + sgid, el_ = (W0) + lane;                                                                  \
@@ -337,10 +421,19 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   __local float sc[GQA][MAXP];            // the slice's raw dots (KV8: x the key's scale)
   __local float wsh[GQA][MAXP];           // the slice's weights a head
   __local float rsh[GQA][MAXW];           // each wave's rescale a head
+#if !QSA_KV8_REG
   __local uint prow[MAXP];                // the slice's cache rows (row 0 past the slice)
 #if KV8
   __local float pks[MAXP], pvs[MAXP];     // their K scales (x SSCALE under KV8_SSCALE_KS) and V scales, 0 past the slice
 #endif
+#endif
+#if QSA_DPAS
+#define QB ((GQA + 7) / 8)                /* DPAS row blocks of q heads */
+  __local ushort qbf[QB * 8][HD];         // q of the kv head's heads as bf16, the rows past GQA zero (header, QSA_DPAS)
+  for (uint i = lid; i < QB * 8 * HD; i += WG)
+    qbf[i / HD][i % HD] = i / HD < GQA ? rne_bf16(attn_q[((size_t)m * Q_HEADS + j * GQA) * HD + i]) : (ushort)0;
+#endif
+#if !QSA_KV8_REG
   for (uint i = lid; i < MAXP; i += WG) {
     const uint e = start + i;
     const bool ok = e < end;
@@ -360,9 +453,9 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
     pvs[i] = ok ? vload_half((size_t)pk * KV_HEADS + j, (__global const half*)v_scale) : 0.0f;
 #endif
   }
+#endif
   float mx = -INFINITY, sm = 0.0f, acc[GQA];
   for (uint q = 0; q < GQA; ++q) acc[q] = 0.0f;
-  barrier(CLK_LOCAL_MEM_FENCE);
   // every wave's K and V reads issued at once: sub-group sgid's K row at entry w P + sgid, the V of its 16 dims at all
   // the wave's entries (entries past the slice read cache row 0 and are dropped below)
 #if KV8
@@ -372,11 +465,43 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   ushort8 kc0[MAXW], kc1[MAXW];
   uint vc[MAXW][WAVE_P / 2];   // two positions' values a word, position s in half s % 2
 #endif
+#if QSA_KV8_REG
+  // the per-wave form's loads (KV8_LOAD) for every wave, issued before the q pack's barrier: sub-group sgid's entry's
+  // row, K codes and K scale (x SSCALE under KV8_SSCALE_KS), lane l's entry's row and V scale; the V reads take their
+  // rows from the lanes. An entry past the slice reads cache row 0 with scales 0.
+  float ksw[MAXW], vsw[MAXW];
+  __attribute__((opencl_unroll_hint)) for (uint w = 0; w < MAXW; ++w) {
+    if (w < nwaves) {   // uniform
+      const uint ek = start + w * WAVE_P + sgid, el = start + w * WAVE_P + lane;
+      const uint pk = ek < end ? KV8_ROW(ek) : 0u, pl = el < end ? KV8_ROW(el) : 0u;
+      kc[w] = intel_sub_group_block_read_uc16((__global const uchar*)(kv_k + ((size_t)pk * KV_HEADS + j) * HD));
+      const float kss = ek < end ? vload_half((size_t)pk * KV_HEADS + j, (__global const half*)k_scale) : 0.0f;
+#if KV8_SSCALE_KS
+      ksw[w] = kss * SSCALE;
+#else
+      ksw[w] = kss;
+#endif
+      vsw[w] = el < end ? vload_half((size_t)pl * KV_HEADS + j, (__global const half*)v_scale) : 0.0f;
+      for (uint s4 = 0; s4 < WAVE_P / 4; ++s4) {
+        uint word = 0;
+        for (uint b = 0; b < 4; ++b)
+          word |= (uint)intel_sub_group_block_read_uc(
+                      (__global const uchar*)(kv_v + ((size_t)sub_group_broadcast(pl, 4 * s4 + b) * KV_HEADS + j) * HD) +
+                      SG * sgid) << (8 * b);
+        vc[w][s4] = word;
+      }
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#else
+  barrier(CLK_LOCAL_MEM_FENCE);
   __attribute__((opencl_unroll_hint)) for (uint w = 0; w < MAXW; ++w) {
     if (w < nwaves) {   // uniform
       const uint pk = prow[w * WAVE_P + sgid];
 #if KV8
+#if !QSA_DPAS
       kc[w] = intel_sub_group_block_read_uc16((__global const uchar*)(kv_k + ((size_t)pk * KV_HEADS + j) * HD));
+#endif
       for (uint s4 = 0; s4 < WAVE_P / 4; ++s4) {
         uint word = 0;
         for (uint b = 0; b < 4; ++b)
@@ -386,8 +511,10 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
         vc[w][s4] = word;
       }
 #else
+#if !QSA_DPAS
       kc0[w] = intel_sub_group_block_read_us8(kv_k + ((size_t)pk * KV_HEADS + j) * HD);
       kc1[w] = intel_sub_group_block_read_us8(kv_k + ((size_t)pk * KV_HEADS + j) * HD + 128);
+#endif
       for (uint s2 = 0; s2 < WAVE_P / 2; ++s2)
         vc[w][s2] = (uint)intel_sub_group_block_read_us(kv_v + ((size_t)prow[w * WAVE_P + 2 * s2] * KV_HEADS + j) * HD +
                                                         SG * sgid) |
@@ -396,7 +523,53 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 #endif
     }
   }
+#endif
   // 1. every wave's dots, no barrier between waves
+#if QSA_DPAS
+  // a sub-group a wave, lane = the wave's position: its K row in 16 k16 steps against the q blocks (header, QSA_DPAS)
+  for (uint w = sgid; w < nwaves; w += NSG) {   // uniform within the sub-group
+    const uint pl = prow[w * WAVE_P + lane];
+#if KV8
+    const __global char* restrict kr = kv_k + ((size_t)pl * KV_HEADS + j) * HD;
+#else
+    const __global uint* restrict kr = (const __global uint*)(kv_k + ((size_t)pl * KV_HEADS + j) * HD);
+#endif
+    float8 c0 = (float8)(0.0f);
+#if QB > 1
+    float8 c1 = (float8)(0.0f);
+#endif
+    __attribute__((opencl_unroll_hint(4)))
+    for (uint t = 0; t < HD / 16; ++t) {
+#if KV8
+      const char16 kc16 = vload16(t, kr);
+      const int8 b = as_int8((uint8)(kv8_pair(kc16.s0, kc16.s1), kv8_pair(kc16.s2, kc16.s3), kv8_pair(kc16.s4, kc16.s5),
+                                     kv8_pair(kc16.s6, kc16.s7), kv8_pair(kc16.s8, kc16.s9), kv8_pair(kc16.sa, kc16.sb),
+                                     kv8_pair(kc16.sc, kc16.sd), kv8_pair(kc16.se, kc16.sf)));
+#else
+      const int8 b = as_int8(vload8(t, kr));   // k pairs (2i, 2i + 1) of dims 16 t .. 16 t + 15
+#endif
+      const uint k = 16 * t + lane;
+      c0 = intel_sub_group_bf16_bf16_matrix_mad_k16(
+          as_short8((ushort8)(qbf[0][k], qbf[1][k], qbf[2][k], qbf[3][k], qbf[4][k], qbf[5][k], qbf[6][k], qbf[7][k])), b, c0);
+#if QB > 1
+      c1 = intel_sub_group_bf16_bf16_matrix_mad_k16(
+          as_short8((ushort8)(qbf[8][k], qbf[9][k], qbf[10][k], qbf[11][k], qbf[12][k], qbf[13][k], qbf[14][k],
+                              qbf[15][k])), b, c1);
+#endif
+    }
+    float cs[QB * 8];
+    vstore8(c0, 0, cs);
+#if QB > 1
+    vstore8(c1, 1, cs);
+#endif
+#if KV8
+    const float ks = pks[w * WAVE_P + lane];
+    for (uint qh = 0; qh < GQA; ++qh) sc[qh][w * WAVE_P + lane] = cs[qh] * ks;
+#else
+    for (uint qh = 0; qh < GQA; ++qh) sc[qh][w * WAVE_P + lane] = cs[qh];
+#endif
+  }
+#else
   __attribute__((opencl_unroll_hint)) for (uint w = 0; w < MAXW; ++w) {
     if (w < nwaves) {   // uniform
       const bool ok = start + w * WAVE_P + sgid < end;
@@ -409,7 +582,11 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
       kreg[9] = (float)as_char(a.s9); kreg[10] = (float)as_char(a.sa); kreg[11] = (float)as_char(a.sb);
       kreg[12] = (float)as_char(a.sc); kreg[13] = (float)as_char(a.sd); kreg[14] = (float)as_char(a.se);
       kreg[15] = (float)as_char(a.sf);
+#if QSA_KV8_REG
+      const float ks = ksw[w];
+#else
       const float ks = pks[w * WAVE_P + sgid];
+#endif
 #else
       const ushort8 a0 = ok ? kc0[w] : (ushort8)0, a1 = ok ? kc1[w] : (ushort8)0;
       ushort kreg[PER_LANE];
@@ -440,6 +617,7 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
       (void)ok;
     }
   }
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   // 2. q head sgid's online softmax over the waves in order
   if (sgid < GQA) {   // uniform
@@ -471,13 +649,56 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   // 3. the values: every work-item its dim's acc, the waves in order
+#if QSA_DPAS
+  // sub-group sgid its 16 dims (lane = dim lid), a wave's 16 positions the k16 step (header, QSA_DPAS)
+  __attribute__((opencl_unroll_hint)) for (uint w = 0; w < MAXW; ++w) {
+    if (w < nwaves) {   // uniform
+      const uint e = w * WAVE_P + lane;   // lane = position for the weights
+#if KV8
+      const float vsc = pvs[e];
+#define QSA_W(r) ((r) < GQA ? rne_bf16(wsh[(r) < GQA ? (r) : 0][e] * vsc) : (ushort)0)
+      int8 b;
+      b.s0 = kv8_pair(as_char((uchar)vc[w][0]), as_char((uchar)(vc[w][0] >> 8)));
+      b.s1 = kv8_pair(as_char((uchar)(vc[w][0] >> 16)), as_char((uchar)(vc[w][0] >> 24)));
+      b.s2 = kv8_pair(as_char((uchar)vc[w][1]), as_char((uchar)(vc[w][1] >> 8)));
+      b.s3 = kv8_pair(as_char((uchar)(vc[w][1] >> 16)), as_char((uchar)(vc[w][1] >> 24)));
+      b.s4 = kv8_pair(as_char((uchar)vc[w][2]), as_char((uchar)(vc[w][2] >> 8)));
+      b.s5 = kv8_pair(as_char((uchar)(vc[w][2] >> 16)), as_char((uchar)(vc[w][2] >> 24)));
+      b.s6 = kv8_pair(as_char((uchar)vc[w][3]), as_char((uchar)(vc[w][3] >> 8)));
+      b.s7 = kv8_pair(as_char((uchar)(vc[w][3] >> 16)), as_char((uchar)(vc[w][3] >> 24)));
+#else
+#define QSA_W(r) ((r) < GQA ? rne_bf16(wsh[(r) < GQA ? (r) : 0][e]) : (ushort)0)
+      const int8 b = as_int8((uint8)(vc[w][0], vc[w][1], vc[w][2], vc[w][3], vc[w][4], vc[w][5], vc[w][6], vc[w][7]));
+#endif
+      float cs[QB * 8];
+      vstore8(intel_sub_group_bf16_bf16_matrix_mad_k16(
+                  as_short8((ushort8)(QSA_W(0), QSA_W(1), QSA_W(2), QSA_W(3), QSA_W(4), QSA_W(5), QSA_W(6), QSA_W(7))),
+                  b, (float8)(0.0f)),
+              0, cs);
+#if QB > 1
+      vstore8(intel_sub_group_bf16_bf16_matrix_mad_k16(
+                  as_short8((ushort8)(QSA_W(8), QSA_W(9), QSA_W(10), QSA_W(11), QSA_W(12), QSA_W(13), QSA_W(14),
+                                      QSA_W(15))),
+                  b, (float8)(0.0f)),
+              1, cs);
+#endif
+#undef QSA_W
+      for (uint qh = 0; qh < GQA; ++qh) acc[qh] = fma(acc[qh], rsh[qh][w], cs[qh]);
+    }
+  }
+#else
   __attribute__((opencl_unroll_hint)) for (uint w = 0; w < MAXW; ++w) {
     if (w < nwaves) {   // uniform
       const uint w0 = start + w * WAVE_P;
       float vreg[WAVE_P];
       for (uint s = 0; s < WAVE_P; ++s)
 #if KV8
+#if QSA_KV8_REG
+        vreg[s] = w0 + s < end ? (float)as_char((uchar)(vc[w][s / 4] >> (8 * (s % 4)))) * sub_group_broadcast(vsw[w], s)
+                               : 0.0f;
+#else
         vreg[s] = w0 + s < end ? (float)as_char((uchar)(vc[w][s / 4] >> (8 * (s % 4)))) * pvs[w * WAVE_P + s] : 0.0f;
+#endif
 #else
         vreg[s] = w0 + s < end ? bf16f((ushort)(vc[w][s / 2] >> (16 * (s % 2)))) : 0.0f;
 #endif
@@ -489,6 +710,7 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
       }
     }
   }
+#endif
 #endif
   for (uint qh = 0; qh < GQA; ++qh) {
     __global float* restrict out = part + (((size_t)(j * GQA + qh) * TGT + blk) * M + m) * PART;
@@ -502,11 +724,24 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void q4_qsa_reduce(__global const uint* restrict ctrl, __global const float* restrict part,
                             __global const float* restrict attn_gate, __global const uint* restrict list,
-                            __global ushort* restrict attn_out) {
+                            __global ushort* restrict attn_out
+#ifdef RUNS
+                            , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
+                            __global const uint* restrict ctrl3, const uint run_r0, const uint run_n
+#endif
+                            ) {
   const uint h = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
+#ifdef RUNS
+  const uint run_z = run_of(m, run_r0);   // the row's request, uniform (header, RUNS)
+  if (run_z == 1) ctrl = ctrl1;
+  if (run_z == 2) ctrl = ctrl2;
+  if (run_z == 3) ctrl = ctrl3;
+  if (m - RUN_BYTE(run_r0, run_z) >= min(n_rows(ctrl), RUN_BYTE(run_n, run_z))) return;
+#else
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   __local float hmx[TGT], hsm[TGT];
   const uint c = list[(size_t)m * LIST_ROW + COUNT_W];
   const uint ppw = slice_len(c);

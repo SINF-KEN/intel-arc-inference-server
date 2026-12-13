@@ -338,10 +338,15 @@ struct MtpDims {
   // first sequence's kSlots - 1: sequence q's state k is GDN index q x kSlots + k, index 0 being
   // PersistentBuffers::gdn_state and index i > 0 gdn_spec's state i - 1 - the row lists' GDN
   // index) and its hh rows (hh_rows).
-  static MtpSizes sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1);
-  // a tensor-parallel card's - the GDN state slots at the card's shapes (`card`, model::tp_card_desc), the
-  // head's KV layer at the head's own (`head`: the one-card descriptor - the MTP head is whole on each card); `seqs` as
-  // sizes' (a TpEngine's sequence slots).
+  // `pending`: every list keeps the sequences' delta-net rows pending (runtime::Engine on EngineDims::deferred's
+  // shapes, a tensor-parallel card): no state past each sequence's state 0 is read, so no gdn_spec - the further
+  // sequences' state 0 is SlotBuffers::states (SlotDims' `mtp` false) and a snapshot stages in
+  // EngineSizes::snap_stage.
+  static MtpSizes sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv = default_kv_cache(),
+                        uint32_t slots = kSlots, uint32_t seqs = 1, bool pending = false);
+  // a tensor-parallel card's - no GDN state slots (`pending`: TpEngine reads each sequence's state 0 alone), the
+  // head's KV layer at the head's own (`head`: the one-card descriptor - the MTP head is whole on each card); `seqs`
+  // as sizes' (a TpEngine's sequence slots).
   static MtpSizes tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv,
                            uint32_t seqs = 1);
   // MtpBuffers::hh's rows. One sequence: kM + 1 (row 0 = h_{pos-1}, rows 1..M the
@@ -361,7 +366,9 @@ struct MtpDims {
 // SlotBuffers (buffers.h) allocates, sized here:
 //
 //   states    without MTP: the fp32 GDN states of slots 1..seqs-1, one whole-model state each
-//             (with MTP they are MtpBuffers::gdn_spec's: MtpDims::sizes' `seqs`)
+//             (with MTP they are MtpBuffers::gdn_spec's: MtpDims::sizes' `seqs`; on the pending rows - one card's
+//             Qwen3.8, a tp card - they are here with either proposer, `mtp` false: the lists read each slot's state
+//             0 alone)
 //   rings     the bf16 conv rings of slots 1..seqs-1, one whole-model ring each
 //   controls  shared memory: slots 1..seqs-1's Control (and with MTP their head's), the row
 //             lists' Control, head Control and gather Control, the row draft list's head Control,
@@ -428,7 +435,16 @@ struct TapVerifyDims {
 // runtime::Engine's buffers outside the groups above (EngineBuffers, buffers.h), sized here so the planner and the
 // engine read one formula (an allocation is made exactly when its size is not 0):
 //   tap       debug_resid's residual copy, bf16 [layers][1][hidden] (capture.cc's kCapM = 1)
-//   df_slots  a drafter's GDN states of one sequence: 7 (TapVerifyDims::gdn_spec_bytes); none with several
+//   df_slots  one sequence beside a drafter: on the shapes gdn_step's DEFERRED build exists for (deferred(), Qwen3.8)
+//             its verify lists, the 16-row list and the draft tree's (TapDrafter::tree_scratch) read no GDN slot, so
+//             only a mid-prompt snapshot's staging - the GDN state, the conv ring and the drafter's ring
+//             (Engine::state_bytes; `drafter_ring` its TapDrafter::ring_bytes); elsewhere its 7 more GDN states
+//             (TapVerifyDims::gdn_spec_bytes). None with several sequences
+//   snap_stage  the MTP head on deferred()'s shapes (Qwen3.8), one for every sequence: its lists read no GDN slot
+//             (MtpDims::sizes' `pending`), so a mid-prompt snapshot stages here - the GDN state, the conv ring and hh
+//             row 0 (Engine::state_bytes), then the head's KV row, K and V (Engine::save_kv). One prefill runs at a
+//             time and waits for the last hook's copies before the next hook (Engine::snap_wait), so no two
+//             snapshots share it at once
 //   gdn_pend  a sequence with a proposer (the MTP head or a drafter; each of several, sequence s at s x
 //             gdn_pend / sequences) on a shape gdn_step's DEFERRED build exists for
 //             (kernels::gdn_defer_built: Qwen3.8's): the pending GDN rows, two parities of
@@ -441,6 +457,7 @@ struct TapVerifyDims {
 struct EngineSizes {
   [[=gs::scratch]] size_t tap = 0;
   [[=gs::state, =gs::zero_on_reset, =EngSnap{EngineSnap::DrafterSlots}]] size_t df_slots = 0;
+  [[=gs::scratch]] size_t snap_stage = 0;
   [[=gs::state, =gs::KeptOnReset("read only after a commit set Control::gdn_pend, which reset clears"),
     =gs::NotSnapshotted("save_state replays them into the state first; load_state clears Control::gdn_pend")]]
   size_t gdn_pend = 0;
@@ -456,9 +473,12 @@ static_assert(gs::snapshot_problem<EngineSnap, PersistentSizes, DecodeScratchSiz
                   .empty(),
               gs::snapshot_problem<EngineSnap, PersistentSizes, DecodeScratchSizes, MtpSizes, SlotSizes, EngineSizes>());
 struct EngineDims {
-  // `seqs` the engine's sequence slots; `mtp` / `drafter` its proposer; `debug_tap` Engine's debug_resid.
+  // `seqs` the engine's sequence slots; `mtp` / `drafter` its proposer; `debug_tap` Engine's debug_resid;
+  // `drafter_ring` the drafter's ring (a snapshot's tail, df_slots above).
   static EngineSizes sizes(const model::ModelDesc& desc, KvCache kv, uint32_t seqs, bool mtp,
-                           bool drafter, bool debug_tap = false);
+                           bool drafter, bool debug_tap = false, size_t drafter_ring = 0);
+  // the GDN shapes gdn_step's DEFERRED build exists for at one card (kernels::gdn_defer_built names): Qwen3.8's.
+  static bool deferred(const model::ModelDesc& desc);
 };
 
 // Where the verify list copies each tap: for every site s in [0, layers] the indices t into `layers` whose

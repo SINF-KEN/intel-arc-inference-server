@@ -14,8 +14,8 @@
 //   mtp            the checkpoint's MTP head: K <= --spec-max (1..3, default 3) per iteration, chosen per request
 //                  from its own acceptance (the Qwen family and Qwen3.8-Flash-Next).
 //   dflash         the DFlash drafter (Qwen3.8: --draft-model PATH, required: no default
-//                  drafter, cli/dflash_args.h check_flags says which two): K <= --spec-max (1..7,
-//                  default 7) drafts a block. Qwen3.8-Flash-Next: its DFlash 2 drafter from the HF cache unless
+//                  drafter, cli/dflash_args.h check_flags says which two): K <= --spec-max (1..15 up to the
+//                  drafter's block less one; default that: 7 for DFlash 2, 15 for DSpine) drafts a block. Qwen3.8-Flash-Next: its DFlash 2 drafter from the HF cache unless
 //                  --draft-model names one (cli/qwen4exp_serve.h), the same K.
 //                  b70-serve on one card folds prompt lookup into it, as it does
 //                  into the MTP head: prompt lookup is on inside every proposer, with no value or switch of its own.
@@ -52,8 +52,9 @@ inline Spec resolve_spec(const std::string& arg, bool have_max, uint32_t max, bo
     return s;
   }
   if (dflash) {
-    if (have_max && (max == 0 || max > 7))
-      throw std::runtime_error("--spec-max with --spec " + v + " expects 1..7 (the drafter's block of 8)");
+    if (have_max && (max == 0 || max > 15))   // the drafter holds it to its block: 7 for a block of 8, 15 for 16
+      throw std::runtime_error("--spec-max with --spec " + v + " expects 1..15 (the drafter's block less one: 7 for "
+                               "DFlash 2's 8, 15 for DSpine's 16)");
     s.kind = SpecKind::DFlash;
     s.max_k = have_max ? max : 7;
     s.adaptive = true;

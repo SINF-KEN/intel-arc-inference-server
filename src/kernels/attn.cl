@@ -368,11 +368,42 @@ inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 // kv_k / kv_v are the layer's whole cache and a last argument `pages` maps the KV pages - position p (pos + m, or
 // with BATCH_ROWS kv_base + position: the row table's KV base is then the slot's first position in the page table's
 // positions) is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The values written are unchanged.
+//
+// RUNS (with KV_PAGED, not BATCH_ROWS; undefined on every other command line): the list over several requests' runs in
+// one launch of the build at the list's rows (M). The segment table is two words after the other arguments (ctrl1..3,
+// pages1..3, then run_r0 and run_n): byte z of `run_r0` is request z's first row in the list, byte z of `run_n` its
+// rows; row m is the last run's whose first row is at or below it, at row m - run_r0[z] of its request - RoPE and the
+// K / V write at that request's pos + that row through its page table, its n_active and the run's rows the limit - and
+// at row m of the partials, attn_q and attn_gate. A work-group's code is the one-request kernel's, so every row is
+// bitwise its request's own launch.
 // ---------------------------------------------------------------------------
+//
+// TREE (undefined on every other command line): the 16-row list over a draft tree (src/kernels/tree_desc.h, in Control
+// from word CTRL_TREE): q and k rotated at pos + the row's depth instead of pos + m; K / V written at slot pos + m.
+#ifdef TREE
+#if M != 16 || defined(BATCH_ROWS) || !defined(CTRL_TREE)
+#error "attn_prep TREE: the 16-row list, one sequence, with CTRL_TREE"
+#endif
+#include "tree_desc.h"
+#endif
 #ifdef BATCH_ROWS
 #if !defined(BROW_WORDS) || !defined(BROW_POS) || !defined(BROW_KVB)
 #error "attn_prep BATCH_ROWS: the row table's BROW_* words must be defined (src/kernels/CMakeLists.txt)"
 #endif
+#endif
+#if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || defined(TREE))
+#error "attn_prep RUNS: the pool form (KV_PAGED), one row list"
+#endif
+#ifdef RUNS
+// row m's request in the segment table (header, RUNS)
+inline uint run_of(uint m, uint run_r0) {
+  uint z = 0;
+  for (uint i = 1; i < 4; ++i) {
+    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
+    if (r0 != 0 && m >= r0) z = i;
+  }
+  return z;
+}
 #endif
 __attribute__((reqd_work_group_size(WG_PREP, 1, 1)))
 __kernel void attn_prep(__global const uint* restrict ctrl,
@@ -387,6 +418,12 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
 #ifdef KV_PAGED
                         , __global const uint* restrict pages
 #endif
+#ifdef RUNS
+                        , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
+                        __global const uint* restrict ctrl3, __global const uint* restrict pages1,
+                        __global const uint* restrict pages2, __global const uint* restrict pages3,
+                        const uint run_r0, const uint run_n
+#endif
                         ) {
   const uint wg = get_group_id(0);
   const uint m = get_group_id(1);
@@ -394,12 +431,22 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
   __local float red[WG_PREP];   // the norm's sum of squares
   __local float nrm[HD];        // the normalised head, fp32 - RoPE needs dim i+-32
 
+#ifdef RUNS
+  const uint run_z = run_of(m, run_r0);   // the row's request and its row in its run (header, RUNS)
+  if (run_z == 1) ctrl = ctrl1, pages = pages1;
+  if (run_z == 2) ctrl = ctrl2, pages = pages2;
+  if (run_z == 3) ctrl = ctrl3, pages = pages3;
+  const uint mr = m - ((run_r0 >> (8 * run_z)) & 0xFFu);
+  uint n_act = min(ctrl[CTRL_NACT], (run_n >> (8 * run_z)) & 0xFFu);
+#else
+  const uint mr = m;            // the row's position past pos
+  uint n_act = ctrl[CTRL_NACT];
+#endif
 #ifndef BATCH_ROWS
   const uint pos = ctrl[CTRL_POS];
 #endif
-  uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;     // the compiled variant is the ceiling
-  if (m >= n_act) return;       // uniform across the work-group
+  if (mr >= n_act) return;      // uniform across the work-group
 #ifdef BATCH_ROWS
   const uint pm = rows[m * BROW_WORDS + BROW_POS];    // the row's position
   const uint kvb = rows[m * BROW_WORDS + BROW_KVB];   // its slot's first KV position
@@ -429,8 +476,12 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
   // One rounded product plus one `fma`, spelled identically in attn_ref.h so
   // the two land on the same bits. cos/sin come from the loader's table, which
   // computed the angles in double (docs/13-loader.md, "The RoPE table").
-#ifndef BATCH_ROWS
-  __global const float* restrict cs = rope + (size_t)ROPE_P(pos + m) * 2 * ROT_HALF;
+#ifdef TREE
+  // the row's position is pos + its depth in the draft tree; its K / V still go to slot pos + m
+  __global const float* restrict cs =
+      rope + (size_t)ROPE_P(pos + ((__global const uchar*)(ctrl + CTRL_TREE))[TREE_DEPTH + m]) * 2 * ROT_HALF;
+#elif !defined(BATCH_ROWS)
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pos + mr) * 2 * ROT_HALF;
 #else
   __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
@@ -455,7 +506,7 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
   } else {
 #if defined(KV_PAGED)
 #ifndef BATCH_ROWS
-    const uint vp = pos + m;
+    const uint vp = pos + mr;
 #else
     const uint vp = kvb + pm;
 #endif

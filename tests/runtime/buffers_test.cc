@@ -290,7 +290,7 @@ int main() {
   //                                                          total =   523,176,064
   {
     runtime::MtpBuffers mb(ctx, 16384, model::qwen38());
-    CHECK_EQ(mb.gdn_spec.size(), size_t{3} * 150994944);
+    CHECK_EQ(mb.gdn_spec->size(), size_t{3} * 150994944);
     CHECK_EQ(mb.kv_k.size(), size_t{33554432});
     CHECK_EQ(mb.kv_v.size(), size_t{33554432});
     CHECK_EQ(mb.hh.size(), size_t{665600});   // (64 + 1) rows since (the deep verify lists)

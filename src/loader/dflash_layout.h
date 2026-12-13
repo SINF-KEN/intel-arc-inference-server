@@ -26,6 +26,10 @@
 // q_norm || k_norm [2][head_dim] (one [layers][2][head_dim] block), v2 the conv bases [2 convs][2 sides][taps][hidden]
 // (one [layers][...] block); the mask row [hidden] fp32 (the target's embedding row, or mask_embedding.safetensors).
 // v2: the codebooks, bf16 [vocab][sel_rank] each (Kolibri DSpark: the Markov head's markov_w1 / markov_w2, the same form).
+// DSpine: the code bridge at the source's bf16 in every format (gemv_bf16's tiled layout) - per layer its read
+// projection code_size x hidden and its feature write hidden x sel_rank, the packed gate || predecessor_gate || prev
+// 3 sel_rank x code_size - and the gate's bias fp32 [sel_rank]; the serial tables (TG bf16 [vocab][sel_rank], TSV bf16
+// [vocab][2 sel_rank]) in the codebooks' term.
 namespace loader {
 
 // Int4G64 - our int4 g64 symmetric RTN, quantised at load by loader/rtn.h, stored in gemv.cl's layout 1
@@ -63,6 +67,13 @@ inline DFlashBytes dflash_weight_bytes(const model::DFlashDesc& d, uint32_t targ
             + size_t(H) * 4;                                    // the mask row
   if (d.v2()) b.small += size_t(d.layers) * 2 * 2 * d.conv_taps * H * 4;   // conv bases
   if (d.v2() || d.dspark()) b.codebooks = size_t(2) * d.vocab * d.sel_rank * 2;   // DSpark: the Markov head's w1 / w2
+  if (d.dspine()) {
+    b.linears += size_t(d.layers) * (dflash_linear_bytes(H, d.code_size, DraftFormat::Bf16) +
+                                     dflash_linear_bytes(d.sel_rank, H, DraftFormat::Bf16)) +
+                 dflash_linear_bytes(d.code_size, 3 * d.sel_rank, DraftFormat::Bf16);
+    b.small += size_t(d.sel_rank) * 4;
+    b.codebooks = size_t(3) * d.vocab * d.sel_rank * 2;
+  }
   return b;
 }
 

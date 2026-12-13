@@ -36,12 +36,12 @@ class NoTokenizer:
     pad_token = pad_token_id = eos_token_id = None
 
 
-def settings(a, rows: int, n_layers: int) -> dict:
+def settings(a, rows: int, n_layers: int, dspine: bool = False) -> dict:
     return {
         "scheme": "W4A16", "group_size": 64, "sym": True,
         "iters": a.iters, "nsamples": a.nsamples, "seqlen": rows, "batch_size": a.batch_size,
         "low_gpu_mem_usage": True, "device_map": "xpu", "seed": a.seed, "disable_model_free": True,
-        "to_quant_block_names": M.blocks(n_layers), "enable_torch_compile": a.torch_compile,
+        "to_quant_block_names": M.blocks(n_layers, dspine), "enable_torch_compile": a.torch_compile,
     }
 
 
@@ -71,8 +71,9 @@ def main() -> None:
     import torch
     dtype = torch.bfloat16
     data = C.CalibData(a.taps, a.drafter, a.target, a.nsamples, a.anchors, a.seed, a.context, dtype)
-    kw = settings(a, data.rows, data.cfg.n_layers)
-    call = "AutoRound(DFlash2Calib(" + repr(a.drafter) + "), tokenizer=NoTokenizer(), dataset=CalibData(...), " + \
+    dspine = M.is_dspine(a.drafter)
+    kw = settings(a, data.rows, data.cfg.n_layers, dspine)
+    call = "AutoRound(" + ("DSpineCalib(" if dspine else "DFlash2Calib(") + repr(a.drafter) + "), tokenizer=NoTokenizer(), dataset=CalibData(...), " + \
         ", ".join(f"{k}={v!r}" for k, v in kw.items()) + f").quantize_and_save({a.out!r}, format='auto_round:auto_gptq')"
     summary = data.summary()
     print(call, flush=True)
@@ -88,13 +89,21 @@ def main() -> None:
     recipe = {
         "autoround": autoround_info(), "call": call, "settings": {**kw, "format": "auto_round:auto_gptq",
                                                                   "quant_lm_head": False},
-        "model": "tools/quantize/dflash/model.py DFlash2Calib (dflash_ref.py's batched forward)",
+        "model": ("tools/quantize/dflash/model.py DSpineCalib (dspine_ref.py's forward, batched: the layers with "
+                  "their code-bridge writes)" if dspine else
+                  "tools/quantize/dflash/model.py DFlash2Calib (dflash_ref.py's batched forward)"),
         "calibration": {**summary, "taps": os.path.abspath(a.taps), "seed": a.seed,
                         "target": os.path.abspath(a.target), "target_layer_ids": data.cfg.target_layer_ids,
                         "requests": sorted({e["name"] for e in data.entries}), "held_out": HELD_OUT},
-        "kept_source_precision": ["norms (hidden_norm, norm, input/post_attention_layernorm, q_norm, k_norm)",
-                                  "attention_conv / mlp_conv base_kernel", "candidate_selector codebooks",
-                                  "mask embedding (if shipped)"],
+        "kept_source_precision": (["norms (hidden_norm, norm, input/post_attention_layernorm, q_norm, k_norm)",
+                                   "the code bridge (read_weight, early_read_weights, feature_write_weights, gate + bias, "
+                                   "predecessor_gate, prev)"] if dspine else
+                                  ["norms (hidden_norm, norm, input/post_attention_layernorm, q_norm, k_norm)",
+                                   "attention_conv / mlp_conv base_kernel", "candidate_selector codebooks",
+                                   "mask embedding (if shipped)"]),
+        "dropped": (["selected_prefix_bridge.codebook (the engine keeps TSV instead)",
+                     "selected_prefix_bridge.out (zero: the terminal write is disabled)",
+                     "the version scalars (checked 1)"] if dspine else []),
         "source": os.path.abspath(a.drafter), "torch": torch.__version__, "seconds": round(time.time() - t0),
         "peak_rss_gib": round(peak, 1), "made": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())}
     with open(os.path.join(a.out, "dflash_recipe.json"), "w", encoding="utf-8") as f:

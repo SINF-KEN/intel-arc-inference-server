@@ -6,6 +6,7 @@
 #include <string>
 
 #include "kernels/dflash_dims.h"
+#include "kernels/tree_desc.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/dflash/dflash_control.h"
 
@@ -37,16 +38,16 @@ DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t h
   DFlashSizes s;
   s.dctl = sizeof(DFlashCtl);
   s.out = sizeof(DFlashDraftOut);
-  s.rope = (size_t(max_len) + kd::kM) * d.head_dim * 4;   // a block's rows reach pos + kM - 1
+  s.rope = (size_t(max_len) + d.block) * d.head_dim * 4;   // a block's rows reach pos + block - 1
   for (uint32_t l = 0; l < d.layers; ++l) s.ring_k += size_t(ring_slots(d, l, max_len)) * d.kv_n() * 2;
   s.ring_v = s.ring_k;
-  s.taps = size_t(kd::kM) * d.fc_k(target_hidden) * 2;   // a session's: one verify list's rows
+  s.taps = size_t(d.block) * d.fc_k(target_hidden) * 2;   // a session's: one verify list's rows
   s.resid = s.h = M * H * 4;
   s.x = M * H * 2;
   s.xa = M * std::max({size_t(H), size_t(d.q_n()), size_t(d.inter)}) * 2;
   s.gout = M * std::max({size_t(d.qkv_n()), size_t(H), size_t(d.gate_up_n())}) * 4;
   s.co = d.v2() ? M * d.kproj_n() * 4 : 0;
-  s.q = M * d.q_n() * 4;
+  s.q = q_bytes(M, d.q_n());
   s.kb = s.vb = M * d.kv_n() * 4;
   // df_attn_part's blocks of 64 ring offsets over the largest ring (a full layer: max_len)
   uint32_t slots = 0;
@@ -71,6 +72,13 @@ DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t h
     s.tpart *= 5;   // up to top80 rather than top16 (80 candidates for the 2-bit head)
     s.candidate = R * 80 * 4;
   }
+  if (d.dspine()) {
+    s.ds_raw = M * H * 2;
+    s.ds_packed = M * 3 * d.sel_rank * 4;
+    s.ds_rms = M * 4;
+    s.ds_base = R * kd::kTopK * 4;
+    s.ds_tree = size_t{TREE_SLOTS} * 48 * 128 * 128 * 4;
+  }
   return s;
 }
 
@@ -80,22 +88,28 @@ DrafterPlan drafter_plan(const model::DFlashDesc& d, uint32_t target_hidden, uin
   p.weights = loader::dflash_weight_bytes(d, target_hidden, f).total();
   // the 2-bit candidate head: 72 u32 a 16-column tile and 64-row group
   if (candidate_head) p.weights += size_t(head_rows / 16) * (target_hidden / 64) * 72 * 4;
-  // Linear in max_len: the difference between two lengths is the per-position term.
-  const size_t a = sizes(d, target_hidden, head_rows, 4096, f, candidate_head).total();
-  const size_t b = sizes(d, target_hidden, head_rows, 8192, f, candidate_head).total();
+  // Linear in max_len: the difference between two lengths is the per-position term. The draft's rows: the block's
+  // (DSpine's 16) or the 8-row lists'.
+  const uint32_t rows = std::max(d.block, kd::kM);
+  const size_t a = sizes(d, target_hidden, head_rows, 4096, f, candidate_head, rows).total();
+  const size_t b = sizes(d, target_hidden, head_rows, 8192, f, candidate_head, rows).total();
   p.per_position = (b - a) / 4096;
   p.fixed = a - p.per_position * 4096;
   p.n_taps = uint32_t(d.taps.size());   // the engine's prefill tap staging
   p.window = d.all_sliding() ? d.max_window() : 0;
+  p.wide_block = d.dspine();
   // a sequence's session - ring, taps, control, readback - the same way (a full layer's ring grows).
   const auto session = [&](uint32_t L) {
-    return sizes(d, target_hidden, head_rows, L, f, candidate_head).SessionSizes::total();
+    return sizes(d, target_hidden, head_rows, L, f, candidate_head, rows).SessionSizes::total();
   };
   p.session_per_position = (session(8192) - session(4096)) / 4096;
   p.session_fixed = session(4096) - p.session_per_position * 4096;
+  // and its ring alone, the tail of a snapshot (the engine's staging holds it)
+  p.ring_per_position = (ring_snapshot_bytes(d, 8192) - ring_snapshot_bytes(d, 4096)) / 4096;
+  p.ring_fixed = ring_snapshot_bytes(d, 4096) - p.ring_per_position * 4096;
   // and beside several slots its row tables and row taps (DFlashBuffers::add_sessions; unplanned before);
   // and the scratch's growth to the batched pass's rows.
-  const DFlashSizes one = sizes(d, target_hidden, head_rows, 4096, f, candidate_head);
+  const DFlashSizes one = sizes(d, target_hidden, head_rows, 4096, f, candidate_head, rows);
   p.rows = rows_sizes(one, 2).total() +
            (sizes(d, target_hidden, head_rows, 4096, f, candidate_head, seqs_rows(f, candidate_head)).total() -
             one.total());
@@ -147,21 +161,24 @@ uint64_t drafter_key(const model::DFlashDesc& d, loader::DraftFormat f, const vo
 }
 
 size_t draft_launches(const model::DFlashDesc& d, bool candidate_head) {
-  return 1 + size_t(d.layers) * (d.v2() ? 16 : 12) + (d.v2() ? 6 : 5) + size_t(candidate_head);
+  // DSpine (the candidate head's path): the embed, layer 0's input norm, per layer 11 launches and the bridge's 7, the
+  // base rows after the last bridge_in; the head's 5, the base rerank, the walk and its table for every sender
+  if (d.dspine()) return 3 + size_t(d.layers) * 18 + 8;
+  return 1 + size_t(d.layers) * (d.v2() ? 16 : 12) + (d.v2() ? 6 : 5) + 2 * size_t(candidate_head);
 }
 size_t project_launches(const model::DFlashDesc& d) { return 3 + d.layers; }
-size_t tail_launches(const model::DFlashDesc& d) { return d.v2() ? 2 : 1; }
-size_t head_launches(const model::DFlashDesc& d) { return 1 + tail_launches(d); }
+size_t tail_launches(const model::DFlashDesc& d) { return d.v2() || d.dspine() ? 2 : 1; }   // DSpine: the walk, its table
+size_t head_launches(const model::DFlashDesc& d) { return 2 + tail_launches(d); }
 size_t tp_draft_launches(const model::DFlashDesc& d) {
   return draft_launches(d, true) - tail_launches(d) + 4 * size_t(d.layers);
 }
 
 void set_draft_params(DFlashCtl& c, const model::DFlashDesc& d, uint32_t k, float temperature, uint64_t seed) {
-  if (k < 1 || k > kd::kR || k > d.max_k())
-    throw std::invalid_argument("DFlash draft: K " + std::to_string(k) + " outside 1.." +
-                                std::to_string(std::min(kd::kR, d.max_k())));
+  const uint32_t most = d.dspine() ? d.max_k() : std::min(kd::kR, d.max_k());   // DSpine's 16-row block: 15
+  if (k < 1 || k > most)
+    throw std::invalid_argument("DFlash draft: K " + std::to_string(k) + " outside 1.." + std::to_string(most));
   if (!(temperature >= 0.0f)) throw std::invalid_argument("DFlash draft: the temperature must be >= 0");
-  if (!d.v2() && temperature != 0.0f)
+  if (!d.v2() && !d.dspine() && temperature != 0.0f)
     throw std::invalid_argument("DFlash draft: a DFlash v1 drafter drafts greedily only (temperature 0): its sampled "
                                 "q is a full-vocabulary softmax the 16-candidate readback cannot carry");
   c.k = k;

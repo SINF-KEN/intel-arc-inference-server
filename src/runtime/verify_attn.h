@@ -116,4 +116,30 @@ inline uint32_t verify_attn_deep_from(uint32_t M, bool kv8, uint32_t q_heads, ui
 inline constexpr uint32_t kVerify8AttnBlocks = 8;
 inline constexpr uint32_t verify_attn_blocks(uint32_t M) { return M == 8 ? kVerify8AttnBlocks : 32; }
 
+// A several-request server (the KV page pool, --max-num-seqs > 1) binds ONE attention form at Qwen3.8's heads in
+// every list of the target: the plain step, a slot's own 2..8-row lists (a request alone too) and the row lists -
+// attn_verify_dpas at 8 key blocks a row with its v2 reduce. A row's bits then do not depend on the list that
+// computes it: v2's fp32 dot and the DPAS round apart, and the key blocks split a row's keys (ppw = keys / blocks), so
+// both are fixed. The levers (PAIR, SOLO, PVX, DSPLIT) only move who computes a value. One sequence keeps the table
+// above. Measured (probe_verify_attn, one card's heads, us a layer at 512 / 4k / 32k keys): bf16 M 1 21.0 / 46.8 /
+// 298 against v2's 13.4 / 36.8 / 325; int8 M 1 25.8 / 65.8 / 391 against v2's 11.0 / 33.0 / 186, int8 M 8 35.7 /
+// 82.7 / 423 against v2's 64.9 / 283 / 1569 (v2 in the row lists reads a run's keys once a row: int8 everywhere on
+// v2 would cost a 4 x 8-row list ~6 ms a tp card at 4k, to save one card's plain step 0.5 ms); 8 blocks against the
+// row lists' former 4: +1-2 % (tp 4k 4 x 8 rows 38.99 against 38.06 ms), 16 slower than 8 and 32 at one row.
+inline constexpr uint32_t kPoolAttnBlocks = 8;
+inline bool pool_attn(uint32_t M, uint32_t q_heads, uint32_t kv_heads) {
+  return M <= 8 && verify_attn_heads(q_heads, kv_heads);
+}
+// One sequence on one card binds the pool's one form in every list of the target too - the plain step, verify(0), 2..8
+// rows and, bf16, the 16-, 32- and 64-row lists as chunks of 8 rows (the 8-row build at pos + 8 c, attn_verify_dpas.cl
+// RCHUNK) - so speculative greedy text is plain greedy text. The table above (now the tensor-parallel cards' and other
+// heads' rule) bound v2 at one row and at shallow 2..5 rows, DPAS at 32 key blocks elsewhere and KS 1 at 16 rows: rows
+// parted from the plain step at the first FA layer's attention output. Measured
+// (probe_kv8_decode, 16 FA layers, ms at 512 / 4k / 32k keys): 1 row 0.72 / 0.95 / 4.76 against v2's 0.25 / 0.80 /
+// 4.55; 2 rows 0.66 / 0.85 / 4.07 against 0.40 / 1.22 / 6.87 (v2) and 0.37 / 1.04 / 4.41 (32 blocks); 4 rows 0.82 /
+// 0.93 / 4.21 against 0.73 / 1.55 / 5.61 (32 blocks); 6 rows 0.76 / 1.29 / 4.78 against 1.29 / 2.43 / 7.36.
+inline bool one_form_attn(uint32_t M, bool kv8, uint32_t q_heads, uint32_t kv_heads) {
+  return q_heads == 24 && kv_heads == 4 && (M <= 8 || (!kv8 && (M == 16 || M == 32 || M == 64)));
+}
+
 }  // namespace runtime

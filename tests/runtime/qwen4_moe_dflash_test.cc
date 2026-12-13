@@ -2,10 +2,10 @@
 // speculative run's greedy ids against the plain greedy run's - kGen ids after the same prompt, the plain run by the
 // decode list (Qwen4ExpEngine::generate), the speculative one by drafter rounds (draft, verify, the accepted prefix,
 // the commit: b70-serve's adapter's order) at K 3 (the 4-row verify lists) and at the deepest K (the 8-row ones). It
-// prints the drafts accepted a round. The verify rows run gemm_sm, so they are not bitwise the one-row steps; the bar
-// is qwen4exp_mtp_test's for this model (N6 with its measured spread): the ids identical, or first apart where the
-// speculative id is within 29 bf16 ulps of the plain row's top (bf16 rounding alone moves its fp32 top-8 that far) -
-// after which the two continuations differ legitimately.
+// prints the drafts accepted a round and fails under kMinKept. The verify rows run gemm_sm, so they are not bitwise the
+// one-row steps; the bar is qwen4exp_mtp_test's for this model (N6 with its measured spread): the ids identical, or
+// first apart where the speculative id is within 29 bf16 ulps of the plain row's top (bf16 rounding alone moves its
+// fp32 top-8 that far) - after which the two continuations differ legitimately.
 //   qwen4_moe_dflash_test <checkpoint> <drafter> <prompt.ids> [one|tp] [weights-cache-dir]
 // one card by default; tp on two cards (the drafter's layers on card 0).
 // The real checkpoint and drafter (the drafter taps target layers 19..35, so no synthetic checkpoint carries it), planned
@@ -35,6 +35,9 @@ namespace rq = runtime::qwen4exp;
 using Ids = std::vector<uint32_t>;
 constexpr uint32_t kGen = 256;
 constexpr double kTieUlps = 29.0;   // qwen4exp_mtp_test's set_bars for Qwen4-35B-A3B
+// The drafts kept a round, at either K, below which the drafter is broken: greedy ids stay right whatever it drafts, so
+// only its acceptance shows it. This prompt keeps 1.23 .. 1.58 a round at K 3 and 1.46 .. 2.08 at K 7.
+constexpr double kMinKept = 0.8;
 }  // namespace
 
 template <class E>
@@ -67,6 +70,10 @@ int check(E& e, const Ids& prompt) {
     while (d < kGen && spec[d] == plain[d]) ++d;
     std::printf("qwen4 moe dflash K %u: %u rounds, %.2f drafts accepted a round (%.2f ids a verify); ", k, rounds,
                 double(accepted) / rounds, double(accepted + rounds) / rounds);
+    if (double(accepted) / rounds < kMinKept) {
+      std::printf("UNDER the floor of %.2f drafts a round; ", kMinKept);
+      ok = false;
+    }
     if (d == kGen) {
       std::printf("%u ids identical to the plain greedy run's\n", kGen);
       continue;

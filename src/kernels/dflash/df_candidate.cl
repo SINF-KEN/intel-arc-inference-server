@@ -216,6 +216,48 @@ inline void select1_radix(const uint* key, const float* val, uint chunk, uint r,
   }
 }
 
+// The C-th largest of the work-group's 256 lane best keys `mk`, for every lane (the key ranking all 256 against all
+// 256 finds). Each sub-group's (C / SG)-th largest first: the smallest of those, t0, has at least C lane bests at or
+// above it, so the C-th largest is at or above it too, and only the lanes at or above t0 (~100 of 256 on iid logits)
+// are ranked against each other - 16 + ~7 x 7 x 16 shuffles a work-group instead of 16 x 256. `best` WG words, `sgq`
+// WG / SG, `tot` 2 (the count, then the key).
+#if C % SG != 0 || WG / SG != SG
+#error "df_candidate: C a multiple of the sub-group, as many sub-groups as lanes"
+#endif
+inline uint lane_best_kth(uint mk, __local uint* best, __local uint* sgq, __local uint* tot) {
+  const uint lid = get_local_id(0), lane = get_sub_group_local_id();
+  uint gt = 0, ge = 0;
+  for (uint t = 0; t < SG; ++t) {
+    const uint b = sub_group_shuffle(mk, t);
+    gt += b > mk;
+    ge += b >= mk;
+  }
+  if (gt < C / SG && ge >= C / SG) sgq[get_sub_group_id()] = mk;   // every such lane holds the same key
+  if (lid == 0) tot[1] = 0;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint t0 = sub_group_reduce_min(sgq[lane]);
+  if (mk >= t0) best[atomic_inc(&tot[1])] = mk;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint n = tot[1];
+  if (get_sub_group_id() * SG < n) {
+    const uint o = best[min(lid, n - 1)];
+    gt = 0;
+    ge = 0;
+    for (uint j0 = 0; j0 < n; j0 += SG) {
+      const uint j = j0 + lane, other = j < n ? best[j] : 0u;   // 0: past the n, counted under ge alone
+      for (uint t = 0; t < SG; ++t) {
+        const uint b = sub_group_shuffle(other, t);
+        gt += b > o;
+        ge += b >= o;
+      }
+    }
+    if (o == 0u) ge -= (n + SG - 1) / SG * SG - n;
+    if (lid < n && gt < C && ge >= C) tot[0] = o;   // every such entry holds the same key
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return tot[0];
+}
+
 // The same pairs in the same places by a threshold first: T = the C-th largest of the 256 lanes' best keys. At least
 // C keys are >= T (those lanes' best), so the chunk's C best all are: the keys >= T (~C x 1.2 of 4096 on iid
 // logits) are gathered into SLM in the lanes' order, each ranked against the others by `better`, and the ones ranked
@@ -229,7 +271,7 @@ __kernel void df_candidate_select1(__global const float* restrict logits, __glob
   const uint chunk = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
   __local uint hist[WG / SG][16];
   __local uint tot[16];
-  __local uint offs[WG / SG], offs2[WG / SG];
+  __local uint offs[WG / SG], offs2[WG / SG], sgq[WG / SG];
   __local uchar eq_take[CH];
   __local uint best[WG];
   __local uint skey[SCAP];
@@ -244,21 +286,7 @@ __kernel void df_candidate_select1(__global const float* restrict logits, __glob
     key[k] = i < USED ? okey(val[k]) : 0u;
     mk = max(mk, key[k]);
   }
-  best[lid] = mk;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  // the C-th largest lane best: the lane whose best has fewer than C larger and at least C as large
-  uint gt = 0, ge = 0;
-  for (uint j0 = 0; j0 < WG; j0 += SG) {
-    const uint o = best[j0 + get_sub_group_local_id()];
-    for (uint t = 0; t < SG; ++t) {
-      const uint b = sub_group_shuffle(o, t);
-      gt += b > mk;
-      ge += b >= mk;
-    }
-  }
-  if (gt < C && ge >= C) tot[0] = mk;   // every such lane holds the same key
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const uint T = tot[0];
+  const uint T = lane_best_kth(mk, best, sgq, tot);
   uint mine = 0;
   for (uint k = 0; k < PER1; ++k) mine += key[k] != 0u && key[k] >= T;
   uint S;
@@ -296,10 +324,10 @@ __kernel void df_candidate_select1(__global const float* restrict logits, __glob
 
 // stage 2 by the same radix select, for a consumer that does not read the candidates' order (df_rerank: it
 // scores each and takes its top 16 by value, then the lower id). The same C ids as df_candidate_stage2 - the best of
-// the chunks' lists by `better` - written in no particular order, NO_IDX past the live ones. Each live entry's key is
-// (its value's orderable bits, the complement of its id), unique, so the C best are the keys >= the C-th: eight 4-bit
-// passes over the value bits, then, only when the C-th value is tied past the count, eight over the id bits among the
-// entries of that value.
+// the chunks' lists by `better` - written in the pairs' lanes' order (not by rank), NO_IDX past the live ones. Each
+// live entry's key is (its value's orderable bits, the complement of its id), unique, so the C best are the keys >= the
+// C-th: eight 4-bit passes over the value bits, then, only when the C-th value is tied past the count, eight over the
+// id bits among the entries of that value.
 inline void radix_step(const uint* key, const bool* in, int shift, uint* prefix, uint* need, uint* eq_count,
                        __local uint (*hist)[16], __local uint* tot) {
   const uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0);
@@ -329,31 +357,12 @@ inline void radix_step(const uint* key, const bool* in, int shift, uint* prefix,
   barrier(CLK_LOCAL_MEM_FENCE);
 }
 
-__attribute__((intel_reqd_sub_group_size(SG)))
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void df_candidate_select2(__global const float* restrict part, __global uint* restrict cand GATE_ARG) {
-  GATE_RETURN
-  const uint r = get_group_id(0), lid = get_local_id(0);
-  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  __local uint hist[WG / SG][16];
-  __local uint tot[16];
-  __local uint offs[WG / SG];
-  uint hk[PER2], lk[PER2];
-  bool live[PER2], tie[PER2];
-  for (uint k = 0; k < PER2; ++k) {
-    const uint i = k * WG + lid;
-    hk[k] = 0u;
-    lk[k] = 0u;
-    if (i < CHUNKS * C) {
-      const size_t at = ((size_t)r * CHUNKS * C + i) * 2;
-      const float fi = part[at + 1];
-      if (fi < (float)USED) {
-        hk[k] = okey(part[at]);
-        lk[k] = ~(uint)fi;
-      }
-    }
-    live[k] = hk[k] != 0u;
-  }
+// the radix select of the C best keys over the row's entries, written in the lanes' order (lane by lane, each lane's
+// entries ascending); NO_IDX past the live ones
+inline void select2_radix(const uint* hk, const uint* lk, const bool* live, uint r, __global uint* restrict cand,
+                          __local uint (*hist)[16], __local uint* tot, __local uint* offs) {
+  const uint lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  bool tie[PER2];
   uint thi = 0, need = C, eq_count = 0;
   for (int shift = 28; shift >= 0; shift -= 4) radix_step(hk, live, shift, &thi, &need, &eq_count, hist, tot);
   // thi = the C-th best value's key; `need` of its eq_count entries are taken (the lower ids when fewer than all)
@@ -377,4 +386,71 @@ __kernel void df_candidate_select2(__global const float* restrict part, __global
   for (uint k = 0; k < PER2; ++k)
     if (live[k] && (hk[k] > thi || (hk[k] == thi && (all_eq || lk[k] >= tlo)))) cand[(size_t)r * C + at_c++] = ~lk[k];
   if (lid >= taken && lid < C) cand[(size_t)r * C + lid] = NO_IDX;
+}
+
+// The radix select's cand by a threshold first, as df_candidate_select1: T = the C-th largest of the 256 lanes' best
+// value keys, so at least C entries are >= T and the C best all are. Those (~C x 1.2 of the row's CHUNKS x C) are
+// gathered into SLM in the lanes' order, each ranked by its (value key, id complement) against the others through
+// sub-group shuffles, and the ones ranked under C written in that order - the radix select's places, so cand is
+// byte for byte its. More than SCAP of them, fewer than C live lanes, or a ranking that does not take exactly C
+// (two entries of one key: a chunk's stale tail) take the radix select.
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__kernel void df_candidate_select2(__global const float* restrict part, __global uint* restrict cand GATE_ARG) {
+  GATE_RETURN
+  const uint r = get_group_id(0), lid = get_local_id(0);
+  __local uint hist[WG / SG][16];
+  __local uint tot[16];
+  __local uint offs[WG / SG], offs2[WG / SG], sgq[WG / SG];
+  __local uint best[WG];
+  __local uint shk[SCAP], slk[SCAP];
+  uint hk[PER2], lk[PER2];
+  bool live[PER2];
+  uint mk = 0;
+  for (uint k = 0; k < PER2; ++k) {
+    const uint i = k * WG + lid;
+    hk[k] = 0u;
+    lk[k] = 0u;
+    if (i < CHUNKS * C) {
+      const size_t at = ((size_t)r * CHUNKS * C + i) * 2;
+      const float fi = part[at + 1];
+      if (fi < (float)USED) {
+        hk[k] = okey(part[at]);
+        lk[k] = ~(uint)fi;
+      }
+    }
+    live[k] = hk[k] != 0u;
+    mk = max(mk, hk[k]);
+  }
+  const uint T = lane_best_kth(mk, best, sgq, tot);
+  uint mine = 0;
+  for (uint k = 0; k < PER2; ++k) mine += live[k] && hk[k] >= T;
+  uint S;
+  uint at = wg_before(mine, offs, &S);
+  if (T == 0u || S > SCAP) {
+    select2_radix(hk, lk, live, r, cand, hist, tot, offs);
+    return;
+  }
+  for (uint k = 0; k < PER2; ++k)
+    if (live[k] && hk[k] >= T) {
+      shk[at] = hk[k];
+      slk[at] = lk[k];
+      ++at;
+    }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const ulong mine64 = lid < S ? ((ulong)shk[lid] << 32) | (ulong)slk[lid] : 0ul;
+  uint rank = 0;
+  for (uint j0 = 0; get_sub_group_id() * SG < S && j0 < S; j0 += SG) {
+    const uint j = j0 + get_sub_group_local_id();
+    const ulong other = j < S ? ((ulong)shk[j] << 32) | (ulong)slk[j] : 0ul;
+    for (uint t = 0; t < SG; ++t) rank += sub_group_shuffle(other, t) > mine64;
+  }
+  const uint taken = lid < S && rank < C;
+  uint all;
+  const uint at_c = wg_before(taken, offs2, &all);
+  if (all != C) {
+    select2_radix(hk, lk, live, r, cand, hist, tot, offs);
+    return;
+  }
+  if (taken) cand[(size_t)r * C + at_c] = ~slk[lid];
 }

@@ -1,6 +1,6 @@
 #pragma once
+#include <algorithm>
 #include <array>
-#include <limits>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -199,20 +199,28 @@ class Qwen4ExpTpEngine {
   // experts route, where the 16-row list's and the GDN step's RUNS binaries are built); a no-op otherwise.
   void build_rows();
   bool rows_built() const { return groups_[0].cards[0] != nullptr; }
-  // the drafts a run of a verify over `n` requests takes at most: two requests 8 rows each, three one at 8 rows and two
-  // at 4, four 4 rows each (Qwen4ExpEngine::rows_max_k); rows_fit: one list takes runs of these drafts (call order)
-  uint32_t rows_max_k(uint32_t n) const {
-    return (n == 2 && !groups_[0].lists8[0].empty()) || (n == 3 && !groups_[0].lists84[0].empty()) ? kDfRows - 1
-                                                                                                    : kMaxDraft;
+  // the drafts a run of row group g's list over `n` of its requests takes at most: alone its own lists', two requests
+  // 8 rows each, three one at 8 rows and two at 4, four 4 rows each (group_max_k, as Qwen4ExpEngine::rows_max_k);
+  // run_max_k: request `slot`'s in a step over `slots` - its group's count of them
+  uint32_t rows_max_k(uint32_t n, uint32_t g = 0) const {
+    return group_max_k(n, !groups_[g].lists8[0].empty(), !groups_[g].lists84[0].empty(), eight_);
   }
-  bool rows_fit(const std::vector<uint32_t>& ks) const {
-    return !verify_row_widths(ks, !groups_[0].lists8[0].empty(), !groups_[0].lists84[0].empty()).empty();
+  uint32_t run_max_k(const std::vector<uint32_t>& slots, uint32_t slot) const {
+    return rows_max_k(uint32_t(std::ranges::count_if(slots, [&](uint32_t s) { return group_of(s) == group_of(slot); })),
+                      group_of(slot));
   }
-  // Qwen4ExpEngine::rows_price: two requests at 4 rows each in their 8-row list (lists2) kTpRowsPrice8
-  double rows_price(const std::vector<uint32_t>& ks) const {
-    if (!rows_fit(ks)) return std::numeric_limits<double>::infinity();
-    return two_short(ks) ? kTpRowsPrice8 : 1.0;
+  // what a step over these requests (`slots`) at these drafts (call order) costs: each row group's batched draft passes
+  // and list, one group after the other (rows_step_price, ms at kRowsPriceTp); infinity where a group's list does not
+  // take its runs
+  double rows_price(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) const {
+    std::vector<uint32_t> group;
+    for (uint32_t s : slots) group.push_back(group_of(s));
+    return rows_step_price(kRowsPriceTp, group, ks, {!groups_[0].lists8[0].empty(), !groups_[1].lists8[0].empty()},
+                           {!groups_[0].lists84[0].empty(), !groups_[1].lists84[0].empty()},
+                           drafter_->draft_rows_max());
   }
+  // the row group request `slot`'s steps verify in (rows_group1)
+  uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
   // Qwen4ExpEngine::verify_rows' contract: run i is request `slot` with its pending id and k drafts in its Controls;
   // afterwards each request is as after its own verify(k) (verify_ids(), read_logits_into(), commit() act on its rows),
   // rows_ids() holds every run's k + 1 argmaxes back to back. A lone run, or one without room for its rows, takes its
@@ -220,6 +228,10 @@ class Qwen4ExpTpEngine {
   struct Run {
     uint32_t slot, k;
   };
+  // probes: each launch of the runs' list on both cards ("d<card> <label>") and its mean us over `replays`
+  // verify_rows + commit(0), then "host wall ms" and each card's "d<card> span" (Qwen4ExpEngine::profile_rows; the
+  // runs of one group, no set with one run at 8 rows)
+  std::vector<std::pair<std::string, double>> profile_rows(const std::vector<Run>& runs, uint32_t replays);
   void verify_rows(const std::vector<Run>& runs);
   const uint32_t* rows_ids() const { return rows_ids_.data(); }
   void read_rows_logits_into(float* host, uint32_t r0, uint32_t n);
@@ -465,8 +477,9 @@ class Qwen4ExpTpEngine {
     return ks.size() == 2 && ks[0] <= kMaxDraft && ks[1] <= kMaxDraft && !groups_[0].lists2[0].empty();
   }
   uint32_t group1_ = 0;   // the second group's first request (0: one group)
-  uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
   void verify_group(uint32_t g, const std::vector<Run>& runs);   // verify_rows' runs of one group
+  CapturedStep group_list(uint32_t g, uint32_t r, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide,
+                          uint32_t M, ProfileEvents* prof);
   std::vector<Run> rows_runs_;          // the last verify_rows' runs, its argmaxes back to back
   std::vector<uint32_t> rows_ids_;
   uint32_t seq_ = 0;   // the selected request

@@ -33,8 +33,8 @@ struct DFlashSession {
 
 struct DFlashBuffers {
   // head_rows: the target's lm_head rows (the head GEMV's N).
-  // `host_candidates` (a TP card's half): cand and unary in shared memory - the host merges the two
-  // cards' top-16 lists between the draft list and the tail. `draft_rows`: the scratch's rows -
+  // `host_candidates` (a TP card's half): cand and unary (and DSpine's ds_base) with host copies (cand_host ...) - the host
+  // merges the two cards' top-16 lists there between the draft list and the tail. `draft_rows`: the scratch's rows -
   // the block's kM, or the batched pass's seqs_rows() beside several sequences.
   DFlashBuffers(l0::Context& ctx, const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
                 uint32_t max_len, loader::DraftFormat format = loader::DraftFormat::Int8, bool candidate_head = false,
@@ -52,6 +52,12 @@ struct DFlashBuffers {
   [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> out_host;
   l0::Mem rope, ring_k, ring_v, taps, resid, h, x, xa, gout, q, kb, vb, part, kv, logits, tpart, cand, unary;
   std::unique_ptr<l0::Mem> co, hid, candidate;   // DFlash 2 only (hid also Kolibri DSpark's: ones, its Markov walk)
+  std::unique_ptr<l0::Mem> ds_raw, ds_packed, ds_rms, ds_base, ds_tree;   // DSpine only
+  // host_candidates: cand, unary and ds_base stay in device memory; a TP half's draft list copies them here after its
+  // last launch and its tail copies them back before its first, so the host's merge touches no shared page (in shared
+  // memory the merge's reads and writes migrated them: 0.31 ms a round, Qwen3.8 tp DSpine at K 15)
+  [[=gs::Outside("host memory: the host's copies of the candidates the TP merge reads and writes")]]
+  std::unique_ptr<l0::Mem> cand_host, unary_host, ds_base_host;
 
   // sessions 1..n-1 for an engine of n sequence slots (session 0 is the members above).
   std::vector<std::unique_ptr<DFlashSession>> sessions;

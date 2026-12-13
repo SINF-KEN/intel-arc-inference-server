@@ -31,9 +31,10 @@
 // The protocol (runtime/tp_protocol.h is the host mirror, line for line; tests/runtime/tp_protocol_test.cc runs it on
 // threads). route (P), the only one that works on this machine: every
 // crossing lands in the READER's own VRAM, written by the peer with plain stores, published by a plain flag store
-// after a system-scope release fence; the reader polls its own memory with system-scope acquire loads and reads the
-// data with system-scope loads. Two slots a direction (call n uses slot n & 1): a writer at call n + 2 has consumed the
-// reader's call n + 1, which the reader sent after finishing call n. Layout of one landing buffer, in 32-bit words:
+// after a system-scope release fence; the reader polls its own memory with system-scope acquire loads (the waiting
+// lane's acquire fence after them) and reads the data with system-scope loads. Two slots a direction (call n uses
+// slot n & 1): a writer at call n + 2 has consumed the reader's call n + 1, which the reader sent after finishing call
+// n. Layout of one landing buffer, in 32-bit words:
 //
 //   [slot 0 data | slot 1 data | trailers [2][J] x 16 words | pad to 4 KiB | flags [2][J] x 16 words | pad to 4 KiB]
 //   data = S_MSG x TP_MROWS x K words (capacity at 8 rows; a call at M rows uses [S_MSG][M][K]), J = FOLD_G x TP_MROWS
@@ -44,6 +45,11 @@
 // trailer n - 2 and read n on its next load (tp_late), once a 78-request opencode replay (2026-11-14).
 //
 // Chunk j = g x TP_MROWS + m: work-group (g, m) of either kernel - the K range [g CHUNK, + CHUNK) of row m, every slice.
+// TP_CHUNK_FLAG (the 32-row landing's folded crossings: the 16- and 32-row lists' bf16 wire, and the drafter's fp32
+// sums at 16 and 32 rows, TP_SUM): tp_send's work-group g, grid (FOLD_G, 1), sends the K range for all M rows with one
+// stamp line and one flag at row 0's j, every row's call counter advanced to the call; tp_res_fold's / tp_sum's (g, m)
+// waits on that flag for every m. The same words in the same order, so the same bits; against a stamp line and a flag
+// a row, a 16-row crossing's 320 small writes and 320 fences become 20 each.
 // Call numbers come from per-chunk counters in device memory advanced by the kernels (send's and fold's own), so a
 // replayed list with frozen arguments progresses; work-group (g, 0) also advances the counters of rows M .. 7, so lists
 // of different M (the tensor-parallel verify) keep every chunk's count equal. Bounded: lane 0 spins at most `spin_limit` loads; a
@@ -76,6 +82,12 @@
 #endif
 #if M > TP_MROWS || RANK > 1
 #error "tp.cl: M <= TP_MROWS, RANK 0 or 1"
+#endif
+#ifndef TP_CHUNK_FLAG
+#define TP_CHUNK_FLAG 0
+#endif
+#if TP_CHUNK_FLAG && (!FOLDED || defined(TP_WIRE_COLS) || defined(TP_MAIL) || K % FOLD_G != 0)
+#error "tp.cl TP_CHUNK_FLAG: tp_send with tp_res_fold or tp_sum of the folded form, whole chunks"
 #endif
 #if TP_WIRE_BF16
 #if (defined(TP_WIRE_COLS) && TP_WIRE_COLS) || K % (2 * FOLD_G) != 0
@@ -117,7 +129,58 @@
 // prep.cl's two roundings, token for token (the fold's arithmetic is prep_res_fold's).
 #include "bf16.h"
 
-#ifndef TP_WIRE_COLS
+#if TP_CHUNK_FLAG
+// (header, TP_CHUNK_FLAG) work-group g: the chunk's M rows, a lane a packed bf16 pair (the fp32 wire: a lane an
+// element, the per-row form's sums), then one stamp line and one flag
+__kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
+void tp_send(__global const float* restrict partials, __global uint* land, __global uint* ctr,
+             __global float* restrict own) {
+  const uint g = get_group_id(0);
+  const uint lid = get_local_id(0);
+  const uint j = g * TP_MROWS;
+  __local uint s_n;
+  if (lid == 0) {
+    const uint n = ctr[j] + 1u;
+    for (uint r = 0; r < TP_MROWS; ++r) ctr[j + r] = n;
+    s_n = n;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint n = s_n;
+  const uint slot = n & 1u;
+  __global uint* d = land + slot * DATA_WORDS;
+  const uint k0 = g * CHUNK;
+#if TP_WIRE_BF16
+  for (uint t = lid; t < M * (CHUNK / 2); t += WG) {
+    const uint m = t / (CHUNK / 2);
+    const uint k = k0 + 2 * (t % (CHUNK / 2));
+    float a0 = 0.f, a1 = 0.f;
+    for (uint s = 0; s < S_LOC; ++s) {
+      a0 += partials[((size_t)s * M + m) * K + k];
+      a1 += partials[((size_t)s * M + m) * K + k + 1];
+    }
+    own[(size_t)m * K + k] = a0;
+    own[(size_t)m * K + k + 1] = a1;
+    d[((size_t)m * K + k) >> 1] = (uint)rne_bf16(a1) << 16 | rne_bf16(a0);
+  }
+#else
+  for (uint t = lid; t < M * CHUNK; t += WG) {
+    const uint m = t / CHUNK;
+    const uint k = k0 + t % CHUNK;
+    float acc = 0.f;
+    for (uint s = 0; s < S_LOC; ++s) acc += partials[((size_t)s * M + m) * K + k];
+    own[(size_t)m * K + k] = acc;
+    d[(size_t)m * K + k] = as_uint(acc);
+  }
+#endif
+  if (lid < TP_TRAILER_STRIDE) land[TRAILER(slot, j) + lid] = n;
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+  barrier(CLK_GLOBAL_MEM_FENCE);
+  if (lid == 0) {
+    *(volatile __global uint*)(land + FLAG(slot, j)) = n;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+  }
+}
+#elif !defined(TP_WIRE_COLS)
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
 void tp_send(__global const float* restrict partials, __global uint* land, __global uint* ctr,
              __global float* restrict own) {
@@ -208,7 +271,7 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
   const uint g = get_group_id(0);
   const uint m = get_group_id(1);
   const uint lid = get_local_id(0);
-  const uint j = g * TP_MROWS + m;
+  const uint j = g * TP_MROWS + (TP_CHUNK_FLAG ? 0u : m);   // the chunk's flag (header, TP_CHUNK_FLAG: row 0's)
   __local float red[WG];
   __local uint s_want;
   if (lid == 0) {
@@ -226,14 +289,42 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
     }
+    // the acquire fence is the waiting lane's alone: the others read the landing with system-scope loads after the
+    // barrier. A fence in every lane cost the 16-row fold 15 of its 29 us a crossing (320 work-groups).
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
   __global const uint* src = land + (s_want & 1u) * DATA_WORDS;
   __global ushort* rp = resid + (size_t)m * K;
   const uint k0 = g * CHUNK;
   uint k1 = k0 + CHUNK;
   if (k1 > K) k1 = K;
+#if TP_WIRE_BF16 && FOLDED && CHUNK == WG && K % (2 * FOLD_G) == 0
+  // the folded bf16 wire, one element a lane: a lane a packed pair instead, one system-scope load of the peer's word
+  // for both halves (the 32-row landing's folds spent 34 us a crossing at 16 rows against 14 at 8, twice the loads);
+  // each element's square lands in its own lane's slot of the tree, so the sums and squares are the same bits.
+  if (2 * lid < k1 - k0) {
+    const uint k = k0 + 2 * lid;
+    const uint w = SYS_LOAD(src + (((size_t)m * K + k) >> 1), memory_order_relaxed);
+    const float l0 = bf16f(rne_bf16(mine[(size_t)m * K + k])), l1 = bf16f(rne_bf16(mine[(size_t)m * K + k + 1]));
+    const float p0 = bf16f((ushort)(w & 0xFFFFu)), p1 = bf16f((ushort)(w >> 16));
+#if RANK == 0
+    const float a0 = (0.f + l0) + p0, a1 = (0.f + l1) + p1;
+#else
+    const float a0 = (0.f + p0) + l0, a1 = (0.f + p1) + l1;
+#endif
+    const ushort r0 = rne_bf16(bf16f(rp[k]) + bf16f(rne_bf16(a0)));
+    const ushort r1 = rne_bf16(bf16f(rp[k + 1]) + bf16f(rne_bf16(a1)));
+    rp[k] = r0;
+    rp[k + 1] = r1;
+    const float v0 = bf16f(r0), v1 = bf16f(r1);
+    red[2 * lid] = fma(v0, v0, 0.f);
+    red[2 * lid + 1] = fma(v1, v1, 0.f);
+  } else if (lid < WG / 2) {
+    red[2 * lid] = 0.f;
+    red[2 * lid + 1] = 0.f;
+  }
+#else
   float acc2 = 0.f;
   for (uint k = k0 + lid; k < k1; k += WG) {
     // prep_res_fold's chain: acc from 0 over the slices in one-card order (card 0's part first), one RNE, the add.
@@ -251,6 +342,7 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
     acc2 = fma(v, v, acc2);
   }
   red[lid] = acc2;
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = WG / 2; stride > 0; stride >>= 1) {
     if (lid < stride) red[lid] += red[lid + stride];
@@ -299,9 +391,9 @@ __kernel void tp_sum(__global const float* restrict mine, __global const uint* l
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
     }
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
   for (uint k = lid; k < K; k += HCT_WG) {
     float acc = 0.f;
 #if RANK == 0
@@ -337,7 +429,7 @@ __kernel void tp_sum(__global const float* restrict mine, __global const uint* l
     const uint want = tp_next(ctr, c, m);
     s_want[lid] = want;
 #else
-  const uint j = g * TP_MROWS + m;
+  const uint j = g * TP_MROWS + (TP_CHUNK_FLAG ? 0u : m);   // the chunk's flag (header, TP_CHUNK_FLAG: row 0's)
   __local uint s_want;
   if (lid == 0) {
     const uint want = tp_next(ctr, g, m);
@@ -355,9 +447,9 @@ __kernel void tp_sum(__global const float* restrict mine, __global const uint* l
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
     }
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
 #ifndef TP_WIRE_COLS
   __global const uint* src = land + (s_want & 1u) * DATA_WORDS;
 #endif

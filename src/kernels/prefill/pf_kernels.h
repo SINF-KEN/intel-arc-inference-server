@@ -91,6 +91,9 @@ inline std::string pf_gated_head_variant(unsigned gdn_k = kRefGdnKHeads,
 inline std::string pf_attn_prep_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_attn_prep" + fa_suffix(q, kv);
 }
+// Every prompt-pass writer (pf_attn_prep.cl, kv8.cl PF = 1) runs one sub-group a (head, row): its work-group size,
+// grid (q-heads + kv-heads, C) unchanged.
+constexpr unsigned kPfPrepWg = 16;
 // The bf16-`attn_q` build of the SAME source, bound by the composed
 // attention path. It writes no `attn_gate`: `pf_attn_gate` reads
 // the gate columns straight out of `qkv_partials`.
@@ -306,6 +309,9 @@ inline constexpr unsigned kPfGemmI8WgN = 256;
 // The same GEMM in 128-row work-groups with every weight column prefetched (pf_gemm_i8_M128[_B16|_RES|_SILU]: I8_WG_M
 // 128, I8_B_PF_ALL; the same int32 sums in the same order, so the 256-row form's bytes): `v` a pf_gemm_i8 binary.
 inline std::string pf_gemm_i8_m128_variant(const std::string& v) { return "pf_gemm_i8_M128" + v.substr(10); }
+// The 128-row form over groups of 8 row blocks (pf_gemm_i8_M128_RG8[_SILU]: I8_RASTER_G 8; the same sums): a launch
+// over more than the 8 column blocks a wave holds in a row block (d1-Omni-2B's one launch over N).
+inline std::string pf_gemm_i8_m128_rg8_variant(const std::string& v) { return "pf_gemm_i8_M128_RG8" + v.substr(10); }
 // pf_gemm_i8's work-group rows (128: pf_gemm_i8_m128_variant, grid Mp / 128) for a linear of rotated K `Kq` and N
 // columns at `Mp` rows (a multiple of 256): 128 at the linears and row counts where tools/probe/probe_i8_tile timed it
 // at least 0.5 % under the 256-row form (card 0, 7 interleaved rounds, medians, the walk's slabs and the linear's own
@@ -317,7 +323,8 @@ inline unsigned pf_gemm_i8_wg_m(unsigned Kq, unsigned N, unsigned Mp) {
     unsigned long long rows;
   };
   static constexpr Row kM128[] = {
-      // q4 Qwen4-35B-A3B, fn Qwen3.8-Flash-Next, q38 Qwen3.8-27B, ink Inkling; tp: a tensor-parallel card's half
+      // q4 Qwen4-35B-A3B, fn Qwen3.8-Flash-Next, q38 Qwen3.8-27B, ink Inkling, d1 d1-Omni-2B (card 1); tp: a
+      // tensor-parallel card's half
       {2048, 12288, 0xfffffefdba48326full},   // q4.qkvz
       {4096, 2048, 0xffffff3efcf80c0full},   // q4.gdn_out / q4.o
       {2048, 9216, 0xfffffffff7dfbeefull},   // q4.qkvg
@@ -348,6 +355,7 @@ inline unsigned pf_gemm_i8_wg_m(unsigned Kq, unsigned N, unsigned Mp) {
       {2304, 512, 0xfc3f907fffff00ffull},   // inktp.wk / inktp.wv
       {1536, 2304, 0xfffffffff1d7ac11ull},   // inktp.wo
       {2304, 192, 0xf9ffffffc000ffffull},   // inktp.wr
+      {8192, 2048, 0x15fc2bffffff3173ull},   // d1.w2
   };
   if (Mp == 0 || Mp % 256 != 0 || Mp > 256u * 64u) return 256;
   for (const Row& r : kM128)

@@ -26,7 +26,7 @@ The usual flags:
 | `--max-len L\|auto`, `--parallel auto\|1\|tp`, `--kv-cache`, `--prefill-backend` | `16384`, ... | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
 | `--layers N\|auto` | - | load only the first N layers (Kolibri-1, Qwen3.8-Flash-Next) |
 | `--host-experts auto\|gpu\|cpu` | `auto` | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
-| `--draft-model PATH` | - | `--spec dflash`'s drafter: Qwen3.8's (required) or Inkling 2 Mini's DFlash 2 (packed int4 g64 export or bf16 release, loaded as int8) |
+| `--draft-model PATH` | - | `--spec dflash`'s drafter: Qwen3.8's (required; DFlash 2 or DSpine) or Inkling 2 Mini's DFlash 2 (packed int4 g64 export or bf16 release, loaded as int8) |
 | `--max-num-seqs N` | `1` | Qwen3.8-Flash-Next: the engine `b70-serve --max-num-seqs N` runs (N requests' state on one KV page pool), request 0 timed alone |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | as for `b70-serve`; with `ssd`, `--ids` also checks every step's n-gram table row ids against the card's |
 
@@ -34,7 +34,7 @@ Developer flags:
 
 | flag | default | what it does |
 |---|---|---|
-| `--bench` | - | time `--tg` generated ids after `--depth` ids of context (or a `--prefill-length N` prompt); prints a markdown row |
+| `--bench` | - | time `--tg` generated ids after `--depth` ids of context (or a `--prefill-length N` prompt); prints a markdown row. d1-Omni-2B runs only this, with `--prefill-length a,b,...`: one pass a length at 1 and 16 questions |
 | `--depth D` | `4096` | context before decoding, for `--bench` / `--profile` |
 | `--prefill-length N` | - | `--bench`, exclusive with `--depth`: prefill N ids and print the prefill row too. A comma list (`4096,32768`): each length on one load, in that order, from the loaded state; one untimed pass of the first length and its `--tg` ids run before them (a 4k pass timed first in a fresh process reads lower) |
 | `--tg N` | `256` | ids to generate in `--bench` |

@@ -12,7 +12,7 @@ Every kernel test in this repo compares a kernel with a host reference this proj
 transcription bugs. They cannot find a shared misunderstanding: a reference and a kernel written from the same wrong
 reading of the model's source code agree perfectly with each other and disagree with the model.
 
-The golden gate closes that gap. It compares the whole engine (774 kernel launches, the loader, the int4 repack, the
+The golden gate closes that gap. It compares the whole engine (758 kernel launches, the loader, the int4 repack, the
 captured command list, the decode loop) with a reference the project did not write: Hugging Face `transformers` on the
 CPU, with the pure-torch gated delta rule and `attn_implementation="eager"`, over the same checkpoint, dequantised by
 the same convention the C++ loader is bit-compared against (`tools/oracle/README.md`). That CPU reference is called
@@ -273,9 +273,13 @@ on three prompts of one checkpoint and not proven in general.
 Bit-for-bit comparison is only fair where the code path is unchanged. The engine matches a golden set bitwise wherever
 it runs the same arithmetic as before. When a feature must use a different kernel, two correct bf16 implementations
 differ at the last rounding, and greedy decoding flips on a near-tie (two candidate tokens whose scores are a hair
-apart). The verify step of speculative decoding is such a case. Speculative decoding has a cheap proposer guess the
-next few tokens and the model check them all in one pass of several rows; those rows run the small-batch GEMM
-`gemm_sm` rather than the one-row GEMV.
+apart). Speculative decoding has a cheap proposer guess the next few tokens and the model check them all in one pass
+of several rows. On one card Qwen3.8's, Qwen4-35B-A3B's and Inkling 2 Mini's plain step binds the verify rows' kernel
+forms, so every verify row is bitwise the plain step's row and greedy speculative output is the plain output, checked
+bitwise over 256 positions of each golden prompt (`verify_rows_bitwise_dflash2_test`, `verify_rows_bitwise_dspine_test`,
+`qwen4exp_verify_rows_bitwise_test`, `inkling2_verify_rows_bitwise_test`). Elsewhere the verify rows run other kernels
+than the plain step, for example the small-batch GEMM `gemm_sm` and the DPAS attention under `tp` where the plain step
+runs the one-row forms, and that is such a case.
 
 For those cases the gate is the f32 judge (`tests/server/spec_judge.h`, built on `tests/golden/forced_judge.h`). The
 test writes out each context it would judge (`B70_DUMP_FORCED`), a CPU job runs a float32 reference on exactly that
@@ -311,6 +315,13 @@ Awaiting a reference. A divergence the plain rules fail, in a context that has n
 and so not failed either: it is reported as "awaiting f32 reference", and the test is skipped (exit code 77) when
 nothing else failed. A skip is never a pass. The contexts are dumped as always, and the f32 reference job turns the dumps into
 references. Every divergence a judge does grade, and every structural or bitwise check, fails as before.
+
+Acceptance floors. A broken draft pass keeps every greedy id right, because the verify rejects whatever it
+proposes, so only its acceptance shows it. The drafter tests therefore fail below a floor of kept drafts:
+`inkling2_accept_test` and `inkling2_tp_accept_test` run Inkling 2 Mini's DSpark drafter on the code prompt against
+25 %, `inkling2_dflash_accept_test` its DFlash 2 drafter on code and chat against 25 %, `qwen4_moe_dflash_test` fails
+under 0.8 drafts kept a round, and `qwen4exp_dflash_seqs_test` takes a floor per request. Qwen3.8's DFlash 2 and
+DSpine drafters keep `dflash_draft_test`'s check of the draft rows against a host twin.
 
 New references are made quickly with the CPU bf16 shim (`tools/oracle/cpu_bf16.py`). The test machine's CPU has no bf16
 hardware, and torch's emulated bf16 GEMM there is about a thousand times slower than float32, so the shim does the

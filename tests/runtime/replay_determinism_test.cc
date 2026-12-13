@@ -142,7 +142,9 @@ int main(int argc, char** argv) {
   // norm and the MLP's post norm) so it gains 2, and the boundary holds one
   // (the final norm) so it gains 1: 129 sites = 2 x 64 + 1.
   // 576 + 192 + 6 = 774 = 645 + 129.
-  CHECK_EQ(cap.kernel_count, size_t(12) * kLayers + 6);   // 774 Qwen3.8
+  // The 16 full-attention layers' input norm finish folds into q||k||v (gemm_sm.cl NORM_X): 758 launched.
+  CHECK_EQ(cap.kernel_count + cap.folded_launches, size_t(12) * kLayers + 6);   // 774 Qwen3.8
+  CHECK_EQ(cap.folded_launches, size_t(16));
   // One Module per distinct variant: embed_gather, 2 prep_res_fold (SP0/SP16),
   // 1 prep_norm_finish (it does not read `partials`, so the two prep modes
   // share it), silu_mul, gated_head, gdn_step, 3 attn, 5 int4 gemv, 2 bf16
@@ -165,10 +167,15 @@ int main(int argc, char** argv) {
   // swap again - attn_prep_M1 and attn_v2_M1_T32 for their `_KV8` binaries - and decodes
   // through v2, so 18 holds and the v2 module carries the suffix. (v1, 19 modules, was removed
   // in the zero-config cleanup.)
+  // One card's plain step binds the verify lists' one attention form (runtime/verify_attn.h, one_form_attn):
+  // attn_verify_dpas at the pool's 8 key blocks and the v2 binary's reduce at 8 blocks, two modules where
+  // attn_v2_M1_T32 was one, so 19.
   const bool kv8 = b.kv_lay.form == runtime::KvCache::Int8;
-  std::printf("decode attention: v2, kv cache %s\n", kv8 ? "int8" : "bf16");
-  CHECK_EQ(cap.modules.size(), size_t(18));
-  CHECK_EQ(cap.modules.count(kv8 ? "attn_v2_M1_T32_KV8" : "attn_v2_M1_T32"), size_t(1));
+  std::printf("decode attention: attn_verify_dpas + v2 reduce at 8 key blocks, kv cache %s\n", kv8 ? "int8" : "bf16");
+  CHECK_EQ(cap.modules.size(), size_t(19));
+  CHECK_EQ(cap.modules.count(kv8 ? "attn_verify_dpas_M1_T8_KV8" : "attn_verify_dpas_M1_T8"), size_t(1));
+  CHECK_EQ(cap.modules.count(kv8 ? "attn_v2_M1_T8_KV8" : "attn_v2_M1_T8"), size_t(1));
+  CHECK_EQ(cap.modules.count(kv8 ? "attn_v2_M1_T32_KV8" : "attn_v2_M1_T32"), size_t(0));
   {
     const model::WeightKind kind =
         m.linears.at({loader::kTopLevel, model::LinearId::LmHead}).kind;

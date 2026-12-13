@@ -429,7 +429,8 @@ int main(int argc, char** argv) {
     runtime::TpEngine e = make_tp(d0, d1, ckpt, true, kv);
     e.prepare_prefill();
     CHECK(e.mtp());
-    CHECK_EQ(e.verify_step(0, 1).kernel_count, runtime::tp_verify_launches(*e.model(0).desc));
+    CHECK_EQ(e.verify_step(0, 1).kernel_count + e.verify_step(0, 1).folded_launches,
+             runtime::tp_verify_launches(*e.model(0).desc));
     std::printf("tp with the head: verify lists M = 1..4 (%u captured twice by depth), %zu launches each, draft lists "
                 "%zu launches\n", e.verify_deep_lists(), e.verify_step(0, 1).kernel_count,
                 e.draft_step(0, 0).kernel_count);

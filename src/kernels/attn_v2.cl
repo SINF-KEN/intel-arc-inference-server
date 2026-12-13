@@ -127,6 +127,16 @@
 // the walk looks a page up when its next wave starts in another one (once per KV_PAGED keys) and loads the wave at its
 // cache rows through the unmoved bases, the V surface ending at the page's last readable row. Every block, wave, value
 // and order is the contiguous kernel's, so the partials are bitwise.
+// TREE (undefined on every other command line): the reduce of the 16-row list over a draft tree (attn_verify_dpas.cl's
+// TREE build): row m at depth d (src/kernels/tree_desc.h, in Control from word CTRL_TREE) reduces the blocks of a row
+// at pos + d, the chain list's row of its path.
+#ifdef TREE
+#if M != 16 || !defined(REDUCE_ONLY) || defined(BATCH_ROWS) || !defined(CTRL_TREE)
+#error "attn_v2 TREE: the 16-row REDUCE_ONLY build with CTRL_TREE"
+#endif
+#include "tree_desc.h"
+#endif
+
 #if defined(KV_PAGED) && (KV_PAGED % WAVE_P != 0)
 #error "attn_v2 KV_PAGED: a page must hold whole waves"
 #endif
@@ -399,7 +409,10 @@ __kernel void attn_reduce_v2(__global const uint* restrict ctrl,
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;                    // uniform
-#ifndef BATCH_ROWS
+#ifdef TREE
+  const uint pm = pos + ((__global const uchar*)(ctrl + CTRL_TREE))[TREE_DEPTH + m];   // the row's key index (header)
+  uint nb = pm / v2_ppw(pm + 1) + 1;
+#elif !defined(BATCH_ROWS)
   uint nb = (pos + m) / v2_ppw(pos + m + 1) + 1;
 #else
   const uint pm = rows[m * BROW_WORDS + BROW_POS];   // the row's position (header, BATCH_ROWS)

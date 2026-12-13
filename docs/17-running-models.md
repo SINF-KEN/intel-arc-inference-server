@@ -4,8 +4,8 @@ This is the practical guide to running the engine. For each model it gives the c
 and how fast it runs. Read it if you want to serve a model; read [04-architecture.md](04-architecture.md) if you want
 to know how the engine works.
 
-Qwen3.8-27B comes first, because everything is tuned for it. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini and
-Kolibri-1 follow.
+Qwen3.8-27B comes first, because everything is tuned for it. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini,
+Kolibri-1 and d1-Omni-2B follow.
 Every `b70-serve` flag is listed below, `b70-decode`'s in [18-development.md](18-development.md), and environment variables in
 [environment-variables.md](environment-variables.md).
 
@@ -32,8 +32,8 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
 | `--parallel auto\|1\|tp\|replica\|replica-tp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `replica-tp` (four cards): two pairs of cards behind one server, each pair `tp`. `1`: one card. `auto`: Qwen3.8 on two cards runs `tp` at one request and `replica` above one; Qwen3.8-Flash-Next and Qwen4-35B-A3B on two cards run `tp` (on four cards `replica-tp` above one request); otherwise a model that fits one card with the asked context runs on one, else `tp` |
 | `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card), for Qwen3.8-Flash-Next its DFlash 2 drafter on `--parallel tp`, for Qwen4-35B-A3B its DFlash 2 drafter in every mode, also with several requests (up to 4 a card, 8 on two cards) - the startup line says which. `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
-| `--spec-max K` | the most | the proposer's cap on guesses per step: 1 to 3 with `mtp`, 1 to 7 with `dflash` |
-| `--draft-model PATH` | none; required with `--spec dflash` for Qwen3.8 (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory). Qwen3.8-Flash-Next and Qwen4-35B-A3B take their drafter from the Hugging Face cache when it is not named: `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound`, `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound` (our int4 exports), else the bf16 release each was made from (int8 at load) |
+| `--spec-max K` | the most | the proposer's cap on guesses per step: 1 to 3 with `mtp`; with `dflash` up to the drafter's block less one (7 for DFlash 2, 15 for a block of 16) |
+| `--draft-model PATH` | none; required with `--spec dflash` for Qwen3.8 (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory), or `urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound` ([DSpine](#the-dspine-draft-model), up to 15 drafts a step). Qwen3.8-Flash-Next and Qwen4-35B-A3B take their drafter from the Hugging Face cache when it is not named: `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound`, `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound` (our int4 exports), else the bf16 release each was made from (int8 at load) |
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines (faster; Qwen3.8, Qwen3.8-Flash-Next and Qwen4-35B-A3B). On Qwen3.8 `int8` means every prompt linear, the context (it implies `--kv-cache int8`) and the attention scores in int8: 40-47 % faster prompts; measured against the bf16 pass, the most likely next token differs at 3 of 585 positions and 0 of 12 long exact-copy tool calls changed |
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
@@ -206,9 +206,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   the tower's bytes kept off card 0, and leaves those bytes free. Under `replica-tp` Qwen3.8-27B's second pair plans the
   text alone; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's two pairs load one plan, made with the tower's bytes kept off
   each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, the planner's 32.53 GB
-  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 152,064 positions become 134,144; the full 262,144
-  fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP: 246,528 positions with the
-  tower, 243,456 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
+  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 155,904 positions become 137,984; the full 262,144
+  fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP: 253,440 positions with the
+  tower, 250,368 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
   positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
   (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
   see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where Qwen3.8-27B's prompt
@@ -404,7 +404,7 @@ Context with the drafter loaded:
 
 | drafter | bf16 KV cache | int8 KV cache |
 |---|---:|---:|
-| int4 (recommended) | 158,208 | 262,144 |
+| int4 (recommended) | 169,984 | 262,144 |
 | int8 | 145,664 | 254,976 |
 
 Several requests on a card (`--max-num-seqs`, up to 4 per card):
@@ -423,6 +423,30 @@ inside a long prompt drafts worse, never differently, until 2,048 new positions 
 
 How the drafter's acceptance was measured, and how to repeat it: [tools/oracle/README.md](../tools/oracle/README.md),
 section "The DFlash P0".
+
+### The DSpine draft model
+
+DSpine, Tencent's drafter for Qwen3.8-27B, drafts a block of 16: up to 15 tokens a step, refined row by row from each
+row's 16 candidates. It is opt-in, named with `--draft-model`; `--spec auto` keeps DFlash 2. It pays on structured
+output and loses on prose (BetterBench standard profile, one card, t/s):
+
+| drafter | JSON | file edits | code | prose | weighted |
+|---|---:|---:|---:|---:|---:|
+| DFlash 2 | 185 | 163 | 169 | 71 | 136 |
+| DSpine | 230 | 212 | 168 | 58 | 142 |
+
+```sh
+hf download urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound   # once
+./build/src/cli/b70-serve $Q --parallel 1 --prefix-split-last \
+    --spec dflash --draft-model urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound
+```
+
+- 1 to 7 drafts are checked in the 8-row lists, 8 to 15 in one 16-row list. That list needs one request and the bf16
+  KV cache; otherwise DSpine drafts at most 7.
+- On one card a round at 8 or more drafts may check a draft tree instead of a chain: 15 nodes, best first by the
+  drafter's own probabilities, taken when its expected kept tokens per millisecond beat the chain's, greedy or
+  sampled. The output is the same either way.
+- Under `--parallel tp` with one request it splits over both cards and checks chains.
 
 ### Benchmarks and greedy runs
 
@@ -470,7 +494,7 @@ picks the proposer:
 |---|---|---|
 | `auto` (the default) | the model's own MTP head where it has one (Qwen3.8, Flash-Next); Inkling 2 Mini's drafter; off for Kolibri-1 | every run mode |
 | `mtp` | the MTP head, up to 3 tokens a step | every run mode |
-| `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8; Kolibri-1 with its DSpark drafter); Qwen3.8-Flash-Next's and Qwen4-35B-A3B's DFlash 2 drafters, up to 7 | one card, `replica`, `tp`; needs `--draft-model` for Qwen3.8 (Qwen3.8-Flash-Next: one card and `tp`; Qwen4-35B-A3B: one card, `replica` and `tp`; both take the drafter from the HF cache) |
+| `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8, or up to 15 with DSpine; Kolibri-1 with its DSpark drafter); Qwen3.8-Flash-Next's and Qwen4-35B-A3B's DFlash 2 drafters, up to 7 | one card, `replica`, `tp`; needs `--draft-model` for Qwen3.8 (Qwen3.8-Flash-Next: one card and `tp`; Qwen4-35B-A3B: one card, `replica` and `tp`; both take the drafter from the HF cache) |
 | `off` | nothing | |
 
 MTP (multi-token prediction) is a small head built into the model that predicts the following tokens. `auto` uses it
@@ -497,11 +521,13 @@ Lookup is always on inside the proposer; it has no value or switch of its own.
 
 ### How speculative output is judged
 
-The verify rows run other kernels than a plain step: the small-batch GEMM `gemm_sm` instead of the one-row GEMV, and
-a DPAS (the card's matrix-multiply instruction) attention kernel at depth. These round the last bf16 digit
-differently, so speculative output is not compared bit for bit with plain decoding.
+On one card, Qwen3.8's, Qwen4-35B-A3B's and Inkling 2 Mini's plain step runs the same kernel forms as the verify
+rows, so greedy speculative output is the plain greedy output, bit for bit, and the tests check it so.
 
-Instead the f32 judge grades it (`tests/server/spec_judge.h`, see [14-golden-gate.md](14-golden-gate.md)). A
+Elsewhere the verify rows run other kernels than a plain step: under `tp`, for example, the small-batch GEMM
+`gemm_sm` and a DPAS (the card's matrix-multiply instruction) attention kernel at depth, where the plain step runs
+the one-row forms. These round the last bf16 digit differently, so there speculative output is not compared bit for
+bit with plain decoding. The f32 judge grades it (`tests/server/spec_judge.h`, see [14-golden-gate.md](14-golden-gate.md)). A
 speculative stream passes when it is no further from a float32 reference than plain decoding on the same context, or
 when every miss is a near-miss, within 10 bf16 ulps of the reference's top choice. Plain code paths are still checked
 bitwise.
@@ -517,6 +543,7 @@ bitwise.
 - Inkling 2 Mini is served on one card, as `replica` and as `tp` (two cards, one faster session), from the release's own expert codes, with its own drafter.
 - Kolibri-1 is not served: it ran only with its layers split over two cards, a mode this engine does not have;
   it returns with a tensor-parallel engine. Its kernels stay, and it had no speed rows.
+- d1-Omni-2B is served on one card, one prompt pass a request with no decode, through its own route (below).
 - Muse-Glimmer and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
   refused by name.
 
@@ -948,7 +975,8 @@ hf download $I                 # 20.2 GB, the drafter included
 What it supports:
 
 - `--spec auto` (the default) runs the drafter with a K each request's acceptance picks, up to `--spec-max` (1 to 7);
-  `--spec off` decodes one id a step. Greedy output is the drafter-off output where no verify width flips a near-tie.
+  `--spec off` decodes one id a step. Greedy output on one card is the drafter-off output, bit for bit; under `tp`
+  it is where no verify width flips a near-tie.
 - The reasoning effort is the request's `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`): `none`,
   `minimal`, `low`, `medium`, `high` (the default, 0.9), `xhigh`, `max`, or a number from 0 to 0.99. `none` (or
   `enable_thinking: false`) is thinking off: the template writes effort 0, at which the model still opens its answers
@@ -1063,9 +1091,10 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names it). Under `replica` card
   1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
   each pair's first card. Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
-  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 98,304; 1,048,576 under `tp` stops
-  only for 5, 6 or 7 requests with the int8 prompt pass and the DFlash 2 drafter, whose pool holds one request up to
-  1,042,432 / 995,328 / 950,272 with the tower (without `--vision on` none of it is held).
+  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 96,256; the tower stops 1,048,576
+  under `tp` only for 5 or 6 requests with the int8 prompt pass and the DFlash 2 drafter, whose pool holds one request
+  up to 1,042,432 / 995,328 with it (7 and 8 requests stop there without the tower too; without `--vision on` none of
+  it is held).
 
 ```sh
 ./build/src/cli/b70-serve $I --vision on           # the tower on card 0
@@ -1088,3 +1117,34 @@ makes a small synthetic checkpoint in the same form.
 
 Kolibri-1 is not served: it ran only with its layers split over two cards, a mode this engine does not have;
 it returns with a tensor-parallel engine. `b70-serve` and `b70-decode` refuse it with that line. Its kernels stay.
+
+## d1-Omni-2B
+
+LiquidAI's d1-Omni-2B (`model_type lfm3_omni`) answers questions about a text at slot rows in one pass, with no
+decode. The engine runs its LFM3 text model: 24 layers of short convolutions, full attention and sliding-window
+attention (256 keys), hidden size 2048, the embedding tied to the head. The vision, audio and decoder parts are not
+read.
+
+```sh
+hf download LiquidAI/d1-Omni-2B
+hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-backend l0-int8
+
+./build/src/cli/b70-serve LiquidAI/d1-Omni-2B                                  # bf16, 3.54 GB of weights
+./build/src/cli/b70-serve LiquidAI/d1-Omni-2B --prefill-backend l0-int8        # W8A8, 2.11 GB
+./build/src/cli/b70-decode LiquidAI/d1-Omni-2B --bench --prefill-length 200,1024,4096
+```
+
+- One card, one pass a request (requests queue for it), up to 65,536 tokens a sequence.
+- `POST /v1/d1/slots` takes `ids`, `state_len` (the state's tokens come first), `question` (each token's question,
+  `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
+  `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
+  pass on the card. d1's own host code (prompts, packing, pointer reads, calibration) stays in the client.
+  `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served, and `--vision` is
+  refused.
+- `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
+  row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
+  embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a
+  log-probability needs the vocabulary's logsumexp, so leave `head_ids` out for those.
+- `--prefill-backend l0-int8` loads our W8A8 export (`d1-w8a8.safetensors`, AutoRound INT8 over the rotated model)
+  beside the bf16 checkpoint: every layer linear int8 x int8, the attention, norms, convolution taps and head bf16.
+- `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes.

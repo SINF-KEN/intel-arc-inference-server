@@ -295,6 +295,17 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
 #endif
 }
 #else
+// HC_TREE (the 256-lane form's default; _T0 the bench's form before it): the norm's weights are read before the row
+// check, so their reads run under the Control word's and the row's instead of after the sum; the sum takes two barriers
+// in place of nine - the 16 sub-groups' partials go to SLM once, sub-group 0 adds them in the tree's pairs (strides 128
+// .. 16 are sub-groups 8 .. 1 apart) and its lanes by shuffles (8 .. 1): every addition the tree's, in its order.
+#ifndef HC_TREE
+#define HC_TREE 1
+#endif
+#if HC_TREE
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+__attribute__((intel_reqd_sub_group_size(16)))
+#endif
 __attribute__((reqd_work_group_size(WG_HC, 1, 1)))
 __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global ushort* restrict H,
                                  __global const void* restrict src, __global const float* restrict inj,
@@ -302,6 +313,10 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
   const uint s = get_group_id(0);
   const uint m = get_group_id(1);
   const uint lid = get_local_id(0);
+#if HC_NORM && HC_TREE
+  float wv[PER_LANE];
+  for (uint j = 0; j < PER_LANE; ++j) wv[j] = norm_w[(size_t)s * HIDDEN + lid + 256u * j];
+#endif
   if (m >= n_rows(ctrl)) return;   // uniform
   __global ushort* restrict h = H + (size_t)m * HCN + (size_t)s * HIDDEN;
   float hv[PER_LANE];
@@ -338,16 +353,35 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
   __local float red[WG_HC];
   red[lid] = acc;
   barrier(CLK_LOCAL_MEM_FENCE);
+#if HC_TREE
+  __local float rs;
+  if (lid < 16) {   // sub-group 0: v[g] = lane lid of sub-group g
+    float v[WG_HC / 16];
+    for (uint g = 0; g < WG_HC / 16; ++g) v[g] = red[16u * g + lid];
+    for (uint st = WG_HC / 32; st > 0; st >>= 1)
+      for (uint g = 0; g < st; ++g) v[g] += v[g + st];
+    float t = v[0];
+    for (uint d = 8; d > 0; d >>= 1) t += intel_sub_group_shuffle_xor(t, d);
+    if (lid == 0) rs = 1.0f / sqrt(t / (float)HIDDEN + 1e-6f);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rstd = rs;
+#else
   for (uint stride = WG_HC / 2; stride > 0; stride >>= 1) {
     if (lid < stride) red[lid] += red[lid + stride];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   const float rstd = 1.0f / sqrt(red[0] / (float)HIDDEN + 1e-6f);
   __global const float* restrict w = norm_w + (size_t)s * HIDDEN;
+#endif
   __global ushort* restrict o = xn + (size_t)m * HCN + (size_t)s * HIDDEN;
   for (uint j = 0; j < PER_LANE; ++j) {
     const uint k = lid + 256u * j;
+#if HC_TREE
+    o[k] = rne_bf16(hv[j] * rstd * wv[j]);
+#else
     o[k] = rne_bf16(hv[j] * rstd * w[k]);
+#endif
   }
 #else
   (void)acc;

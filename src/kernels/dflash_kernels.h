@@ -32,9 +32,23 @@ inline constexpr Shape kQwen38{};
 // 8704; everything on the hidden size, the ring's slots and the selector is the whole drafter's.
 inline constexpr Shape kQwen38Tp{5120, 8704, 16, 4};
 inline constexpr unsigned kTpVocabHalf = 124160;   // a card's rows of the 248320-row head (card 1's real: 123917)
+// tencent/Qwen3.8-27B-DSpine-b16 (model::check_qwen38_dspine): Qwen3.8's drafter body at its hidden, heads and MLP with
+// no convolutions (ctaps 0), every layer sliding 8192 over an 8192-slot ring and causal, a block of kSpineM rows; `rank`
+// is the code bridge's (the serial table's width, 512). The head is the target's 248320 rows, its top kTopK a row.
+inline constexpr Shape kQwen38Spine{5120, 17408, 32, 8, 128, 8192, 8192, 16, 0, 512, 248320, 248077, kSpineM, kAttnPb, 5,
+                                    true};
+// one TP card's half of it (16 q / 4 kv heads, the MLP's 8704); the bridge, the ring's slots and the table are whole.
+inline constexpr Shape kQwen38SpineTp{5120, 8704, 16, 4, 128, 8192, 8192, 16, 0, 512, 248320, 248077, kSpineM, kAttnPb, 5,
+                                      true};
 
 inline std::string name(std::string_view role, std::array<unsigned, 4> key = {}) {
   return std::string(variant(kVariants, role, key));
+}
+// DSpine's code bridge (ds_bridge.cl) at its hidden, rank and block rows.
+inline std::string bridge_variant(const Shape& s = kQwen38Spine) { return name("bridge", {s.H, s.rank, s.M}); }
+// DSpine's serial refinement walk (df_select.cl's DSPINE build) over the head's top kTopK a row.
+inline std::string select_dspine_variant(const Shape& s = kQwen38Spine) {
+  return name("select_dspine", {s.vocab, s.rank, s.M});
 }
 inline std::string prep_variant(const Shape& s = kQwen38, bool split = false) {
   return name("prep", {s.H, s.NH, s.M, split});
@@ -49,9 +63,19 @@ inline std::string attn_variant(const Shape& s = kQwen38, unsigned heads = 0, un
 // the one-card KS 4 part is the 256-GRF build (_g256: the same arithmetic, bitwise, faster).
 // the one-card KS 2 part is the 256-GRF build with K / V by 2D block reads (_k2_g256_blk, df_attn_dpas.cl
 // BLK2D: bitwise the per-lane loads).
-// The third key: the kv heads where a kv head serves other than 4 q heads (kQwen4Moe's 16 / 2).
+// The third key: the kv heads where a kv head serves other than 4 q heads (kQwen4Moe's 16 / 2); the fourth: the rows
+// of a block other than kM (DSpine's 16: grid z the row block, its reduce the tiled attn_variant(s, 4, 4)'s).
 inline std::string attn_dpas_variant(const Shape& s = kQwen38, unsigned ks = 1) {
-  return name("attn_dpas", {s.NH, ks, s.NH == 4 * s.NKV ? 0u : s.NKV});
+  return name("attn_dpas", {s.NH, ks, s.NH == 4 * s.NKV ? 0u : s.NKV, s.M == kM ? 0u : s.M});
+}
+// DSpine's DPAS part with both 8-row blocks of a kv head in one work-group (df_attn_dpas.cl RB2: grid (NKV, TGT), WG
+// 2 x 16 G), bitwise the grid-z part. spine_attn_rb2: the shapes that bind it - one card's (a tp card keeps the
+// grid-z part; its RB2 twin is dflash_head_kernels_test --bench-spine-rb2's).
+inline std::string attn_dpas_rb2_variant(const Shape& s) { return name("attn_dpas_rb2", {s.NH, s.NKV}); }
+inline constexpr bool spine_attn_rb2(const Shape& s) { return s.NH == kQwen38Spine.NH && s.M == kQwen38Spine.M; }
+// DSpine's DPAS part's reduce: the H1 / B4 build at kSpineAttnPb ring keys a block.
+inline std::string attn_dpas_reduce_variant(const Shape& s = kQwen38Spine) {
+  return name("attn_dpas_reduce", {s.NH, s.NKV});
 }
 // the batched draft's row-table part (df_attn_dpas.cl SEQS, KS 1, 256 GRF) and its reduce.
 // A TP card's half (16 q heads) is keyed by its heads, the whole drafter's by none; a drafter whose kv head serves
@@ -63,7 +87,10 @@ inline std::string attn_seqs_reduce_variant(const Shape& s = kQwen38) {
   return name("attn_seqs_reduce", {s.M, s.NH == kQwen38.NH ? 0u : s.NH, s.NH == 4 * s.NKV ? 0u : s.NKV});
 }
 // The context projection at prefill width (df_proj_wide.cl; runtime::dflash::DFlashDrafter::project_wide).
-inline std::string proj_wide_variant(const Shape& s = kQwen38) { return name("proj_wide", {s.H, s.NKV}); }
+// The third key: a ring of other than 2048 slots (DSpine's 8192: the store's slot pos % RING).
+inline std::string proj_wide_variant(const Shape& s = kQwen38) {
+  return name("proj_wide", {s.H, s.NKV, s.ring == 2048 ? 0u : s.ring});
+}
 // N: the head's rows; used: indices below it are candidates.
 inline std::string topk_variant(unsigned N, unsigned used) { return name("topk", {N, used}); }
 inline std::string candidate_topk_variant(unsigned c = 64) {
@@ -82,7 +109,8 @@ inline std::string rerank_half_variant(unsigned used, unsigned base, unsigned c,
 // vocabulary halves)
 inline std::string rerank_merge_variant() { return name("rerank_merge", {kR}); }
 // tp.cl's send and sum at the drafter's 8 rows over a crossing of `s` slices (1: gemm_sm_i8w; 4: the int4 split-K).
-// `M` 32: the batched draft's, on the target's 32-row landing.
+// `M` 16 (DSpine's block) and 32 (the batched draft's), on the target's 32-row landing with a flag a chunk
+// (TP_CHUNK_FLAG: tp_send at grid (FOLD_G, 1)).
 inline std::string tp_sum_variant(unsigned s, unsigned rank, unsigned M = kM) {
   return name("tp_sum", {s, rank, M == kM ? 0u : M});
 }
@@ -161,6 +189,70 @@ inline std::vector<std::string> draft_variants(bool v2, unsigned fmt, bool int8_
 inline std::vector<std::string> draft_variants(bool v2, unsigned fmt, bool int8_head,
                                                LinearKind k = LinearKind::SmallM) {
   return draft_variants(v2, fmt, int8_head, k, k);
+}
+
+// DSpine's code bridge at its block's 16 rows binds its bf16 linears as ROWG groups (gemv_bf16.cl ROWG, the scalar
+// chain: every row bitwise the 16-row build's) of the rows that measured fastest (gemv_bf16_test, us a launch against
+// the 16-row build): 512 -> 5120 in groups of 4 (38.5 -> 15.1; 8 rows 21.0, 2 rows 20.4), 5120 -> 1024 of 8 (31.7 ->
+// 26.2; 4 rows 29.4); 1024 -> 1536 stays the 16-row build (2 x 8 rows 12.2 against 10.0).
+inline unsigned spine_bridge_rows(unsigned K, unsigned N) {
+  return K == 512 && N == 5120 ? 4 : K == 5120 && N == 1024 ? 8 : 16;
+}
+inline std::string spine_bridge_variant(unsigned K, unsigned N) {
+  const unsigned rows = spine_bridge_rows(K, N);
+  return gemv_bf16_variant(rows, K, N, gemv_bf16_tiling(N)) + (rows < kQwen38Spine.M ? "_RGS" : "");
+}
+
+// Every binary DSpine's one-card draft and projection lists bind (runtime/dflash/dflash_capture.cc spine_draft): the
+// int4 export's linears at the 16-row block on gemm_sm (the projection's fc and k || v too), the 2-bit candidate head at
+// its 15 rows with `candidates` a row rescored exactly, df_rerank at C 16 for the base logits, the bridge's bf16 linears
+// (gemv_bf16), df_prep / the causal attention (the DPAS part in its RB2 form and its reduce) / the bridge / the
+// serial walk at kQwen38Spine.
+inline std::vector<std::string> spine_draft_variants(unsigned candidates = 80) {
+  const Shape& s = kQwen38Spine;
+  std::vector<std::string> v = {prep_variant(s, true), attn_dpas_rb2_variant(s), attn_dpas_reduce_variant(s),
+                                bridge_variant(s), proj_wide_variant(s),
+                                select_dspine_variant(s), candidate_topk_variant(candidates),
+                                rerank_variant(candidates, s.H), rerank_variant(kTopK, s.H),
+                                gemm_sm_variant(s.R(), *small_m_tuning(s.H, s.vocab, 1, 3))};
+  for (auto [K, N] : {std::pair<unsigned, unsigned>{s.H, s.NH * s.HD + 2 * s.NKV * s.HD},   // q||k||v
+                      {s.NH * s.HD, s.H},                                                    // o
+                      {s.H, 2 * s.I},                                                        // gate||up
+                      {s.I, s.H},                                                            // down
+                      {s.ntaps * s.H, s.H},                                                  // fc
+                      {s.H, 2 * s.NKV * s.HD}})                                              // the context's k||v
+    v.push_back(linear_variant(2, s.M, K, N));
+  for (auto [K, N] : {std::pair<unsigned, unsigned>{s.H, 1024}, {1024, 3 * s.rank}, {s.rank, s.H}})   // the bridge's
+    v.push_back(spine_bridge_variant(K, N));
+  return v;
+}
+
+// every binary a TP card's DSpine draft, tail and projection lists bind (TpDFlashDrafter over the DSpine int4 export,
+// card `rank`): spine_draft_variants' walk at the half's heads and MLP (kQwen38SpineTp: df_prep, the causal DPAS part
+// in its grid-z form and its reduce, the int4 linears at 16 rows), the crossing after o and down at 16 rows on the
+// 32-row landing, the 2-bit candidate pass over the card's vocabulary half at 15 rows with its exact rerank, the base
+// logits of the half's 16 picks (df_rerank at C 16 on the half, IN_BASE) - the bridge, the serial walk and its table
+// whole on both cards.
+inline std::vector<std::string> tp_spine_draft_variants(unsigned rank, unsigned candidates = 80) {
+  const Shape& s = kQwen38SpineTp;
+  const unsigned used = rank == 0 ? kTpVocabHalf : kQwen38.used - kTpVocabHalf;
+  std::vector<std::string> v = {prep_variant(s, true), attn_dpas_variant(s, kSpineAttnKs), attn_dpas_reduce_variant(s),
+                                bridge_variant(s), proj_wide_variant(s), select_dspine_variant(s),
+                                tp_sum_variant(4, rank, s.M),
+                                candidate_half_variant(used, candidates),
+                                rerank_half_variant(used, rank * kTpVocabHalf, candidates),
+                                rerank_half_variant(used, rank * kTpVocabHalf, kTopK),
+                                gemm_sm_variant(s.R(), *small_m_tuning(s.H, kTpVocabHalf, 1, 3))};
+  for (auto [K, N] : {std::pair<unsigned, unsigned>{s.H, s.NH * s.HD + 2 * s.NKV * s.HD},   // q||k||v
+                      {s.NH * s.HD, s.H},                                                    // o
+                      {s.H, 2 * s.I},                                                        // gate||up
+                      {s.I, s.H},                                                            // down
+                      {s.ntaps * s.H, s.H},                                                  // fc (replicated)
+                      {s.H, 2 * s.NKV * s.HD}})                                              // the context's k||v
+    v.push_back(linear_variant(2, s.M, K, N));
+  for (auto [K, N] : {std::pair<unsigned, unsigned>{s.H, 1024}, {1024, 3 * s.rank}, {s.rank, s.H}})   // the bridge's
+    v.push_back(spine_bridge_variant(K, N));
+  return v;
 }
 
 // every binary a TP card's draft, tail and projection lists bind (runtime::dflash::TpDFlashDrafter) - the

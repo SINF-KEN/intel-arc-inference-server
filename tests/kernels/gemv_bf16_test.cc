@@ -17,6 +17,7 @@
 #include "common/bf16.h"
 #include "gemv_harness.h"
 #include "gemv_ref.h"
+#include "kernels/dflash_kernels.h"
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "l0/context.h"
@@ -128,6 +129,21 @@ int main() {
     const bool same = std::memcmp(whole.out.data(), rg.out.data(), whole.out.size() * sizeof(float)) == 0;
     std::printf("gemv_bf16 K=%u N=%u at 16 rows: %.2f us a launch; ROWG %u x %u rows %.2f us (%s)\n", K, N,
                 whole.us_per_launch, 16 / G, G, rg.us_per_launch, same ? "bitwise" : "DIFFER");
+    CHECK(same);
+  }
+
+  // DSpine's code bridge at its block's 16 rows: 5120 -> 1024 and 512 -> 5120 as the row groups the lists bind
+  // (kernels::dflash::spine_bridge_rows), every row bitwise the 16-row build's, each timed against it.
+  for (const auto& [K, N] : {std::pair<uint32_t, uint32_t>{5120, 1024}, {512, 5120}}) {
+    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
+    const uint32_t G = kernels::dflash::spine_bridge_rows(K, N);
+    const Inputs in = make_inputs(16, K, N);
+    const GemvResult whole = run_gemv_bf16(ctx, q, f, in.w, in.x, 16, 200, t);
+    const GemvResult rg =
+        run_gemv_bf16(ctx, q, f, in.w, in.x, G, 200, t, 16 / G, kernels::dflash::spine_bridge_variant(K, N));
+    const bool same = std::memcmp(whole.out.data(), rg.out.data(), whole.out.size() * sizeof(float)) == 0;
+    std::printf("gemv_bf16 K=%u N=%u at 16 rows (DSpine's bridge): %.2f us a launch; ROWG %u x %u rows %.2f us (%s)\n",
+                K, N, whole.us_per_launch, 16 / G, G, rg.us_per_launch, same ? "bitwise" : "DIFFER");
     CHECK(same);
   }
 

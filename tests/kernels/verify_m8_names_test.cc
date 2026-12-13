@@ -47,6 +47,9 @@ void verify_names(const model::ModelDesc& d, unsigned M, std::set<std::string>& 
     // gemm_sm under runtime::gemv_kind, gemv when a probe forces it (CaptureOptions)
     out.insert(kernels::gemv_variant(M, s.K, s.N, s.S, s.layout));
     out.insert(kernels::int4_linear_variant(kernels::LinearKind::SmallM, M, s.K, s.N, s.S, s.layout));
+    // the residual norm before it folded into its activation load (capture.cc res_norm's defer)
+    const kernels::SmallMTuning* t = kernels::small_m_tuning(s.K, s.N, s.S, s.layout);
+    if (t && kernels::gemm_sm_norm_x(M, *t)) out.insert(kernels::gemm_sm_norm_x_variant(M, *t, kG));
   }
   out.insert(bf16(M, H, d.shape(LinearId::AB).N));
   out.insert(kernels::prep_silu_mul_variant(M, d.intermediate));   // after gemv (forced)

@@ -14,7 +14,7 @@
 # changes runtime::build's 774 launches or its 19 modules.
 add_executable(b70-decode b70_decode.cc)
 target_include_directories(b70-decode PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70-decode PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_prefill_host b70_inkling2_runtime)
+target_link_libraries(b70-decode PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_prefill_host b70_inkling2_runtime b70_lfm3_runtime)
 b70_target_kernel_dir(b70-decode)
 get_property(ALL_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
 # BUILDSYSTEM_TARGETS is per-directory and does not recurse, so the prefill
@@ -27,7 +27,7 @@ add_dependencies(b70-decode ${ALL_KERNELS} ${PF_KERNELS})
 if(B70_TOKENIZER_ENABLED)
   add_executable(b70-serve b70_serve.cc)
   target_include_directories(b70-serve PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(b70-serve PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_tokenizer b70_server b70_prefill_host)
+  target_link_libraries(b70-serve PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_tokenizer b70_server b70_prefill_host b70_lfm3_runtime)
   b70_target_kernel_dir(b70-serve)
   add_dependencies(b70-serve ${ALL_KERNELS} ${PF_KERNELS})
   # b70-lookup: the session store of one model (status, add-tree, drop-tree, rebuild, forget).

@@ -41,9 +41,12 @@ struct MemoryComponents {
 struct DrafterPlan {
   size_t weights = 0, fixed = 0, per_position = 0;
   // the target layers the drafter taps (its target_layer_ids' count). With a drafter the plan also counts
-  // the ENGINE's side of it (runtime/tap_drafter.h): TapVerifyDims' 7 more GDN state slots for the verify lists at
-  // M <= 8 (in decode_state) and, when the engine prefills, the tap staging (in prefill_scratch, lazy).
+  // the ENGINE's side of it (runtime/tap_drafter.h): EngineSizes::df_slots (in decode_state: Qwen3.8's one
+  // sequence a snapshot's staging, elsewhere TapVerifyDims' 7 more GDN state slots for the verify lists at M <= 8)
+  // and, when the engine prefills, the tap staging (in prefill_scratch, lazy).
   uint32_t n_taps = 0;
+  // its ring (TapDrafter::ring_bytes, a snapshot's tail) inside `fixed` / `per_position`: the staging's last part.
+  size_t ring_fixed = 0, ring_per_position = 0;
   // its window when every layer slides (0 otherwise): TpEngine's prefill stages the taps of the prompt's last
   // window, not of a chunk.
   uint32_t window = 0;
@@ -52,9 +55,12 @@ struct DrafterPlan {
   size_t session_fixed = 0, session_per_position = 0;
   // beside several sequence slots, the batched draft's row tables and the row lists' taps (once).
   size_t rows = 0;
+  // a block of 16 (DSpine): one sequence's 16-row tap list at bf16 KV - on a tp card its 32-row landing
+  bool wide_block = false;
   bool on() const { return weights != 0; }
   size_t bytes(uint32_t max_len) const { return weights + fixed + per_position * size_t(max_len); }
   size_t session(uint32_t len) const { return session_fixed + session_per_position * size_t(len); }
+  size_t ring(uint32_t len) const { return ring_fixed + ring_per_position * size_t(len); }
 };
 
 // "<label>: model 18.116 GB, kv 8.590 GB, decode state 0.590 GB, prefill scratch
@@ -99,14 +105,17 @@ struct MemoryPlan : MemoryComponents {
   // sequence with the MTP head or a drafter. 0 elsewhere.
   size_t deep = 0;
   size_t prefill_lazy = 0;   // in prefill_scratch: the lazy buffers `path` builds
-  // a drafter: the engine's verify slots (in decode_state) and the prefill's tap staging (in
-  // prefill_scratch, counted with prefill only). 0 without a drafter.
+  // a drafter: the engine's verify slots or, on the deferred build's shapes, its snapshot staging (in decode_state:
+  // EngineSizes::df_slots) and the prefill's tap staging (in prefill_scratch, counted with prefill only). 0 without
+  // a drafter.
   size_t drafter_slots = 0;
   size_t drafter_taps = 0;
   // several sequences sharing a KV page pool (plan_pool): its pages (max_len = pool_pages x kKvPage: the KV,
   // the RoPE table and the head's KV are at it), every sequence's reach (the per-request cap), and the further
   // sequences' state, inside decode_state - SlotDims (rings, control blocks, the page table, the GDN states without
-  // MTP) and with MTP their GDN states and hh rows in MtpBuffers. Empty / 0 for one sequence: plan() itself.
+  // MTP or on the pending rows) and with MTP their hh rows (off the pending rows their GDN states) in MtpBuffers.
+  // Empty / 0 for one sequence: plan() itself. The MTP head's snapshot staging (EngineSizes::snap_stage) is one for
+  // every sequence, in decode_state.
   std::vector<uint32_t> slot_lens;
   size_t slot_state = 0;
   uint32_t pool_pages = 0;

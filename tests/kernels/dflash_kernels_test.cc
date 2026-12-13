@@ -8,7 +8,7 @@
 //   df_norm        bitwise (h and its bf16 copy): the B70 build's divide / sqrt are correctly rounded
 //   df_conv_prep / df_conv_add   bitwise (no transcendental)
 //   df_silu_mul    within 1 bf16 ulp (exp)
-//   df_qkv_prep    q / k / v at positions 2041..2048 and 131065..131072: bitwise
+//   df_qkv_prep    q / k / v at positions 2041..2048 and 131065..131072, and q's bf16 split (the host's of its q): bitwise
 //   df_ctx_store   5 rows at proj_pos 2045 (slots 2045, 2046, 2047, 0, 1: the ring's wrap) bitwise; the 3 rows past
 //                  proj_n and every other slot untouched
 //   df_w_*         the projection at prefill width (df_proj_wide.cl): the int8 / bf16 slabs exact; df_w_norm and
@@ -20,12 +20,17 @@
 //                  per (head, row) against the twin (q and p carried as bf16 hi + lo, DPAS's sums - not bitwise), rows
 //                  past K zero, and property R: a row bitwise unchanged when every other row's q changes
 //   df_topk        the full head (248320, the mask at 248077, planted ties / NaN / -inf rows): ids and values exact
+//   ds_bridge_*    DSpine's code bridge at 16 rows (kQwen38Spine): ds_bridge_in, ds_codes and ds_bridge_out bitwise,
+//                  ds_message within 1 bf16 ulp (exp) with row 0 zero and row 1 from the anchor's TSV row
+//   df_select DSPINE  the serial refinement walk at K 15, rank 512: scores within 1e-5 relative (the gate's exp), the
+//                  picks equal but at a near tie, the drafts in ctrl.wide_cur[1..15]
 //   df_select      the walk at rank 256 over 248320-row codebooks, K 7: greedy - ids, choices, scores bitwise and
 //                  ctrl.cur_token[1..7] the ids; sampled (T 0.7, a 64-bit seed) - the choices equal wherever the
 //                  twin's top two Gumbel scores are 1e-5 apart (log / log1p are not correctly rounded)
 //
 // Exit 0 on success; every comparison prints its count.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -308,7 +313,7 @@ int check_heads(Dev& d, Bins& b, const std::vector<float>& rope, const l0::Mem& 
     l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof c);
     std::memcpy(ctrl.ptr(), &c, sizeof c);
     const auto input = b.split ? split_input(qkv, 4) : qkv;
-    l0::Mem bin = d.up(input), q = d.zeros(size_t(M) * QN * 4), kb = d.zeros(size_t(M) * KVN * 4),
+    l0::Mem bin = d.up(input), q = d.zeros(size_t(M) * QN * 10), kb = d.zeros(size_t(M) * KVN * 4),
             vb = d.zeros(size_t(M) * KVN * 4);
     l0::Kernel k(b.prep, "df_qkv_prep");
     k.group_size(HD);
@@ -338,8 +343,16 @@ int check_heads(Dev& d, Bins& b, const std::vector<float>& rope, const l0::Mem& 
         }
       }
     }
-    std::printf("df_qkv_prep at positions %u..%u: %d values differ (bitwise bar)\n", p, p + M - 1, e);
-    bad += e;
+    // q's bf16 split after its fp32 rows (the DPAS part's operand): the host's split of the kernel's own fp32 q
+    const std::vector<float> img = dfref::q_image(gq, M, NH, HD);
+    const std::vector<uint16_t> gs = d.read<uint16_t>(q, size_t(M) * QN * 3, size_t(M) * QN * 4);
+    std::vector<uint16_t> ws(gs.size());
+    std::memcpy(ws.data(), img.data() + size_t(M) * QN, ws.size() * 2);
+    int es = 0;
+    for (size_t i = 0; i < gs.size(); ++i) es += gs[i] != ws[i];
+    std::printf("df_qkv_prep at positions %u..%u: %d values differ, %d of q's split (bitwise bar)\n", p, p + M - 1, e,
+                es);
+    bad += e + es;
   }
   // df_ctx_store: 5 rows from 2045 across the wrap; the projection's k||v rows [L][M][2 KVN]
   {
@@ -574,7 +587,7 @@ int check_attn_dpas(Dev& d, Bins& b, unsigned ks = 1) {
     std::memcpy(dctl.ptr(), &dc, sizeof dc);
     l0::Mem bkb = d.up(kb), bvb = d.up(vb), part = d.zeros(size_t(NH) * tgt * M * (HD + 2) * 4);
     auto run = [&](const std::vector<float>& qv) {
-      l0::Mem bq = d.up(qv), out = d.zeros(size_t(M) * QN * 2);
+      l0::Mem bq = d.up(dfref::q_image(qv, M, NH, HD)), out = d.zeros(size_t(M) * QN * 2);
       l0::Kernel k1(dpas, "df_attn_part"), k2(b.attn, "df_attn_reduce");
       k1.group_size(16 * (NH / NKV) * ks);
       k1.arg_ptr(0, ctrl.ptr());
@@ -652,7 +665,8 @@ int check_attn_dpas_masks(Dev& d, Bins& b, unsigned ks) {
   l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof c), dctl(d.ctx, l0::MemKind::Shared, sizeof dc);
   std::memcpy(ctrl.ptr(), &c, sizeof c);
   std::memcpy(dctl.ptr(), &dc, sizeof dc);
-  l0::Mem bq = d.up(q), bkb = d.up(kb), bvb = d.up(vb), part = d.zeros(size_t(NH) * tgt * M * (HD + 2) * 4);
+  l0::Mem bq = d.up(dfref::q_image(q, M, NH, HD)), bkb = d.up(kb), bvb = d.up(vb),
+          part = d.zeros(size_t(NH) * tgt * M * (HD + 2) * 4);
   std::vector<std::pair<const char*, int64_t>> sites = {{"window edge", int64_t(p) - 2047},
                                                         {"before the edge", int64_t(p) - 2048}};
   for (int64_t pos = int64_t(p) - 2048; pos < int64_t(p); ++pos)
@@ -832,6 +846,234 @@ int check_select(Dev& d, Bins& b) {
 
 }  // namespace
 
+#ifndef DF_FLASH_NEXT
+// DSpine's code bridge (ds_bridge.cl) at kQwen38Spine's shapes: 16 rows, hidden 5120, code 1024, rank 512.
+int check_bridge(Dev& d) {
+  const kd::Shape& sp = kd::kQwen38Spine;
+  constexpr uint32_t CODE = 1024;
+  const uint32_t BM = sp.M, BH = sp.H, R = sp.rank;
+  l0::Module mod(d.ctx, kernels::path(kd::bridge_variant()));
+  int bad = 0;
+  // ds_bridge_in
+  const std::vector<float> resid = rnd_f32(size_t(BM) * BH, -3, 3, 41);
+  std::vector<float> rms(BM);
+  {
+    l0::Mem br = d.up(resid), bx = d.zeros(size_t(BM) * BH * 2), bs = d.zeros(BM * 4);
+    l0::Kernel k(mod, "ds_bridge_in");
+    k.group_size(kd::kWg);
+    k.arg_ptr(0, br.ptr());
+    k.arg_ptr(1, bx.ptr());
+    k.arg_ptr(2, bs.ptr());
+    d.run(k, 1, BM);
+    const auto x = d.read<uint16_t>(bx, size_t(BM) * BH);
+    const auto got = d.read<float>(bs, BM);
+    std::vector<uint16_t> want(BH);
+    int e = 0;
+    for (uint32_t r = 0; r < BM; ++r) {
+      rms[r] = dfref::bridge_in(&resid[size_t(r) * BH], BH, 1e-6f, want.data());
+      e += got[r] != rms[r];
+      for (uint32_t i = 0; i < BH; ++i) e += x[size_t(r) * BH + i] != want[i];
+    }
+    std::printf("ds_bridge_in: %d of %u values differ (bitwise bar)\n", e, BM * (BH + 1));
+    bad += e;
+  }
+  // ds_codes
+  {
+    const std::vector<float> proj = rnd_f32(size_t(BM) * CODE, -2, 2, 42);
+    l0::Mem bp = d.up(proj), bc = d.zeros(size_t(BM) * CODE * 2);
+    l0::Kernel k(mod, "ds_codes");
+    k.group_size(kd::kWg);
+    k.arg_ptr(0, bp.ptr());
+    k.arg_ptr(1, bc.ptr());
+    d.run(k, 1, BM);
+    const auto c = d.read<uint16_t>(bc, size_t(BM) * CODE);
+    std::vector<uint16_t> want(CODE);
+    int e = 0;
+    for (uint32_t r = 0; r < BM; ++r) {
+      dfref::bridge_codes(&proj[size_t(r) * CODE], CODE, 1e-6f, want.data());
+      for (uint32_t i = 0; i < CODE; ++i) e += c[size_t(r) * CODE + i] != want[i];
+    }
+    std::printf("ds_codes: %d of %u values differ (bitwise bar)\n", e, BM * CODE);
+    bad += e;
+  }
+  // ds_message: the anchor's TSV row from a 4-row stand-in table (anchor 3)
+  {
+    const std::vector<float> packed = rnd_f32(size_t(BM) * 3 * R, -4, 4, 43), bias = rnd_f32(R, -1, 1, 44);
+    const std::vector<uint16_t> tsv = rnd_bf16(size_t(4) * 2 * R, -3, 3, 45);
+    runtime::Control c{};
+    c.wide_cur[0] = 3;   // the 16-row builds' anchor
+    l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof c);
+    std::memcpy(ctrl.ptr(), &c, sizeof c);
+    l0::Mem bp = d.up(packed), bt = d.up(tsv), bb = d.up(bias), bm = d.zeros(size_t(BM) * R * 2);
+    l0::Kernel k(mod, "ds_message");
+    k.group_size(kd::kWg);
+    k.arg_ptr(0, ctrl.ptr());
+    k.arg_ptr(1, bp.ptr());
+    k.arg_ptr(2, bt.ptr());
+    k.arg_ptr(3, bb.ptr());
+    k.arg_ptr(4, bm.ptr());
+    d.run(k, (R + kd::kWg - 1) / kd::kWg, BM);
+    const auto got = d.read<uint16_t>(bm, size_t(BM) * R);
+    std::vector<uint16_t> want(size_t(BM) * R);
+    dfref::bridge_message(packed.data(), &tsv[size_t(3) * 2 * R], bias.data(), BM, R, want.data());
+    int e = 0, off = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      const int u = ulps16(got[i], want[i]);
+      off += u != 0;
+      e += u > 1 || (i < R && got[i] != 0);
+    }
+    std::printf("ds_message: %d values 1 bf16 ulp off (exp), %d further or row 0 not zero (bar 0)\n", off, e);
+    bad += e;
+  }
+  // ds_bridge_out, the next norm's weight
+  {
+    const std::vector<float> delta = rnd_f32(size_t(BM) * BH, -0.5f, 0.5f, 46), w = rnd_f32(BH, 0.5f, 1.5f, 47);
+    l0::Mem br = d.up(resid), bd = d.up(delta), bs = d.up(rms), bw = d.up(w), bh = d.zeros(size_t(BM) * BH * 4),
+            bx = d.zeros(size_t(BM) * BH * 2);
+    l0::Kernel k(mod, "ds_bridge_out");
+    k.group_size(kd::kWg);
+    k.arg_ptr(0, br.ptr());
+    k.arg_ptr(1, bd.ptr());
+    k.arg_ptr(2, bs.ptr());
+    k.arg_ptr(3, bw.ptr());
+    k.arg_ptr(4, bh.ptr());
+    k.arg_ptr(5, bx.ptr());
+    d.run(k, 1, BM);
+    const auto res = d.read<float>(br, size_t(BM) * BH), h = d.read<float>(bh, size_t(BM) * BH);
+    const auto x = d.read<uint16_t>(bx, size_t(BM) * BH);
+    std::vector<float> row(BH), wh(BH);
+    std::vector<uint16_t> wx(BH);
+    int e = 0;
+    for (uint32_t r = 0; r < BM; ++r) {
+      std::copy_n(&resid[size_t(r) * BH], BH, row.begin());
+      dfref::bridge_out(row.data(), &delta[size_t(r) * BH], rms[r], r, w.data(), BH, 1e-6f, wh.data(), wx.data());
+      for (uint32_t i = 0; i < BH; ++i) {
+        const size_t o = size_t(r) * BH + i;
+        e += res[o] != row[i] || h[o] != wh[i] || x[o] != wx[i];
+      }
+    }
+    std::printf("ds_bridge_out: %d of %u values differ (bitwise bar)\n", e, BM * BH);
+    bad += e;
+  }
+  return bad;
+}
+
+// df_select's DSPINE build (the serial refinement walk) at K 15, rank 512, over 64-row stand-in TSV / TG tables:
+// scores within 1e-5 relative of the twin (the device's exp in the gate), picks equal but at a near tie (sampled: the
+// Gumbel over score / rms), the drafts in ctrl.wide_cur[1..15] and drafts 1..7 in ctrl.cur_token[1..7]. Then the
+// draws: 20000 walks of one row at T 0.7, each its own seed - the chosen candidates' frequencies against q =
+// softmax(score / rms / T) over the row's 16 (server::dflash_q's q in the served sampled rounds): total variation
+// <= 0.025.
+int check_select_dspine(Dev& d) {
+  const kd::Shape& sp = kd::kQwen38Spine;
+  const uint32_t R = sp.rank, K = sp.M - 1, V = 64, TK = kd::kTopK;
+  l0::Module mod(d.ctx, kernels::path(kd::select_dspine_variant()));
+  const std::vector<uint16_t> tsv = rnd_bf16(size_t(V) * 2 * R, -2, 2, 50), tg = rnd_bf16(size_t(V) * R, -0.5f, 0.5f, 51);
+  const std::vector<float> bias = rnd_f32(R, -1, 1, 52), packed = rnd_f32(size_t(sp.M) * 3 * R, -3, 3, 53),
+                           rms = rnd_f32(sp.M, 0.5f, 4, 54);
+  l0::Mem bt = d.up(tsv), bg = d.up(tg), bb = d.up(bias), bp = d.up(packed), br = d.up(rms);
+  int bad = 0;
+  for (float T : {0.0f, 0.7f}) {
+    std::mt19937 g(55);
+    std::vector<uint32_t> cand(size_t(K) * TK);
+    for (uint32_t& c : cand) c = g() % V;
+    const std::vector<float> unary = rnd_f32(cand.size(), 5, 15, 56);
+    runtime::Control c{};
+    c.pos = 3000;
+    c.wide_cur[0] = 17;
+    runtime::dflash::DFlashCtl dc{};
+    dc.k = K;
+    dc.temperature = T;
+    dc.seed_lo = 0x9E3779B9u;
+    dc.seed_hi = 7;
+    l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof c), dctl(d.ctx, l0::MemKind::Shared, sizeof dc),
+        out(d.ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashDraftOut));
+    std::memcpy(ctrl.ptr(), &c, sizeof c);
+    std::memcpy(dctl.ptr(), &dc, sizeof dc);
+    l0::Mem bc = d.up(cand), bu = d.up(unary);
+    l0::Kernel k(mod, "df_select");
+    k.group_size(kd::kWg);
+    k.arg_ptr(0, ctrl.ptr());
+    k.arg_ptr(1, dctl.ptr());
+    k.arg_ptr(2, bc.ptr());
+    k.arg_ptr(3, bu.ptr());
+    k.arg_ptr(4, bp.ptr());
+    k.arg_ptr(5, br.ptr());
+    k.arg_ptr(6, bt.ptr());
+    k.arg_ptr(7, bg.ptr());
+    k.arg_ptr(8, bb.ptr());
+    k.arg_ptr(9, out.ptr());
+    d.run(k, 1);
+    const runtime::dflash::DFlashDraftOut* o = out.as<runtime::dflash::DFlashDraftOut>();   // rows 8..: OUT_X*
+    const runtime::Control* co = ctrl.as<runtime::Control>();
+    const uint64_t seed = (uint64_t(7) << 32) | 0x9E3779B9u;
+    uint32_t prev = 17;
+    int e = 0, near = 0, inexact = 0;
+    for (uint32_t j = 0; j < K; ++j) {
+      float s[16];
+      dfref::dspine_scores(tsv.data(), tg.data(), R, kd::kQs, prev, &packed[size_t(j + 1) * 3 * R], bias.data(),
+                           rms[j + 1], &cand[j * TK], &unary[j * TK], TK, s);
+      float sl[16];   // the walk's draw is over the row's logits: score / rms
+      for (uint32_t i = 0; i < TK; ++i) sl[i] = T == 0 ? s[i] : s[i] / rms[j + 1];
+      const uint32_t ch = dfref::choose(sl, &cand[j * TK], TK, T, seed, 3000 + j);
+      for (uint32_t i = 0; i < TK; ++i) {
+        const float got = o->scores_row(j)[i];
+        inexact += got != s[i];
+        e += std::fabs(got - s[i]) > 1e-5f * std::fabs(s[i]) || o->cand_row(j)[i] != cand[j * TK + i];
+      }
+      const uint32_t dch = o->chosen_at(j);
+      if (dch != ch) {
+        float x[16];
+        for (uint32_t i = 0; i < TK; ++i)
+          x[i] = T == 0 ? s[i]
+                        : sl[i] / T - std::log(-std::log1p(-dfref::murmur3_uniform(seed, 3000 + j + dfref::kDraftNoiseSalt,
+                                                                                     cand[j * TK + i])));
+        if (std::fabs(x[ch] - x[dch]) <= 1e-5f * std::fabs(x[ch])) {
+          ++near;
+        } else {
+          ++e;
+        }
+      }
+      e += co->wide_cur[1 + j] != o->id(j) || o->id(j) != cand[j * TK + dch];
+      e += j < 7 && co->cur_token[1 + j] != o->id(j);   // the 8-row verify's words too
+      prev = o->id(j);
+    }
+    e += o->k != K || o->anchor != 17 || o->pos != 3000;
+    std::printf("df_select DSPINE (T %.1f, K %u, rank 512): %d mismatches, %d scores not bitwise (exp), %d near-tie "
+                "choices\n", double(T), K, e, inexact, near);
+    bad += e;
+    if (T == 0.0f) continue;
+    // the draws of row 0 (K 1) over 20000 seeds against softmax(score / rms / T) of the scores it read back
+    constexpr uint32_t kDraws = 20000;
+    dc.k = 1;
+    std::vector<uint32_t> hits(TK, 0);
+    std::vector<double> q(TK);
+    for (uint32_t n = 0; n < kDraws; ++n) {
+      dc.seed_lo = n * 2654435761u;
+      dc.seed_hi = n;
+      std::memcpy(dctl.ptr(), &dc, sizeof dc);
+      d.run(k, 1);
+      ++hits[o->chosen_at(0)];
+      if (n == 0) {
+        double mx = -INFINITY, z = 0;
+        for (uint32_t i = 0; i < TK; ++i) mx = std::max(mx, double(o->scores_row(0)[i]) / rms[1] / T);
+        for (uint32_t i = 0; i < TK; ++i) z += q[i] = std::exp(double(o->scores_row(0)[i]) / rms[1] / T - mx);
+        for (double& x : q) x /= z;
+      }
+    }
+    double tv = 0, qmax = 0;
+    for (uint32_t i = 0; i < TK; ++i) {
+      tv += std::fabs(double(hits[i]) / kDraws - q[i]) / 2;
+      qmax = std::max(qmax, q[i]);
+    }
+    std::printf("df_select DSPINE draws at T %.1f: total variation %.4f against softmax(score / rms / T) over %u draws "
+                "(its largest q %.3f)\n", double(T), tv, kDraws, qmax);
+    bad += tv > 0.025;
+  }
+  return bad;
+}
+#endif
+
 int main() {
   Dev d;
   Bins b(d);
@@ -849,6 +1091,8 @@ int main() {
   bad += check_topk(d, b);
   bad += check_select(d, b);
 #ifndef DF_FLASH_NEXT
+  bad += check_bridge(d);
+  bad += check_select_dspine(d);
   Bins split(d, true);
   bad += check_prep(d, split);
   bad += check_heads(d, split, rope, brope);

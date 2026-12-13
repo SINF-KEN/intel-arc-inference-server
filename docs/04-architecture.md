@@ -31,8 +31,7 @@ missing snapshot is an error naming the path, not a fetch.
 ## Why the decode step is the whole design
 
 At batch 1 this card is host-bound before it is kernel-bound: the GPU waits for the CPU to hand it work. The vLLM
-work that preceded this project gave three independent signs of that
-([09-vllm-patch-postmortem.md](09-vllm-patch-postmortem.md)):
+work that preceded this project gave three independent signs of that:
 
 - Two entirely different kernel paths, MXFP4 and GPTQ-int4, landed within 1% of each other, 72.65 against
   73.31 t/s. If the kernels were the limit they would not agree that closely.
@@ -56,6 +55,7 @@ kernels, the loader and the server. The engine picks the model from the checkpoi
 | Qwen4-35B-A3B | the Flash-Next design (`qwen4_exp` engine) at a smaller width: 30 gated delta-net layers and 10 sparse-attention layers (QSA, whose indexer picks the blocks of the KV cache each query reads), a 256-expert MoE (8 a token, width 512), a residual of 4 hyper-connection streams with int8 mixers, a per-layer embedding table (PLE), an MTP head and a DFlash 2 drafter. Its experts and dense weights fit one card (its n-gram table is read from the model's drive); the context is 262,144 tokens in bf16 and 524,288 with the int8 KV cache on one card, up to 1,048,576 on two |
 | Inkling 2 Mini | a looped MoE with its own engine: 24 layers run as 48 visits (layers 6-17 three times), 20 sliding-window layers and 4 full-attention layers, 128 experts (8 a token) read in the release's own NVFP4 / MXFP8 codes; its trained context is 1,048,576 tokens |
 | Kolibri-1 | MoE with sliding-window attention layers; supported by the code but not tuned |
+| d1-Omni-2B | LiquidAI's LFM3 text model (24 layers: short convolutions, full attention and sliding-window attention of 256 keys): no decode, one prompt pass a request on one card, read at the rows the client asks for (`POST /v1/d1/slots`); bf16, or W8A8 with `--prefill-backend l0-int8` |
 
 Per-model status and commands are in [17-running-models.md](17-running-models.md).
 
@@ -87,9 +87,11 @@ Speed numbers per mode are in the [README](../README.md#performance) and [17-run
 
 `--max-num-seqs N` (vLLM's name for it) sets how many requests run at once, and the context length follows from
 it. The default, 1, is one request at the largest context that fits. With N above 1 (Qwen3.8) a card holds N
-sequences - each its own delta-net states, conv ring, control blocks and captured lists - and one pool of KV pages
+sequences - each its own delta-net state, conv ring, control blocks and captured lists - and one pool of KV pages
 of 2,048 positions that they share (`src/runtime/kv_pool.h`; the `qwen4_exp` and Inkling engines keep their own pool
-code). The planner gives the pool what the N sequences' fixed
+code). On Qwen3.8 a sequence holds that one delta-net state with either proposer, on one card and `tp`: a verify list
+keeps its rows' delta-net inputs pending, and the next list replays the accepted ones into the state before its own
+rows, so no speculative copies of the state are kept. The planner gives the pool what the N sequences' fixed
 state leaves on the card; any one request may grow to all of it, up to the trained context or `--max-len`. Each
 sequence reads its KV through a page table; the attention kernels look a page up once per 2,048 keys, the same
 kernels as one request's (within 1 % of the contiguous layout to 32k, 1.06 % at 131k). The host hands a sequence its
@@ -123,7 +125,9 @@ side `src/kernels/tp.cl`) has three parts for each piece of data:
    (the unit in which the card's memory is written) with 16 identical words.
 3. The flag. Last, after a release fence, the sender writes the same call number into a flag on a separate page.
 
-The reader spins on the flag until it shows the call number it expects, then reads the stamp. If the stamp does not
+The reader spins on the flag until it shows the call number it expects, then reads the stamp. Only the lane that
+polled the flag issues the acquire fence; the other lanes read the landing with system-scope loads after the
+work-group's barrier. A fence in every lane cost a 16-row crossing 15 of its 29 µs. If the stamp does not
 match, the flag arrived before its data, and the reader reports a stale read instead of using old data. If the flag
 never arrives within a bound, it reports a timeout. The first failure is recorded once and later waits skip their
 spin, so a lost peer costs one bound and not one per layer.
@@ -132,6 +136,11 @@ The stamp fills a whole line because every 64-byte line of the landing buffer mu
 data is written as whole lines too. When sixteen 4-byte stamps shared one line, each written by a separate store, a
 stamp could reach the reader after its flag: the reader saw the flag of call n with the stamp of call n - 2, and one
 to three requests in a few dozen failed. With one stamp per line the failures went to zero.
+
+A row normally has its own stamp and flag for each of the 20 chunks of the hidden size. The 16- and 32-row lists'
+crossings (the bf16 wire, and the drafter's fp32 sums) send one stamp line and one flag a chunk for all the rows
+instead (`TP_CHUNK_FLAG`): the same words in the same order, so the same bits, and a 16-row crossing's 320 small
+writes and 320 fences become 20 each.
 
 The MoE models and Inkling 2 Mini use a second, lighter form: the mailbox (`src/kernels/tp_mail.h`). Every word
 carries its own flag. The sender stores each fp32 value with its bits inverted, so a zero word means "empty", straight
@@ -161,7 +170,7 @@ from a proposer, chosen with `--spec`:
 | `auto` (default) | the MTP head on Qwen3.8 and Qwen3.8-Flash-Next; none on Kolibri-1 | no extra VRAM |
 | `off` | none | |
 | `mtp` | the checkpoint's MTP head (multi-token prediction: a small extra head that predicts up to 3 tokens ahead) | how many guesses to make is decided per step from the head's own acceptance; `--spec-max` caps it (1 to 3) |
-| `dflash` | DFlash 2, a separate small draft model that proposes a block of up to 7 tokens (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini) | `--draft-model` names it (or the engine takes the model's own from the Hugging Face cache); its weights take VRAM from the context |
+| `dflash` | DFlash 2, a separate small draft model that proposes a block of up to 7 tokens (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini); for Qwen3.8 also DSpine, which proposes up to 15 | `--draft-model` names it (or the engine takes the model's own from the Hugging Face cache); its weights take VRAM from the context |
 
 `auto` takes the DFlash 2 drafter instead of the head where it is downloaded and serves faster; the startup line
 says which. That is Qwen3.8 (up to 4 requests a card), Qwen3.8-Flash-Next on `tp`, Qwen4-35B-A3B on one card and `replica` with any number of
@@ -199,8 +208,22 @@ Where each proposer runs:
 | `dflash` | yes, with prompt lookup | yes, a drafter on each card | yes, see below | yes (Qwen3.8 up to 4 a card; see below) |
 
 DFlash under `tp` splits the drafter over both cards; one session runs faster than on one card (both rows in
-[benchmarks.md](benchmarks.md)). On Qwen4-35B-A3B `tp` verifies up to 7 drafts a round in 8-row lists, as one card
-does.
+[benchmarks.md](benchmarks.md)). Each card's half of the draft's candidates stays in device memory and is copied to
+the host after the draft list's last launch, so the host's merge of the two halves touches no shared page. On
+Qwen4-35B-A3B `tp` verifies up to 7 drafts a round in 8-row lists, as one card does.
+
+DSpine (Tencent's drafter for Qwen3.8-27B, opt-in with `--draft-model`) drafts a block of 16 with a code bridge after
+every layer and a serial refinement walk over each row's 16 candidates. It verifies up to 7 drafts in the 8-row lists
+and 8 to 15 in one 16-row list (one request, bf16 KV cache). On one card that 16-row list can verify a draft tree instead of a
+chain: a best-first tree of 15 nodes built from the walk's own probabilities, taken in a round where its expected kept
+ids per millisecond beat the chain's, greedy or sampled. Under `tp` with one request DSpine splits over both cards
+and verifies chains. It pays on structured output (JSON, file edits) and loses on prose, so DFlash 2 stays the
+default.
+
+On one card, Qwen3.8's, Qwen4-35B-A3B's and Inkling 2 Mini's plain step binds the same kernel forms as the verify
+lists' rows, so every verify row is bitwise the plain step's row at the same position and greedy speculative text is
+the plain greedy text (`verify_rows_bitwise_*_test`, `qwen4exp_verify_rows_bitwise_test`,
+`inkling2_verify_rows_bitwise_test`).
 
 With several requests, Qwen4-35B-A3B's step drafts every request's block in one batched draft and verifies them
 together. The step has one budget of rows, and the scheduler spends it where drafts are most likely to be kept:
@@ -269,9 +292,10 @@ Every buffer address, kernel argument and dispatch dimension is fixed at capture
 byte-identical on every replay. That is what makes the capture-safety rule below testable: replay the same list
 twice from the same state and diff the outputs.
 
-The captured step is 774 kernels across 19 modules: 48 GDN layers (Gated DeltaNet, a linear-attention layer with a
-fixed-size recurrent state) of 12 kernels each, 16 full-attention layers of 12 each, and 6 at the token boundary
-(`embed_gather`, the final norm's two launches, `lm_head`, two argmax stages), so 576 + 192 + 6. `runtime::build`
+The captured step is 774 kernels' work across 19 modules: 48 GDN layers (Gated DeltaNet, a linear-attention layer
+with a fixed-size recurrent state) of 12 kernels each, 16 full-attention layers of 12 each, and 6 at the token
+boundary (`embed_gather`, the final norm's two launches, `lm_head`, two argmax stages), so 576 + 192 + 6. 758 of them
+are launched: the 16 full-attention layers' input-norm finish runs inside their q‖k‖v GEMM. `runtime::build`
 (`src/runtime/capture.cc`) is the one walk that binds them. `tests/runtime/replay_determinism_test` runs the diff
 described above: the same list from the same state twice, bitwise on the token ids, on a per-layer residual tap and
 on every persistent buffer, then once more from a re-zeroed state.
@@ -366,9 +390,10 @@ deliberately not one kernel pretending to serve both ([08-decode-vs-prefill.md](
 why).
 
 The decode family (`src/kernels/`) is bound by `capture.cc` at a fixed `M`: 1 for a plain step, 2 to 8 for a
-speculative verify list (`M` is the number of rows checked at once), 16 for the drafter's blocks. The table below
-is the `M = 1` list. Every list at `M >= 2` replaces `gemv` / `gemv_i8w` with the small-batch GEMMs `gemm_sm` /
-`gemm_sm_i8w` ([12-kernels.md](12-kernels.md)), which run on DPAS and read each weight once for all rows.
+speculative verify list (`M` is the number of rows checked at once), 16 for the drafter's blocks. Every list at
+`M >= 2` binds the small-batch GEMMs `gemm_sm` / `gemm_sm_i8w` ([12-kernels.md](12-kernels.md)), which run on DPAS and
+read each weight once for all rows, and the one-row lists bind them too wherever a shape is built at one row (every
+Qwen3.8 linear and its int8 head); `gemv` / `gemv_i8w` take the rest.
 
 | Kernel | Notes |
 |--------|-------|
@@ -376,7 +401,7 @@ is the `M = 1` list. Every list at `M >= 2` replaces `gemv` / `gemv_i8w` with th
 | `gemv_bf16` | the `a‖b` projections and the bf16 `lm_head` |
 | `gdn_step` | the recurrent gated delta rule, fused with conv1d, q/k l2norm and the gated RMSNorm |
 | `attn_decode_v2`, `attn_reduce_v2` | decode attention: partial results per block of the KV cache, then a merge |
-| `attn_verify_dpas` | the verify step's attention on DPAS, for deep contexts |
+| `attn_verify_dpas` | the same partials on DPAS: every list on one card (the plain step too), and the verify lists at depth under `tp` |
 | `prep` | residual fold, RMSNorm finish, SiLU-mul, the gated head |
 | `embed_gather`, `argmax` | the token boundary |
 
@@ -398,6 +423,7 @@ and `M` is a runtime argument in all of them:
 | `pf_moe_q4gemm`, `pf_moe_gemm` | the grouped expert GEMM, one launch for every expert's tiles; `pf_moe_q4gemm` reads the int4 expert blocks directly |
 | `pf_int8`, `pf_moe_w4a8` | the opt-in `l0-int8` prompt pass's linears ([16-int8-prefill.md](16-int8-prefill.md)) |
 | `pf_tp` | tensor-parallel prefill's residual fold |
+| `lfm3_*`, `pf_sandwich_norm_quant` | d1-Omni-2B's pass: the short convolution, the norms around each block and, with W8A8, the norm that writes the next linear's rows rotated and quantised |
 
 The decode kernels' split-K (splitting the reduction dimension K over several work-groups and summing their partial
 results) exists to buy hardware threads at `M = 1`. At `M = 2048` a `[S][M][N]` rectangle of partials at gate‖up's
@@ -411,7 +437,9 @@ The server is OpenAI-compatible. `src/server/` provides `/v1/models`, `/v1/chat/
 `/v1/completions` (beside `/health`, `/version`, `/tokenize` and `/detokenize`; `server::LoadingListener` answers
 them with 503 while the model loads), including OpenAI-shaped errors and SSE streaming, against the interfaces `TokIface`,
 `TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
-and to the engine its run mode needs. The one intentional parsing deviation is that an absent `temperature` means
+and to the engine its run mode needs. d1-Omni-2B takes none of these routes: its server answers `POST /v1/d1/slots`
+(one sequence's ids, the questions after its state, and the rows it wants back) with the hidden rows and the head's
+logits, one pass a request, and leaves d1's own prompt packing and readouts to the client. The one intentional parsing deviation is that an absent `temperature` means
 greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
 `stream_options.include_usage` and, for the thinking budget, `reasoning_budget_tokens` (alias `thinking_budget_tokens`; vLLM's
 `thinking_token_budget` too).
@@ -515,8 +543,8 @@ resolved: `auto` may pick either), the build (a checksum of the executable and e
 the KV form and drafter that root the hash chain, the state, KV-block and head sizes, the block length and the file
 format's version. Another model, another `--kv-cache`, another drafter or another build reads and writes another
 directory; nothing of it is ever read as this server's, so an upgrade needs no cleanup. `tp` splits every layer's sums
-over a pair of cards and computes other numbers than one card, while `pp`, `replica` and `replica-pp` run each layer
-whole on one card, bit for bit one card's, and share its files; `--host-experts` changes no number (the CPU route is bit
+over a pair of cards and computes other numbers than one card, while `replica` runs each layer whole on one card, bit
+for bit one card's, and shares its files; `--host-experts` changes no number (the CPU route is bit
 for bit the card's) and is not part of it.
 
 At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an

@@ -989,6 +989,56 @@ set(_psm_deep_rows "5120 16384 1 1 MG" "6144 5120 4 0 MG B2D" "5120 14336 2 0 MG
 set(_psm_deep_m 32 64)
 gemm_sm_rows(_psm_deep_rows _psm_deep_m)
 list(APPEND PSM_TARGETS ${GEMM_SM_TARGETS})
+# The DFlash drafters' int4 linears at the block's 8 rows (tests/kernels/gemm_sm_levers.h drafter_rows / drafter_arms -
+# the same rows and arms, in order): each row's plain form (main's binary before the table took any arm) and its arms,
+# all bitwise the plain form. probe_gemv --sm-arms times them; gemm_sm_test holds a table row with any of them bitwise
+# to its plain form. "K N S form": WG the in-work-group split-K (half: 1 column sub-group), GRID the grid split-K (half:
+# 2). An arm whose work-group's columns do not divide N is not built (the probe skips it the same way).
+set(GEMM_SM_TARGETS "")
+set(GEMM_SM_DRAFTER "2048 2560 1 WG" "2048 2048 1 WG" "2048 12288 1 WG" "6144 2048 1 WG" "2048 512 1 WG" "2048 256 1 WG"
+                    "10240 2048 1 WG"
+                    "2560 6144 1 WG" "4096 2560 1 WG" "2560 15360 1 WG" "7680 2560 1 WG" "2560 640 1 WG" "2560 256 1 WG"
+                    "12800 2560 1 WG" "2560 2048 1 WG"
+                    "5120 6144 4 GRID" "4096 5120 4 GRID" "5120 34816 8 GRID" "17408 5120 4 GRID" "5120 1280 16 GRID"
+                    "5120 256 16 GRID" "25600 5120 8 GRID" "5120 2048 8 GRID"
+                    "5120 3072 4 GRID" "2048 5120 4 GRID" "5120 17408 8 GRID" "8704 5120 4 GRID" "5120 1024 8 GRID"
+                    "2304 6144 4 GRID" "4096 2304 4 GRID" "2304 13824 4 GRID" "6912 2304 4 GRID" "2304 576 12 GRID"
+                    "2304 256 12 GRID")
+foreach(row IN LISTS GEMM_SM_DRAFTER)
+  separate_arguments(f UNIX_COMMAND "${row}")
+  list(GET f 0 _k)
+  list(GET f 1 _n)
+  list(GET f 2 _s)
+  list(GET f 3 _form)
+  if(_form STREQUAL "WG")
+    set(_base WG MG)
+    set(_sg 2)
+    set(_half 1)
+  else()
+    set(_base MG)
+    set(_sg 4)
+    set(_half 2)
+  endif()
+  foreach(arm "-" "XA" "PF" "XA PF" "XA PF CSG ${_half}" "XA PF NT 2 CSG ${_half}" "XA PF NT 2")
+    set(_csg ${_sg})
+    set(_nt 1)
+    if(arm MATCHES "CSG ([0-9]+)")
+      set(_csg ${CMAKE_MATCH_1})
+    endif()
+    if(arm MATCHES "NT ([0-9]+)")
+      set(_nt ${CMAKE_MATCH_1})
+    endif()
+    math(EXPR _rem "${_n} % (16 * ${_csg} * ${_nt})")
+    if(_rem EQUAL 0)
+      set(_a "")
+      if(NOT arm STREQUAL "-")
+        separate_arguments(_a UNIX_COMMAND "${arm}")
+      endif()
+      add_gemm_sm_variant(8 ${_k} ${_n} ${_s} 1 ${_base} ${_a})
+    endif()
+  endforeach()
+endforeach()
+add_dependencies(probe_gemv ${GEMM_SM_TARGETS})
 # psm_v2, gemm_sm_wide's stand-ins at 32 and 64 rows, from probe_small_m.cl with V2 set -
 # each Qwen3.8 int4 row's production knobs (magic dequant, the 2D read, gate||up's 2x8 in-work-group split-K):
 #   psm_v2_<arm>[_pf<G>][_g256]_M<M>_K<K>_N<N>_S<S out>_L<L>
@@ -1085,6 +1135,17 @@ foreach(row IN LISTS _psm_wide_rows)
     list(APPEND PSM_TARGETS kernel_${name})
   endforeach()
 endforeach()
+# probe_small_m m1: the other models' one-row linears' gemm_sm rows at M = 1 (Qwen4-35B-A3B, Flash-Next, Inkling; Qwen3.8's
+# are production builds), each row's knobs as kernels::kSmallMTuning's
+set(GEMM_SM_TARGETS "")
+foreach(row "2048 12288 1 0 MG B2D" "4096 2048 8 0 MG G256" "2048 9216 2 0 MG" "2048 248320 1 2"
+            "2560 16384 1 0 MG G256" "2560 13312 2 0 MG" "6144 2560 8 0 MG" "2560 248320 1 2 WG"
+            "2304 3072 1 2" "2304 1024 1 2" "2304 384 1 2" "2304 64 1 2" "3072 2304 1 2 WG" "2304 200064 1 2"
+            "1536 2304 1 2 WG")
+  separate_arguments(f UNIX_COMMAND "${row}")
+  add_gemm_sm_variant(1 ${f})
+endforeach()
+list(APPEND PSM_TARGETS ${GEMM_SM_TARGETS})
 add_custom_target(psm_kernels DEPENDS ${PSM_TARGETS})
 
 add_executable(probe_small_m probe_small_m.cc)
@@ -1236,6 +1297,28 @@ if(B70_VERIFY_M8 AND B70_TP)
     endforeach()
   endforeach()
 endif()
+# One DPAS form at every row count of a one-card list (a verified row's bits then do not depend on its list), bf16,
+# probe_kv8_decode arms: `vdpas_k1_M<M>` the 16-row line's KS 1 at 32 key blocks, M = 1..8 (the M 16 line is
+# attn_verify_dpas_M16_T32 itself); `vdpas_t8_M1` + `pv2_M1_T8` the pool's one-row form (KS 4, 8 blocks) unpaged.
+if(B70_VERIFY_M8)
+  foreach(MM 1 2 3 4 5 6 7 8)
+    if(MM EQUAL 1)
+      set(_k1_lv DSPLIT=256)
+    else()
+      set(_k1_lv DSPLIT=128 PAIR=1 PVX=8)
+    endif()
+    add_ocloc_kernel(vdpas_k1_M${MM} SOURCE ${PVD_CL}
+                     DEFINES CTRL_POS=0 CTRL_NACT=1 M=${MM} TGT=32 KT=32 PACK_H=0 KS=1 QSPLIT=1 PSPLIT=1 KV8=0 ${_k1_lv}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    list(APPEND PVD_TARGETS kernel_vdpas_k1_M${MM})
+  endforeach()
+  add_ocloc_kernel(vdpas_t8_M1 SOURCE ${PVD_CL}
+                   DEFINES CTRL_POS=0 CTRL_NACT=1 M=1 TGT=8 KT=32 PACK_H=0 KS=4 DSPLIT=256 QSPLIT=1 PSPLIT=1 KV8=0
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(pv2_M1_T8 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/attn_v2.cl
+                   DEFINES CTRL_POS=0 CTRL_NACT=1 M=1 TGT=8 EXP2=0)   # attn_v2_M1_T32's EXP2
+  list(APPEND PVD_TARGETS kernel_vdpas_t8_M1 kernel_pv2_M1_T8)
+endif()
 add_custom_target(pvd_kernels DEPENDS ${PVD_TARGETS})
 add_executable(probe_verify_attn probe_verify_attn.cc)
 target_include_directories(probe_verify_attn PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -1343,6 +1426,33 @@ if(B70_Q4EXP)
     list(APPEND _pit_kernels kernel_pf_gemm_i8_PF_HCFIN_D${D} kernel_pf_gemm_i8_HCFIN_D${D})
   endforeach()
 endif()
+# the raster order over groups of G row blocks (I8_RASTER_G), at 256 and 128 rows a work-group, each epilogue (the
+# production pf_gemm_i8_M128_RG8 / _SILU are src/kernels/prefill's)
+foreach(G 4 8 16)
+  foreach(epi "" _B16 _RES _SILU)
+    set(_epi_def "")
+    if(epi STREQUAL _B16)
+      set(_epi_def B16_EPI=1)
+    elseif(epi STREQUAL _RES)
+      set(_epi_def RESID_EPI=1)
+    elseif(epi STREQUAL _SILU)
+      set(_epi_def SILU_EPI=1 SILU_SIG=1)
+    endif()
+    add_ocloc_kernel(pf_gemm_i8_RG${G}${epi} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                     DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_RASTER_G=${G} ${_epi_def}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    if(NOT TARGET kernel_pf_gemm_i8_M128_RG${G}${epi})
+      add_ocloc_kernel(pf_gemm_i8_M128_RG${G}${epi} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                       DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_RASTER_G=${G} I8_WG_M=128 I8_B_PF_ALL=1
+                               ${_epi_def}
+                       OPTIONS -cl-intel-256-GRF-per-thread)
+    endif()
+    list(APPEND _pit_kernels kernel_pf_gemm_i8_RG${G}${epi} kernel_pf_gemm_i8_M128_RG${G}${epi})
+  endforeach()
+endforeach()
+add_ocloc_kernel(pf_gemm_i8_SK SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                 DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_SPLITK=1 OPTIONS -cl-intel-256-GRF-per-thread)
+list(APPEND _pit_kernels kernel_pf_gemm_i8_SK kernel_pf_gemm_i8_M128_SK kernel_pf_gemm_i8_skred)
 add_executable(probe_i8_tile probe_i8_tile.cc)
 target_include_directories(probe_i8_tile PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_i8_tile PRIVATE b70_prefill_host b70_runtime b70_l0)
@@ -1870,6 +1980,68 @@ foreach(_v "ROW|PAIR_K2D=0" "K2D|PAIR_K2D=1" "V2D|PAIR_V2D=1")
                            ${_defs}
                    OPTIONS -cl-intel-256-GRF-per-thread)
   add_dependencies(probe_ink_attn_depth kernel_${_n})
+endforeach()
+
+# --- probe_ink_forms: Inkling's hot decode kernels at 1 / 8 / 16 rows, one card and a tp card (the fused q / k / v /
+# gate / relative projection, o_proj, the routed experts of both formats, the window and full attention), each
+# production build beside two builds of its own command line with one option more: <name>_g256
+# (-cl-intel-256-GRF-per-thread) and <name>_nosched (IGC's pre-RA scheduler off, -cl-intel-no-prera-scheduling, read
+# from -internal_options alone). Same source and defines: the probe holds every output to the production build's bits
+# and times the three.
+add_executable(probe_ink_forms probe_ink_forms.cc)
+target_include_directories(probe_ink_forms PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_ink_forms PRIVATE b70_l0)
+b70_target_kernel_dir(probe_ink_forms)
+set(_pif_names)
+foreach(_card "3072;N3072_QKV1024;Q24KV8;I1152" "1536;N1536_QKV512;Q12KV4;I576")   # one card, a tp card
+  list(GET _card 0 _qn)
+  list(GET _card 1 _qkv)
+  list(GET _card 2 _heads)
+  list(GET _card 3 _inter)
+  foreach(MM 1 8 16)
+    if(MM EQUAL 1 AND NOT _qn EQUAL 3072)   # a tp card's one row: gemv_i8w; one card's the verify rows' gemm_sm
+      list(APPEND _pif_names gemv_i8w_M1_K2304_${_qkv}_FULL)
+    else()
+      list(APPEND _pif_names gemm_sm_i8w_M${MM}_K2304_${_qkv}_FULL)
+    endif()
+    if(MM EQUAL 1 AND _qn EQUAL 3072)
+      list(APPEND _pif_names gemm_sm_i8w_M1_K3072_N2304_wg_INKPOST)
+    else()
+      list(APPEND _pif_names gemm_sm_i8w_M${MM}_K${_qn}_N2304_wg)
+    endif()
+    foreach(_fmt NVFP4 MXFP8)
+      set(_moe kol_moe_M${MM}_E128_T8_D2304_${_inter}_CAP_${_fmt})
+      if(MM EQUAL 16 AND _qn EQUAL 3072)   # one card's 16 rows: the row step's build alone
+        list(APPEND _pif_names ${_moe}_ROWS)
+      else()
+        list(APPEND _pif_names ${_moe})
+      endif()
+      if(MM EQUAL 1 AND _qn EQUAL 3072)
+        list(APPEND _pif_names ${_moe}_POST)
+      endif()
+    endforeach()
+    if(NOT MM EQUAL 16)   # a 16-row step's attention is the prompt flash's row form
+      foreach(_tag W1024_R4096 F F_KV8)
+        set(_attn kol_attn_M${MM}_T32_${_heads}_REL16E1024_SINK_GATE_${_tag})
+        list(APPEND _pif_names ${_attn})
+        if(MM EQUAL 8)
+          list(APPEND _pif_names ${_attn}_RS2)
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+endforeach()
+foreach(_n IN LISTS _pif_names)
+  get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${_n})
+  if(NOT _a)
+    message(FATAL_ERROR "probe_ink_forms: no add_ocloc_kernel line builds ${_n}")
+  endif()
+  cmake_parse_arguments(_t "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_a})
+  add_ocloc_kernel(${_n}_g256 SOURCE ${_t_SOURCE} DEFINES ${_t_DEFINES} DEPENDS ${_t_DEPENDS}
+                   OPTIONS ${_t_OPTIONS} -cl-intel-256-GRF-per-thread INTERNAL_OPTIONS ${_t_INTERNAL_OPTIONS})
+  add_ocloc_kernel(${_n}_nosched SOURCE ${_t_SOURCE} DEFINES ${_t_DEFINES} DEPENDS ${_t_DEPENDS}
+                   OPTIONS ${_t_OPTIONS} INTERNAL_OPTIONS ${_t_INTERNAL_OPTIONS} -cl-intel-no-prera-scheduling)
+  add_dependencies(probe_ink_forms kernel_${_n} kernel_${_n}_g256 kernel_${_n}_nosched)
 endforeach()
 
 # --- probe_ink_draft_attn: the Inkling drafter's full-layer attention at depth, scalar part against DPAS.

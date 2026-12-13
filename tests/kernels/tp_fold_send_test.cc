@@ -1,5 +1,6 @@
-// on Qwen3.8 tp: the folded crossing with tp_send as the row-parallel linear's tail (gemv _TF at M 1, gemm_sm
-// _tf at the verify rows M 2..8: TP_FOLD_SEND, src/kernels/tp_fold_send.h) is BITWISE today's path (the plain linear,
+// on Qwen3.8 tp: the folded crossing with tp_send as the row-parallel linear's tail (gemm_sm _tf at M 1 and the
+// verify rows M 2..8, the rows the capture binds, kernels::pool_plain_tuning at M 1: TP_FOLD_SEND,
+// src/kernels/tp_fold_send.h) is BITWISE today's path (the plain linear,
 // tp_send, tp_res_fold) on one card: two "cards" A (rank 0) and B (rank 1) on the same device, each its own random int4
 // weights and rows at a TP card's out_proj / o_proj (3072 x 5120) and down (8704 x 5120), S 4, each sending into the
 // other's landing buffer (the fake peer), both folding into the same starting residual. After each of three replays
@@ -106,8 +107,10 @@ void run_shape(Dev& d, uint32_t M, uint32_t K) {
     f.push_back(std::make_unique<Side>(d, M, L, r0));
   }
 
-  // The linear the capture binds at M (gemv at 1, gemm_sm at the verify rows), plain and with the send as its tail.
-  const kernels::SmallMTuning* t = M > 1 ? kernels::small_m_tuning(K, kN, kS, 0) : nullptr;
+  // The linear the capture binds at M (gemm_sm where the shape is built at M 1, else gemv; gemm_sm at the verify
+  // rows), plain and with the send as its tail.
+  const kernels::SmallMTuning* t =
+      M > 1 ? kernels::small_m_tuning(K, kN, kS, 0) : kernels::pool_plain_tuning(K, kN, kS, 0);
   if (M > 1 && !t) {
     report("no gemm_sm row for " + std::to_string(K) + " x " + std::to_string(kN), false);
     return;

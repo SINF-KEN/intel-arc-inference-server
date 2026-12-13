@@ -11,6 +11,7 @@
 //      the printed precision. Int8 prefill's raw widening scratch is at the cap in both (3j: one sequence prefills
 //      at a time, so the engine sizes it at PrefillScratch::kv8_len; 3e had it at the pool's positions);
 //   3. the pool (plan_pool, pool_that_fits): check_pool's comment.
+//   4. every combination with the MTP head starts: check_mtp_combinations' comment.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include "runtime/batch_rows.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill_backend.h"
 
 namespace {
 using runtime::KvCache;
@@ -72,14 +74,18 @@ void check_decided_layout() {
                p.prefill_lazy,
            size_t{402653184});
   CHECK_EQ(p.kv, b.kv - (runtime::MtpDims::sizes(229376, q, KvCache::Int8).kv_k * 2));   // the head's KV is MTP's
-  // The further slots' state: 3 x (4 GDN states + a ring) + the hh rows + the controls.
-  // (the deferred rows are plan()'s `deep`, not the slots' state)
-  CHECK_EQ(p.slot_state, size_t(int64_t(size_t{3} * (4 * size_t{150994944} + 31457280) + ctl + pages) + hh));
+  // The further slots' state: 3 x (a GDN state + a ring) + the hh rows + the controls - one state a sequence, as
+  // without MTP: its lists keep the rows pending (the deferred rows are plan()'s `deep`, not the slots' state).
+  CHECK_EQ(p.slot_state, size_t(int64_t(size_t{3} * (size_t{150994944} + 31457280) + ctl + pages) + hh));
   CHECK_EQ(p.deep, deep4);
   // "total 29.10 GB, 1.93 GB spare" (l0-int8); on the l0 default 0.087 GB less (batch_rows_test's 29.01).
-  // + the a||b's dense GEMM slabs (0.126 GB).
+  // + the a||b's dense GEMM slabs (0.126 GB), less the 12 GDN states no list reads (3 a sequence) for the one
+  // snapshot staging.
+  const size_t stage = runtime::EngineDims::sizes(q, KvCache::Int8, 4, true, false).snap_stage;
+  const size_t raw128 = size_t{131072} * 4 * 256 * 2 * 2;
   CHECK_NEAR(p.total() / kGB,
-             29.119 + double(size_t{131072} * 4 * 256 * 2 * 2 + runtime::route_slab_bytes(q, 0, q.layers) + deep4 + wide) / kGB,
+             29.119 + double(raw128 + runtime::route_slab_bytes(q, 0, q.layers) + deep4 + wide + stage) / kGB -
+                 double(size_t{12} * 150994944) / kGB,
              0.01);   // + the four sequences' deferred GDN rows
   std::printf("plan_pool 4 up to 131072 in 229376 positions, int8 KV, MTP: %.3f GB (batch_memory %.3f + RoPE %.3f + hh %.6f + "
               "controls %zu B + page table %zu B), spare %.3f GB\n",
@@ -150,12 +156,84 @@ void check_pool() {
   CHECK_EQ(capped.cap, 32768u);
   CHECK_EQ(capped.pages, 2u * 16);
 }
+
+// Every combination one card can be asked with the MTP head - --prefill-backend l0 / l0-int8 x --kv-cache bf16 / int8
+// x 1..kMaxSeqs requests x --max-len auto (the trained 262144) / explicit 32768 - on the 32.530 GB card: every one
+// starts (one request at 2048-row chunks, the cap the CLI falls back to; several a pool of at least one request's
+// pages). The lists keep every sequence's delta-net rows pending, so a sequence holds its one GDN state and the engine
+// one snapshot staging (EngineSizes::snap_stage) where the head's buffers held 3 more states a sequence; the gain over
+// those 3 states is printed: --max-len auto for one request, the pool's pages for several.
+void check_mtp_combinations() {
+  const model::ModelDesc& q = model::qwen38();
+  const size_t w = kQwenInt8Weights + kMtpWeights;
+  const size_t state = runtime::PersistentDims::sizes(0, q).gdn_state;
+  constexpr uint32_t kTrained = 262144;
+  int combos = 0;
+  for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
+    for (const KvCache kv : {KvCache::Bf16, KvCache::Int8})
+      for (const uint32_t limit : {kTrained, 32768u})
+        for (uint32_t n = 1; n <= runtime::SlotDims::kMaxSeqs; ++n) {
+          const runtime::PrefillPath path{true, backend, runtime::PrefillScratchDims::kCDefault};
+          const char* be = runtime::prefill_backend_name(backend);
+          ++combos;
+          const size_t stage = runtime::EngineDims::sizes(q, kv, n, true, false).snap_stage;
+          CHECK(stage != 0);
+          // the 3 states a sequence the head's buffers held beyond the staging - none grows with the length or the
+          // pages, so the plan with them is this one at a reserve larger by them
+          const size_t freed = size_t{3} * n * state - stage;
+          if (n > 1) {
+            const runtime::PoolShape s = runtime::pool_that_fits(q, n, true, w, kDevice, kReserve, limit, path, kv);
+            if (s.pages == 0)
+              std::fprintf(stderr, "no pool fits: MTP %s %s limit %u N %u\n", be, runtime::kv_cache_name(kv), limit, n);
+            CHECK(s.pages != 0);
+            if (s.pages == 0) continue;
+            const runtime::MemoryPlan pp = runtime::plan_pool(q, s, true, w, path, kv);
+            CHECK(pp.total() + kReserve <= kDevice);
+            // the head's buffers hold no GDN slot; every further sequence's state is SlotBuffers' one
+            CHECK_EQ(pp.mtp_buffers,
+                     runtime::MtpDims::sizes(pp.max_len, q, kv, runtime::MtpDims::kSlots, n, true).total());
+            CHECK_EQ(runtime::SlotDims::sizes(q, n, false).states, size_t(n - 1) * state);
+            if (limit == 32768) {   // the explicit default: n requests of it
+              CHECK_EQ(s.cap, 32768u);
+              CHECK_EQ(s.pages, n * (32768 / runtime::kKvPage));
+              continue;
+            }
+            const runtime::PoolShape old =
+                runtime::pool_that_fits(q, n, true, w, kDevice, kReserve + freed, limit, path, kv);
+            CHECK(s.pages >= old.pages);
+            std::printf("one card MTP %-7s %-4s %u requests --max-len auto: pool %3u pages (3 more states a sequence "
+                        "%3u, +%u), a request up to %6u; staging %.3f GB for %.3f GB\n",
+                        be, runtime::kv_cache_name(kv), n, s.pages, old.pages, s.pages - old.pages, s.cap, stage / kGB,
+                        (stage + freed) / kGB);
+            continue;
+          }
+          CHECK_EQ(runtime::plan(q, 65536, true, w, path, kv).mtp_buffers,
+                   runtime::MtpDims::sizes(65536, q, kv, runtime::MtpDims::kSlots, 1, true).total());
+          const uint32_t L2 = runtime::max_len_that_fits(q, true, w, kDevice, kReserve, limit, path, kv);
+          if (L2 == 0) std::fprintf(stderr, "refused: MTP %s %s limit %u\n", be, runtime::kv_cache_name(kv), limit);
+          CHECK(L2 >= std::min(runtime::kMinAutoMaxLen, limit));
+          if (limit == 32768) CHECK_EQ(L2, 32768u);   // the explicit default fits
+          if (limit != kTrained) continue;
+          const uint32_t old2 = runtime::max_len_that_fits(q, true, w, kDevice, kReserve + freed, limit, path, kv);
+          runtime::PrefillPath wide = path;
+          wide.chunk_cap = runtime::PrefillScratchDims::kCMax;
+          const uint32_t L4 = runtime::max_len_that_fits(q, true, w, kDevice, kReserve, limit, wide, kv);
+          const uint32_t old4 = runtime::max_len_that_fits(q, true, w, kDevice, kReserve + freed, limit, wide, kv);
+          CHECK(L2 >= old2 && L4 >= old4);
+          std::printf("one card MTP %-7s %-4s 1 request  --max-len auto at 4096 %6u (3 more states %6u, +%u), at 2048 "
+                      "%6u (3 more states %6u, +%u); staging %.3f GB for %.3f GB\n",
+                      be, runtime::kv_cache_name(kv), L4, old4, L4 - old4, L2, old2, L2 - old2, stage / kGB,
+                      (stage + freed) / kGB);
+        }
+  std::printf("one card with the MTP head: %d combinations start\n", combos);
+}
 }  // namespace
 
 int main() {
   check_one_sequence();
   check_decided_layout();
   check_pool();
+  check_mtp_combinations();
   std::printf("pool_plan_test OK\n");
   return 0;
 }

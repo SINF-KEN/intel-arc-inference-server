@@ -20,14 +20,15 @@ namespace runtime {
 // One card's half (Engine's members for one device) and its crossing buffers.
 struct TpEngine::Card {
   // `wide_seqs`: the sequences of an engine with the 16- and 32-row lists (0: none) - their landing and counters, the
-  // folded row and the decode scratch at their rows; `pend_seqs`: with a proposer every sequence's pending delta-net
+  // folded row and the decode scratch at their rows (1: one sequence's 16-row tap list - the landing and folded row
+  // alone, the scratch's 16 rows); `pend_seqs`: with a proposer every sequence's pending delta-net
   // rows (0: none).
   Card(l0::Context& c, loader::LoadedModel m, uint32_t max_len, KvCache kv, const tp::Layout& L, bool folded,
        bool tap_on, uint32_t wide_seqs = 0, uint32_t pend_seqs = 0)
       : ctx(c),
         model(std::move(m)),
         persist(c, max_len, *model.desc, kv, l0::MemKind::Device),
-        scratch(c, max_len, *model.desc, wide_seqs ? DecodeScratchDims::kDeepM : DecodeScratchDims::kWideM),
+        scratch(c, max_len, *model.desc, wide_seqs > 1 ? DecodeScratchDims::kDeepM : DecodeScratchDims::kWideM),
         buffers(persist, scratch),
         queue(c),
         fence(queue),
@@ -65,9 +66,9 @@ struct TpEngine::Card {
     ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
     ctl_out.close();
   }
-  // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h); df_slots is made by TpEngine.
+  // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h).
   TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on, uint32_t wide_seqs = 0, uint32_t pend_seqs = 0) const {
-    return tp_card_sizes(*model.desc, L, folded, tap_on, false, wide_seqs, pend_seqs);
+    return tp_card_sizes(*model.desc, L, folded, tap_on, wide_seqs, pend_seqs);
   }
   l0::Context& ctx;
   loader::LoadedModel model;
@@ -99,19 +100,15 @@ struct TpEngine::Card {
   // rows, MtpDims::tp_sizes' `seqs`).
   TpLink link, link_w;
   std::unique_ptr<MtpBuffers> mtp;
-  // with a drafter, its GDN state slots 1..7 at the card's shapes (the tap verify lists, M = 1..max_k + 1, bind them).
-  std::unique_ptr<l0::Mem> df_slots;
   // several slots: their further states, rings, Controls, row tables and the page table (SlotDims::sizes).
   std::unique_ptr<SlotBuffers> slot_bufs;
 
-  // every allocation above of TpCardSizes' names (the crossing, the tap, the drafter's slots).
+  // every allocation above of TpCardSizes' names (the crossing, the tap).
   size_t bytes() const { return gs::buffer_bytes<l0::Mem, TpCardSizes>(*this); }
-  // Every zero_on_reset one: the crossing's landing, counters and state words, and (reset left them before)
-  // the drafter's slots; `whole` false (a slot reset of several) leaves slot 0's host Control and the drafter's slots,
-  // every slot's states (zero_slot zeroes the slot's own).
+  // Every zero_on_reset one: the crossing's landing, counters and state words; `whole` false (a slot reset of
+  // several) leaves slot 0's host Control.
   void zero(bool whole = true) {
     gs::zero<l0::Mem, TpCardSizes>(*this, [&](l0::Mem& m) {
-      if (!whole && &m == df_slots.get()) return;
       if (m.kind() == l0::MemKind::Shared)
         std::memset(m.ptr(), 0, m.size());
       else

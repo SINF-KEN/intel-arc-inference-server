@@ -266,7 +266,7 @@ int main() {
         {"pf_gated_head", kernels::pf_gated_head_variant(), "pf_gated_head", Kind::GatedHead, true,
          128, 48, kM, 48, b_gated},
         {"pf_attn_prep", kernels::pf_attn_prep_variant(), "pf_attn_prep", Kind::AttnPrep, false,
-         256, kQHeads + kKvHeads, kM, 16, b_attn_prep},
+         kernels::kPfPrepWg, kQHeads + kKvHeads, kM, 16, b_attn_prep},
         {"pf_ab_proj", kernels::pf_ab_proj_variant(), "pf_ab_proj", Kind::AbProj, true,
          256, kAbN / 16, (kM + 7) / 8, 48, b_ab},
         {"pf_embed_gather", kernels::pf_embed_gather_variant(), "pf_embed_gather", Kind::Embed,

@@ -26,7 +26,9 @@
 //   xa           bf16 [M][max(hidden, q_n, inter)]: the conv's / attention's / SiLU's GEMV input
 //   gout         fp32 [S][M][N]: the largest block linear output (int4 grid split-K, otherwise S=1)
 //   co           fp32 [S][M][kproj_n] (DFlash 2): a conv's kernel projection (one live at a time)
-//   q            fp32 [M][q_n]; kb, vb fp32 [M][kv_n] (the block's own K / V - never the ring's)
+//   q            fp32 [M][q_n], then its bf16 split [M / 8][q heads][head_dim / 16][3][8][16] (df_qkv_prep writes
+//                both; the DPAS part reads the split: q_bytes); kb, vb fp32 [M][kv_n] (the block's own K / V - never
+//                the ring's)
 //   part         fp32 [q heads][ring / 64][M][head_dim + 2]: df_attn_part's blocks
 //   kv           fp32 [layers][S][M][2 kv_n]: the projection's k || v rows
 //   logits       fp32 [R][head_rows]; tpart fp32 [R][ceil(head_rows / 4096)][16][2]; cand u32 / unary fp32 [R][16]
@@ -34,6 +36,8 @@
 //   candidate    u32 [R][80] with the candidate head (64 or 80 used); tpart then holds up to top80 per chunk
 namespace runtime::dflash {
 
+// q's bytes at `rows` rows (a multiple of 8): the fp32 rows and df_qkv_prep's hi, mid, lo bf16 split of them.
+inline size_t q_bytes(size_t rows, size_t q_n) { return rows * q_n * (4 + 3 * 2); }
 // the ring a session snapshot holds (ring_snapshot_bytes: ring_k, then ring_v), each claimed by one member.
 enum class DFlashSnap : uint32_t { RingK, RingV };
 using DfSnap = gs::Snapshot<DFlashSnap>;
@@ -68,6 +72,14 @@ struct DFlashSizes : SessionSizes {
   [[=gs::scratch, =gs::zero_on_reset]] size_t unary = 0;
   [[=gs::scratch, =gs::zero_on_reset]] size_t hid = 0;
   [[=gs::scratch, =gs::zero_on_reset]] size_t candidate = 0;
+  // DSpine: the last bridge's raw rows x norm_w (bf16), its packed q | s | v rows and rms (the walk's), the base logits
+  [[=gs::scratch, =gs::zero_on_reset]] size_t ds_raw = 0;
+  [[=gs::scratch, =gs::zero_on_reset]] size_t ds_packed = 0;
+  [[=gs::scratch, =gs::zero_on_reset]] size_t ds_rms = 0;
+  [[=gs::scratch, =gs::zero_on_reset]] size_t ds_base = 0;
+  // DSpine: the target's draft tree list's saved GDN states (runtime::kTreeSlots of Qwen3.8's 48 heads' 128 x 128
+  // fp32 slices, every layer's in turn - TapVerify::tree_scratch)
+  [[=gs::scratch]] size_t ds_tree = 0;
   size_t total() const { return SessionSizes::total() + gs::bytes(*this); }
 };
 // with several sequence slots only (DFlashBuffers::add_sessions): the batched draft's row table, the rows
@@ -123,8 +135,8 @@ size_t project_launches(const model::DFlashDesc& d);
 // draft list without the selector (v2: its projection and the walk), plus tp_send and tp_sum before each of the two
 // folds a layer - and its tail (v2: the selector's projection and the walk; v1: the walk).
 size_t tp_draft_launches(const model::DFlashDesc& d);
-// a split draft's head side (runtime::dflash::DFlashDrafter's split form): the rerank, (v2) the selector's projection and
-// the walk; its layers' list is draft_launches less these.
+// a split draft's head side (runtime::dflash::DFlashDrafter's split form): the rerank (df_rerank, df_rerank_top), (v2)
+// the selector's projection and the walk; its layers' list is draft_launches less these.
 size_t head_launches(const model::DFlashDesc& d);
 size_t tail_launches(const model::DFlashDesc& d);
 

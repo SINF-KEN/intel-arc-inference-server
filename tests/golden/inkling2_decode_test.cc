@@ -90,8 +90,9 @@ void compare_round(runtime::inkling2::Engine& engine, const char* path) {
   std::printf("\n");
 }
 
+// Returns the share of the drafts kept, in percent.
 template <class E>
-void measure_acceptance(E& engine, const char* path, uint32_t eos, bool split = false) {
+double measure_acceptance(E& engine, const char* path, uint32_t eos, bool split = false) {
   constexpr uint32_t limit = 128;
   const auto prompt = read_prompt(path);
   CHECK(prompt.size() + limit <= engine.max_len());
@@ -128,6 +129,7 @@ void measure_acceptance(E& engine, const char* path, uint32_t eos, bool split = 
   std::printf("; %.3f ms a round over %u", ms / rounds, rounds);
   if (split) std::printf("; drafts %016llx", static_cast<unsigned long long>(drafts));
   std::printf("\n");
+  return proposed ? 100.0 * accepted / proposed : 0.0;
 }
 
 // Plain, drafted (one submission) and three-call drafted rounds from the same prompt pass: the same ids. The rounds'
@@ -237,17 +239,43 @@ int main(int argc, char** argv) {
       --argc;
       break;
     }
-  // inkling2_decode_test SNAPSHOT accept PROMPT...: only the drafted acceptance of each prompt (128 ids, 7 drafts).
+  // inkling2_decode_test SNAPSHOT accept PROMPT... [floor=PCT] [tp]: only the drafted acceptance of each prompt (128
+  // ids, 7 drafts); `tp` under --parallel tp (cards 0 and 1; skipped, 77, with one). floor=PCT: exit 1 where a prompt
+  // keeps under PCT % of its drafts - a broken draft pass still writes ids, only its acceptance shows it.
   if (argc >= 4 && std::string_view(argv[2]) == "accept") {
+    double floor = 0;
+    bool tp = false;
+    for (; argc > 4; --argc) {
+      const std::string_view last = argv[argc - 1];
+      if (last == "tp") tp = true;
+      else if (last.starts_with("floor=")) floor = std::stod(std::string(last.substr(6)));
+      else break;
+    }
     const loader::Inkling2Checkpoint checkpoint(argv[1], dflash);
     l0::Context ctx(0);
-    runtime::inkling2::Engine engine(ctx, checkpoint, 8192, true);
-    compare_round(engine, argv[3]);
-    for (int i = 3; i < argc; ++i) {
-      measure_acceptance(engine, argv[i], checkpoint.desc().eos);
-      measure_acceptance(engine, argv[i], checkpoint.desc().eos, true);
+    const auto run = [&](auto& engine) {
+      int low = 0;
+      for (int i = 3; i < argc; ++i)
+        for (const bool split : {false, true})
+          if (const double pct = measure_acceptance(engine, argv[i], checkpoint.desc().eos, split); pct < floor) {
+            std::printf("FAIL: %s keeps %.1f%% of its drafts, under the floor of %.1f%%\n", argv[i], pct, floor);
+            low = 1;
+          }
+      return low;
+    };
+    if (!tp) {
+      runtime::inkling2::Engine engine(ctx, checkpoint, 8192, true);
+      compare_round(engine, argv[3]);
+      return run(engine);
     }
-    return 0;
+    if (l0::Context::gpu_count() < 2) {
+      std::printf("SKIP: --parallel tp needs two cards\n");
+      return 77;
+    }
+    l0::Context ctx1(ctx, 1);
+    runtime::inkling2::TpEngine engine(ctx, ctx1, checkpoint, 8192, true);
+    std::printf("Inkling --parallel tp (cards 0 and 1)\n");
+    return run(engine);
   }
   // inkling2_decode_test SNAPSHOT same PROMPT LENGTH N [kv8]: plain and drafted ids equal after the first LENGTH ids;
   // SNAPSHOT same-golden GOLDEN [kv8]: after the golden's prompt, its ids' count, judged by it where they differ.

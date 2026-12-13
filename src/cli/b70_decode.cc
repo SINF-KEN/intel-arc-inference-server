@@ -43,13 +43,16 @@
 
 #include "cli/bench_prompt.h"
 #include "cli/dflash_args.h"   // --spec dflash
+#include "cli/drafter_origin.h"
 #include "cli/dropped_models.h"
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
 #include "cli/ids_before_bench.h"
 #include "cli/stdout_to_stderr.h"
 #include "cli/tap_dump.h"
+#include "cli/d1.h"
 #include "cli/inkling2_decode.h"
+#include "runtime/draft_tree.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_window.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
@@ -721,11 +724,17 @@ int generate_mtp(Eng& eng, uint32_t n, bool mtp_auto, uint32_t mtp_k, loader::Lm
 // generate_mtp's loop with the engine's drafter as the proposer at a fixed K (--spec-max; the last positions of
 // max_len fall back through max_verify_k): the drafter's draft list -> verify(K) -> the longest prefix the target's
 // argmax agrees with -> commit (which projects the committed rows into the drafter's ring). Greedy, so the ids are
-// the plain run's; stderr adds the iterations and the acceptance.
+// the plain run's; stderr adds the iterations and the acceptance. Where the engine holds a draft tree's list
+// (Engine::tree_built: DSpine) a K of 8.. verifies a best-first tree of K nodes instead of the chain - the same 16-row
+// list, more ids a round (B70_DFLASH_TREE=off keeps the chain); the accepted path's ids are the target's argmax all
+// the same.
 int generate_dflash(runtime::Engine& eng, uint32_t n, uint32_t max_k) {
   runtime::TapDrafter& d = *eng.tap_drafter();
+  const char* tree_env = std::getenv("B70_DFLASH_TREE");
+  const bool trees = eng.tree_built() && !(tree_env && std::string_view(tree_env) == "off");
+  uint64_t tree_rounds = 0;
   uint32_t printed = 0;
-  uint64_t iters = 0, drafted = 0, accepted = 0, at_k[8] = {};
+  uint64_t iters = 0, drafted = 0, accepted = 0, at_k[runtime::Engine::kWideK + 1] = {};   // a block of 16: K to 15
   const auto emit = [&](uint32_t id) {
     if (printed == n) return;
     std::print("{:d}\n", id);
@@ -742,9 +751,22 @@ int generate_dflash(runtime::Engine& eng, uint32_t n, uint32_t max_k) {
       eng.verify(0);
       eng.commit(0, eng.verify_ids()[0]);
       emit(x);
+    } else if (trees && k >= runtime::DecodeBuffers::kM) {
+      const runtime::dflash::DFlashDraftOut& o = d.draft(eng, k, 0.0f, 0);
+      const runtime::DraftTree t = runtime::draft_tree(o, k, k);
+      runtime::tree_desc(eng.control()->tree, t);
+      for (uint32_t r = 1; r < 16; ++r) eng.control()->wide_cur[r] = r < t.rows ? t.id[r] : x;
+      eng.verify_tree();
+      const std::vector<uint8_t> path = runtime::tree_accept(t, eng.verify_ids());
+      j = uint32_t(path.size()) - 1;
+      emit(x);
+      for (uint32_t i = 1; i <= j; ++i) emit(t.id[path[i]]);
+      eng.commit_tree(path, eng.verify_ids()[path.back()]);
+      ++tree_rounds;
     } else {
       const runtime::dflash::DFlashDraftOut& o = d.draft(eng, k, 0.0f, 0);
-      const std::vector<uint32_t> drafts(o.ids, o.ids + k);
+      std::vector<uint32_t> drafts;
+      for (uint32_t i = 0; i < k; ++i) drafts.push_back(o.id(i));
       eng.verify(k);
       while (j < k && drafts[j] == eng.verify_ids()[j]) ++j;
       emit(x);
@@ -760,11 +782,13 @@ int generate_dflash(runtime::Engine& eng, uint32_t n, uint32_t max_k) {
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token (--spec dflash, K {:d}, greedy)\n", n,
              ms > 0.0 ? 1000.0 * n / ms : 0.0, n ? ms / n : 0.0, max_k);
-  std::print(stderr, "dflash: {:d} iterations (K=0..7:", (unsigned long long)iters);
-  for (uint64_t c : at_k) std::print(stderr, " {:d}", (unsigned long long)c);
+  const uint32_t last = std::max(7u, max_k);
+  std::print(stderr, "dflash: {:d} iterations (K=0..{:d}:", (unsigned long long)iters, last);
+  for (uint32_t k = 0; k <= last; ++k) std::print(stderr, " {:d}", (unsigned long long)at_k[k]);
   std::print(stderr, "), acceptance {:.4f} ({:d}/{:d}), {:.3f} ids per iteration, pos {:d}\n",
              drafted ? double(accepted) / double(drafted) : 0.0, (unsigned long long)accepted,
              (unsigned long long)drafted, iters ? double(n) / double(iters) : 0.0, eng.pos());
+  if (trees) std::print(stderr, "dflash: {:d} of the iterations verified a draft tree\n", (unsigned long long)tree_rounds);
   return 0;
 }
 
@@ -950,8 +974,9 @@ int run_inkling(const std::string& path, const Flags& f) {
     if (!f.dump_taps.empty()) return dump_inkling_taps(*one, f, ids, n, chunk, path, desc.draft.taps);
   }
   if (draft && checkpoint.dflash())
-    std::print(stderr, "Inkling DFlash 2 drafter: {}\n",
-               weights.draft_format == loader::DraftFormat::Int4G64 ? "packed int4 g64" : "int8 at load");
+    std::print(stderr, "Inkling DFlash 2 drafter: {}{}\n",
+               weights.draft_format == loader::DraftFormat::Int4G64 ? "packed int4 g64" : "int8 at load",
+               cli::drafter_origin::describe(cli::drafter_origin::read(f.draft_model.value)));
   if (int8_pass)
     std::print(stderr, "Inkling prompt pass: int8 - the attention linears int8 (rotated), int8 attention scores on the "
                "int8 cache, the pass's intermediate rows in bf16; {}\n",
@@ -1171,6 +1196,12 @@ int run(int argc, char** argv) {
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
   if (inkling) return run_inkling(path, f);
+  if (cli::d1::is_d1(path)) {
+    if (!f.bench) throw std::runtime_error("d1-Omni-2B answers through b70-serve's POST /v1/d1/slots; b70-decode runs "
+                                           "its --bench (--prefill-length a,b,...)");
+    return cli::d1::bench(path, prefill_lengths(f.prefill_length),
+                          cli::d1::w8a8(f.prefill_backend.given, f.prefill_backend.value));
+  }
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
            repeats = f.repeats.value;
@@ -1307,6 +1338,7 @@ int run(int argc, char** argv) {
   // --spec dflash is the Qwen engine's (--ids, one card).
   dflash.on = spec.kind == cli::SpecKind::DFlash;
   if (dflash.on) dflash.max_k = spec.max_k;
+  dflash.have_max = have_spec_max;
   cli::dflash::check_flags(dflash);
   // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine (one card) or Qwen4ExpTpEngine -
   // dispatched here, before the Qwen engine's parallel and kv-cache rules (its own refusals,

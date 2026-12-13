@@ -18,9 +18,9 @@ void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::dflash::DFlashDrafter: " + what);
 }
 uint32_t checked_max_k(const model::DFlashDesc& d, uint32_t k) {
-  require(k >= 1 && k <= d.max_k() && k <= kernels::dflash::kR,
-          "max_k " + std::to_string(k) + " is outside 1.." + std::to_string(std::min(d.max_k(), kernels::dflash::kR)) +
-              " (the drafter's block of " + std::to_string(d.block) + ")");
+  const uint32_t most = d.dspine() ? d.max_k() : std::min(d.max_k(), kernels::dflash::kR);   // DSpine's block: 15
+  require(k >= 1 && k <= most, "max_k " + std::to_string(k) + " is outside 1.." + std::to_string(most) +
+                                   " (the drafter's block of " + std::to_string(d.block) + ")");
   return k;
 }
 }  // namespace
@@ -29,7 +29,8 @@ DFlashDrafter::DFlashDrafter(l0::Context& ctx, loader::DFlashWeights w, uint32_t
                              uint32_t max_k, uint32_t seqs)
     : w_(std::move(w)),
       b_(ctx, w_.desc, w_.target_hidden, head_rows, max_len, w_.format, bool(w_.candidate_head), false,
-         seqs > 1 ? seqs_rows(w_.format, bool(w_.candidate_head)) : kernels::dflash::kM, true),
+         seqs > 1 ? seqs_rows(w_.format, bool(w_.candidate_head)) : std::max(w_.desc.block, kernels::dflash::kM),
+         true),
       max_k_(checked_max_k(w_.desc, max_k)),
       project_(build_dflash_project(ctx, w_, b_)) {
   // the store's name for this drafter - its shapes, format and the two norms' weights as loaded.
@@ -367,6 +368,7 @@ const DFlashDraftOut& DFlashDrafter::draft(Engine& e, uint32_t k, float temperat
   require(k <= e.max_verify_k(),
           "k " + std::to_string(k) + " is outside 1.." + std::to_string(std::min(max_k_, e.max_verify_k())) +
               " at pos " + std::to_string(e.pos()));
+  if (wide_block()) e.control()->wide_cur[0] = e.control()->cur_token[0];   // DSpine's anchor word
   return draft_with([&e](l0::CmdList& list) { e.replay_aux(list); }, k, temperature, seed);
 }
 
@@ -390,9 +392,9 @@ uint32_t DFlashDrafter::window() const {
 }
 
 l0::CmdList& DFlashDrafter::projection(uint32_t pos, uint32_t n) {
-  require(n >= 1 && n <= kernels::dflash::kM, "a projection takes 1.." + std::to_string(kernels::dflash::kM) +
-                                                   " rows, not " + std::to_string(n));
-  require(size_t(pos) + n <= size_t(b_.max_len) + kernels::dflash::kM,
+  const uint32_t rows = std::max(w_.desc.block, kernels::dflash::kM);   // the list's rows: DSpine's 16
+  require(n >= 1 && n <= rows, "a projection takes 1.." + std::to_string(rows) + " rows, not " + std::to_string(n));
+  require(size_t(pos) + n <= size_t(b_.max_len) + rows,
           "positions " + std::to_string(pos) + " + " + std::to_string(n) + " are past the RoPE table");
   DFlashCtl& c = *ses().ctl();
   c.proj_pos = pos;

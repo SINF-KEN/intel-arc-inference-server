@@ -49,9 +49,34 @@ ref = _load_ref()
 ENCODER_RENAME = {"encoder.fc.": "fc.", "encoder.hidden_norm.": "hidden_norm."}
 
 
-def blocks(n_layers: int) -> list[list[str]]:
-    """AutoRound's `to_quant_block_names`: three block lists, tuned in this order."""
-    return [["encoder"], [f"layers.{i}" for i in range(n_layers)], ["candidate_selector"]]
+def blocks(n_layers: int, dspine: bool = False) -> list[list[str]]:
+    """AutoRound's `to_quant_block_names`: three block lists (DSpine: two, no selector), tuned in this order."""
+    out = [["encoder"], [f"layers.{i}" for i in range(n_layers)]]
+    return out if dspine else out + [["candidate_selector"]]
+
+
+def is_dspine(drafter_dir: str) -> bool:
+    import json
+    with open(os.path.join(drafter_dir, "config.json")) as f:
+        return (json.load(f).get("architectures") or [""])[0] == "DSpineDraftModel"
+
+
+def read_config(drafter_dir: str):
+    """dflash_ref's DFlashConfig; for DSpine its DFlash body (block_size at the config's top level, causal sliding
+    layers, no convolutions) plus the bridge's code size, rank and eps (`code`, `rank`, `bridge_eps`)."""
+    if not is_dspine(drafter_dir):
+        return ref.read_config(drafter_dir)
+    import copy
+    import json
+    with open(os.path.join(drafter_dir, "config.json")) as f:
+        raw = json.load(f)
+    c = copy.deepcopy(raw)
+    c["dflash_config"]["block_size"] = raw["block_size"]
+    cfg = ref.config_from_dict(c)
+    cfg.raw = raw
+    b = raw["dflash_config"]["selected_prefix_code_bridge"]
+    cfg.code, cfg.rank, cfg.bridge_eps = int(b["code_size"]), int(b["rank"]), float(b["eps"])
+    return cfg
 
 
 class RMSNorm(nn.Module):
@@ -219,6 +244,48 @@ class CandidateSelector(nn.Module):
         return self.hidden_projection(hidden_states)
 
 
+class DSpineLayer(nn.Module):
+    """DSpineDraftModel's layer i and the code-bridge write after it (tools/oracle/dspine_ref.py's forward, batched):
+    the input is the previous write's row (layer 0: the block's embedding rows), normalised by input_layernorm; the
+    output the written row. The bridge's weights are buffers, not linears: kept at the source's bf16, never tuned, and
+    not in the state dict (finalize.py ships them from the source)."""
+
+    def __init__(self, c, i: int):
+        super().__init__()
+        self.block_len, self.code, self.rank, self.beps = c.block_size, c.code, c.rank, c.bridge_eps
+        self.input_layernorm = RMSNorm(c.hidden, c.eps)
+        self.post_attention_layernorm = RMSNorm(c.hidden, c.eps)
+        self.self_attn = Attention(c, i)
+        self.mlp = MLP(c)
+        self.register_buffer("read", torch.zeros(c.code, c.hidden), persistent=False)
+        self.register_buffer("packed", torch.zeros(3 * c.rank, c.code), persistent=False)
+        self.register_buffer("gate_bias", torch.zeros(c.rank), persistent=False)
+        self.register_buffer("write", torch.zeros(c.hidden, c.rank), persistent=False)
+
+    def bridge(self, out, anchor_codes):
+        """DSpineCodeBridge.__call__ on out [B, A x T, H]; anchor_codes [B, A, code] = bf16(32 codebook[anchor])."""
+        B, R, H = out.shape
+        T, A, dt = self.block_len, R // self.block_len, out.dtype
+        f = out.float()
+        rms = f.pow(2).mean(-1).clamp(min=torch.finfo(torch.float32).tiny).sqrt()
+        normalized = (f / (rms[..., None] + self.beps)).to(dt)
+        projected = nn.functional.linear(normalized, self.read.to(dt)).float()
+        codes = (self.code ** 0.5 * projected / (projected.norm(dim=-1, keepdim=True) + self.beps)).to(dt)
+        codes = torch.cat([anchor_codes.to(dt)[:, :, None], codes.view(B, A, T, -1)[:, :, 1:]], 2)
+        q, s, v = nn.functional.linear(codes, self.packed.to(dt)).float().split(self.rank, -1)
+        gate = torch.sigmoid(q[:, :, 1:] + s[:, :, :-1] + self.gate_bias.float())
+        message = torch.cat([torch.zeros_like(q[:, :, :1]), gate * v[:, :, :-1]], 2).to(dt)
+        delta = nn.functional.linear(message, self.write.to(dt)).float()
+        delta[:, :, 0] = 0
+        return (f + rms[..., None] * delta.view(B, R, H)).to(dt)
+
+    def forward(self, hidden_states, ctx, qpos, kpos, q_rope, k_rope, anchor_codes):
+        x = hidden_states
+        h = x + self.self_attn(self.input_layernorm(x), ctx, qpos, kpos, q_rope, k_rope)
+        out = h + self.mlp(self.post_attention_layernorm(h))
+        return self.bridge(out, anchor_codes)
+
+
 def _calib_classes():
     from transformers import PretrainedConfig, PreTrainedModel
 
@@ -253,12 +320,67 @@ def _calib_classes():
             mask_rows = h.view(B, R // n, n, H)[:, :, 1:].reshape(B, -1, H)
             return self.candidate_selector(mask_rows)
 
-    return CalibConfig, DFlash2Calib
+    class DSpineCalib(PreTrainedModel):
+        config_class = CalibConfig
+        base_model_prefix = "dspine_calib"
+        _no_split_modules = ["DSpineLayer"]
+
+        def __init__(self, config, fc_in: int, c):
+            super().__init__(config)
+            self.dflash = c
+            self.encoder = Encoder(c, fc_in)
+            self.layers = nn.ModuleList(DSpineLayer(c, i) for i in range(c.n_layers))
+            self.norm = RMSNorm(c.hidden, c.eps)
+
+        def forward(self, input_ids=None, attention_mask=None, taps=None, embeds=None, qpos=None, kpos=None,
+                    q_rope=None, k_rope=None, anchor_codes=None, use_cache=None, **_):
+            ctx = self.encoder(taps)
+            h = embeds
+            for layer in self.layers:
+                h = layer(h, ctx=ctx, qpos=qpos, kpos=kpos, q_rope=q_rope, k_rope=k_rope, anchor_codes=anchor_codes)
+            return self.norm(h)
+
+    return CalibConfig, DFlash2Calib, DSpineCalib
+
+
+def load_dspine(drafter_dir: str, dtype=torch.bfloat16):
+    """DSpineCalib with the checkpoint's backbone tensors (strict) and each layer's bridge buffers; the codebook and
+    the zero terminal projection are not read (calib.py reads the anchors' codebook rows)."""
+    from safetensors import safe_open
+    CalibConfig, _, DSpineCalib = _calib_classes()
+    c = read_config(drafter_dir)
+    with safe_open(os.path.join(drafter_dir, "model.safetensors"), framework="pt", device="cpu") as f:
+        t = {n: f.get_tensor(n) for n in f.keys() if not n.endswith(("codebook", "out.weight", "_version"))}
+    bp = "selected_prefix_bridge."
+    bridge = {n[len(bp):]: t.pop(n) for n in list(t) if n.startswith(bp)}
+    config = CalibConfig(
+        dflash_source=c.raw, hidden_size=c.hidden, intermediate_size=c.ffn, num_hidden_layers=c.n_layers,
+        num_attention_heads=c.n_heads, num_key_value_heads=c.n_kv_heads, head_dim=c.head_dim,
+        vocab_size=c.vocab, rms_norm_eps=c.eps, tie_word_embeddings=False)
+    with torch.device("meta"):
+        m = DSpineCalib(config, t["fc.weight"].shape[1], c)
+    back = {v: k for k, v in ENCODER_RENAME.items()}
+    sd = {}
+    for n, v in t.items():
+        for a, b in back.items():
+            if n.startswith(a):
+                n = b + n[len(a):]
+        sd[n] = v.to(dtype)
+    m.load_state_dict(sd, strict=True, assign=True)
+    packed = torch.cat([bridge["gate.weight"], bridge["predecessor_gate.weight"], bridge["prev.weight"]], 0)
+    for i, layer in enumerate(m.layers):
+        layer.read = bridge["read_weight"] if i == c.n_layers - 1 else bridge["early_read_weights"][i]
+        layer.packed = packed
+        layer.gate_bias = bridge["gate.bias"]
+        layer.write = bridge["feature_write_weights"][i]
+    return m.eval()
 
 
 def load(drafter_dir: str, dtype=torch.bfloat16):
     """The calibration model with the drafter's tensors as stored (strict: every checkpoint tensor has a home)."""
-    CalibConfig, DFlash2Calib = _calib_classes()
+    if is_dspine(drafter_dir):
+        return load_dspine(drafter_dir, dtype)
+    CalibConfig, DFlash2Calib, _ = _calib_classes()
     c = ref.read_config(drafter_dir)
     t = ref.read_drafter_tensors(drafter_dir, c)
     raw = c.raw

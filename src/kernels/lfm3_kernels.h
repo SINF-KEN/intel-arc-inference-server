@@ -1,0 +1,43 @@
+#pragma once
+#include <array>
+#include <string>
+#include <string_view>
+
+#include "kernels/lfm3_variants.h"
+
+// LFM3's prompt-pass binaries (d1-Omni-2B's text model), looked up by role in the generated table (the lfm3 rows of
+// src/kernels/CMakeLists.txt). The shapes are d1-Omni-2B's: hidden 2048, 16 / 4 heads x 128, q||k||v||gate 3088
+// (pitch 3328), window 256; a pass holds at most kRows rows (the kol_prep.cl builds' M: their Σ² stride).
+namespace kernels::lfm3 {
+
+inline constexpr unsigned kRows = 65536, kHidden = 2048, kQHeads = 16, kKvHeads = 4, kHd = 128;
+inline constexpr unsigned kQkvN = 3088, kQkvLd = 3328, kWindow = 256, kTaps = 7;
+inline constexpr unsigned kG = 16;                                    // pf_res_fold / norm / post-add chunks
+inline constexpr unsigned kNormW = 16;                                // kol_norm_finish's work-groups a row
+inline constexpr unsigned kConvWg = 256;
+inline constexpr unsigned kKt = 64, kRpw = 8, kHpw = 4;               // the flash's key tile, rows, heads a work-group
+inline constexpr unsigned kSetRpw = 16;                               // the full layers' `set` flash: rows a sub-group
+
+inline std::string name(std::string_view role, std::array<unsigned, 4> key = {}) {
+  return std::string(variant(kVariants, role, key));
+}
+inline std::string embed_variant() { return name("embed"); }
+inline std::string fold_variant(bool zero) { return name("fold", {zero}); }
+inline std::string norm_variant() { return name("norm"); }
+inline std::string post_add_variant() { return name("post_add"); }
+// b16: over the W8A8 GEMM's bf16 store of the linear before (PART_BF16), else its fp32 sums
+inline std::string attn_prep_variant(bool b16) { return name("attn_prep", {b16}); }
+inline std::string flash_variant(bool sliding) { return name("flash", {sliding}); }
+// the full layers' `set` mask with the query in the lane (kol_pf_attn.cl QLANE): P hi + lo, or one bf16 (pv_one)
+inline std::string flash_set_variant(bool pv_one) { return name("flash_set", {pv_one}); }
+// the sliding layers' window on the query-in-the-lane walk (QLANE, P hi + lo)
+inline std::string flash_window_variant() { return name("flash_window"); }
+inline std::string conv_variant(bool b16) { return name("conv", {b16}); }
+// W8A8: the convolution ending in out_proj's rotation and quantisation, at had_sg sub-groups a 1024-block
+inline std::string conv_quant_variant(unsigned had_sg) { return name("conv_quant", {had_sg}); }
+inline std::string quant_variant(unsigned K) { return name("quant", {K}); }
+// the fused norms (pf_norm_fused.cl) at had_sg (1 or 4) sub-groups a 1024-block
+inline std::string norm_quant_variant(bool sandwich, unsigned had_sg) { return name("norm_quant", {sandwich, had_sg}); }
+inline std::string sandwich_variant(unsigned had_sg, bool b16) { return name("sandwich", {had_sg, b16}); }
+
+}  // namespace kernels::lfm3

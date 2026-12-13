@@ -1,8 +1,8 @@
 // The --parallel tp pool planner (runtime::tp_plan_pool / tp_pool_that_fits): several requests on one KV page pool
 // split over both cards. Host arithmetic only.
 //
-// Every combination the CLI can ask - --prefill-backend l0 / l0-int8 x --kv-cache bf16 / int8 x MTP / DFlash / no
-// proposer x N 1..8 x --max-len auto (the trained 262144) / explicit 32768 - on two 32.5 GB cards holding a card's
+// Every combination the CLI can ask - --prefill-backend l0 / l0-int8 x --kv-cache bf16 / int8 x MTP / DFlash 2 / DSpine
+// (its int4 export, a block of 16: one sequence's 16-row tap list on the 32-row landing at bf16 KV) / no proposer x N 1..8 x --max-len auto (the trained 262144) / explicit 32768 - on two 32.5 GB cards holding a card's
 // weights (10.56 GB) and the serve reserve:
 //   N = 1      today's tp plan: tp_plan_pool refuses one sequence (tp_card_plan / tp_max_len_that_fits plan it);
 //              b70-serve plans its prefill at 4096 rows a card: --max-len auto sized at 4096 fits both cards, and the
@@ -11,6 +11,9 @@
 //              min(4096, the limit), the cap on the quantum grid and at most the limit, and the pool maximal (a page
 //              more does not fit, or N requests at the cap could not use it);
 //   DFlash     N above 4 refused by name (--spec mtp);
+//   GDN slots  with a proposer no sequence holds a state past its state 0 (every list keeps the rows pending): one
+//              request's --max-len auto gain over a card's 7 (a drafter) or 3 (MTP) printed, and a pool's pages over
+//              slot 0's 7 and every further sequence's 8 (MTP: 3 and 4) - a state a further sequence, SlotBuffers';
 //   a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes) in the sequences' state;
 // four cards (--parallel replica-tp): N in {1, 2, 4, 8, 16} requests as two pairs, each planned for ceil(N / 2) as
 // above, the same combinations, and 17 refused;
@@ -43,22 +46,30 @@ constexpr size_t kReserve = size_t(1.5e9);
 int main(int argc, char** argv) {
   const model::ModelDesc& card = model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded);
   const model::TpCrossing c = model::TpCrossing::Folded;
-  model::DFlashDesc dd;
-  {
-    const std::string path = argc > 1 ? argv[1] : "tests/model/dflash/qwen38_dflash2_config.json";
+  const auto read_half = [](const std::string& path) {
     std::ifstream f(path);
     std::stringstream text;
     text << f.rdbuf();
-    dd = model::dflash_tp_card_desc(model::dflash_desc_from_config(common::json::parse(text.str())));
-  }
+    return model::dflash_tp_card_desc(model::dflash_desc_from_config(common::json::parse(text.str())));
+  };
+  const model::DFlashDesc dd = read_half(argc > 1 ? argv[1] : "tests/model/dflash/qwen38_dflash2_config.json");
+  const model::DFlashDesc ds = read_half(argc > 2 ? argv[2] : "tests/model/qwen38_dspine/config.json");
   const runtime::DrafterPlan dflash =
       runtime::dflash::drafter_plan(dd, card.hidden, card.lm_int8.shape.N, loader::DraftFormat::Int8, true);
+  const runtime::DrafterPlan dspine =
+      runtime::dflash::drafter_plan(ds, card.hidden, card.lm_int8.shape.N, loader::DraftFormat::Int4G64, true);
+  CHECK(dspine.wide_block && !dflash.wide_block);
   int combos = 0;
-  // One tp pair's plan for n requests: the same on every pair of four cards (each pair its own two cards).
+  const size_t state = runtime::PersistentDims::sizes(0, card).gdn_state;   // one GDN state of a card
+  const auto name = [](int proposer) {
+    return proposer == 0 ? "-" : proposer == 1 ? "MTP" : proposer == 2 ? "DFlash" : "DSpine";
+  };
+  // One tp pair's plan for n requests: the same on every pair of four cards (each pair its own two cards). `show`:
+  // print the gains (the two-card walk; four cards' pairs repeat its plans).
   const auto plan_pair = [&](runtime::PrefillBackend backend, runtime::KvCache kv, int proposer, uint32_t limit,
-                             uint32_t n) {
+                             uint32_t n, bool show) {
     const bool mtp = proposer == 1;
-    const runtime::DrafterPlan drafter = proposer == 2 ? dflash : runtime::DrafterPlan{};
+    const runtime::DrafterPlan drafter = proposer == 2 ? dflash : proposer == 3 ? dspine : runtime::DrafterPlan{};
     runtime::PrefillPath path;
     path.backend = backend;
     ++combos;
@@ -81,6 +92,30 @@ int main(int argc, char** argv) {
       for (uint32_t r = 0; r < 2; ++r)
         CHECK(runtime::tp_card_plan(card, c, L4, kWeights[r], kv, wide, mtp, drafter).total() + kReserve <=
               kDevice[r]);
+      // one sequence with a proposer holds no GDN slot (its lists keep the rows pending): --max-len auto's gain over
+      // a card's 7 slots (a drafter) or 3 (MTP), planned as a larger reserve
+      CHECK_EQ(runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).drafter_slots, size_t(0));
+      CHECK_EQ(runtime::MtpDims::tp_sizes(L4, card, model::qwen38(), kv).gdn_spec, size_t(0));
+      if (proposer >= 1 && limit == 262144) {
+        const size_t slots = (proposer == 1 ? 3 : 7) * state;
+        const uint32_t old4 = runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve + slots, limit, kv,
+                                                            wide, mtp, drafter);
+        const uint32_t old2 = runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve + slots, limit, kv,
+                                                            path, mtp, drafter);
+        CHECK(L4 >= old4 && L2 >= old2);
+        if (show)
+          std::printf("tp one request %-7s %-4s %-7s %u slots freed (%.3f GB a card): auto at 4096 +%u, at 2048 +%u\n",
+                      runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), name(proposer),
+                      proposer == 1 ? 3u : 7u, slots / 1e9, L4 - old4, L2 - old2);
+      }
+      // a block of 16 plans its 16-row tap list's landing at bf16 KV
+      if (proposer == 3) {
+        runtime::DrafterPlan chain = drafter;
+        chain.wide_block = false;
+        const size_t with = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).total();
+        const size_t without = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, chain).total();
+        CHECK(kv == runtime::KvCache::Bf16 ? with > without : with == without);
+      }
       uint32_t cap = 0;
       if (L2 == limit) {
         cap = runtime::tp_chunk_cap_that_fits(card, c, limit, kWeights, kDevice, kReserve, kv, path, mtp,
@@ -91,13 +126,13 @@ int main(int argc, char** argv) {
           CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve <=
                 kDevice[r]);
       }
-      if (limit == 262144)
+      if (limit == 262144 && show)
         std::printf("tp one request %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",
                     runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv),
-                    proposer == 0 ? "-" : proposer == 1 ? "MTP" : "drafter", L4, L2, limit, cap);
+                    name(proposer), L4, L2, limit, cap);
       return;
     }
-    if (proposer == 2 && n > runtime::SlotDims::kMaxTpDflashSeqs) {
+    if (proposer >= 2 && n > runtime::SlotDims::kMaxTpDflashSeqs) {
       bool named = false;
       try {
         runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
@@ -119,6 +154,24 @@ int main(int argc, char** argv) {
     for (uint32_t r = 0; r < 2; ++r)
       CHECK(runtime::tp_plan_pool(card, c, s, kWeights[r], kv, path, mtp, drafter).total() + kReserve <=
             kDevice[r]);
+    // several sequences: one GDN state a further sequence with a proposer too, SlotBuffers' (the lists keep the rows
+    // pending); the pool's gain over slot 0's 7 and every further sequence's 8 (MTP: 3 and 4), planned as a larger
+    // reserve
+    CHECK_EQ(runtime::tp_plan_pool(card, c, s, kWeights[0], kv, path, mtp, drafter).drafter_slots, size_t(0));
+    CHECK_EQ(runtime::MtpDims::tp_sizes(uint32_t(s.positions()), card, model::qwen38(), kv, n).gdn_spec, size_t(0));
+    CHECK_EQ(runtime::SlotDims::sizes(card, n, false).states, size_t(n - 1) * state);
+    if (proposer >= 1) {
+      const size_t freed = size_t(proposer == 1 ? 3 : 7) * n * state;
+      const runtime::PoolShape old = runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve + freed,
+                                                                limit, kv, path, mtp, drafter);
+      CHECK(s.pages >= old.pages && s.cap >= old.cap);
+      if (show)
+        std::printf("tp pool %-7s %-4s %-7s N %u limit %6u: %5.3f GB a card freed, %4u -> %4u pages (+%u positions), "
+                    "a request up to %6u -> %6u%s\n",
+                    runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), name(proposer), n, limit,
+                    freed / 1e9, old.pages, s.pages, (s.pages - old.pages) * runtime::kKvPage, old.cap, s.cap,
+                    old.pages >= n * runtime::kv_pages(old.cap) ? " (every request at the cap before: headroom)" : "");
+    }
     // with the MTP head the 16- and 32-row lists' terms (their landing, pending rows, scratch) are planned
     CHECK(proposer == 0 || runtime::tp_plan_pool(card, c, s, kWeights[0], kv, path, mtp, drafter).slot_state >=
                                runtime::tp_wide_rows_bytes(card, c, n));
@@ -131,9 +184,10 @@ int main(int argc, char** argv) {
   };
   for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
     for (const runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8})
-      for (const int proposer : {0, 1, 2})   // none, MTP, DFlash
+      for (const int proposer : {0, 1, 2, 3})   // none, MTP, DFlash 2, DSpine
         for (const uint32_t limit : {262144u, 32768u})
-          for (uint32_t n = 1; n <= runtime::SlotDims::kMaxTpSeqs; ++n) plan_pair(backend, kv, proposer, limit, n);
+          for (uint32_t n = 1; n <= runtime::SlotDims::kMaxTpSeqs; ++n)
+            plan_pair(backend, kv, proposer, limit, n, true);
   // Four cards, --parallel replica-tp (auto with several requests): N requests split over two pairs, each pair planned
   // for ceil(N / 2) as above (N = 1 keeps the second pair idle); the most are 2 x kMaxTpSeqs.
   for (const uint32_t total : {1u, 2u, 4u, 8u, 2 * runtime::SlotDims::kMaxTpSeqs}) {
@@ -145,8 +199,8 @@ int main(int argc, char** argv) {
     CHECK(total == 1 ? per_pair == 1 : per_pair == (total + 1) / 2);
     for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
       for (const runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8})
-        for (const int proposer : {0, 1, 2})
-          for (const uint32_t limit : {262144u, 32768u}) plan_pair(backend, kv, proposer, limit, per_pair);
+        for (const int proposer : {0, 1, 2, 3})
+          for (const uint32_t limit : {262144u, 32768u}) plan_pair(backend, kv, proposer, limit, per_pair, false);
   }
   {
     cli::PipelineArgs args;

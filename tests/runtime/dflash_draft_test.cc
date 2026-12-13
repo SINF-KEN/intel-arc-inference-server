@@ -25,6 +25,9 @@
 //      comparisons of gemm_sm stay printed. The forced lists keep the old gate against the twin (the projection's
 //      bar 0, 2's bars); both lists timed as interleaved pairs. The bf16 drafter (only its int8 head moved) keeps the
 //      twin's bars.
+// A DSpine drafter (B70_DSPINE_PACKED_SNAPSHOT, an int4 export with its serial tables) runs its own 16-row case instead:
+//   the projection over 600 positions, a greedy draft at K 15, determinism, K 5 by the control block and a sampled walk,
+//   each against the twin and the f32 judge (dspine_case).
 // It prints the draft list's host-timed replay (one fence; informational - r54.speed is the timed row).
 #include <algorithm>
 #include <chrono>
@@ -110,7 +113,7 @@ dfref::Weights twin_weights(const loader::DFlashCheckpoint& ck, loader::DraftFor
   D.I = d.inter;
   D.V = V;
   D.used = USED;
-  D.M = M;
+  D.M = std::max(d.block, M);   // DSpine's block of 16
   D.ring = D.win = d.max_window();
   D.pb = kd::kAttnPb;
   D.taps = uint32_t(d.taps.size());
@@ -126,7 +129,9 @@ dfref::Weights twin_weights(const loader::DFlashCheckpoint& ck, loader::DraftFor
   D.softcap = d.softcap;
   D.scale = float(1.0 / std::sqrt(double(d.head_dim)));
   D.theta = d.theta;
-  D.causal = false;
+  D.causal = d.dspine();
+  D.dspine = d.dspine();
+  D.code = d.code_size;
   w.fc = host_lin(ck.fc(f));
   w.hidden_norm = ck.hidden_norm();
   w.final_norm = ck.final_norm();
@@ -157,6 +162,18 @@ dfref::Weights twin_weights(const loader::DFlashCheckpoint& ck, loader::DraftFor
     w.pred.assign(ck.codebook(false), ck.codebook(false) + size_t(V) * d.sel_rank);
     w.succ.assign(ck.codebook(true), ck.codebook(true) + size_t(V) * d.sel_rank);
   }
+  if (d.dspine()) {
+    using B = loader::BridgeLinear;
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      w.bread.push_back(host_lin(ck.bridge_linear(B::Read, l)));
+      w.bwrite.push_back(host_lin(ck.bridge_linear(B::Write, l)));
+    }
+    w.bpacked = host_lin(ck.bridge_linear(B::Packed, 0));
+    w.bbias = ck.bridge_bias();
+    const loader::DSpineTables st = ck.serial_tables();
+    w.tg.assign(st.tg, st.tg + size_t(V) * d.sel_rank);
+    w.tsv.assign(st.tsv, st.tsv + size_t(V) * 2 * d.sel_rank);
+  }
   return w;
 }
 
@@ -182,8 +199,8 @@ struct Env {
   }
 };
 
-std::vector<uint16_t> taps_rows(uint32_t pos0, uint32_t n, uint32_t width) {
-  std::vector<uint16_t> t(size_t(M) * width, 0);
+std::vector<uint16_t> taps_rows(uint32_t pos0, uint32_t n, uint32_t width, uint32_t rows = M) {
+  std::vector<uint16_t> t(size_t(rows) * width, 0);
   for (uint32_t r = 0; r < n; ++r) {
     Rng g(1000003ull * (pos0 + r) + 17);
     for (uint32_t i = 0; i < width; ++i) t[size_t(r) * width + i] = dfref::rne(g.uni(3.0f));
@@ -220,18 +237,19 @@ Measure measure(const runtime::dflash::DFlashDraftOut& o, const std::vector<floa
   std::vector<float> es, ts;
   for (uint32_t j = 0; j < K; ++j) {
     for (uint32_t c = 0; c < 16; ++c) {
-      const uint32_t id = o.cand[j][c];
+      const uint32_t id = o.cand_row(j)[c];
       const auto it = std::find(t.cand.begin() + j * 16, t.cand.begin() + (j + 1) * 16, id);
       if (it == t.cand.begin() + (j + 1) * 16) {
         // an engine-only candidate must be at the boundary: its value within 1e-3 of the twin's 16th
-        if (std::fabs(o.unary[j][c] - t.unary[j * 16 + 15]) > 1e-3f * std::fmax(1.0f, std::fabs(t.unary[j * 16 + 15])))
+        if (std::fabs(o.unary_row(j)[c] - t.unary[j * 16 + 15]) >
+            1e-3f * std::fmax(1.0f, std::fabs(t.unary[j * 16 + 15])))
           ++m.sets_bad;
       } else {
-        es.push_back(o.scores[j][c]);
+        es.push_back(o.scores_row(j)[c]);
         ts.push_back(t.scores[size_t(it - t.cand.begin())]);
       }
     }
-    if (o.ids[j] != t.ids[j]) {
+    if (o.id(j) != t.ids[j]) {
       m.walk_at = j;
       // excused only at a near tie of the twin's own choice (sampled: of the Gumbel-noised scores - the device's
       // log / log1p are not correctly rounded)
@@ -242,7 +260,7 @@ Measure measure(const runtime::dflash::DFlashDraftOut& o, const std::vector<floa
                                                                      t.cand[j * 16 + c])));
         return x;
       };
-      const float a = key(t.chosen[j]), bb = key(o.chosen[j]);
+      const float a = key(t.chosen[j]), bb = key(o.chosen_at(j));
       if (std::fabs(a - bb) <= 1e-4f * std::fmax(1.0f, std::fabs(a))) {
         ++m.near;
         break;   // the walks diverge from here
@@ -262,7 +280,7 @@ int compare_draft(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::
                   const char* what) {
   const runtime::dflash::DFlashDraftOut& o = *b.readback();
   const dfref::DraftOut t = dfref::draft(tw, dfref::Numerics::Engine, ring, rope, anchor, p, K, T, seed);
-  const Measure m = measure(o, e.read<float>(b.h, size_t(M) * H), t, p, K, T, seed);
+  const Measure m = measure(o, e.read<float>(b.h, size_t(b.draft_rows) * H), t, p, K, T, seed);
   std::printf("%s (p %u, K %u, T %.1f): rows cos %.7f, scores cos %.7f, top-16 sets %s, walk %s%s (sets and walk "
               "recorded)\n", what, p, K, double(T), m.hc, m.sc, m.sets_bad ? "DIFF" : "=", m.walk_bad ? "DIFF" : "=",
               m.near ? " (a near tie)" : "");
@@ -294,7 +312,9 @@ void fill_f32(dfref::Lin& l) {
 }
 dfref::Weights judge_weights(const dfref::Weights& tw) {
   dfref::Weights j = tw;
-  for (dfref::Lin* l : {&j.fc, &j.sel, &j.head}) fill_f32(*l);
+  for (dfref::Lin* l : {&j.fc, &j.sel, &j.head, &j.bpacked}) fill_f32(*l);
+  for (dfref::Lin& l : j.bread) fill_f32(l);
+  for (dfref::Lin& l : j.bwrite) fill_f32(l);
   for (dfref::Layer& y : j.layers)
     for (dfref::Lin* l : {&y.qkv, &y.o, &y.gate_up, &y.down, &y.akp, &y.mkp}) fill_f32(*l);
   return j;
@@ -358,6 +378,123 @@ std::vector<float> ring_rows(const dfref::Ring& r, const dfref::Dims& d, uint32_
   return v;
 }
 
+// DSpine (an int4 export of tencent/Qwen3.8-27B-DSpine-b16 with its serial tables): the 16-row lists beside the
+// synthetic target and its 2-bit candidate copy. One draft against the twin (Numerics::Engine: the int4 linears'
+// contracted order, the scalar attention part) and the f32 judge (Numerics::Reference); the twin takes the exact top 16
+// where the engine rescores the 2-bit pass's 80, so a set may differ at its boundary. Returns failures.
+int spine_compare(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::Weights& tw, const dfref::Weights& tj,
+                  const dfref::Ring& ring, const std::vector<float>& rope, uint32_t anchor, uint32_t p, uint32_t K,
+                  float T, uint64_t seed, const runtime::Control& c, const char* what) {
+  const runtime::dflash::DFlashDraftOut& o = *b.readback();
+  const std::vector<float> h = e.read<float>(b.h, size_t(b.draft_rows) * H);
+  const Measure m = measure(o, h, dfref::draft(tw, dfref::Numerics::Engine, ring, rope, anchor, p, K, T, seed), p, K,
+                            T, seed);
+  const Measure j = measure(o, h, dfref::draft(tj, dfref::Numerics::Reference, ring, rope, anchor, p, K, T, seed), p,
+                            K, T, seed);
+  std::printf("%s (p %u, K %u, T %.1f): against the twin rows cos %.7f, scores cos %.7f, sets off %d, walk to %u%s; "
+              "against the f32 judge rows cos %.7f, scores cos %.7f, sets off %d, walk to %u%s\n", what, p, K, double(T),
+              m.hc, m.sc, m.sets_bad, m.walk_at, m.near ? " (a near tie)" : "", j.hc, j.sc, j.sets_bad, j.walk_at,
+              j.near ? " (a near tie)" : "");
+  int bad = 0;
+  // the rows only steer acceptance: the int4 export's rows sit at 0.9998955 against the twin and 0.9996205 against
+  // the f32 judge, and its ids a round against the bf16 drafter's are 0.2 to 1.5 % lower (greedy tree of 15 5.46
+  // against 5.47, T 0.7 5.23 against 5.31)
+  bad += m.hc < 0.9998 || m.sc < 0.9999 || j.hc < 0.9995 || j.sc < 0.9999;
+  bad += m.walk_bad;
+  bad += o.k != K || o.anchor != anchor || o.pos != p;
+  for (uint32_t i = 0; i < K; ++i) bad += c.wide_cur[1 + i] != o.id(i);
+  return bad;
+}
+
+// DSpine's lists end to end:
+//   1. 600 positions of taps projected 16 a replay;
+//   2. a draft at p 600, anchor 1234, K 15, greedy: spine_compare; the drafts in ctrl.wide_cur[1..15];
+//   3. determinism: a second replay's readback is bitwise the first's;
+//   4. K 5 by the control block alone;
+//   5. a sampled walk (T 0.7, a 64-bit seed).
+int dspine_case(Env& e, const std::string& snap, const loader::DFlashCheckpoint& ck, const model::ModelDesc& q,
+                const std::vector<uint16_t>& embed, const l0::Mem& embed_d, const std::vector<int8_t>& head_q,
+                const std::vector<float>& head_s, const loader::DeviceWeight& head_d) {
+  const model::DFlashDesc& d = ck.desc();
+  const uint32_t SM = d.block;
+  std::printf("== drafter DSpine W4A16 packed\n");
+  loader::DFlashWeights w = loader::load_drafter(e.ctx, snap, q, V, embed_d, loader::DraftFormat::Int4G64);
+  size_t cand_bytes = 0;
+  w.candidate_head = loader::candidate_head2(e.ctx, head_d, cand_bytes);
+  dfref::Weights tw = twin_weights(ck, loader::DraftFormat::Int4G64);
+  tw.embed = embed;
+  tw.mask_row.resize(H);
+  for (uint32_t i = 0; i < H; ++i) tw.mask_row[i] = dfref::bf(embed[size_t(d.mask_id) * H + i]);
+  tw.head.K = H;
+  tw.head.N = V;
+  tw.head.i8 = head_q;
+  tw.head.scales = head_s;
+  const dfref::Weights tj = judge_weights(tw);
+
+  runtime::dflash::DFlashTarget t;
+  t.embed = &embed_d;
+  t.head = &head_d;
+  t.vocab_rows = V;
+  t.vocab_used = USED;
+  runtime::dflash::DFlashBuffers b(e.ctx, d, w.target_hidden, V, 8192, w.format, true, false, SM);
+  l0::Mem control(e.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  std::memset(control.ptr(), 0, sizeof(runtime::Control));
+  runtime::CapturedStep draft = runtime::dflash::build_dflash_draft(e.ctx, w, t, b, control);
+  runtime::CapturedStep proj = runtime::dflash::build_dflash_project(e.ctx, w, b);
+  std::printf("launches: draft %zu, projection %zu\n", draft.kernel_count, proj.kernel_count);
+
+  // 1. the projection
+  const uint32_t P = 600, width = d.fc_k(w.target_hidden);
+  for (uint32_t pos = 0; pos < P; pos += SM) {
+    const uint32_t n = std::min(SM, P - pos);
+    const std::vector<uint16_t> rows = taps_rows(pos, n, width, SM);
+    e.imm.copy(b.taps.ptr(), rows.data(), rows.size() * 2);
+    b.ctl()->proj_pos = pos;
+    b.ctl()->proj_n = n;
+    e.run(proj);
+  }
+  const dfref::Ring ring = read_ring(e, b);
+  const std::vector<float> rope = dfref::rope_table(d.theta, d.head_dim, 8192 + SM);
+  int bad = 0;
+
+  // 2. a greedy draft at K 15
+  runtime::Control* c = control.as<runtime::Control>();
+  c->pos = P;
+  c->n_active = 1;
+  c->wide_cur[0] = 1234;
+  b.ctl()->k = 15;
+  b.ctl()->temperature = 0.0f;
+  auto t0 = std::chrono::steady_clock::now();
+  e.run(draft);
+  const double ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  bad += spine_compare(e, b, tw, tj, ring, rope, 1234, P, 15, 0.0f, 0, *c, "greedy");
+  const runtime::dflash::DFlashDraftOut first = *b.readback();
+
+  // 3. determinism
+  t0 = std::chrono::steady_clock::now();
+  e.run(draft);
+  const double ms2 = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const bool same = std::memcmp(&first, b.readback(), sizeof first) == 0;
+  std::printf("replay: readback %s; the draft list %.3f / %.3f ms (host-timed, one fence)\n",
+              same ? "bitwise identical" : "DIFFERS", ms, ms2);
+  bad += !same;
+
+  // 4. K 5 by the control block alone
+  b.ctl()->k = 5;
+  e.run(draft);
+  bad += spine_compare(e, b, tw, tj, ring, rope, 1234, P, 5, 0.0f, 0, *c, "K 5");
+
+  // 5. a sampled walk
+  const uint64_t seed = 0x123456789ABCDEFull;
+  b.ctl()->k = 15;
+  b.ctl()->temperature = 0.7f;
+  b.ctl()->seed_lo = uint32_t(seed);
+  b.ctl()->seed_hi = uint32_t(seed >> 32);
+  e.run(draft);
+  bad += spine_compare(e, b, tw, tj, ring, rope, 1234, P, 15, 0.7f, seed, *c, "sampled");
+  return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -399,6 +536,11 @@ int main(int argc, char** argv) {
                               std::make_unique<l0::Mem>(e.upload(head_s.data(), head_s.size() * 4)),
                               {H, V, 1, 0}, model::WeightKind::Int8};
   const model::DFlashDesc& d = ck.desc();
+  if (d.dspine()) {
+    const int bad = dspine_case(e, snap, ck, q, embed, embed_d, head_q, head_s, head_d);
+    std::printf("dflash_draft_test: %s\n", bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+  }
   const std::vector<float> rope = dfref::rope_table(d.theta, d.head_dim, 8192 + M);
   int bad = 0;
 

@@ -51,6 +51,10 @@ class TapSink {
   virtual ~TapSink() = default;
   // The largest K one draft makes (the verify lists then go up to M = max_k() + 1 <= 8 rows).
   virtual uint32_t max_k() const = 0;
+  // A block of 16 (DSpine): the draft list reads its anchor from Control::wide_cur[0] (which the engine keeps equal to
+  // cur_token[0] before a draft) and writes its drafts to wide_cur[1..k] - the first 7 to cur_token[1..7] too; k 8..15
+  // verify on the 16-row tap list.
+  virtual bool wide_block() const { return false; }
   // The target layers whose OUTPUT is tapped (ascending, each < the target's layer count), and the tap buffer:
   // bf16 [8][tap_layers().size()][target hidden].
   virtual const std::vector<uint32_t>& tap_layers() const = 0;
@@ -84,6 +88,9 @@ class TapDrafter : public TapSink {
   // and the readback (per draft row its id, its 16 candidates and their scores: the draft distribution q).
   // Throws unless the drafter can draft k at e's pos (k <= e.max_verify_k()).
   virtual const dflash::DFlashDraftOut& draft(Engine& e, uint32_t k, float temperature, uint64_t seed) = 0;
+  // A block of 16 whose draft carries a tree's table (DSpine: DFlashDraftOut::pair) holds the target's tree list's
+  // saved GDN states (TapVerify::tree_scratch); null: no tree list.
+  virtual const l0::Mem* tree_scratch() const { return nullptr; }
 
   // the same proposer beside a target that is not a runtime::Engine.
   // attach_target captures the draft list once against `target` (its embedding and head on the drafter's device) and

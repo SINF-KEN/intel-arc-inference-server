@@ -60,6 +60,24 @@ float bf(uint16_t h) {
   std::memcpy(&f, &u, 4);
   return f;
 }
+// q's split as df_qkv_prep writes it after the fp32 rows (the DPAS part reads it): bf16 hi, mid, lo
+// [M / 8][NH][HD / 16][3][8][16].
+std::vector<uint16_t> q_split(const std::vector<float>& q) {
+  std::vector<uint16_t> s(q.size() * 3);
+  for (uint32_t r = 0; r < kM; ++r)
+    for (uint32_t h = 0; h < kNH; ++h)
+      for (uint32_t d = 0; d < kHD; ++d) {
+        const float x = q[(size_t(r) * kNH + h) * kHD + d];
+        const uint16_t hi = to_bf(x);
+        const float r1 = x - bf(hi);
+        const uint16_t mid = to_bf(r1);
+        const size_t at = (((size_t(r / 8) * kNH + h) * (kHD / 16) + d / 16) * 3 * 8 + r % 8) * 16 + d % 16;
+        s[at] = hi;
+        s[at + 8 * 16] = mid;
+        s[at + 2 * 8 * 16] = to_bf(r1 - bf(mid));
+      }
+  return s;
+}
 void upload(l0::Context& ctx, void* dev, const void* host, size_t bytes) {
   l0::CmdList c = l0::CmdList::immediate(ctx);
   c.copy(dev, host, bytes);
@@ -111,7 +129,7 @@ int main(int argc, char** argv) {
   for (auto& x : q_h) x = uni(rng) * 2.0f;
   for (auto& x : kb_h) x = uni(rng);
   for (auto& x : vb_h) x = uni(rng);
-  l0::Mem q(ctx, l0::MemKind::Device, q_n * 4), kb(ctx, l0::MemKind::Device, kb_n * 4),
+  l0::Mem q(ctx, l0::MemKind::Device, q_n * 10), kb(ctx, l0::MemKind::Device, kb_n * 4),
       vb(ctx, l0::MemKind::Device, kb_n * 4);
   l0::Mem part(ctx, l0::MemKind::Device, size_t(kNH) * kTGT * kM * kPart * 4);
   l0::Mem out(ctx, l0::MemKind::Device, size_t(kM) * kNH * kHD * 2);
@@ -242,6 +260,8 @@ int main(int argc, char** argv) {
   };
   auto set_inputs = [&](const std::vector<float>& qs, const std::vector<float>& kbs, const std::vector<float>& vbs) {
     upload(ctx, q.ptr(), qs.data(), q_n * 4);
+    const std::vector<uint16_t> split = q_split(qs);
+    upload(ctx, static_cast<uint8_t*>(q.ptr()) + q_n * 4, split.data(), q_n * 6);
     upload(ctx, kb.ptr(), kbs.data(), kb_n * 4);
     upload(ctx, vb.ptr(), vbs.data(), kb_n * 4);
   };

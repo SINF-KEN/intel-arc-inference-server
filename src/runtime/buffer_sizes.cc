@@ -240,7 +240,7 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
 }
 
 MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
-                       KvCache kv, uint32_t slots, uint32_t seqs) {
+                       KvCache kv, uint32_t slots, uint32_t seqs, bool pending) {
   if (slots < kSlots || slots > kMaxSlots)
     throw std::invalid_argument("runtime::MtpDims::sizes: " + std::to_string(slots) +
                                 " GDN state slots is outside [" + std::to_string(kSlots) + ", " +
@@ -251,8 +251,8 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
                                 ", each with kSlots GDN states)");
   MtpSizes s{};
   s.hctl = sizeof(Control);
-  // every further sequence's kSlots states after the first's slots - 1.
-  s.gdn_spec = (size_t{slots - 1} + size_t{slots} * (seqs - 1)) * gdn_state_bytes(desc);
+  // every further sequence's kSlots states after the first's slots - 1; none on the pending rows.
+  if (!pending) s.gdn_spec = (size_t{slots - 1} + size_t{slots} * (seqs - 1)) * gdn_state_bytes(desc);
   s.kv_k = kv_layout(max_len, desc, 1, kv).bytes();   // the head's own (17th) KV layer
   s.kv_v = s.kv_k;
   s.hh = size_t{hh_rows(seqs)} * desc.hidden * kBf16;
@@ -263,7 +263,8 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
 
 MtpSizes MtpDims::tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv,
                            uint32_t seqs) {
-  MtpSizes s = sizes(max_len, card, kv, kSlots, seqs);
+  // a tp card's lists keep every sequence's delta-net rows pending (TpEngine)
+  MtpSizes s = sizes(max_len, card, kv, kSlots, seqs, true);
   s.kv_k = kv_layout(max_len, head, 1, kv).bytes();   // the head's layer at its own kv heads
   s.kv_v = s.kv_k;
   return s;
@@ -308,19 +309,34 @@ size_t SlotDims::rows_table_at(uint32_t seqs) { return rows_control_at(seqs) + 4
 size_t SlotDims::head_table_at(uint32_t seqs) { return rows_table_at(seqs) + kTable; }
 size_t SlotDims::draft_table_at(uint32_t seqs) { return head_table_at(seqs) + kTable; }
 
+bool EngineDims::deferred(const model::ModelDesc& desc) {
+  return desc.gdn_layers == 48 && desc.gdn_k_heads == kernels::kRefGdnKHeads &&
+         desc.gdn_v_heads == kernels::kRefGdnVHeads;
+}
+
 EngineSizes EngineDims::sizes(const model::ModelDesc& desc, KvCache kv, uint32_t seqs, bool mtp,
-                              bool drafter, bool debug_tap) {
+                              bool drafter, bool debug_tap, size_t drafter_ring) {
   EngineSizes s;
   if (debug_tap) s.tap = size_t{desc.layers} * desc.hidden * kBf16;
-  // several sequences beside a drafter keep their committed rows pending (below), not in states.
-  if (drafter && seqs == 1) s.df_slots = TapVerifyDims::gdn_spec_bytes(desc);
+  // The shapes kernels::gdn_defer_built names (engine.cc holds the parities equal to the kernels').
+  const bool qwen = deferred(desc);
+  // several sequences beside a drafter keep their committed rows pending (below), not in states. One sequence's
+  // lists on the pending rows read no slot: what is left is save_state's staging (Engine::state_bytes), 0.224 GB with
+  // DFlash 2 and 0.350 GB with DSpine in place of 1.057 GB.
+  if (drafter && seqs == 1)
+    s.df_slots = qwen ? gdn_state_bytes(desc) + PersistentDims::sizes(0, desc).conv_ring + drafter_ring
+                      : TapVerifyDims::gdn_spec_bytes(desc);
+  // every sequence's MTP lists on the pending rows read no GDN slot (MtpDims::sizes' `pending`): what is left of the
+  // slots is one staging a mid-prompt snapshot shares - the GDN state, the conv ring and hh row 0
+  // (Engine::state_bytes), then the head's KV row (K and V) that save_kv stages - 0.182 GB in place of 3 states a
+  // sequence (0.453 GB one request, 1.812 GB four).
+  if (mtp && qwen)
+    s.snap_stage = gdn_state_bytes(desc) + PersistentDims::sizes(0, desc).conv_ring + size_t{desc.hidden} * kBf16 +
+                   2 * kv_layout(1, desc, 1, kv).pos_bytes();
   if ((mtp || drafter) && desc.hidden == 5120 && desc.gdn_layers == 48) s.head_gate = 64;   // Qwen3.8
   // One sequence with a proposer; several with the MTP head or a drafter, each its
   // own pending rows (a lone request's verify lists the one-slot engine's), no deep lists.
   if (!(mtp || drafter)) return s;
-  // The shapes kernels::gdn_defer_built names (engine.cc holds the parities equal to the kernels').
-  const bool qwen = desc.gdn_layers == 48 && desc.gdn_k_heads == kernels::kRefGdnKHeads &&
-                    desc.gdn_v_heads == kernels::kRefGdnVHeads;
   if (qwen) s.gdn_pend = size_t{seqs} * 2 * MtpDims::kGdnPendParity;
   if (seqs != 1) return s;
   if (qwen && mtp && kv == KvCache::Bf16) {

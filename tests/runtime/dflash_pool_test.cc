@@ -5,9 +5,10 @@
 // agreeing prefix, commit). Its record: the ids, and after the last iteration the drafter session's ring and taps, and
 // the slot's live GDN state - each hashed.
 //
-//   A   the session in a one-slot engine (max_len 40960, the pool's positions: the same attention builds): the
-//       reference.
-//   B1  a slot alone is the one-slot engine: in an engine of 4 sequences up to 16384 sharing a KV page pool of 20
+//   A   the session on slot 0 of an engine of several sequences (B1's): the reference. A one-slot engine binds the
+//       measured attention table, a pool its one form at every M (runtime/verify_attn.h, pool_attn), so they round
+//       apart by design.
+//   B1  a slot alone is A: in another engine of 4 sequences up to 16384 sharing a KV page pool of 20
 //       pages, the session in every slot gives A's record bitwise (slot 0 binds today's 8-state lists over
 //       its pages, a further slot its 4-state lists - the same kernels and arithmetic over its own state, session
 //       and KV).
@@ -23,9 +24,13 @@
 //       verify decides every token).
 //   B6  a row step beside the drafter: verify_rows of B5's runs, the greedy commits, ONE rows projection - the ring
 //       rows it stored for each slot against the same verify done alone (verify(3) + commit) from the same state:
-//       worst row cosine >= 0.999 (the row kernels round as the small-batch GEMMs do).
-//   B7  the batched session: slots 1 and 2, 24 iterations of batched draft + row step + commit each, against A's ids -
-//       the first difference printed (the row kernels' rounding; judged at the server).
+//       worst row cosine >= 0.999, bitwise or not printed (the drafter's projection lists round apart; its ring
+//       only steers drafting).
+//   B7  the batched session: slots 1 and 2, 24 iterations of batched draft + row step + commit each, against A's
+//       record (A runs slot 0's own lists): the ids and the GDN state bitwise (a pool binds one form a role in
+//       every list of the target), the drafter session printed (B6's).
+//   B9  each slot's session on its row steps alone (draft_rows and verify_rows of its one run) against A's record:
+//       B7's bar (a slot's own lists against its row steps).
 //   B8  (a drafter with the batched pass at four blocks: the int4 drafter with the candidate head)
 //       four slots at different positions, K = 7 each: (a) every block of the 32-row pass bitwise the same slot's run
 //       through the 8-row batched list alone (ids, candidates, head logits, scores); (b) against each slot's own draft
@@ -205,17 +210,17 @@ std::string pages_str(const std::vector<uint32_t>& v) {
 //       another sequence that iterates beside it;
 //   P2  a sequence's reset gives its pages back, every byte zero, and the next session on them gives A's record;
 //   P4  a prompt over three pages on sequence 1 (two prompt chunks, the drafter's window projected at its end) gives
-//       the one-slot engine's record bitwise; P5 the same prompt in calls of 2048 ids (the scheduler's chunks).
+//       A's record bitwise; P5 the same prompt in calls of 2048 ids (the scheduler's chunks).
 int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsnap, const std::vector<uint32_t>& prompt,
               const std::vector<uint32_t>& longer) {
   constexpr uint32_t P = runtime::kKvPage;
   Record ref, ref_long;
   {
-    Rig r(ctx, snap, dsnap, {kPoolPages * P});
+    Rig r(ctx, snap, dsnap, std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
     ref = session(r, 0, prompt);
-    print("A  one slot", ref);
+    print("A  slot 0 of a pool", ref);
     ref_long = session(r, 0, longer);
-    print("A  one slot, the longer prompt", ref_long);
+    print("A  slot 0 of a pool, the longer prompt", ref_long);
   }
   Rig r(ctx, snap, dsnap, std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
   runtime::Engine& e = *r.e;
@@ -234,7 +239,7 @@ int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsna
     const Record x = session(r, q, prompt);
     const bool same = x == ref;
     std::printf("P1 sequence %u in order (pages %s): %s\n", q, pages_str(e.pool_pages_of(q)).c_str(),
-                same ? "bitwise the one-slot engine" : "DIFFERS");
+                same ? "bitwise A" : "DIFFERS");
     ok &= same;
   }
   {   // P1 reversed: sequences 1..3 take a page each and give them back - the next three come out reversed
@@ -272,7 +277,7 @@ int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsna
     const Record x0 = finish(r, 0, a), x1 = finish(r, 1, b);
     const bool same = x0 == ref && x1 == ref;
     std::printf("P1 interleaved (pages %s and %s): %s\n", pages_str(e.pool_pages_of(0)).c_str(),
-                pages_str(e.pool_pages_of(1)).c_str(), same ? "PASS (both bitwise the one-slot engine)" : "FAIL");
+                pages_str(e.pool_pages_of(1)).c_str(), same ? "PASS (both bitwise A)" : "FAIL");
     ok &= same;
   }
   {   // P2
@@ -295,7 +300,7 @@ int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsna
     const Record x = session(r, 1, longer);
     const bool same = x == ref_long;
     std::printf("P4 %zu ids on sequence 1 (pages %s): %s\n", longer.size(), pages_str(e.pool_pages_of(1)).c_str(),
-                same ? "bitwise the one-slot engine" : "DIFFERS");
+                same ? "bitwise A" : "DIFFERS");
     ok &= same;
     reset_all();
     print("P5 the same in calls of 2048 ids", session(r, 1, longer, runtime::kKvPage));
@@ -574,9 +579,9 @@ int main(int argc, char** argv) {
 
   Record ref;
   {   // A
-    Rig r(ctx, snap, dsnap, {kPoolPages * runtime::kKvPage});
+    Rig r(ctx, snap, dsnap, std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
     ref = session(r, 0, prompt);
-    print("A  one slot", ref);
+    print("A  slot 0 of a pool", ref);
   }
 
   Rig r(ctx, snap, dsnap, std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
@@ -585,7 +590,7 @@ int main(int argc, char** argv) {
   for (uint32_t q = 0; q < kSeqs; ++q) {
     const Record x = session(r, q, prompt);
     const bool same = x == ref;
-    std::printf("B1 slot %u: %s\n", q, same ? "bitwise the one-slot engine" : "DIFFERS");
+    std::printf("B1 slot %u: %s\n", q, same ? "bitwise A" : "DIFFERS");
     print("   ", x);
     ok &= same;
   }
@@ -605,7 +610,7 @@ int main(int argc, char** argv) {
     }
     const Record x1 = finish(r, 1, a), x2 = finish(r, 2, b);
     const bool same = x1 == ref && x2 == ref, still = r.slot_hash(0) == z0;
-    std::printf("B2 slots 1 and 2 in turn: %s; slot 0's bytes %s\n", same ? "both bitwise the one-slot engine" : "DIFFER",
+    std::printf("B2 slots 1 and 2 in turn: %s; slot 0's bytes %s\n", same ? "both bitwise A" : "DIFFER",
                 still ? "unchanged" : "MOVED");
     ok &= same && still;
   }
@@ -765,6 +770,7 @@ int main(int argc, char** argv) {
       const std::vector<uint16_t> got = ring_rows(q, pos, j + 1);
       const size_t row_n = got.size() / (j + 1);
       double worst = 1;
+      const bool bitwise = got == lone_ring[q];
       for (uint32_t i = 0; i <= j; ++i) {
         double ab = 0, aa = 0, bb = 0;
         for (size_t x = 0; x < row_n; ++x) {
@@ -776,8 +782,8 @@ int main(int argc, char** argv) {
         }
         worst = std::min(worst, ab / std::sqrt(aa * bb));
       }
-      std::printf("B6 slot %u: %u rows committed, the rows projection's ring rows against alone: worst cos %.6f\n", q,
-                  j + 1, worst);
+      std::printf("B6 slot %u: %u rows committed, the rows projection's ring rows against alone: %s (worst cos %.6f)\n",
+                  q, j + 1, bitwise ? "bitwise" : "DIFFER", worst);
       b6 &= worst >= 0.999;
     }
     std::printf("B6: %s\n", b6 ? "ok" : "WRONG");
@@ -817,13 +823,48 @@ int main(int argc, char** argv) {
         r0 += k + 1;
       }
     }
-    r.e->flush_projection();
-    for (const auto* x : {&a, &b}) {
-      size_t n = std::min(x->size(), ref.ids.size()), same = 0;
-      while (same < n && (*x)[same] == ref.ids[same]) ++same;
-      std::printf("B7 slot %u: %zu ids, the first %zu equal A's%s\n", x == &a ? 1u : 2u, x->size(), same,
-                  same == n ? " (all)" : "");
+    bool b7 = true;
+    for (uint32_t q : {1u, 2u}) {
+      const Record x = finish(r, q, q == 1 ? a : b);
+      size_t n = std::min(x.ids.size(), ref.ids.size()), same = 0;
+      while (same < n && x.ids[same] == ref.ids[same]) ++same;
+      std::printf("B7 slot %u: %zu ids, the first %zu equal A's%s; session %s, GDN state %s\n", q, x.ids.size(), same,
+                  same == n ? " (all)" : "", x.session == ref.session ? "A's" : "DIFFERS",
+                  x.state == ref.state ? "A's" : "DIFFERS");
+      b7 &= x.ids == ref.ids && x.state == ref.state;
     }
+    std::printf("B7: %s\n", b7 ? "ok" : "WRONG");
+    ok &= b7;
+  }
+
+  {   // B9: each slot's row steps alone against A (its own lists)
+    bool b9 = true;
+    for (uint32_t q : {1u, 2u}) {
+      start(r, q, prompt);
+      std::vector<uint32_t> ids;
+      for (uint32_t it = 0; it < kIters; ++it) {
+        r.e->select(q);
+        const uint32_t k = std::min(kK, r.e->max_verify_k());
+        ids.push_back(r.e->control()->cur_token[0]);
+        r.d->draft_rows(*r.e, {{q, k, 0.0f, 0}});
+        const runtime::dflash::DFlashDraftOut& o = r.d->readback(q);
+        const std::vector<uint32_t> drafts(o.ids, o.ids + o.k);
+        r.e->verify_rows({{q, k}});
+        const uint32_t* got = r.e->rows_ids();
+        uint32_t j = 0;
+        while (j < k && drafts[j] == got[j]) ++j;
+        for (uint32_t t = 0; t < j; ++t) ids.push_back(drafts[t]);
+        r.e->select(q);
+        r.e->commit(j, got[j], /*defer_projection=*/true);
+      }
+      const Record x = finish(r, q, std::move(ids));
+      std::printf("B9 slot %u alone on its row steps: ids %s, session %s, GDN state %s\n", q,
+                  x.ids == ref.ids ? "A's" : "DIFFER", x.session == ref.session ? "A's" : "DIFFERS",
+                  x.state == ref.state ? "A's" : "DIFFERS");
+      b9 &= x.ids == ref.ids && x.state == ref.state;
+    }
+    std::printf("B9: %s\n", b9 ? "ok" : "WRONG");
+    ok &= b9;
   }
 
   const bool wide = r.d->draft_rows_max() >= 32;

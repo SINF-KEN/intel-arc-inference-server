@@ -34,16 +34,17 @@
 # torch sees the card (the d1 venv's torch is the CPU build) with d1_ref's packages, and runs under the card's lock
 # (B70_CARD_RUN, as quantize_qwen4exp.sh).
 #
-# AutoRound: our clone AR_REPO (~/auto-round) at the pinned AR_COMMIT (18b2809c, branch local-patches: upstream
-# intel/auto-round main + the cached-OpenCodeInstruct commit + the MoE expert recompute commit; version 0.18.0),
-# installed by tools/quantize/ar_pin.sh beside VENVPY without a patch (AR_PATCH=0). Recorded in the file's header.
+# AutoRound: the latest of our clone AR_REPO (~/auto-round), branch AR_REF (local-patches-v2: upstream
+# intel/auto-round main + our local commits), resolved to a hash by tools/quantize/ar_latest.sh when the run begins
+# and kept for it ($OUT/ar_commit; a run never switches AutoRound - AR_COMMIT=<hash> resumes it), installed by
+# tools/quantize/ar_pin.sh beside VENVPY without a patch (AR_PATCH=0). Recorded in the file's header.
 # VENVPY (default $B70_DATA/venvs/d1: d1_ref's venv, tools/oracle/d1_requirements.txt) also needs AutoRound's own
 # packages once: uv pip install --python $VENVPY accelerate datasets py-cpuinfo pydantic (ar_pin.sh names what is
 # missing).
 #
 # Overridables (environment): MODEL (LiquidAI/d1-Omni-2B or a snapshot dir), QUANT_ROOT ($B70_DATA/quant), OUT
 # (default: the run `current` points at, else QUANT_ROOT/d1-Omni-2B-W8A8-<date>), THREADS (22), SEED (42), CARD (1),
-# RAM_CAP_GB (64), VENVPY, AR_REPO, AR_COMMIT, LOGDIR ($B70_DATA/logs/d1-quant).
+# RAM_CAP_GB (64), VENVPY, AR_REPO, AR_REF, AR_COMMIT, LOGDIR ($B70_DATA/logs/d1-quant).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"         # tools/
@@ -63,9 +64,7 @@ THREADS="${THREADS:-22}"
 SEED="${SEED:-42}"
 CARD="${CARD:-1}"
 RAM_CAP_GB="${RAM_CAP_GB:-64}"
-AR_REPO="${AR_REPO:-$HOME/auto-round}"
-AR_COMMIT="${AR_COMMIT:-18b2809cd913ac7d9cc15c97da2b5ad006169d66}"
-AR_PATCH=0
+. "$HERE/quantize/ar_latest.sh"     # AR_COMMIT = the latest AutoRound (branch AR_REF of AR_REPO), see there
 CURRENT="$QUANT_ROOT/d1-current"
 STAGES=(quant check)
 
@@ -93,9 +92,7 @@ snapshot() {   # MODEL -> its snapshot directory (refs/main of the HF cache entr
 
 env_py() {     # AutoRound at AR_COMMIT beside VENVPY; sets PKG, PYTHONPATH (the tree for tools.oracle)
   [ -x "$VENVPY" ] || die "VENVPY=$VENVPY is not an executable python"
-  [ -d "$AR_REPO/.git" ] || die "AR_REPO=$AR_REPO is not a git clone"
-  export AR_COMMIT AR_REPO AR_PATCH
-  export AR_BASE; AR_BASE=$(git -C "$AR_REPO" rev-parse --verify -q "$AR_COMMIT^" || echo "?")
+  ar_resolve || exit 2
   local here_save="$PWD"
   . "$HERE/quantize/ar_pin.sh"      # cd /tmp (ar_pin's rule: no auto-round checkout as cwd)
   cd "$here_save"
@@ -140,8 +137,9 @@ run_stages() {
   SNAP=$(snapshot)
   env_py
   mkdir -p "$OUT"
+  ar_run_guard "$OUT" || exit 2
   echo "quantize_d1: $(date -u +%FT%TZ) MODEL=$MODEL ($SNAP) OUT=$OUT ITERS=$ITERS NSAMPLES=$NSAMPLES" \
-       "SEQLEN=$SEQLEN BATCH=$BATCH DEVICE=$DEVICE THREADS=$THREADS SEED=$SEED auto-round $AR_COMMIT (base ${AR_BASE:0:8})"
+       "SEQLEN=$SEQLEN BATCH=$BATCH DEVICE=$DEVICE THREADS=$THREADS SEED=$SEED auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
   for s in "${STAGES[@]}"; do
     [ "$s" = "$from" ] && hit=1
     if [ -n "$only" ] && [ "$s" != "$only" ]; then continue; fi

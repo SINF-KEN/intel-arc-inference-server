@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
   // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
   std::printf("gdn scan entry: %s\n", scan_entry);
   // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8 (645 + 129).
-  CHECK_EQ(eng.step().kernel_count, size_t(12) * kLayers + 6);   // decode is untouched
+  CHECK_EQ(eng.step().kernel_count + eng.step().folded_launches, size_t(12) * kLayers + 6);   // decode is untouched
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   const size_t gdn_stride = kGdnElems * sizeof(float);
   CHECK_EQ(eng.buffers().gdn_state.size(), gdn_stride * kGdnLayers);

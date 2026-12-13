@@ -71,7 +71,7 @@ struct Dflash2Keys {
 }  // namespace
 
 bool is_dflash_architecture(const std::string& a) {
-  return a == "DFlashDraftModel" || a == "DFlash2DraftModel" || a == kDSparkArchitecture;
+  return a == "DFlashDraftModel" || a == "DFlash2DraftModel" || a == kDSparkArchitecture || a == kDSpineArchitecture;
 }
 
 bool DFlashDesc::all_sliding() const {
@@ -89,6 +89,7 @@ namespace {
 // The vLLM forms' body (config_from_dict): DFlash / DFlash 2.
 DFlashDesc vllm_desc_from_config(const Value& c, const std::string& architecture);
 DFlashDesc dspark_desc_from_config(const Value& c);
+DFlashDesc dspine_desc_from_config(const Value& c);
 }  // namespace
 
 DFlashDesc dflash_desc_from_config(const Value& c) {
@@ -96,8 +97,9 @@ DFlashDesc dflash_desc_from_config(const Value& c) {
   const Value* arch = opt(c, "architectures");
   if (!arch || !arch->is_array() || arch->arr().empty() || !arch->arr()[0].is_string() ||
       !is_dflash_architecture(arch->arr()[0].str()))
-    refuse("architectures[0] must be DFlashDraftModel or DFlash2DraftModel");
+    refuse("architectures[0] must be DFlashDraftModel, DFlash2DraftModel, DSparkDraftModel or DSpineDraftModel");
   if (arch->arr()[0].str() == kDSparkArchitecture) return dspark_desc_from_config(c);
+  if (arch->arr()[0].str() == kDSpineArchitecture) return dspine_desc_from_config(c);
   return vllm_desc_from_config(c, arch->arr()[0].str());
 }
 
@@ -284,6 +286,77 @@ DFlashDesc dspark_desc_from_config(const Value& c) {
     d.conf_in = d.hidden + (bool_or(c, "confidence_head_with_markov", false) ? rank : 0);
   return d;
 }
+
+// DSpine: config.py's checks (DraftConfig.from_dict), then block_size, the mask id and the taps mapped into the
+// dflash_config vllm_desc_from_config reads (the DFlash v1 body), then the bridge's widths.
+std::string str_or(const Value& o, const char* key, const std::string& dflt) {
+  const Value* v = opt(o, key);
+  if (!v) return dflt;
+  if (!v->is_string()) refuse(std::string(key) + " is not a string");
+  return v->str();
+}
+DFlashDesc dspine_desc_from_config(const Value& c) {
+  const Value* dcp = opt(c, "dflash_config");
+  if (!dcp || !dcp->is_object()) refuse("dflash_config missing: a DSpine drafter names its bridge there");
+  const Value& dc = *dcp;
+  if (!bool_or(dc, "draft_block_causal", false))
+    refuse("dflash_config.draft_block_causal must be true (the block rows attend causally)");
+  if (str_or(dc, "selected_prefix_decode_mode", "") != "serial")
+    refuse("dflash_config.selected_prefix_decode_mode must be serial");
+  if (bool_or(dc, "selected_prefix_terminal", false))
+    refuse("dflash_config.selected_prefix_terminal must be false (the terminal write is disabled)");
+  if (str_or(dc, "selected_prefix_feature_write_mode", "") != "independent")
+    refuse("dflash_config.selected_prefix_feature_write_mode must be independent");
+  if (!bool_or(dc, "selected_prefix_feature_writes", false))
+    refuse("dflash_config.selected_prefix_feature_writes must be true (a write after every layer)");
+  const uint32_t layers = u32(c, "num_hidden_layers");
+  const Value* fl = opt(dc, "selected_prefix_feature_layers");
+  if (!fl || !fl->is_array() || fl->arr().size() != layers)
+    refuse("dflash_config.selected_prefix_feature_layers must list every layer");
+  for (uint32_t i = 0; i < layers; ++i)
+    if (!fl->arr()[i].is_number() || fl->arr()[i].num() != double(i + 1))
+      refuse("dflash_config.selected_prefix_feature_layers must be 1 .. num_hidden_layers in order");
+  const Value* br = opt(dc, "selected_prefix_code_bridge");
+  if (!br || !br->is_object()) refuse("dflash_config.selected_prefix_code_bridge missing");
+  const uint32_t code_size = u32(*br, "code_size"), rank = u32(*br, "rank");
+  if (code_size == 0 || rank == 0) refuse("selected_prefix_code_bridge.code_size / rank must be positive");
+  if (num_or(*br, "eps", 1e-6) != 1e-6)
+    refuse("selected_prefix_code_bridge.eps is not 1e-6 (the bridge kernels bake it)");
+  // The refinement's width: the last-write refine's and the second pass's head_topk, at least one named, all equal.
+  uint32_t top_k = 0;
+  const auto width = [&](uint32_t k, const char* where) {
+    if (k == 0) refuse(std::string(where) + ".head_topk must be positive");
+    if (top_k && k != top_k) refuse("the refinement widths (head_topk) disagree");
+    top_k = k;
+  };
+  if (const Value* rf = opt(dc, "selected_prefix_last_write_refine")) {
+    if (str_or(*rf, "kind", "") != "exact_sender" || u32(*rf, "version") != 1)
+      refuse("selected_prefix_last_write_refine must be kind exact_sender, version 1");
+    width(u32(*rf, "head_topk"), "selected_prefix_last_write_refine");
+  }
+  if (const Value* sp = opt(c, "code_bridge_second_pass")) {
+    if (str_or(*sp, "mode", "") != "serial_table") refuse("code_bridge_second_pass.mode must be serial_table");
+    if (u32(*sp, "first_exact") + 1 != layers)
+      refuse("code_bridge_second_pass.first_exact must be the last layer (the table redoes its write only)");
+    width(u32(*sp, "head_topk"), "code_bridge_second_pass");
+  }
+  if (top_k == 0) refuse("no refinement width: selected_prefix_last_write_refine or code_bridge_second_pass missing");
+
+  Value::Object o = c.obj();
+  Value::Object vdc;
+  vdc["block_size"] = Value::make_num(u32(c, "block_size"));
+  vdc["mask_token_id"] = Value::make_num(u32(dc, "mask_token_id"));
+  const Value* ids = opt(dc, "target_layer_ids");
+  if (!ids) refuse("dflash_config.target_layer_ids missing");
+  vdc["target_layer_ids"] = *ids;
+  o["dflash_config"] = Value::make_obj(std::move(vdc));
+  DFlashDesc d = vllm_desc_from_config(Value::make_obj(std::move(o)), kDSpineArchitecture);
+  d.form = DFlashForm::DSpine;
+  d.code_size = code_size;
+  d.sel_rank = rank;
+  d.sel_top_k = top_k;
+  return d;
+}
 }  // namespace
 
 void check_dflash_target(const DFlashDesc& d, const ModelDesc& t, uint32_t target_vocab_rows) {
@@ -420,6 +493,32 @@ void check_inkling_dflash2(const DFlashDesc& d) {
   if (d.eps != 1e-6f) bad("rms_norm_eps is not 1e-6 (the kernels bake it)");
   if (d.vocab != 201024) bad("vocab_size " + std::to_string(d.vocab) + " is not Inkling's 201024 embedding rows");
   if (d.mask_id >= 200058) bad("mask_token_id " + std::to_string(d.mask_id) + " is not a live token (below 200058)");
+}
+
+void check_qwen38_dspine(const DFlashDesc& d) {
+  auto bad = [](const std::string& what) {
+    throw std::runtime_error("Qwen3.8-27B DSpine drafter: " + what + " - the drafter's kernels are built for "
+                             "tencent/Qwen3.8-27B-DSpine-b16's shapes (kernels::dflash::kQwen38Spine)");
+  };
+  if (!d.dspine()) bad("architectures[0] is " + d.architecture + ", not DSpineDraftModel");
+  if (d.layers != 5) bad("num_hidden_layers " + std::to_string(d.layers) + " is not 5");
+  if (d.hidden != 5120) bad("hidden_size " + std::to_string(d.hidden) + " is not 5120");
+  if (d.q_heads != 32 || d.kv_heads != 8 || d.head_dim != 128)
+    bad("heads " + std::to_string(d.q_heads) + " / " + std::to_string(d.kv_heads) + " x " + std::to_string(d.head_dim) +
+        " are not 32 / 8 x 128");
+  if (d.inter != 17408) bad("intermediate_size " + std::to_string(d.inter) + " is not 17408");
+  if (d.taps != kQwen38DSpineTaps) bad("target_layer_ids are not 1, 16, 31, 46, 61 (the engine taps those layers)");
+  if (d.block != 16) bad("block_size " + std::to_string(d.block) + " is not 16");
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    if (d.window[l] != 8192)
+      bad("layer " + std::to_string(l) + "'s sliding_window " + std::to_string(d.window[l]) + " is not 8192");
+    if (!d.causal[l]) bad("layer " + std::to_string(l) + " is not causal (is_causal true)");
+  }
+  if (d.code_size != 1024 || d.sel_rank != 512) bad("the bridge is not code 1024, rank 512");
+  if (d.sel_top_k != 16) bad("the refinement is not over the head's top 16");
+  if (d.eps != 1e-6f) bad("rms_norm_eps is not 1e-6 (df_prep bakes it)");
+  if (d.vocab != 248320) bad("vocab_size " + std::to_string(d.vocab) + " is not 248320");
+  if (d.mask_id != 248070) bad("mask_token_id " + std::to_string(d.mask_id) + " is not 248070");
 }
 
 DFlashDesc dflash_tp_card_desc(const DFlashDesc& d) {

@@ -19,7 +19,8 @@ The document has three parts:
 
 The step is captured once and replayed for every token. It is one in-order Level Zero command list (a recorded
 sequence of kernel launches the driver can resubmit without the host rebuilding it), with every argument baked in:
-774 kernel launches for Qwen3.8, replayed at about 0.7 us per launch (part 2 measures this). The three values that
+758 kernel launches for Qwen3.8 (774 kernels' work: the 16 full-attention layers' input-norm finish runs inside
+their q‖k‖v GEMM), replayed at about 0.7 us per launch (part 2 measures this). The three values that
 change per token (position, current token, active row count) live in a control block in device memory that the kernels
 read and the sampler writes. So the host's work per token is waiting on the fence and reading the answer
 ([04-architecture.md](04-architecture.md)).
@@ -35,9 +36,11 @@ things:
 
 - draft(k): the head runs k times on one row each, k at most 3, each time proposing the next id;
 - verify(k): one replay of the main model over the pending id plus the k drafts, so M = k + 1 rows (at most 4),
-  using the small-M verify kernels; the rows are checked in order and the first wrong draft ends the run;
-- commit(j, t): row j's recurrent state (the GDN state, the gated delta net's fixed-size memory) becomes the live one,
-  and the position moves on by the number of ids kept.
+  using the small-M verify kernels, in the same forms the plain step binds, so every row is bitwise the plain step's;
+  the rows are checked in order and the first wrong draft ends the run;
+- commit(j, t): the verify left its rows' inputs to the recurrent state (the GDN state, the gated delta net's
+  fixed-size memory) pending, and the next list replays the j + 1 kept rows into it before its own; the position moves
+  on by the number of ids kept.
 
 Prompt lookup, inside the MTP head, proposes its drafts from earlier text instead of from the head and verifies them
 through the same verify lists. The number of drafts per iteration follows the request's recent acceptance;
@@ -46,7 +49,7 @@ through the same verify lists. The number of drafts per iteration follows the re
 ### Several requests on one card (sequence slots)
 
 `--max-num-seqs N` above 1 gives the engine N slots. A slot is one request's private state: a range of positions in
-the one KV cache allocation, its own GDN states, convolution ring and control block, and its own copy of every captured
+the one KV cache allocation, its own GDN state, convolution ring and control block, and its own copy of every captured
 list.
 
 When only one slot is decoding, that slot's own lists run, exactly the step above, so a lone request computes bitwise
@@ -63,10 +66,12 @@ id takes one row. The remaining rows go to drafts, dealt one at a time round the
 each slot up to its own draft limit. At four requests, one draft each measured faster than three drafts for the oldest
 request alone.
 
-A batched row is not bitwise equal to the same row run alone: the M-row kernels round the last bf16 digit differently
-from the M = 1 GEMV. So a batched row is judged against its lone run by the f32 judge, a float32 CPU reference
-([14-golden-gate.md](14-golden-gate.md)). Slot isolation is bitwise: a rejected row writes only its own slot's
-speculative state.
+A batched row runs in the same forms as the slot's own lists: a several-request server binds `gemm_sm` at one row
+and `attn_verify_dpas` at 8 key blocks a row in every list of the target, so a row's bits do not depend on the list
+that computes it, and four requests decoded together give the ids each gives alone (`pool_test`). Against the
+one-request engine a batched row is judged by the f32 judge, a float32 CPU reference
+([14-golden-gate.md](14-golden-gate.md)). Slot isolation is bitwise: a rejected row leaves only its own slot's pending
+rows behind.
 
 The scheduler's tick runs at most one prompt chunk, then one decode step over every decoding slot. A chunk stalls the
 other slots while it runs, so it is the engine's ordinary prefill chunk, cut where a single-request prefill would cut
@@ -392,8 +397,10 @@ time ([04-architecture.md](04-architecture.md)).
 
 The linears are the walk: `linear_l0` is over 60% of a chunk. With one wait per slab, a 4096-token prompt measures
 `slab_dequant` at 274.5 ms and `slab_gemm` at 1344.3 ms, over 7616 launches each. That is an attribution, not a
-throughput figure, since it adds 15,232 waits. The int8 prefill ([16-int8-prefill.md](16-int8-prefill.md)) attacks the
-GEMM half.
+throughput figure, since it adds 15,232 waits. Where the memory plan leaves room on the card, the walk holds the
+mixer linears' bf16 slabs for the session (on `l0-int8`, every linear's int8 slabs while they fit), so those linears
+skip their dequantisation each chunk. The int8 prefill ([16-int8-prefill.md](16-int8-prefill.md)) attacks the GEMM
+half.
 
 The delta-net scan was the biggest miss in this project's projections. A projection that widened decode's `gdn_step` to
 M = 2048 said 15.4 ms per chunk; the first working version measured 984.1 ms, 64 times more. Rewrites, and then the

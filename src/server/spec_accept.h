@@ -156,6 +156,9 @@ struct SparseQ {
   double prob(uint32_t id) const;   // q(id): 0 off the candidates
 };
 SparseQ dflash_q(const uint32_t* cand, const float* scores, uint32_t n, float temperature);
+// DSpine's row: its walk draws from softmax(score / rms / T) (df_select.cl DSPINE; rms the row's, DFlashDraftOut::
+// pair_rms - the raw row's scores are ~rms times its logits), so q is dflash_q over score / rms.
+SparseQ dflash_q(const uint32_t* cand, const float* scores, float rms, uint32_t n, float temperature);
 // The temperature the drafter's walk samples at for a sampled request: filter_probs' (T <= 0 is 1.0), so q's
 // sharpness follows the request's p.
 float dflash_temperature(const Sampling& s);
@@ -172,5 +175,26 @@ AcceptResult accept_sparse(const float* p_rows /*[k+1][row_stride]*/, const Spar
                            const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
 AcceptResult accept_sparse(const TopRows& p, const SparseQ* q, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                            const Sampling& s, std::mt19937_64& rng);
+
+// --- a draft tree of deterministic nodes (DSpine's best-first tree, runtime/draft_tree.h) --------------
+//
+// The point-mass rule down a tree: rows [0, rows) of the verify, row 0 the anchor, row r's node `id[r]` a child of
+// row parent[r] < r. At a row the children are tried in row order: child c accepted with p_res(c), p_res the row's
+// filtered p with the children already tried removed and renormalised; none accepted: one draw from the rest (from p
+// itself if the tried children held all of it); a leaf: the bonus from its row. The emitted id after each row is
+// distributed as that row's filtered p, so the output is distributed as the plain steps' whatever the tree was. RNG
+// order: one uniform per child tried, in the walk's order, then exactly one draw. Returns the accepted path's rows
+// (path[0] = 0) and the next token.
+struct TreeAcceptResult {
+  std::vector<uint8_t> path;
+  uint32_t next_token;
+};
+// With a penalty, `x` is the pending id: row r's penalty covers s.seen, x and the ids on its path (its own last) - a
+// plain step's at that node. Without one the rows are filtered as they are.
+TreeAcceptResult accept_point_mass_tree(const float* p_rows /*[rows][row_stride]*/, uint32_t rows, const uint8_t* parent,
+                                        const uint32_t* id, uint32_t vocab_used, size_t row_stride, const Sampling& s,
+                                        std::mt19937_64& rng, uint32_t x);
+TreeAcceptResult accept_point_mass_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
+                                        uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng);
 
 }  // namespace server

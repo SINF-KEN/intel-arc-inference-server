@@ -32,6 +32,16 @@
 // movement; K^T through the transposed 32-bit 2D read, V through the VNNI-transform read; the fp32
 // online softmax; P as the P·V operand (two bf16 halves, KOL_PV_HL); q read from the prep's fp32 rows once (a row
 // past C reads row C - 1: finite, never written); the scale 1 / sqrt(128).
+// LFM3 (LFM3's text model, d1-Omni-2B; undefined on every other command line): one pass's own K / V rows, no ring
+// (key k at row k), pos 0, q as kol_attn_prep LFM3 writes it (bf16 [C][Q_HEADS][128]). A sliding layer (WINDOW 256)
+// is causal in its window; a full layer runs d1's `set` mask over the packed rows `[state][q1]..[qn]`: a state row
+// (row < S) sees every row, every row sees the state, a question row sees its own question's rows `qspan[row]` =
+// {first, end} - both ways, nothing causal. A state row's walk takes every key tile; a question row block takes the
+// state's tiles, then the tiles from its first row's question start to its last row's question end. Epilogue:
+// rne(rne(O / l) x g), g the row's head gate (kol_prep.cl LFM3's gate_out [C][Q_HEADS], a bf16 value).
+#ifndef LFM3
+#define LFM3 0
+#endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 // KV8 (`--kv-cache int8`; undefined on every other command line): Inkling's FULL layer over the int8 cache
@@ -65,11 +75,22 @@
 #error "kol_pf_attn: EXP2, WINDOW and RING must be defined (WINDOW 0 / RING 0: a full layer)"
 #endif
 #define SLIDING (WINDOW > 0)
-#if SLIDING && (RING == 0 || (RING & (RING - 1)) != 0 || RING % KT != 0 || RING < 2048 + WINDOW - 1)
+#if SLIDING && !LFM3 && (RING == 0 || (RING & (RING - 1)) != 0 || RING % KT != 0 || RING < 2048 + WINDOW - 1)
 #error "kol_pf_attn: the ring is a power of two of whole KT tiles holding a chunk and its window"
 #endif
 #if !SLIDING && RING != 0
 #error "kol_pf_attn: a full layer has no ring (RING 0)"
+#endif
+#if LFM3 && (RING != 0 || PAIR || INK_PREFILL || KV8 || SPLIT)
+#error "kol_pf_attn LFM3: the 8-row form over the pass's own rows (no ring, PAIR, INK_PREFILL, KV8 or SPLIT)"
+#endif
+// QLANE (LFM3's layers; undefined on every other command line): the transposed walk, the query in the lane, under the
+// full layers' `set` mask or the sliding window (the form's comment at its kernel).
+#ifndef QLANE
+#define QLANE 0
+#endif
+#if QLANE && (!LFM3 || RPW != 16)
+#error "kol_pf_attn QLANE: LFM3's layers, RPW 16 (a sub-group's rows)"
 #endif
 #if KV8 && (SLIDING || !INK_PREFILL)
 #error "kol_pf_attn KV8: Inkling's full layers (INK_PREFILL, WINDOW 0, the default path)"
@@ -122,13 +143,13 @@
 #if KV8_I8S && !KV8_SHARE
 #error "kol_pf_attn KV8_I8S: the KV8_SHARE PAIR form"
 #endif
-// PV_ONE (the PAIR forms): P as one bf16 operand (rne of P, or of P s_v on the int8 cache) instead of the hi + lo
-// halves - one P V DPAS a key atom and dim atom instead of two. Not bitwise the two-half form.
+// PV_ONE (the PAIR and QLANE forms): P as one bf16 operand (rne of P, or of P s_v on the int8 cache) instead of the
+// hi + lo halves - one P V DPAS a key atom and dim atom instead of two. Not bitwise the two-half form.
 #ifndef PV_ONE
 #define PV_ONE 0
 #endif
-#if PV_ONE && !PAIR
-#error "kol_pf_attn PV_ONE: the PAIR forms"
+#if PV_ONE && !PAIR && !QLANE
+#error "kol_pf_attn PV_ONE: the PAIR and QLANE forms"
 #endif
 // SPLIT=1: the split-K form for short chunks deep in the cache, on the full layers' PAIR form.
 // Grid (ceil(C / 16), KV_HEADS, (GQA / HPW) x n): work-group span i walks keys [i span, i span + span) only, the
@@ -198,6 +219,13 @@
 #error "kol_pf_attn KV_PAGED: the full layers' bound PAIR forms (K2D / V2D, KV8_SHARE), whole tiles a page"
 #endif
 #define GQA (Q_HEADS / KV_HEADS)
+#if LFM3
+#define Q_T ushort                     /* q's bf16 words */
+#define Q_BF(x) (x)
+#else
+#define Q_T float                      /* q's bf16 values as fp32 */
+#define Q_BF(x) rne_bf16(x)
+#endif
 #define SG 16
 #define HD 128
 #define NDA (HD / 16)                  /* 8 dim-atoms of O */
@@ -215,6 +243,14 @@
 #endif
 
 #include "bf16.h"
+// CVT 1 (LFM3's builds): the bf16 words by the hardware fp32 -> bf16 convert (round to nearest even), one instruction
+// in place of bf16.h's add-and-shift; the same word for every finite value (pf_int8.cl's I8_CVT).
+#ifndef CVT
+#define CVT 0
+#endif
+#if CVT
+#define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
+#endif
 #if KV8
 #if SPLIT
 #define KV8_N HD
@@ -582,10 +618,175 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   }
 #endif
 }
+#elif QLANE
+// QLANE=1 (LFM3's layers: d1's `set` mask, or the sliding window, over the pass's own rows, pos 0): the transposed
+// walk. A sub-group owns RPW = 16 query rows of one head with the QUERY IN THE LANE:
+//   S^T    = K Q^T a key tile (KT keys): A = 8 keys x 16 dims of K as its rows lie (one 2D read, 32 keys x 32 dims);
+//            B = Q^T, the lane's row's 16 dims as VNNI pairs, staged once in local memory (bf16, 4 KB a sub-group; a
+//            lane reads back only the words it wrote, so no barrier). Component r of sc[b] = key t0 + 8 b + r.
+//   softmax  a row's max and sum are its lane's own, over the components: no sub-group reductions. fp32, natural
+//            exp, the reference point 0 until the lane's first key (as the 8-row form); O^T is rescaled only when
+//            some lane's max moved (corr < 1; x 1 is exact on the others).
+//   O^T   += V^T P^T: A = V^T, 8 dims x 16 keys, from the transposed 32-bit read (lane = key, word z = dims 2 z,
+//            2 z + 1); B = P^T as the softmax leaves it (the lane's 16 keys paired in place: words 0-3 from sc[2 c],
+//            4-7 from sc[2 c + 1]); P as hi + lo bf16 halves, each V operand used by both (PV_ONE: P as one bf16).
+//            Component r of o[d] = dim 8 d + r.
+// The 8-row form's roundings (q, K, V bf16, fp32 scores and softmax, P hi + lo, rne(rne(O / l) x g)), the dot and
+// P V summed in another order: not bitwise it. A key a row does not see scores -INF and adds exact zeros (corr 1,
+// P 0), so a row's output depends on its visible keys alone, whatever tiles its block walks: a question's rows are
+// bitwise whatever another question's keys are. A block walks the state's tiles, then the tiles from its first row's
+// question start to its last row's question end (every tile when it holds a state row); SLIDING (keys (row - WINDOW,
+// row]) the tiles from its first row's first key to its last row. HPW heads a work-group (one kv head's: its K / V
+// tiles read by all), grid (ceil(C / 16), KV_HEADS, GQA / HPW).
+__attribute__((reqd_work_group_size(SG * HPW, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const ushort* restrict Kc,
+                                __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C,
+                                uint S, __global const uint* restrict qspan, __global const float* restrict gate) {
+  // sub-group s's Q^T from s NDA 128 words: dim atom kk's word i of lane l at kk 128 + 16 i + l
+  __local uint qt[HPW * NDA * 8 * SG];
+  const uint s = get_sub_group_id(), l = get_sub_group_local_id();
+  const uint j = get_group_id(1);                                       // kv head
+  const uint h = j * GQA + get_group_id(2) * HPW + s;                   // q head
+  const uint row = get_group_id(0) * RPW + l;                           // the lane's row
+  const uint rq = min(row, C - 1u);                                     // a row past C reads row C - 1's
+  __local uint* qs = qt + s * NDA * 8u * SG;
+#pragma unroll
+  for (uint kk = 0; kk < NDA; ++kk)   // dims 16 kk .. + 15 of the lane's row as 8 VNNI words
+    intel_sub_group_block_write8(qs + kk * 8u * SG,
+                                 vload8(0, (const __global uint*)(Q + ((size_t)rq * Q_HEADS + h) * HD + 16u * kk)));
+#if SLIDING
+  const uint r0 = get_group_id(0) * RPW;
+  const uint t_end = min(C, r0 + RPW);
+#else
+  // the lane's keys past the state: its question's [lo, hi); a state row's every key
+  const uint lo = rq < S ? 0u : qspan[2 * rq], hi = rq < S ? C : qspan[2 * rq + 1];
+  const uint s_end = (S + KT - 1u) / KT * KT;
+  const uint t_skip = max(s_end, sub_group_reduce_min(lo) / KT * KT);
+  const uint t_end = sub_group_reduce_max(hi);
+#endif
+  const int kv_w = KV_HEADS * HD * 2;                                   // the K / V surfaces: bytes a row, C rows
+
+  float8 o[2 * NDA];
+#pragma unroll
+  for (uint d = 0; d < 2 * NDA; ++d) o[d] = (float8)(0.0f);
+  float m = -INFINITY, lsum = 0.0f;
+#if SLIDING
+  for (uint t0 = r0 > (uint)(WINDOW - 1) ? (r0 - (uint)(WINDOW - 1)) / KT * KT : 0u; t0 < t_end; t0 += KT) {
+#else
+  for (uint t0 = 0; t0 < t_end; t0 = (t0 + KT >= s_end && t0 + KT < t_skip) ? t_skip : t0 + KT) {
+#endif
+    float8 sc[KT / 8];
+#pragma unroll
+    for (uint b = 0; b < KT / 8; ++b) sc[b] = (float8)(0.0f);
+#pragma unroll
+    for (uint kp = 0; kp < NDA; kp += 2)
+#pragma unroll
+      for (uint kb = 0; kb < KT / 32; ++kb) {
+        ushort kf[64];   // keys t0 + 32 kb .. + 31 x dims 16 kp .. + 31: dim atom kp + c's key block a at 32 c + 8 a
+        intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)Kc, kv_w, (int)C, kv_w,
+                                                   (int2)((int)(j * HD + 16u * kp), (int)(t0 + 32u * kb)), kf);
+#pragma unroll
+        for (uint c = 0; c < 2u; ++c) {
+          const int8 qb = as_int8(intel_sub_group_block_read8(qs + (kp + c) * 8u * SG));
+#pragma unroll
+          for (uint a = 0; a < 4u; ++a)
+            sc[4u * kb + a] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, kf + 32u * c + 8u * a)),
+                                                                        qb, sc[4u * kb + a]);
+        }
+      }
+    float8 t8 = (float8)(-INFINITY);
+#pragma unroll
+    for (uint b = 0; b < KT / 8; ++b) {
+      const uint8 key = (uint8)(t0 + 8u * b) + (uint8)(0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u);
+#if SLIDING
+      const int8 vis = (key < (uint8)C) & (key <= (uint8)row) & (key + (uint8)WINDOW > (uint8)row);
+#else
+      const int8 vis = (key < (uint8)C) & ((key < (uint8)S) | ((key >= (uint8)lo) & (key < (uint8)hi)));
+#endif
+      sc[b] = select((float8)(-INFINITY), sc[b] * SCORE_SCALE, vis);
+      t8 = fmax(t8, sc[b]);
+    }
+    const float4 t4 = fmax(t8.lo, t8.hi);
+    const float2 t2 = fmax(t4.lo, t4.hi);
+    const float mnew = fmax(m, fmax(t2.lo, t2.hi));
+    const float msafe = mnew == -INFINITY ? 0.0f : mnew;
+    const float corr = EXPF(m - msafe);          // m = -INF before the lane's first key: EXPF(-INF) = 0
+    float8 psum = (float8)(0.0f);
+    int8 ph[KT / 16];
+#if !PV_ONE
+    int8 pl[KT / 16];
+#endif
+#pragma unroll
+    for (uint c = 0; c < KT / 16; ++c) {
+      uint wh[8];
+#if !PV_ONE
+      uint wl[8];
+#endif
+#pragma unroll
+      for (uint hb = 0; hb < 2u; ++hb) {
+        const float8 p = EXPF(sc[2u * c + hb] - msafe);   // masked: EXPF(-INF) = 0 (hi and lo both 0)
+        psum += p;
+        float pv[8];
+        vstore8(p, 0, pv);
+#pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+          const ushort a0 = rne_bf16(pv[2u * i]), a1 = rne_bf16(pv[2u * i + 1u]);
+          wh[4u * hb + i] = (uint)a0 | (uint)a1 << 16;
+#if !PV_ONE
+          wl[4u * hb + i] =
+              (uint)rne_bf16(pv[2u * i] - bf16f(a0)) | (uint)rne_bf16(pv[2u * i + 1u] - bf16f(a1)) << 16;
+#endif
+        }
+      }
+      ph[c] = as_int8(vload8(0, wh));
+#if !PV_ONE
+      pl[c] = as_int8(vload8(0, wl));
+#endif
+    }
+    const float4 s4 = psum.lo + psum.hi;
+    const float2 s2 = s4.lo + s4.hi;
+    lsum = lsum * corr + (s2.lo + s2.hi);
+    m = mnew;
+    if (sub_group_reduce_min(corr) < 1.0f) {
+#pragma unroll
+      for (uint d = 0; d < 2 * NDA; ++d) o[d] *= corr;
+    }
+#pragma unroll
+    for (uint c = 0; c < KT / 16; ++c)
+#pragma unroll
+      for (uint dp = 0; dp < NDA; ++dp) {
+        uint vt[8];   // lane = key t0 + 16 c + lane, word z = dims 16 dp + 2 z, + 1
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (__global void*)Vc, kv_w, (int)C, kv_w, (int2)((int)((j * HD + 16u * dp) / 2u), (int)(t0 + 16u * c)), vt);
+#pragma unroll
+        for (uint e = 0; e < 2u; ++e) {
+          const short8 va = as_short8(vload4(e, vt));   // dims 16 dp + 8 e .. + 7
+          o[2u * dp + e] = intel_sub_group_bf16_bf16_matrix_mad_k16(va, ph[c], o[2u * dp + e]);
+#if !PV_ONE
+          o[2u * dp + e] = intel_sub_group_bf16_bf16_matrix_mad_k16(va, pl[c], o[2u * dp + e]);
+#endif
+        }
+      }
+  }
+  if (row < C) {
+    const float g = gate[(size_t)row * Q_HEADS + h];
+    __global ushort* op = out + ((size_t)row * Q_HEADS + h) * HD;
+#pragma unroll
+    for (uint d = 0; d < 2 * NDA; ++d) {
+      float wv[8];
+      vstore8(o[d] / lsum, 0, wv);
+      ushort u[8];
+#pragma unroll
+      for (uint r = 0; r < 8u; ++r) u[r] = rne_bf16(bf16f(rne_bf16(wv[r])) * g);
+      vstore8(vload8(0, u), 0, op + 8u * d);
+    }
+  }
+}
 #else
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const KV_T* restrict Kc,
+__kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const KV_T* restrict Kc,
                                 __global const KV_T* restrict Vc,
 #if KV8
                                 __global const ushort* restrict Ks, __global const ushort* restrict Vs,
@@ -594,6 +795,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if INK_PREFILL
                                 uint C, __global const float* restrict relative,
                                 __global const float* restrict table, __global const float* restrict sinks,
+                                __global const float* restrict gate) {
+#elif LFM3
+                                uint C, uint S, __global const uint* restrict qspan,
                                 __global const float* restrict gate) {
 #else
                                 uint C) {
@@ -605,7 +809,11 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   if (r0 >= C) return;                                                  // no barriers below
   const uint depth = pos + C;
   const uint p0 = pos + r0;                                             // the group's first position
-#if SLIDING
+#if SLIDING && LFM3
+  const int rows_h = (int)depth;                                        // the pass's own rows, no ring
+  const uint tstart = p0 > (uint)(WINDOW - 1) ? (p0 - (uint)(WINDOW - 1)) / KT * KT : 0u;
+#define KROW(t) (t)
+#elif SLIDING
   const int rows_h = RING;                                              // the ring's rows
   const uint tstart = p0 > (uint)(WINDOW - 1) ? (p0 - (uint)(WINDOW - 1)) / KT * KT : 0u;
 #define KROW(t) ((t) & (uint)(RING - 1))
@@ -625,7 +833,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #pragma unroll
     for (uint r = 0; r < 8; ++r) {
       const uint row = min(r0 + r, C - 1u);
-      t[r] = rne_bf16(Q[((size_t)row * Q_HEADS + h) * HD + 16u * kk + l]);
+      t[r] = Q_BF(Q[((size_t)row * Q_HEADS + h) * HD + 16u * kk + l]);
     }
     qa[kk] = as_short8(vload8(0, t));
   }
@@ -646,7 +854,22 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #else
   float8 m = (float8)(-INFINITY), lsum = (float8)(0.0f);
 #endif
+#if LFM3 && !SLIDING
+  // the set mask's walk: [0, s_end) then [t_skip, t_end); a state row block walks every tile
+  uint qs[8], qe[8];
+#pragma unroll
+  for (uint r = 0; r < 8; ++r) {
+    const uint row = min(r0 + r, C - 1u);
+    qs[r] = qspan[2 * row];
+    qe[r] = qspan[2 * row + 1];
+  }
+  const bool state_block = r0 < S;
+  const uint s_end = state_block ? depth : (S + KT - 1u) / KT * KT;
+  const uint t_skip = state_block ? s_end : max(s_end, qs[0] / KT * KT);
+  const uint t_end = state_block ? depth : qe[7];
+#else
   const uint last = min(depth, p0 + 8u);                // keys this SG's rows can see
+#endif
 
   // The score tile at absolute key t0: S = Q K^T over KT keys, scored (score_of) and masked. Component
   // r = row r0 + r; lane = key t0 + 16 b + lane; the 2D read at ring row KROW(t0) + 16 b.
@@ -733,7 +956,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
     KOL_MASK(0) KOL_MASK(1) KOL_MASK(2) KOL_MASK(3) KOL_MASK(4) KOL_MASK(5) KOL_MASK(6) KOL_MASK(7)         \
   }
 #endif
-#if SLIDING
+#if LFM3 && !SLIDING
+#define KOL_VISIBLE(r) (key < depth && (p0 + r < S || key < S || (key >= qs[r] && key < qe[r])))
+#elif SLIDING
 #define KOL_VISIBLE(r) (key <= p0 + r && key < depth && key + (uint)WINDOW > p0 + r)
 #else
 #define KOL_VISIBLE(r) (key <= p0 + r && key < depth)
@@ -868,7 +1093,11 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   // to 0.962 of f32 by layer 24 (decode 0.994), the routing 8762 sets off f32 against the bf16 golden's 7981
   // (kolibri_golden_prefill_test, 2026-11-01); hi + lo: 7963 (7792 with the halves' P·V in two passes - the
   // count's own noise), the code prompt's layer-24 median 0.995. Cost: pp32768 2304 against 2380 t/s (-3 %).
+#if LFM3 && !SLIDING
+  for (uint t0 = 0; t0 < t_end; t0 = (t0 + KT >= s_end && t0 + KT < t_skip) ? t_skip : t0 + KT) {
+#else
   for (uint t0 = tstart; t0 < last; t0 += KT) {
+#endif
     KOL_SCORES(t0)
     KOL_ROWMAX()
     const float8 corr = EXPF(m - msafe);         // m = -INF before a row's first key: EXPF(-INF) = 0
@@ -957,6 +1186,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if INK_PREFILL
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
       out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+#elif LFM3
+      out[((size_t)row * Q_HEADS + h) * HD + 16u * dd + l] =
+          rne_bf16(bf16f(rne_bf16(wv[r])) * gate[(size_t)row * Q_HEADS + h]);
 #else
       out[((size_t)row * Q_HEADS + h) * HD + 16u * dd + l] = rne_bf16(wv[r]);
 #endif

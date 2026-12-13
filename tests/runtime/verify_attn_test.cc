@@ -12,7 +12,8 @@
 //      returns V2 (M = 9);
 //   7. a tensor-parallel card's 12 / 2 heads follow the same table at every row and override, and the
 //      MTP verify rows (M = 2..4, both forms) have their per-card binary built (the tensor-parallel block); M = 5..8
-//      as well (the DFlash tap verify rows).
+//      as well (the DFlash tap verify rows);
+//   8. one sequence on one card's one form (one_form_attn): every M it covers has its binaries built.
 #include <cstdio>
 #include <set>
 #include <string>
@@ -106,6 +107,23 @@ int main(int argc, char** argv) {
     CHECK(runtime::verify_attn_deep_from(M, false, 16, 2) == runtime::kDpasNever);
   }
   CHECK(kernels::attn_verify_chunk_rows(24, 4) == 16);
+  // 8: one sequence on one card binds the one form at every M (one_form_attn): 1..8 both KV forms, 16 / 32 / 64 bf16,
+  // each binary and its reduce at the pool's key blocks, unpaged; never at a tensor-parallel card's heads
+  for (bool kv8 : {false, true})
+    for (uint32_t M : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, 32u, 64u}) {
+      CHECK(!runtime::one_form_attn(M, kv8, 12, 2) && !runtime::one_form_attn(M, kv8, 16, 2));
+      if (!runtime::one_form_attn(M, kv8, 24, 4)) {
+        CHECK(kv8 && M > 8);
+        continue;
+      }
+      for (const std::string& n : {kernels::attn_verify_dpas_variant(M, runtime::kPoolAttnBlocks, kv8),
+                                   kv8 ? kernels::attn_v2_kv8_variant(M, runtime::kPoolAttnBlocks)
+                                       : kernels::attn_v2_variant(M, runtime::kPoolAttnBlocks)})
+        if (!built.count(n)) {
+          std::fprintf(stderr, "the one form at %u rows binds %s, which no CMake line builds\n", M, n.c_str());
+          CHECK(false);
+        }
+    }
   std::printf("verify_attn_test: PASS (%zu table rows, %zu built names)\n", rows, built.size());
   return 0;
 }

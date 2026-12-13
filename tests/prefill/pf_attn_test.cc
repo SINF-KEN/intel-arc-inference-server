@@ -149,7 +149,7 @@ PrepOut run_attn_prep(Dev& d, bool pf, uint32_t pos, uint32_t n_act, uint32_t M,
   l0::Module mod(d.ctx, kernels::path(pf ? kernels::pf_attn_prep_variant()
                                          : kernels::attn_prep_variant(M)));
   l0::Kernel k = mod.kernel(pf ? "pf_attn_prep" : "attn_prep");
-  k.group_size(256);
+  k.group_size(pf ? kernels::kPfPrepWg : 256);
   k.arg_ptr(0, ctrl.ptr());
   k.arg_ptr(1, pbuf.ptr());
   k.arg_ptr(2, sbuf.ptr());

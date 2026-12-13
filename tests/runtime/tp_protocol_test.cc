@@ -4,9 +4,11 @@
 //           the one-card chain ((0 + p0) + p1) + p2) + p3 and equal on both cards;
 //   folded  each sends its slices' sum; both add card 0's row then card 1's - equal on both cards, and the host's
 //           (p0 + p1) + (p2 + p3).
+//   wide    the folded form on the 32-row landing with a flag a chunk for all rows (tp.cl TP_CHUNK_FLAG): lists
+//           alternating M = 16 / 32, both cards bitwise each other and the host's sum.
 // Calls: 2000 at M = 1, then lists alternating M = 1 / 8 / 3 (the per-row counters stay level across M). A send whose
 // data is skipped is caught STALE, a dropped send a bounded TIMEOUT, and after the first failure every later wait
-// skips its spin (the state keeps the first failure).
+// skips its spin (the state keeps the first failure) - in the row-a-flag form and the chunk-a-flag form.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -63,10 +65,15 @@ void card_run(const Layout& L, bool folded, uint32_t s_loc, uint32_t rank, Card&
           }
           if (folded) part[size_t(m) * kHidden + k] = acc;
         }
-      for (uint32_t m = 0; m < p.M; ++m)
+      if (L.chunk_flag)
         for (uint32_t g = 0; g < L.fold_g; ++g)
-          send_chunk(L, peer.land.data(), me.send_ctr.data(), part.data(), p.M, g, m, call == drop_at,
-                     call == stale_at);
+          send_chunk_rows(L, peer.land.data(), me.send_ctr.data(), part.data(), p.M, g, call == drop_at,
+                          call == stale_at);
+      else
+        for (uint32_t m = 0; m < p.M; ++m)
+          for (uint32_t g = 0; g < L.fold_g; ++g)
+            send_chunk(L, peer.land.data(), me.send_ctr.data(), part.data(), p.M, g, m, call == drop_at,
+                       call == stale_at);
       std::vector<float> out(size_t(p.M) * kHidden);
       uint32_t worst = kOk;
       for (uint32_t m = 0; m < p.M; ++m)
@@ -80,11 +87,12 @@ void card_run(const Layout& L, bool folded, uint32_t s_loc, uint32_t rank, Card&
     }
 }
 
-void run(bool folded) {
+void run(bool folded, bool wide = false) {
   const uint32_t s_loc = folded ? 4 : 2;
-  const Layout L{kHidden, folded ? 1u : s_loc, kFoldG};
+  const Layout L = wide ? Layout{kHidden, 1, kFoldG, 32, true} : Layout{kHidden, folded ? 1u : s_loc, kFoldG};
   Card c0(L), c1(L);
-  const std::vector<Plan> plan = {{2000, 1}, {50, 8}, {50, 1}, {50, 3}, {50, 8}};
+  const std::vector<Plan> plan = wide ? std::vector<Plan>{{100, 16}, {50, 32}, {50, 16}, {20, 32}, {50, 16}}
+                                      : std::vector<Plan>{{2000, 1}, {50, 8}, {50, 1}, {50, 3}, {50, 8}};
   std::vector<std::vector<float>> o0, o1;
   std::vector<uint32_t> st0, st1;
   std::thread t0([&] { card_run(L, folded, s_loc, 0, c0, c1, plan, o0, 1u << 30, 0, 0, st0); });
@@ -112,19 +120,21 @@ void run(bool folded) {
           CHECK(std::memcmp(&want, &got, 4) == 0);
         }
     }
-  std::printf("%s: %u calls (M 1 / 8 / 3), both cards bitwise, %s\n", folded ? "folded" : "slices", call,
+  std::printf("%s: %u calls (M %s), both cards bitwise, %s\n", wide ? "wide" : folded ? "folded" : "slices", call,
+              wide ? "16 / 32, a flag a chunk" : "1 / 8 / 3",
               folded ? "card 0's row + card 1's" : "the one-card slice chain");
 }
 
-void run_failure(bool drop) {
-  const Layout L{kHidden, 2, kFoldG};
+void run_failure(bool drop, bool wide = false) {
+  const Layout L = wide ? Layout{kHidden, 1, kFoldG, 32, true} : Layout{kHidden, 2, kFoldG};
+  const uint32_t s_loc = wide ? 4 : 2;
   Card c0(L), c1(L);
-  const std::vector<Plan> plan = {{10, 1}};
+  const std::vector<Plan> plan = {{10, wide ? 16u : 1u}};
   std::vector<std::vector<float>> o0, o1;
   std::vector<uint32_t> st0, st1;
   // card 1 drops (or skips the data of) its send at call 4: card 0's call-4 wait fails, later ones skip their spin.
-  std::thread t0([&] { card_run(L, false, 2, 0, c0, c1, plan, o0, 1u << 26, 0, 0, st0); });
-  card_run(L, false, 2, 1, c1, c0, plan, o1, 1u << 26, drop ? 4 : 0, drop ? 0 : 4, st1);
+  std::thread t0([&] { card_run(L, wide, s_loc, 0, c0, c1, plan, o0, 1u << 26, 0, 0, st0); });
+  card_run(L, wide, s_loc, 1, c1, c0, plan, o1, 1u << 26, drop ? 4 : 0, drop ? 0 : 4, st1);
   t0.join();
   CHECK_EQ(c0.state[kStatus], drop ? uint32_t(kTimeout) : uint32_t(kStale));
   CHECK_EQ(c0.state[kWant], 4u);
@@ -134,8 +144,9 @@ void run_failure(bool drop) {
   // spun out its whole bound - card 1's call-5 wait may time out as well (a lost part cascades, bounded): never
   // earlier than call 5, never stale.
   CHECK(c1.state[kStatus] == uint32_t(kOk) || (c1.state[kStatus] == uint32_t(kTimeout) && c1.state[kWant] >= 5));
-  std::printf("%s at call 4: card 0 recorded %s (flag %u, trailer %u), %u failed chunks\n",
-              drop ? "a dropped send" : "a send without its data", drop ? "TIMEOUT" : "STALE", c0.state[kFlag],
+  std::printf("%s%s at call 4: card 0 recorded %s (flag %u, trailer %u), %u failed chunks\n",
+              drop ? "a dropped send" : "a send without its data", wide ? " (a flag a chunk)" : "",
+              drop ? "TIMEOUT" : "STALE", c0.state[kFlag],
               c0.state[kStamp], c0.state[kFailed]);
 }
 }  // namespace
@@ -149,8 +160,11 @@ int main() {
   CHECK(L.total_words() % kPageWords == 0 && L.total_words() > L.flag(1, L.chunks() - 1));
   run(false);
   run(true);
+  run(true, true);
   run_failure(true);
   run_failure(false);
+  run_failure(true, true);
+  run_failure(false, true);
   std::printf("tp_protocol_test: OK\n");
   return 0;
 }

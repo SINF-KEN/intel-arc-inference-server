@@ -11,9 +11,13 @@
 //      largest length whose plan + reserve fits, and never above auto without it.
 //   4. rope_table == the host twin's (bitwise) at positions 0..300 and 131000..131071; the lists' launch formulas
 //      (87 for DFlash 2, 66 for v1, 8 for the projection).
+//   DSpine's block of 16 on one card: its sizes at 16 rows, its drafter term and --max-len auto at bf16 / int8 KV.
+//   Every one-card combination with a drafter starts (l0 / l0-int8, bf16 / int8 KV, DFlash 2 / DSpine, 1..4 requests,
+//   auto / 32768), one request planning a snapshot's staging in place of 7 GDN slots; auto's gain printed.
 //   5. The KV page pool with the drafter (--spec dflash, MTP off) on the 32.53 GB card -
 //      every further sequence's drafter session at the per-request cap instead of a short slot's 32768; printed
 //      against the fixed slots at 2 / 3 / 4 requests, bf16 and int8.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -30,6 +34,7 @@
 #include "runtime/dflash/dflash_control.h"
 #include "runtime/dflash/dflash_sizes.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill_backend.h"
 
 namespace {
 
@@ -61,7 +66,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(s.logits, size_t(7) * V * 4);
   CHECK_EQ(s.tpart, size_t(7) * 61 * 16 * 8);
   CHECK_EQ(s.hid, size_t(8) * 256 * 4);
-  CHECK_EQ(s.out, size_t(1616));
+  CHECK_EQ(s.out, size_t(3216 + 15 * 256 * 4 + 15 * 4));   // rows 8..15 too (a block of 16), the tree table, its rows' rms
   const auto s4 = rd::sizes(d, 5120, V, 16384, loader::DraftFormat::Int4G64);
   CHECK_EQ(s4.gout, 8 * s.gout);
   CHECK_EQ(s4.co, 16 * s.co);
@@ -78,7 +83,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(hp.weights, loader::dflash_weight_bytes(d, 5120, loader::DraftFormat::Int8).total() +
                           size_t(V / 16) * (5120 / 64) * 72 * 4);   // the 2-bit candidate head
   CHECK_EQ(hp.fixed + hp.per_position * 16384, hc.total());
-  CHECK_EQ(rd::draft_launches(d, true), 88u);
+  CHECK_EQ(rd::draft_launches(d, true), 89u);   // the rerank's two launches
   std::printf("buffers at max_len 16384: %zu B (ring %zu, taps %zu, rope %zu, logits %zu)\n",
               s.total(), s.ring_k + s.ring_v, s.taps, s.rope, s.logits);
 
@@ -102,9 +107,12 @@ int main(int argc, char** argv) {
       runtime::plan(q, 32768, false, model_bytes, {}, runtime::default_kv_cache(), dr);
   CHECK_EQ(off.drafter, size_t(0));
   CHECK_EQ(on.drafter, dr.bytes(32768));
-  // and the engine's side - 7 more GDN slots (decode state) and, prefilling, the tap staging.
+  // and the engine's side - on Qwen3.8's pending rows no GDN slot, a snapshot's staging (the state, the conv ring and
+  // the drafter's ring: 224,395,264 B for 7 slots' 1,056,964,608) in decode state - and, prefilling, the tap staging.
   CHECK_EQ(dr.n_taps, 5u);
-  CHECK_EQ(on.drafter_slots, runtime::TapVerifyDims::gdn_spec_bytes(q));
+  CHECK_EQ(dr.ring(32768), size_t(41943040));
+  CHECK_EQ(on.drafter_slots, size_t(150994944) + size_t(48) * 32 * 10240 * 2 + dr.ring(32768));
+  CHECK_EQ(on.drafter_slots, size_t(224395264));
   CHECK_EQ(on.drafter_taps, runtime::TapVerifyDims::prefill_taps_bytes(q, 5, runtime::PrefillScratchDims::kCDefault));
   // and one sequence's deferred GDN rows (Engine's gdn_pend: two parities at Qwen3.8's shapes), planned with
   // a drafter since the engine makes them with either proposer.
@@ -190,7 +198,8 @@ int main(int argc, char** argv) {
       CHECK_EQ(three.drafter, hp4.bytes(65536));   // the first sequence's drafter at the cap
       CHECK_EQ(three.drafter_slots, size_t(0));   // no verify slots beside several sequences
       CHECK_EQ(three.deep, runtime::EngineDims::sizes(q, kv, 3, false, true).gdn_pend);   // three sequences' rows
-      CHECK_EQ(one.drafter_slots, runtime::TapVerifyDims::gdn_spec_bytes(q));   // one sequence's 7 more
+      CHECK_EQ(one.drafter_slots, runtime::PersistentDims::sizes(0, q).gdn_state +
+                                      runtime::PersistentDims::sizes(0, q).conv_ring + hp4.ring(65536));   // staging
       for (uint32_t seqs : {2u, 4u}) {
         const runtime::PoolShape s0 = runtime::pool_that_fits(q, seqs, false, target, card, reserve, 262144, {}, kv, hp4);
         const runtime::PoolShape m0 = runtime::pool_that_fits(q, seqs, false, target, card, reserve, 262144, {}, kv);
@@ -200,6 +209,102 @@ int main(int argc, char** argv) {
                     kv == runtime::KvCache::Int8 ? "int8" : "bf16", s0.pages, s0.cap, m0.pages);
       }
     }
+  }
+
+  // DSpine (tencent/Qwen3.8-27B-DSpine-b16, its int4 export) on one card: the block of 16 - the ring 5 layers x 8192
+  // slots, the taps and scratch at 16 rows, the readback's rows 8..15, the bridge's scratch - its drafter term (the
+  // bridge's bf16 linears and the serial tables in the weights), and --max-len auto at bf16 and int8 KV.
+  {
+    const model::DFlashDesc ds = read_desc(argc > 2 ? argv[2] : "tests/model/qwen38_dspine/config.json");
+    constexpr auto I4 = loader::DraftFormat::Int4G64;
+    const rd::DFlashSizes z = rd::sizes(ds, 5120, V, 16384, I4, true, ds.block);
+    CHECK_EQ(z.ring_k + z.ring_v, size_t(5) * 8192 * (8 * 128 * 2) * 2);   // 167,772,160
+    CHECK_EQ(z.taps, size_t(16) * 25600 * 2);
+    CHECK_EQ(z.rope, size_t(16384 + 16) * 128 * 4);
+    CHECK_EQ(z.out, sizeof(rd::DFlashDraftOut));
+    CHECK_EQ(z.logits, size_t(15) * V * 4);
+    CHECK_EQ(z.ds_raw, size_t(16) * 5120 * 2);
+    CHECK_EQ(z.ds_packed, size_t(16) * 1536 * 4);
+    CHECK_EQ(z.ds_base, size_t(15) * 16 * 4);
+    CHECK_EQ(z.ds_tree, size_t(3) * 48 * 128 * 128 * 4);   // the target's tree list's saved GDN states
+    CHECK_EQ(rd::draft_launches(ds, true), size_t(101));
+    CHECK_EQ(loader::dflash_weight_bytes(ds, 5120, I4).codebooks, size_t(3) * V * 512 * 2);   // TG and TSV
+    const runtime::DrafterPlan p = rd::drafter_plan(ds, 5120, V, I4, true);
+    CHECK_EQ(p.fixed + p.per_position * 16384, z.total());
+    constexpr size_t target = 16'812'371'968ull, card = 32'530'000'000ull;
+    const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
+    for (runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8}) {
+      const uint32_t len = runtime::max_len_that_fits(q, false, target, card, reserve, 262144, {}, kv, p);
+      CHECK(len >= 65536);
+      CHECK(runtime::plan(q, len, false, target, {}, kv, p).total() + reserve <= card);
+      std::printf("DSpine %s KV --max-len auto on 32.530 GB: %u (drafter %.3f GB at it)\n",
+                  kv == runtime::KvCache::Int8 ? "int8" : "bf16", len, p.bytes(len) / 1e9);
+    }
+  }
+
+  // Every combination one card can be asked with a drafter - --prefill-backend l0 / l0-int8 x --kv-cache bf16 / int8
+  // x DFlash 2 (its packed int4 export) / DSpine (its int4 export; a draft tree plans as its chain: the tree's saved
+  // states are the drafter's own ds_tree) x 1..kMaxSeqs requests x --max-len auto (the trained 262144) / explicit
+  // 32768 - on the 32.530 GB card: every one starts (one request at 2048-row chunks, the cap the CLI falls back to;
+  // several a pool of at least one request). One request holds a snapshot's staging, not 7 GDN slots (its lists
+  // keep the committed rows pending); --max-len auto's gain over the 7 slots is printed.
+  {
+    const model::DFlashDesc ds = read_desc(argc > 2 ? argv[2] : "tests/model/qwen38_dspine/config.json");
+    constexpr size_t target = 16'812'371'968ull, card = 32'530'000'000ull;
+    const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
+    const runtime::DrafterPlan dflash2 = rd::drafter_plan(d, 5120, V, loader::DraftFormat::Int4G64, true);
+    const runtime::DrafterPlan dspine = rd::drafter_plan(ds, 5120, V, loader::DraftFormat::Int4G64, true);
+    const runtime::PersistentSizes ps = runtime::PersistentDims::sizes(0, q);
+    int combos = 0;
+    for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
+      for (const runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8})
+        for (const bool spine : {false, true})
+          for (const uint32_t limit : {262144u, 32768u})
+            for (uint32_t n = 1; n <= runtime::SlotDims::kMaxSeqs; ++n) {
+              const runtime::DrafterPlan& dr = spine ? dspine : dflash2;
+              const char* name = spine ? "DSpine" : "DFlash 2";
+              runtime::PrefillPath path{true, backend, runtime::PrefillScratchDims::kCDefault};
+              ++combos;
+              if (n > 1) {
+                const runtime::PoolShape s = runtime::pool_that_fits(q, n, false, target, card, reserve, limit, path,
+                                                                     kv, dr);
+                if (s.pages == 0)
+                  std::fprintf(stderr, "no pool fits: %s %s %s limit %u N %u\n", runtime::prefill_backend_name(backend),
+                               runtime::kv_cache_name(kv), name, limit, n);
+                CHECK(s.pages != 0);
+                if (s.pages == 0) continue;
+                const runtime::MemoryPlan pp = runtime::plan_pool(q, s, false, target, path, kv, dr);
+                CHECK(pp.total() + reserve <= card);
+                CHECK_EQ(pp.drafter_slots, size_t(0));   // every sequence of several one state, its rows pending
+                continue;
+              }
+              const runtime::MemoryPlan at = runtime::plan(q, 65536, false, target, path, kv, dr);
+              CHECK_EQ(at.drafter_slots, ps.gdn_state + ps.conv_ring + dr.ring(65536));
+              const uint32_t L2 = runtime::max_len_that_fits(q, false, target, card, reserve, limit, path, kv, dr);
+              if (L2 == 0)
+                std::fprintf(stderr, "refused: %s %s %s limit %u\n", runtime::prefill_backend_name(backend),
+                             runtime::kv_cache_name(kv), name, limit);
+              CHECK(L2 >= std::min(runtime::kMinAutoMaxLen, limit));
+              if (limit == 32768) CHECK_EQ(L2, 32768u);   // the explicit default fits
+              if (limit != 262144) continue;
+              // the 7 slots' plan: this one plus what they held beyond the staging (all sliding: the same at every
+              // length), as a larger reserve
+              const size_t freed = runtime::TapVerifyDims::gdn_spec_bytes(q) - at.drafter_slots;
+              const uint32_t old2 =
+                  runtime::max_len_that_fits(q, false, target, card, reserve + freed, limit, path, kv, dr);
+              runtime::PrefillPath wide = path;
+              wide.chunk_cap = runtime::PrefillScratchDims::kCMax;
+              const uint32_t L4 = runtime::max_len_that_fits(q, false, target, card, reserve, limit, wide, kv, dr);
+              const uint32_t old4 =
+                  runtime::max_len_that_fits(q, false, target, card, reserve + freed, limit, wide, kv, dr);
+              CHECK(L2 >= old2 && L4 >= old4);
+              std::printf("one card %-7s %-4s %-8s --max-len auto at 4096 %6u (7 slots %6u, +%u), at 2048 %6u (7 slots "
+                          "%6u, +%u); staging %.3f GB for 7 slots' %.3f GB\n",
+                          runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), name, L4, old4,
+                          L4 - old4, L2, old2, L2 - old2, at.drafter_slots / 1e9,
+                          runtime::TapVerifyDims::gdn_spec_bytes(q) / 1e9);
+            }
+    std::printf("one card with a drafter: %d combinations start\n", combos);
   }
 
   // 4. the table and the launches

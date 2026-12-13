@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <random>
@@ -25,6 +26,7 @@
 #include <vector>
 #include "common/int4.h"
 #include "common/repack.h"
+#include "gemm_sm_levers.h"
 #include "gemv_harness.h"
 #include "gemv_ref.h"
 #include "l0/context.h"
@@ -485,6 +487,135 @@ int run_i8head(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   std::printf("\nbyte compare against NM: %s\n", all_ok ? "every cell identical" : "**A CELL DIFFERS**");
   return all_ok ? 0 : 1;
 }
+
+// --sm-arms [model substring]: the DFlash drafters' int4 linears at the block's 8 rows (gemm_sm::drafter_rows). Per
+// shape the plain form (main's binary), every arm (gemm_sm::drafter_arms) and the table's row where it is none of them:
+// us a launch (40 launches cycling copies of the weights past the L2; a warm-up pass over every form first, then one
+// timed pass) and the output byte for byte against the plain form's. Then per model its linears a round (each shape x
+// its launches) at the plain form, the table's rows and each shape's fastest identical form.
+int run_sm_arms(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const std::string& only) {
+  constexpr uint32_t M = 8;
+  l0::CmdList imm = l0::CmdList::immediate(ctx);
+  struct Sum {
+    double plain = 0, table = 0, best = 0;
+  };
+  std::map<std::string, Sum> sums;
+  std::vector<std::string> models;
+  bool ok = true;
+  uint32_t seed = 42;
+  std::printf("| model | K x N, S | form | variant | us | GB/s | / plain | bytes |\n|---|---|---|---|---|---|---|---|\n");
+  for (const gemm_sm::DrafterRow& r : gemm_sm::drafter_rows()) {
+    ++seed;
+    if (!only.empty() && std::string(r.model).find(only) == std::string::npos) continue;
+    const kernels::SmallMTuning* row = kernels::small_m_tuning(r.K, r.N, r.S, 1);
+    if (!row) {
+      std::printf("| %s | %u x %u, %u | no kSmallMTuning row | | | | | |\n", r.model, r.K, r.N, r.S);
+      ok = false;
+      continue;
+    }
+    std::vector<std::pair<std::string, kernels::SmallMTuning>> forms;
+    for (const gemm_sm::DrafterArm& a : gemm_sm::drafter_arms())
+      if (r.N % kernels::gemm_sm_cols(M, gemm_sm::drafter_arm(*row, a)) == 0)
+        forms.emplace_back(a.tag, gemm_sm::drafter_arm(*row, a));
+    size_t table = forms.size();
+    for (size_t i = 0; i < forms.size(); ++i)
+      if (kernels::gemm_sm_variant(M, forms[i].second) == kernels::gemm_sm_variant(M, *row)) table = i;
+    if (table == forms.size()) forms.emplace_back("table", *row);
+
+    const std::vector<uint32_t> tiles = common::Int4Gptq::random(r.K, r.N, seed).tiled();
+    const size_t wbytes = tiles.size() * 4;
+    const int NB = std::max(2, int((72u << 20) / wbytes) + 1);
+    std::vector<l0::Mem> wb;
+    wb.reserve(NB);
+    for (int i = 0; i < NB; ++i) {
+      wb.emplace_back(ctx, l0::MemKind::Device, wbytes);
+      imm.copy(wb.back().ptr(), tiles.data(), wbytes);
+    }
+    const std::vector<uint16_t> x = random_bf16(size_t(M) * r.K, seed + 1);
+    l0::Mem xb(ctx, l0::MemKind::Device, x.size() * 2);
+    imm.copy(xb.ptr(), x.data(), x.size() * 2);
+    const size_t out_n = size_t(kernels::gemm_sm_out_s(*row)) * M * r.N;
+    l0::Mem ob(ctx, l0::MemKind::Device, out_n * 4);
+
+    std::vector<double> us(forms.size(), 0.0);
+    std::vector<int> state(forms.size(), 0);   // 0 run and identical, 1 not built, 2 differs
+    std::vector<float> plain;
+    for (int pass = 0; pass < 2; ++pass)
+      for (size_t i = 0; i < forms.size(); ++i) {
+        const kernels::SmallMTuning& t = forms[i].second;
+        const std::string v = kernels::gemm_sm_variant(M, t);
+        if (!std::ifstream(kernels::path(v)).good()) {
+          state[i] = 1;
+          continue;
+        }
+        l0::Module mod(ctx, kernels::path(v));
+        l0::Kernel k = mod.kernel(kernels::gemm_sm_entry(M, t));
+        k.group_size(kernels::gemm_sm_wg_size(M, t));
+        const uint32_t gx = r.N / kernels::gemm_sm_cols(M, t), gy = kernels::gemm_sm_grid_y(t);
+        const auto bind = [&](int b) {
+          k.arg_ptr(0, wb[b].ptr());   // layout 1: the scales ride in the tiles (gemv's arguments, as the captures bind)
+          k.arg_ptr(1, wb[b].ptr());
+          k.arg_ptr(2, xb.ptr());
+          k.arg_ptr(3, ob.ptr());
+        };
+        std::vector<float> out(out_n);
+        {
+          imm.fill(ob.ptr(), 0x7fc00badu, out_n * 4);   // a quiet NaN no kernel writes
+          l0::CmdList list = l0::CmdList::regular(ctx);
+          bind(0);
+          list.launch(k, gx, gy);
+          list.close();
+          q.execute(list, &f);
+          f.wait();
+          imm.copy(out.data(), ob.ptr(), out_n * 4);
+        }
+        l0::CmdList list = l0::CmdList::regular(ctx);
+        for (int b = 0; b < 40; ++b) {
+          bind(b % NB);
+          list.launch(k, gx, gy);
+        }
+        list.close();
+        us[i] = time_list(q, f, list, 40);
+        if (i == 0) plain = out;
+        else if (!plain.empty() && std::memcmp(plain.data(), out.data(), out_n * 4) != 0) state[i] = 2;
+      }
+    if (state[0]) {
+      std::printf("| %s | %u x %u, %u | plain | %s | not built | | | |\n", r.model, r.K, r.N, r.S,
+                  kernels::gemm_sm_variant(M, forms[0].second).c_str());
+      ok = false;
+      continue;
+    }
+    size_t best = 0;
+    for (size_t i = 0; i < forms.size(); ++i) {
+      const std::string v = kernels::gemm_sm_variant(M, forms[i].second);
+      if (state[i] == 1) {
+        std::printf("| %s | %u x %u, %u | %s | %s | not built | | | |\n", r.model, r.K, r.N, r.S, forms[i].first.c_str(),
+                    v.c_str());
+        if (i == table) ok = false;
+        continue;
+      }
+      if (state[i] == 2) ok = false;
+      else if (us[i] < us[best]) best = i;
+      std::printf("| %s | %u x %u, %u | %s%s | %s | %.2f | %.0f | %.3f | %s |\n", r.model, r.K, r.N, r.S,
+                  forms[i].first.c_str(), i == table ? " (table)" : "", v.c_str(), us[i],
+                  double(wbytes) / (us[i] * 1e3), us[i] / us[0], state[i] ? "**DIFFER**" : "identical");
+    }
+    std::printf("| %s | %u x %u, %u | fastest: %s | | | | | |\n", r.model, r.K, r.N, r.S, forms[best].first.c_str());
+    std::fflush(stdout);
+    if (!sums.count(r.model)) models.push_back(r.model);
+    Sum& sm = sums[r.model];
+    sm.plain += r.count * us[0];
+    sm.table += r.count * (state[table] == 0 ? us[table] : us[0]);
+    sm.best += r.count * us[best];
+  }
+  std::printf("\n| model | linears a round, plain (us) | the table's rows | each shape's fastest |\n|---|---|---|---|\n");
+  for (const std::string& m : models)
+    std::printf("| %s | %.1f | %.1f (%+.1f) | %.1f (%+.1f) |\n", m.c_str(), sums[m].plain, sums[m].table,
+                sums[m].table - sums[m].plain, sums[m].best, sums[m].best - sums[m].plain);
+  std::printf("\nbyte compare against the plain form: %s\n", ok ? "every form identical, every table row built"
+                                                                     : "**A FORM DIFFERS OR IS MISSING**");
+  return ok ? 0 : 1;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -492,6 +623,7 @@ int main(int argc, char** argv) {
   l0::Queue q(ctx);
   l0::Fence f(q);
   if (argc > 1 && std::string(argv[1]) == "--loads") return run_loads(ctx, q, f);
+  if (argc > 1 && std::string(argv[1]) == "--sm-arms") return run_sm_arms(ctx, q, f, argc > 2 ? argv[2] : "");
   if (argc > 2 && std::string(argv[1]) == "--tiles" && std::string(argv[2]) == "i8head") return run_i8head(ctx, q, f);
   if (argc > 1 && std::string(argv[1]) == "--tiles") {
     const int rc = run_tiles(ctx, q, f);

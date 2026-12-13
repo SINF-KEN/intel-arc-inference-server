@@ -66,6 +66,10 @@ struct CapturedStep {
   // switch on them and no way for a profiled walk to be described differently
   // from a plain one.
   std::vector<std::string> labels;
+  // the launches the residual norms folded into the next linear left out (gemm_sm.cl NORM_X: each prep_norm_finish,
+  // and one card's prep_silu_mul after gate||up): kernel_count + folded_launches is the walk's decode_launches count
+  // (Qwen3.8 one card's plain step 16, q||k||v's finishes: 758 launches)
+  size_t folded_launches = 0;
 };
 
 // Builds the whole per-token list against `m`'s weights and `b`'s allocations
@@ -208,6 +212,10 @@ CapturedStep build_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeB
 // without the MTP head's KV fill: decode_launches(d) launches at every M. runtime/tap_drafter.h says what
 // the Engine does with the taps.
 //
+// With pending rows (TapVerify::gdn_pend, one card) M may also be 16 (DecodeScratchDims::kWideM, a drafter's block of
+// 16): the ids are Control::wide_cur, the argmax ids wide_out, the bf16 GEMVs the wide lists' ROWG builds, the bf16 KV
+// cache only, and the tap buffer [16][layers][hidden].
+//
 // a drafter beside sequence slots: `slot` binds the slot's Control, states, conv ring and KV pages as for
 // build_verify; with its gdn_spec set, the speculative states are the slot's (TapVerify::gdn_spec is then unused) and
 // `slots` may be 4 - a further slot's short verify (gdn_step_slots_M<M>_N4, M <= 4, the MTP lists' binaries).
@@ -217,6 +225,9 @@ struct TapVerify {
   l0::Mem* taps = nullptr;             // bf16 [DecodeBuffers::kM][layers.size()][hidden]
   std::vector<uint32_t> layers;        // the tapped layers' OUTPUTS: ascending, each < the model's layers
   l0::Mem* gdn_pend = nullptr;         // verify-cost-m8: SlotBind::gdn_pend's meaning; null binds the slot build
+  // at 16 rows with pending rows: a draft tree's list (Control::tree, src/kernels/tree_desc.h) - the attention and
+  // GDN builds' TREE twins, the GDN layers' saved states here (kTreeSlots x heads x 128 x 128 fp32)
+  const l0::Mem* tree_scratch = nullptr;
 };
 CapturedStep build_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                                const TapVerify& tv, uint32_t M, const CaptureOptions& opt = {},

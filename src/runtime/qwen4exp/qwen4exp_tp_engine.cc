@@ -11,6 +11,7 @@
 #include <exception>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -1504,16 +1505,104 @@ struct Rebind {
 };
 }  // namespace
 
+// group g's list on card r over the runs of `order` at `rows` rows each, `wide` (when in the set) at kDfRows (card 0's
+// taps the drafter's layers of every row, the group's 16 rows of the row taps); `prof` a timestamp event a launch
+CapturedStep Qwen4ExpTpEngine::group_list(uint32_t g, uint32_t r, const std::vector<uint32_t>& order, uint32_t rows,
+                                          uint32_t wide, uint32_t M, ProfileEvents* prof) {
+  std::vector<RowRun> runs;
+  for (uint32_t sq : order) runs.push_back({&seqs_[sq]->cards[r]->buffers, nullptr, sq == wide ? kDfRows : rows});
+  ListSpec ls;
+  ls.kind = ListKind::Verify;
+  ls.M = M;
+  ls.runs = runs;
+  ls.prof = prof;
+  if (r == 0) {
+    const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
+    ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + g * kWideRows * tap_row;
+    ls.df_layers = &drafter_->tap_layers();
+  }
+  Card& c = *groups_[g].cards[r];
+  return build(c.ctx, model_, model_.parts[r], c.buffers, nullptr, nullptr, ls, nullptr, &c.binding_w);
+}
+
+std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const std::vector<Run>& runs,
+                                                                           uint32_t replays) {
+  if (!rows_built() || runs.size() < 2) throw std::logic_error("profile_rows: no verify over several requests");
+  const uint32_t g = group_of(runs[0].slot);
+  std::vector<uint32_t> order, ks;
+  for (const Run& r : runs) {
+    if (group_of(r.slot) != g) throw std::invalid_argument("profile_rows: the runs of one group");
+    order.push_back(r.slot);
+    ks.push_back(r.k);
+  }
+  std::sort(order.begin(), order.end());
+  const std::vector<uint32_t> per = verify_row_widths(ks, !groups_[g].lists8[0].empty(), !groups_[g].lists84[0].empty());
+  if (per.empty()) throw std::invalid_argument("profile_rows: drafts no list takes");
+  uint32_t wide = ~0u;
+  for (size_t i = 0; i < runs.size(); ++i)
+    if (per[i] == kDfRows && runs.size() > 2) wide = runs[i].slot;
+  if (wide != ~0u) throw std::invalid_argument("profile_rows: a set with one request at 8 rows is not profiled");
+  const bool two8 = runs.size() == 2 && per[0] == kDfRows, two4 = two_short(ks);
+  RowGroup& gr = groups_[g];
+  std::array<std::unique_ptr<ProfileEvents>, 2> prof;
+  std::array<std::optional<CapturedStep>, 2> kept;
+  for (uint32_t r = 0; r < 2; ++r) {
+    auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
+    prof[r] = std::make_unique<ProfileEvents>(gr.cards[r]->ctx);
+    CapturedStep p = group_list(g, r, order, two8 ? kDfRows : kVerifyRows, ~0u, two4 ? kDfRows : kWideRows,
+                                prof[r].get());
+    kept[r].emplace(std::move(lists.at(order)));
+    lists.erase(order);
+    lists.emplace(order, std::move(p));
+  }
+  std::vector<std::pair<std::string, double>> out;
+  for (uint32_t r = 0; r < 2; ++r) {
+    const CapturedStep& l = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(order);
+    for (size_t k = 0; k < l.kernel_count; ++k) out.emplace_back("d" + std::to_string(r) + " " + l.labels[k], 0.0);
+  }
+  double wall = 0, span[2] = {};   // span: a card's first launch's start to its last one's end
+  const uint32_t was = seq_;
+  for (uint32_t i = 0; i < replays; ++i) {
+    for (auto& p : prof)
+      for (l0::Event& e : p->events) e.reset();
+    for (const Run& u : runs) {
+      seq_ = u.slot;
+      for (uint32_t d = 0; d < u.k; ++d) set_draft_input(d, pending());
+    }
+    const auto t0 = Clock::now();
+    verify_rows(runs);
+    wall += ms_since(t0) / replays;
+    for (const Run& u : runs) {
+      seq_ = u.slot;
+      commit(0, verify_ids()[0]);
+    }
+    size_t at = 0;
+    for (uint32_t r = 0; r < 2; ++r) {
+      const size_t n = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(order).kernel_count;
+      for (size_t k = 0; k < n; ++k, ++at) out[at].second += prof[r]->events[k].duration_us() / replays;
+      span[r] += prof[r]->events[n - 1].elapsed_us(prof[r]->events[0]) / replays;
+    }
+  }
+  seq_ = was;
+  out.emplace_back("host wall ms", wall * 1000);
+  for (uint32_t r = 0; r < 2; ++r) out.emplace_back("d" + std::to_string(r) + " span", span[r]);
+  for (uint32_t r = 0; r < 2; ++r) {
+    auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
+    lists.erase(order);
+    lists.emplace(order, std::move(*kept[r]));
+  }
+  return out;
+}
+
 void Qwen4ExpTpEngine::build_rows() {
   const model::Qwen4ExpDesc& d = model_.desc;
   const kernels::qwen4exp::Q4Shapes& sh = kernels::qwen4exp::shapes(d);
   const uint32_t seqs = uint32_t(seqs_.size());
   if (rows_built() || !drafter_ || !drafter_->split() || q().cpu || seqs < 2 ||
       !std::ifstream(kernels::path(kernels::qwen4exp::tp_wide_moe_cross_variant(0, kWideRows, sh))).good() ||
-      !std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(sh))).good())
+      !std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(kVerifyRows, 4, sh))).good())
     return;
-  group1_ = seqs * kVerifyRows > kWideRows ? (seqs + 1) / 2 : 0;
-  const size_t tap_row = drafter_->tap_layers().size() * size_t(d.hidden) * 2;
+  group1_ = rows_group1(seqs);
   for (uint32_t g = 0; g < (group1_ ? 2u : 1u); ++g) {
     RowGroup& gr = groups_[g];
     for (uint32_t r = 0; r < 2; ++r) {
@@ -1526,23 +1615,8 @@ void Qwen4ExpTpEngine::build_rows() {
     wire(gr.cards, false);
     wire(gr.cards, true);
     for (auto& c : gr.cards) c->zero_own();
-    // a set's list on card r over its runs at `rows` rows each, `wide` (when in the set) at kDfRows (card 0's taps the
-    // drafter's layers of every row, the group's 16 rows of the row taps)
     const auto rows_list = [&](uint32_t r, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide = ~0u,
-                               uint32_t M = kWideRows) {
-      std::vector<RowRun> runs;
-      for (uint32_t sq : order) runs.push_back({&seqs_[sq]->cards[r]->buffers, nullptr, sq == wide ? kDfRows : rows});
-      ListSpec ls;
-      ls.kind = ListKind::Verify;
-      ls.M = M;
-      ls.runs = runs;
-      if (r == 0) {
-        ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + g * kWideRows * tap_row;
-        ls.df_layers = &drafter_->tap_layers();
-      }
-      Card& c = *gr.cards[r];
-      return build(c.ctx, model_, model_.parts[r], c.buffers, nullptr, nullptr, ls, nullptr, &c.binding_w);
-    };
+                               uint32_t M = kWideRows) { return group_list(g, r, order, rows, wide, M, nullptr); };
     for (uint32_t set = 1; set < (1u << seqs); ++set) {
       std::vector<uint32_t> order;
       for (uint32_t q = 0; q < seqs; ++q)
@@ -1569,10 +1643,10 @@ void Qwen4ExpTpEngine::verify_rows(const std::vector<Run>& runs) {
   if (runs.empty() || runs.size() > most)
     throw std::invalid_argument(who + std::to_string(runs.size()) + " requests, 1.." + std::to_string(most));
   std::array<std::vector<Run>, 2> part;
-  for (const Run& r : runs) {   // the step's K by its count of requests (a group's lone run its own verify)
-    if (r.k > rows_max_k(uint32_t(runs.size()))) throw std::invalid_argument(who + "k " + std::to_string(r.k));
-    part[group_of(r.slot)].push_back(r);
-  }
+  for (const Run& r : runs) part[group_of(r.slot)].push_back(r);
+  for (uint32_t g = 0; g < 2; ++g)   // each group's K by its count of requests (a group's lone run its own verify)
+    for (const Run& r : part[g])
+      if (r.k > rows_max_k(uint32_t(part[g].size()), g)) throw std::invalid_argument(who + "k " + std::to_string(r.k));
   std::map<uint32_t, std::vector<uint32_t>> ids;   // each request's argmaxes
   for (uint32_t g = 0; g < 2; ++g) {
     if (part[g].empty()) continue;

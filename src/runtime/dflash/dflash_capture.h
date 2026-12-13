@@ -101,7 +101,7 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDraft
 // candidate head is split by those halves, the two cards' halves at once (one block, not the batched form):
 //   layers  after the final norm, x into the head side and `x_ready` signalled; the 2-bit pass over card 0's rows (the
 //           whole copy's first half), its 64 candidates a row and their rescore on its half - its top 16 a row into the
-//           head side's cand0 / unary0 - and `c_ready` signalled. draft_launches - head_launches + 1.
+//           head side's cand0 / unary0 - and `c_ready` signalled. draft_launches - head_launches + 2.
 //   head    waits for `x_ready`; the same over card 1's rows (`rows1`, the copy's second half; its own logits, tpart
 //           and candidates) into cand1 / unary1; waits for `c_ready`; df_rerank_merge of the two halves' 16 into
 //           cand / unary, then the selector as above. head_launches + 4.

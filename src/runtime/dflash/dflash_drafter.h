@@ -48,7 +48,8 @@ class DFlashDrafter final : public TapDrafter {
   // row its id, its 16 candidates (real ids), their head logits and the selector's realized scores - the draft
   // distribution q of row j is softmax(scores[j] / temperature) over cand[j] (server::dflash_q).
   const DFlashDraftOut& draft(Engine& e, uint32_t k, float temperature, uint64_t seed) override;
-  bool samples() const override { return w_.desc.v2(); }
+  // DFlash 2's walk and DSpine's draw at the request's temperature (v1 is greedy only)
+  bool samples() const override { return w_.desc.v2() || w_.desc.dspine(); }
   bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const void* taps, uint32_t pos,
                     uint32_t n) override;
   bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const WideScratch& s, const void* taps, uint32_t pos,
@@ -123,6 +124,8 @@ class DFlashDrafter final : public TapDrafter {
 
   // --- TapDrafter ---
   uint32_t max_k() const override { return max_k_; }
+  bool wide_block() const override { return w_.desc.dspine(); }
+  const l0::Mem* tree_scratch() const override { return b_.ds_tree.get(); }
   const std::vector<uint32_t>& tap_layers() const override { return w_.desc.taps; }
   l0::Mem& taps() override { return *ses().taps; }
   uint32_t window() const override;

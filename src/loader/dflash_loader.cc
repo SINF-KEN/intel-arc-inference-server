@@ -151,6 +151,21 @@ DFlashWeights load_checked(l0::Context& ctx, const DFlashCheckpoint& ck, uint32_
     w.succ = upload_u(ctx, imm, ck.codebook(true), cb);
     bytes += 2 * cb;
   }
+  if (d.dspine()) {   // the bridge whole on every card (a TP card's too: both run it on the same rows)
+    auto br = std::make_unique<DSpineBridgeWeights>();
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      br->read.push_back(upload_linear(ctx, imm, ck.bridge_linear(BridgeLinear::Read, l), bytes));
+      br->write.push_back(upload_linear(ctx, imm, ck.bridge_linear(BridgeLinear::Write, l), bytes));
+    }
+    br->packed = upload_linear_u(ctx, imm, ck.bridge_linear(BridgeLinear::Packed, 0), bytes);
+    br->bias = std::make_unique<l0::Mem>(upload_f32(ctx, imm, ck.bridge_bias(), bytes));
+    const DSpineTables t = ck.serial_tables();
+    const size_t tg = size_t(d.vocab) * d.sel_rank * 2;
+    br->tg = upload_u(ctx, imm, t.tg, tg);
+    br->tsv = upload_u(ctx, imm, t.tsv, 2 * tg);
+    bytes += 3 * tg;
+    w.bridge = std::move(br);
+  }
   // The mask row: the checkpoint's, else the target's embedding row (bf16 -> fp32, exact).
   std::vector<float> mask = ck.mask_embedding();
   w.mask_from_checkpoint = !mask.empty();

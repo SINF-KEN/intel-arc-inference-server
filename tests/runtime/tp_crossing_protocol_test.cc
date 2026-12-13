@@ -254,11 +254,13 @@ void check_skipped_data_caught() {
   }
 }
 
-// Card 1 drops its write entirely at call 5 (no flag): a bounded timeout, recorded with the value it saw.
+// Card 1 drops its write entirely at call 5 (no flag): a bounded timeout, recorded with the value it saw. The bound
+// (spins, not time) must outlast a late peer on calls 1..4 and 6: 200000 spins (about 0.1 ms) timed out a good call on
+// a loaded 4-core CI runner (the test at 15.5 s against 3 to 6 s); 2^26 is tens of ms a spin-out, 15 spin-outs here.
 void check_dropped_write_times_out() {
   for (tpp::Route r : {tpp::Route::P2pPush, tpp::Route::HostMbox, tpp::Route::HostBar}) {
     const auto t0 = std::chrono::steady_clock::now();
-    const Result res = run(r, 1, 6, 5, tpp::kInjSkipAll, 200000);
+    const Result res = run(r, 1, 6, 5, tpp::kInjSkipAll, 1u << 26);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("  %-9s skip-all at 5: status %u/%u/%u in %.2f s\n", tpp::route_name(r), res.state0[tpp::kStatus],
                 res.state1[tpp::kStatus], res.cpu[tpp::kStatus], s);

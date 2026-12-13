@@ -127,7 +127,20 @@ class EmbedRows:
         return rows
 
 
-def build(entry: dict, cfg, embed: EmbedRows, context: int, dtype=torch.bfloat16) -> dict:
+class AnchorCodes:
+    """DSpine: each anchor's code, bf16(32 codebook[anchor]) - the bridge's row 0 at every layer (dspine_ref.py)."""
+
+    def __init__(self, drafter_dir: str, cfg):
+        self.path = os.path.join(drafter_dir, "model.safetensors")
+        self.scale = math.sqrt(cfg.code)
+
+    def __call__(self, ids: list[int]) -> torch.Tensor:
+        with safe_open(self.path, framework="pt", device="cpu") as f:
+            sl = f.get_slice("selected_prefix_bridge.codebook")
+            return torch.stack([(self.scale * sl[i:i + 1][0].float()).bfloat16() for i in ids])
+
+
+def build(entry: dict, cfg, embed: EmbedRows, context: int, dtype=torch.bfloat16, codes: AnchorCodes | None = None) -> dict:
     """One sample's tensors (batch 1), the keyword arguments of DFlash2Calib.forward."""
     n_block = cfg.block_size
     window = max(cfg.windows) if all(w is not None for w in cfg.windows) else None
@@ -152,10 +165,13 @@ def build(entry: dict, cfg, embed: EmbedRows, context: int, dtype=torch.bfloat16
     emb = embed(block_ids)
     if cfg.version == 2:
         emb = emb * cfg.input_embedding_scale
-    return {"input_ids": torch.tensor([block_ids]), "attention_mask": torch.ones(1, R, dtype=torch.long),
-            "taps": x[None], "embeds": emb.to(dtype)[None], "qpos": qpos[None], "kpos": kpos[None],
-            "q_rope": rope_table(qpos, cfg.head_dim, cfg.rope_theta)[None],
-            "k_rope": rope_table(kpos.clamp(min=0), cfg.head_dim, cfg.rope_theta)[None]}
+    out = {"input_ids": torch.tensor([block_ids]), "attention_mask": torch.ones(1, R, dtype=torch.long),
+           "taps": x[None], "embeds": emb.to(dtype)[None], "qpos": qpos[None], "kpos": kpos[None],
+           "q_rope": rope_table(qpos, cfg.head_dim, cfg.rope_theta)[None],
+           "k_rope": rope_table(kpos.clamp(min=0), cfg.head_dim, cfg.rope_theta)[None]}
+    if codes is not None:
+        out["anchor_codes"] = codes([int(ids[p]) for p in ps]).to(dtype)[None]
+    return out
 
 
 class CalibData:
@@ -164,7 +180,7 @@ class CalibData:
 
     def __init__(self, taps_dir: str, drafter_dir: str, target_dir: str, nsamples: int, anchors: int, seed: int,
                  context: int, dtype=torch.bfloat16):
-        self.cfg = ref.read_config(drafter_dir)
+        self.cfg = M.read_config(drafter_dir)
         window = max(self.cfg.windows)
         self.metas = dumps(taps_dir)
         if not self.metas:
@@ -173,6 +189,11 @@ class CalibData:
             if m["layers"] != self.cfg.target_layer_ids:
                 raise ValueError(f"{m['path']}: taps of layers {m['layers']}, the drafter reads {self.cfg.target_layer_ids}")
         self.context = context
+        self.codes = AnchorCodes(drafter_dir, self.cfg) if hasattr(self.cfg, "code") else None
+        if self.codes is not None:
+            # DSpine's window (8192) reaches past the dumps' taps (from 2048 before the continuation): a sample's
+            # context is what the taps hold, so the anchors spread over the context rows those leave
+            window = min(window, 1 + max(m["n_prompt"] - m["tap_from"] for m in self.metas))
         self.entries = plan(self.metas, nsamples, anchors, seed, span=context - (window - 1))
         self.embed = EmbedRows(target_dir, drafter_dir, self.cfg)
         self.dtype = dtype
@@ -187,7 +208,7 @@ class CalibData:
 
     def __iter__(self):
         for e in self.entries:
-            yield build(e, self.cfg, self.embed, self.context, self.dtype)
+            yield build(e, self.cfg, self.embed, self.context, self.dtype, self.codes)
 
     def summary(self) -> dict:
         per = {}

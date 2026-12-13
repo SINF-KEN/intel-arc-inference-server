@@ -629,7 +629,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         // keys are few, tp's half heads keep one span).
         const uint32_t spans = ring || tp_.on() ? 1 : attention_spans(n, at_pos), span = at_pos / spans / 64 * 64;
         if (kv8 && pool_) {   // several requests: the request's pages
-          launch(list, prep_variant + "_KV8_PAGED", "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
+          launch(list, prep_variant + "_KV8_PAGED", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
                  at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                  desc_.log_alpha, pages);
@@ -648,7 +648,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                       part_sinks, row(gate, tp_.q_n()), pages);
           }
         } else if (kv8) {
-          launch(list, prep_variant + "_KV8", "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
+          launch(list, prep_variant + "_KV8", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
                  at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                  desc_.log_alpha);
@@ -666,7 +666,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                       row(gate, tp_.q_n()));
           }
         } else if (pool_) {   // several requests: a full visit through the request's pages, a window its own ring
-          launch(list, prep_variant + "_PAGED", "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
+          launch(list, prep_variant + "_PAGED", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv,
                  at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                  desc_.log_alpha, pages);
@@ -689,7 +689,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                       row(gate, tp_.q_n()), pages);
           }
         } else {
-          launch(list, prep_variant, "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
+          launch(list, prep_variant, "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv,
                  at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                  desc_.log_alpha);

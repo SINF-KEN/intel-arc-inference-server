@@ -241,7 +241,8 @@ struct PrefillScratch : PrefillScratchDims {
 //   gdn_spec   GDN state slots 1..kSlots-1 (slot 0 is PersistentBuffers::gdn_state), each
 //              [48][48][128][128] fp32 like gdn_state. The verify list's row m writes slot
 //              (live + m) % kSlots; `Control::gdn_live` names the live one (P0's commit
-//              mechanism: an index, not a 151 MB copy).
+//              mechanism: an index, not a 151 MB copy). None where the lists keep the rows pending (MtpDims::sizes'
+//              `pending`: a tensor-parallel card, runtime::Engine on Qwen3.8's shapes).
 //   kv_k/kv_v  the head's own KV cache, bf16 [max_len][4][256] each (the 17th KV layer).
 //   hh         bf16 [kM + 1][5120]: row 0 = h_{pos-1}, the main model's post-final-norm
 //              hidden at the last consumed position; rows 1..M = the verify rows' hidden.
@@ -254,15 +255,16 @@ struct MtpBuffers : MtpDims {
   // and pipeline stage; tools/probe/probe_mtp_steps alone builds a second set at 8 for its
   // verify lists at M = 5..8 (build_verify binds `gdn_step_slots_M<M>_N8` over them).
   // `seqs`: the engine's sequence slots - gdn_spec and hh hold every further sequence's too (MtpDims::sizes).
+  // `pending`: no gdn_spec (MtpDims::sizes').
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
-             KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1);
-  // a tensor-parallel card's (MtpDims::tp_sizes): the GDN slots at the card's shapes, the head's KV layer
-  // at the whole head's; `seqs` as above (a TpEngine's sequence slots).
+             KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1, bool pending = false);
+  // a tensor-parallel card's (MtpDims::tp_sizes): no GDN slots, the head's KV layer at the whole head's; `seqs` as
+  // above (a TpEngine's sequence slots).
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head,
              KvCache kv, uint32_t seqs = 1);
 
   l0::Mem hctl;
-  l0::Mem gdn_spec;
+  std::unique_ptr<l0::Mem> gdn_spec;   // null on the pending rows (a tensor-parallel card, one card's Qwen3.8)
   l0::Mem kv_k, kv_v;
   l0::Mem hh;
   l0::Mem dh;
@@ -289,7 +291,8 @@ struct MtpBuffers : MtpDims {
 // every slot's positions) and MtpBuffers (with MTP: every slot's GDN states and hh rows, MtpDims' `seqs`) do not hold.
 // Allocated only with seqs > 1; sizes SlotDims::sizes (runtime/buffer_sizes.h):
 //
-//   states    without MTP: slots 1..seqs-1's GDN state, one whole-model state each, slot-major (null with MTP)
+//   states    without MTP: slots 1..seqs-1's GDN state, one whole-model state each, slot-major (null with MTP but on
+//             the pending rows - a tensor-parallel card, one card's Qwen3.8: `mtp` false there)
 //   rings     slots 1..seqs-1's conv ring, one whole-model ring each, slot-major
 //   controls  shared: their Control blocks, their head Control blocks, the row lists' Control / head Control /
 //             gather Control and the two row tables, at SlotDims' offsets
@@ -315,7 +318,7 @@ struct EnginePrefillBuffers {
 // runtime::Engine's own allocations (EngineSizes, runtime/buffer_sizes.h: what each is and when it is made),
 // each null until the engine makes it from its EngineSizes member.
 struct EngineBuffers {
-  std::unique_ptr<l0::Mem> tap, df_slots, gdn_pend, gdn_x, conv_x, head_gate;
+  std::unique_ptr<l0::Mem> tap, df_slots, snap_stage, gdn_pend, gdn_x, conv_x, head_gate;
   size_t bytes() const;
   void zero(l0::CmdList& imm);   // the zero_on_reset ones: the drafter's slots
 };

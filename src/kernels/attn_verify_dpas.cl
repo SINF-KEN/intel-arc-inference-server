@@ -164,8 +164,32 @@
 #if defined(FA_Q_HEADS) && FA_Q_HEADS == 16 && (M != 8 || !(defined(RCHUNK) || defined(BATCH_ROWS)))
 #error "attn_verify_dpas: 16 / 2 heads are an M 8 build in row chunks (RCHUNK) or runs (BATCH_ROWS)"
 #endif
-#if !((M >= 2 && M <= 8) || M == 16)
-#error "attn_verify_dpas: M is 2..8 (16 for the probe's record)"
+// TREE (undefined on every other command line): the 16-row list over a draft tree (src/kernels/tree_desc.h, in Control
+// from word CTRL_TREE), as the one form's 16-row list runs: the 8-row line (SOLO, KS 4) in two row chunks of 8
+// (RCHUNK 16). Row m at depth d walks the keys a chain list's row d walks, in the same blocks, tiles, lanes and order:
+// [0, pos + d], its list key pos + t being the K / V of its ancestor at depth t (list row path[m][t], slot
+// pos + path[m][t]). So both chunks walk from the list's pos, a row's key index its depth (a chunk's keys up to its
+// deepest row's); its stride, group and the reduce's block count come from pos + d. A tile holding list keys takes
+// their scores from one product of q against the list's 16 slots (a DPAS output word depends only on its A row and its
+// key's K column, so the score is the chain's) moved to the path's lanes. A row off the top-1 chain takes P zero in such
+// a tile's P V (a DPAS output row is its accumulator row plus its A row's products: it keeps its corrected O exactly);
+// the walk saves that tile's P of the row, and every slice's O and row maximum, in `tfix` (TF_O / TF_M / TF_P below), and
+// the second kernel attn_verify_tree_pv (grid (32, 24), 256 lanes: work-group (row, block slot), q head; sub-group a dim
+// atom) runs the row's P V over V gathered in its path's order from that O - the same DPAS chain on the same operands -
+// and the slice merge, and writes the row's O words of the partial. So a row is bitwise the chain list's row of its
+// path, whatever the rest of the tree holds; a chain's tree is the one form's 16-row list exactly. The walk carries no
+// per-row loop: compiled into it, one made the whole walk 1.69x the one form's even where it never ran.
+#ifdef TREE
+#if M != 8 || !defined(RCHUNK) || KV8 || defined(KV_PAGED) || defined(BATCH_ROWS) || EAGER || !defined(CTRL_TREE)
+#error "attn_verify_dpas TREE: the one-card 8-row line in row chunks of the 16-row list, bf16 KV, unpaged, CTRL_TREE"
+#endif
+#if RCHUNK != 16
+#error "attn_verify_dpas TREE: the 16-row list (RCHUNK 16)"
+#endif
+#include "tree_desc.h"
+#endif
+#if !((M >= 1 && M <= 8) || M == 16)
+#error "attn_verify_dpas: M is 1..8 (1: a several-request server's plain step; 16 for the probe's record)"
 #endif
 // RCHUNK (undefined on every other command line): the 32- or 64-row verify list's attention as row
 // chunks of 16. The build is M 16 (the 16-row line's levers); work-group (c, j, blk) - the chunk c on grid dimension
@@ -174,11 +198,11 @@
 // rows 16 c .. 16 c + 15 - the same walk, operands and order (property R), so each row is bitwise the 16-row list's
 // row at the same key count. It reads q rows 16 c .. and writes the partials of a list of RCHUNK rows
 // ([24][TGT][RCHUNK][258]). At 16 / 2 heads the build is M 8 (chunks of 8 rows) and RCHUNK 16, 32 or
-// 64 - every wide list, the 16-row one too.
+// 64 - every wide list, the 16-row one too; at 24 / 4 the M 8 build at 8 key blocks is one sequence's 16-, 32- and
+// 64-row lists (runtime/verify_attn.h, one_form_attn), each row bitwise the 8-row line's.
 #ifdef RCHUNK
-#if EAGER || !((M == 16 && (RCHUNK == 32 || RCHUNK == 64)) || \
-               (M == 8 && defined(FA_Q_HEADS) && (RCHUNK == 16 || RCHUNK == 32 || RCHUNK == 64)))
-#error "attn_verify_dpas RCHUNK: an M 16 DPAS build, 32 or 64 rows (16 / 2 heads: M 8, 16, 32 or 64 rows)"
+#if EAGER || !((M == 16 && (RCHUNK == 32 || RCHUNK == 64)) || (M == 8 && (RCHUNK == 16 || RCHUNK == 32 || RCHUNK == 64)))
+#error "attn_verify_dpas RCHUNK: an M 16 DPAS build at 32 or 64 rows, or an M 8 one at 16, 32 or 64"
 #endif
 #define PROWS RCHUNK
 #if M == 16
@@ -208,6 +232,35 @@
   attn_part + ((size_t)((r0 + (mm)) / M) * Q_HEADS * TGT * M + ((size_t)(qh) * TGT + blk) * M + (r0 + (mm)) % M) * PART
 #else
 #define PART_AT(qh, mm) attn_part + (((size_t)(qh) * TGT + blk) * PROWS + mm) * PART
+#endif
+// SLICE_WG 2 (undefined on every other command line): a block's KS key slices over two work-groups, grid (KV_HEADS, TGT,
+// 2). A tensor-parallel card's 8-row line at 8 key blocks is 2 kv heads x 8 blocks = 16 work-groups, half the card's
+// Xe cores, each walking its block over KS slices; split, the card runs 32 of KS / 2 slices each. Work-group z holds
+// slices z KSL .. z KSL + KSL - 1 (KSL = KS / 2) and walks their tiles exactly as the whole work-group's slices do (tile
+// i of the block in slice i % KS, the same steps and operands): each slice's state is the unsplit walk's. Work-group
+// 0 merges its slices in slice order into the partial as before (the merged state of slices 0 .. KSL - 1); work-group
+// 1 writes each of its slices' own state (mx, sm, acc[256]) after the list's partials in attn_part (XPART_AT: slice
+// s - KSL at [s - KSL][Q_HEADS][TGT][M][258]), and attn_verify_slice_merge, launched after it, adds them to the partial
+// in slice order by the walk's merge, op for op. So every partial word is the unsplit kernel's: bitwise.
+#ifdef SLICE_WG
+#define KSL (KS / 2)                            /* the slices a work-group holds */
+#define KG (get_group_id(2) * KSL + k)          /* the slice's place among the block's KS */
+#define XPART_AT(s, qh, mm) \
+  attn_part + ((size_t)Q_HEADS * TGT * PROWS + (((size_t)(s) * Q_HEADS + (qh)) * TGT + blk) * PROWS + (mm)) * PART
+#else
+#define KSL KS
+#define KG k
+#endif
+#ifdef TREE
+// tfix (runtime::kernels::attn_tree_fix_bytes, at up to 8 slices): per (q head, list row, block slot sl = blk - pos /
+// the row's stride, slice) fp32 O [HD], then the fp32 row maxima, then per (q head, chunk, row group g, its block slot,
+// slice) the list tile's P as bf16 [4][8 rows][16 keys] (hi keys 0..15, hi 16..31, lo 0..15, lo 16..31)
+#define TF_IDX(qh, gm, sl, k) ((((size_t)(qh) * 16u + (gm)) * 2u + (sl)) * KS + (k))
+#define TF_N ((size_t)Q_HEADS * 16u * 2u * KS)
+#define TF_O(qh, gm, sl, k) (tfix + TF_IDX(qh, gm, sl, k) * HD)
+#define TF_M(qh, gm, sl, k) (tfix + TF_N * HD + TF_IDX(qh, gm, sl, k))
+#define TF_P(qh, c, g, sl, k) \
+  ((__global ushort*)(tfix + TF_N * (HD + 1)) + (((((size_t)(qh) * 2u + (c)) * 2u + (g)) * 2u + (sl)) * KS + (k)) * 512u)
 #endif
 #if KT != 32 && KT != 64
 #error "attn_verify_dpas: KT is 32 or 64"
@@ -253,6 +306,13 @@
 // block (sub-group rb) for its softmax; P V and the merge split as PAIR's, the merge's O staging in the q staging's SLM
 // (q is dead by then).
 #define SOLO (PAIR && DS == 1)
+#if defined(SLICE_WG) && (SLICE_WG != 2 || !SOLO || KS < 2 || EAGER || defined(RCHUNK) || defined(BATCH_ROWS) || \
+                          defined(TREE))
+#error "attn_verify_dpas SLICE_WG: 2, the SOLO line's slices of one list (no RCHUNK, BATCH_ROWS or TREE)"
+#endif
+#if defined(TREE) && (!SOLO || KS == 1)
+#error "attn_verify_dpas TREE: the SOLO line (PAIR, DSPLIT 256, KS > 1)"
+#endif
 #ifndef SRB
 #define SRB 2                                   /* SOLO: row blocks a score sub-group computes one key atom of */
 #endif
@@ -272,7 +332,7 @@
 #if PAIR && KS == 1 && KV8
 #error "attn_verify_dpas: PAIR at KS 1 (the 16-row line) is built for bf16 KV only"
 #endif
-#define NSG (SPS * KS)
+#define NSG (SPS * KSL)
 #define WG (SG * NSG)
 #if WG > 1024
 #error "attn_verify_dpas: more than 1024 lanes a work-group (RB x DS x KS sub-groups of 16)"
@@ -281,7 +341,7 @@
 #define MERGE_BYTES (KS > 1 ? RB * 8 * HD * 4 + (PAIR ? 0 : RB * DS * 8 * 2 * 4) : 0)
 // PAIR's arrays at their sizes: the S exchange (at KS 1 for the pair sub-groups only), P and corr a slice and row
 // block, and at KS > 1 the slices' row maxima and the merged sums.
-#define PAIR_BYTES (PAIR ? (SOLO ? KS * RB * 1024 : (KS == 1 ? RB * DS : NSG) * 512) + KS * RB * (4 * 256 + 512) + (KS > 1 ? (KS + 1) * RB * 32 : 0) : 0)
+#define PAIR_BYTES (PAIR ? (SOLO ? KSL * RB * 1024 : (KS == 1 ? RB * DS : NSG) * 512) + KSL * RB * (4 * 256 + 512) + (KS > 1 ? (KSL + 1) * RB * 32 : 0) : 0)
 #if SOLO
 #define QM_BYTES (QS_BYTES > MERGE_BYTES ? QS_BYTES : MERGE_BYTES)   /* q staging and the merge's O share it */
 #else
@@ -608,7 +668,25 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
   }
 #endif
 // s = S * 1/16 (KV8: (S * k_scale) * 1/16) for the keys kbase + lane, -INF past each row's bound.
-#if KV8
+#ifdef TREE
+// TREE: the bound test at the row's depth (bnd = pos + d); a lane at list depth t >= 0 takes row r's score of the
+// list row path[r][t] from slx (lane = list row; at M 8 A row r is the chunk's row r). An atom wholly below pos (uniform over the sub-group) takes the
+// bound test alone.
+#define S_MASK(sacc_b, kbase)                                                                          \
+  {                                                                                                   \
+    const int key = (int)((kbase) + l);                                                               \
+    if ((int)(kbase) + 15 < (int)pos) {                                                               \
+      _Pragma("unroll") for (uint r = 0; r < 8u; ++r) sacc_b[r] = key <= bnd[r] ? sacc_b[r] * SSCALE : -INFINITY; \
+    } else {                                                                                          \
+      const int t = key - (int)pos;                                                                   \
+      const uint ti = (uint)clamp(t, 0, 15);                                                          \
+      _Pragma("unroll") for (uint r = 0; r < 8u; ++r) {                                               \
+        const float sl = slx[(k * RB + rb) * 128u + r * 16u + ((uint)path_l[r * 16u + ti] & 15u)];     \
+        sacc_b[r] = key <= bnd[r] ? (t < 0 ? sacc_b[r] : sl) * SSCALE : -INFINITY;                    \
+      }                                                                                               \
+    }                                                                                                 \
+  }
+#elif KV8
 #define S_MASK(sacc_b, kbase)                                                                          \
   {                                                                                                   \
     const int key = (int)((kbase) + l);                                                               \
@@ -628,6 +706,9 @@ __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* restrict attn_q, KV_ARGS,
                     __global float* restrict attn_part
+#ifdef TREE
+                    , __global float* restrict tfix
+#endif
 #ifdef BATCH_ROWS
                     , __global const uint* restrict rows
 #endif
@@ -635,7 +716,10 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
                     , __global const uint* restrict pages
 #endif
                     ) {
-#ifdef RCHUNK
+#if defined(RCHUNK) && defined(TREE)
+  // the last block first: the work-groups holding the list keys (the most work a tree adds) start in the first wave
+  const uint j = get_group_id(1), blk = TGT - 1u - get_group_id(2);
+#elif defined(RCHUNK)
   const uint j = get_group_id(1), blk = get_group_id(2);
 #else
   const uint j = get_group_id(0), blk = get_group_id(1);
@@ -650,9 +734,19 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 
 #ifdef RCHUNK
   const uint c0 = RCROWS * get_group_id(0);     // the chunk's first row
+#ifdef TREE
+  // a tree's chunk walks from the list's pos: n_row rows, keys up to 1 + its deepest row's depth (header, TREE)
+  const uint pos = ctrl[CTRL_POS];
+  const uint n_tot = min(ctrl[CTRL_NACT], (uint)RCHUNK);   // the list's rows: its keys pos .. pos + n_tot - 1
+  const uint n_row = n_tot > c0 ? min(n_tot - c0, (uint)M) : 0u;
+  uint n_act = 0;
+  for (uint m = 0; m < n_row; ++m)
+    n_act = max(n_act, min((uint)((__global const uchar*)(ctrl + CTRL_TREE))[TREE_DEPTH + c0 + m], 15u) + 1u);
+#else
   const uint pos = ctrl[CTRL_POS] + c0;
   uint n_act = ctrl[CTRL_NACT];
   n_act = n_act > c0 ? n_act - c0 : 0u;
+#endif
   attn_q += (size_t)c0 * Q_HEADS * HD;
   attn_part += (size_t)c0 * PART;
 #elif defined(BATCH_ROWS)
@@ -679,7 +773,12 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
   const uint pos = ctrl[CTRL_POS];
   uint n_act = ctrl[CTRL_NACT];
 #endif
+#ifdef TREE
+#define NROWS n_row   /* the chunk's rows (n_act: its key indices) */
+#else
+#define NROWS n_act
   if (n_act > M) n_act = M;
+#endif
   if (n_act == 0) return;
   const uint s0 = v2_ppw(pos + 1), s1 = v2_ppw(pos + n_act);
   uint msplit = 1;
@@ -701,12 +800,32 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
   __local ushort qsl[RB * NDA * 128];
 #endif
 #endif
+#ifdef TREE
+  // Each row's depth, its path (path_l[m][t]: the list row of its ancestor at depth t, itself at its depth) and whether
+  // it is the top-1 chain's row (its ancestors rows 0 .. m), read beside q's staging; indexed by the chunk's row m (list
+  // row c0 + m). Lane (m, a) of the first 128: a is the row's ancestor at depth[a] when bit a of its anc is set - no walk.
+  __local uchar dep_l[M], path_l[M * 16], chn_l[M];
+  if (lid < M * 16) {
+    __global const uchar* const td = (__global const uchar*)(ctrl + CTRL_TREE);
+    __global const ushort* const anc = (__global const ushort*)(td + TREE_ANC);
+    const uint m = lid / 16u, a = lid % 16u, gm = c0 + m, am = anc[gm];
+    const uint da = min((uint)td[TREE_DEPTH + a], 15u);
+    if ((am >> a) & 1u) path_l[m * 16u + da] = (uchar)a;
+    if (a == gm) {
+      dep_l[m] = (uchar)da;
+      chn_l[m] = am == (2u << gm) - 1u ? 1 : 0;
+    }
+  }
+#define ROWK(mm) ((uint)dep_l[mm])   /* the row's key index: its depth */
+#else
+#define ROWK(mm) (mm)
+#endif
   for (uint i = lid; i < RB * NDA * 128; i += WG) {
     const uint b = i / (NDA * 128), kk = (i / 128) % NDA, r = (i / 16) % 8, e = i % 16;
     uint qhl, m;
     bool ok;
     row_of(b, r, &qhl, &m, &ok);
-    const float qv = ok && m < n_act ? attn_q[((size_t)m * Q_HEADS + j * GQA + qhl) * HD + 16 * kk + e] : 0.0f;
+    const float qv = ok && m < NROWS ? attn_q[((size_t)m * Q_HEADS + j * GQA + qhl) * HD + 16 * kk + e] : 0.0f;
     qs[i] = q_hi(qv);
 #if QSPLIT
     qsl[i] = q_lo(qv);
@@ -724,12 +843,12 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
     uint qq, mm;                                                                        \
     bool oo;                                                                            \
     row_of(rb, r, &qq, &mm, &oo);                                                       \
-    oo = oo && mm < n_act;                                                              \
+    oo = oo && mm < NROWS;                                                              \
     qhv.s##r = qq;                                                                      \
     mv.s##r = mm;                                                                       \
     okv.s##r = oo ? 1 : 0;                                                              \
-    bnd0.s##r = oo && mm < msplit ? (int)(pos + mm) : -1;                               \
-    bnd1.s##r = oo && mm >= msplit ? (int)(pos + mm) : -1;                              \
+    bnd0.s##r = oo && ROWK(mm) < msplit ? (int)(pos + ROWK(mm)) : -1;                   \
+    bnd1.s##r = oo && ROWK(mm) >= msplit ? (int)(pos + ROWK(mm)) : -1;                  \
   }
   FOR8(ROWS)
 #undef ROWS
@@ -759,12 +878,15 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #pragma unroll
     for (uint a = 0; a < NAM; ++a) o[r2][a] = (float8)(0.0f);
 #if SOLO
-  __local float sx[KS * RB * 2 * 128];          // [slice][row block][key atom][r * 16 + lane]: raw S
+  __local float sx[KSL * RB * 2 * 128];         // [slice][row block][key atom][r * 16 + lane]: raw S
+#ifdef TREE
+  __local float slx[KS * RB * 128];             // [slice][row block][r * 16 + list row]: raw S against the list slots
+#endif
 #else
   __local float sx[NSG * 128];                  // [sub-group][r * 16 + lane]: its key atom of S
 #endif
-  __local ushort spp[KS * RB * 4 * 128];        // [slice][row block][pa 0, pa 1, pl 0, pl 1][r * 16 + lane]
-  __local float spc[KS * RB * 128];             // [slice][row block][r * 16 + lane]: the step's corr
+  __local ushort spp[KSL * RB * 4 * 128];       // [slice][row block][pa 0, pa 1, pl 0, pl 1][r * 16 + lane]
+  __local float spc[KSL * RB * 128];            // [slice][row block][r * 16 + lane]: the step's corr
 #else
   float8 o[NDD];
 #pragma unroll
@@ -811,7 +933,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #if PAIR
     const uint nit = (ntile + KS - 1) / KS;     // uniform over the work-group: two barriers a step
     for (uint it = 0; it < nit; ++it) {
-      const uint ti = k + it * KS;
+      const uint ti = KG + it * KS;
       const uint t0 = bstart + ti * KT;
       const bool act = ti < ntile, qk = act && !helper;
 #ifdef KV_PAGED
@@ -838,6 +960,20 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #pragma unroll
         for (uint i = 0; i < SRB; ++i)
           if (r0 + i < RB) intel_sub_group_block_write8((__local uint*)&sx[((k * RB + r0 + i) * 2u + sb) * 128u], as_uint8(sr[i]));
+#ifdef TREE
+        // a tile holding list keys: key atom 0's sub-groups also take q K^T against the 16 list slots (S_ATOM_RB at
+        // pos - the walk's own product for each key, so a score moved to a row's path is the one the chain list
+        // computes for it) into slx (uniform)
+        if (sb == 0u && t0 + KT > pos) {
+          const uint end = pos + n_tot;   // the surface's rows: every list row (a row's ancestors may lie past its depth)
+#pragma unroll
+          for (uint i = 0; i < SRB; ++i) sr[i] = (float8)(0.0f);
+          S_ATOM_RB(sr, r0, pos)
+#pragma unroll
+          for (uint i = 0; i < SRB; ++i)
+            if (r0 + i < RB) intel_sub_group_block_write8((__local uint*)&slx[(k * RB + r0 + i) * 128u], as_uint8(sr[i]));
+        }
+#endif
       }
       barrier(CLK_LOCAL_MEM_FENCE);
       if (qk) {
@@ -978,6 +1114,15 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
           intel_sub_group_block_write_us8(&spp[((k * RB + rb) * 4u + 2u) * 128u], as_ushort8(pl[0]));
           intel_sub_group_block_write_us8(&spp[((k * RB + rb) * 4u + 3u) * 128u], as_ushort8(pl[1]));
         }
+#ifdef TREE
+        if (t0 + KT > pos) {   // a tile holding list keys: the row block's P for attn_verify_tree_pv (header)
+          __global ushort* const tp = TF_P(j * GQA + rb, c0 / RCROWS, g, blk - pos / s, k);
+          intel_sub_group_block_write_us8(tp, as_ushort8(pa[0]));
+          intel_sub_group_block_write_us8(tp + 128u, as_ushort8(pa[1]));
+          intel_sub_group_block_write_us8(tp + 256u, as_ushort8(pl[0]));
+          intel_sub_group_block_write_us8(tp + 384u, as_ushort8(pl[1]));
+        }
+#endif
       }
       barrier(CLK_LOCAL_MEM_FENCE);
 #if KS == 1
@@ -1033,12 +1178,26 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
               vb[a]);
 #endif
         }
+#ifdef TREE
+        // A tile holding list keys: the rows off the top-1 chain take P zero below and keep their corrected O exactly
+        // (their P V is attn_verify_tree_pv's, header)
+        short8 offm = (short8)(0);            // -1: a row off the top-1 chain
+        if (t0 + KT > pos) {
+#define OFFM(r) offm.s##r = r < n_row && !chn_l[r] ? (short)-1 : (short)0;
+          FOR8(OFFM)
+#undef OFFM
+        }
+#endif
 #pragma unroll
         for (uint r2 = 0; r2 < RB; ++r2) {
           short8 pr[4];
 #pragma unroll
           for (uint i = 0; i < 4u; ++i)
             pr[i] = as_short8(intel_sub_group_block_read_us8(&spp[((k * RB + r2) * 4u + i) * 128u]));
+#ifdef TREE
+#pragma unroll
+          for (uint i = 0; i < 4u; ++i) pr[i] = select(pr[i], (short8)(0), offm);
+#endif
           const float8 cr = as_float8(intel_sub_group_block_read8((__local const uint*)&spc[(k * RB + r2) * 128u]));
 #pragma unroll
           for (uint a = 0; a < NAM; ++a) {
@@ -1148,6 +1307,23 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
     }
   }
 
+#ifdef TREE
+  // the rows off the top-1 chain whose list keys start in or before this block: this slice's O and row maximum for
+  // attn_verify_tree_pv (header)
+#define TOWN(r)                                                                                       \
+  {                                                                                                   \
+    const uint d = dep_l[r], s = d < msplit ? s0 : s1;                                                \
+    if (r < n_row && !chn_l[r] && blk * s <= pos + d && blk * s + s > pos) {                           \
+      const uint sl = blk - pos / s;                                                                  \
+      _Pragma("unroll") for (uint r2 = 0; r2 < RB; ++r2)                                              \
+        _Pragma("unroll") for (uint a = 0; a < NAM; ++a)                                              \
+          if (a < na) TF_O(j * GQA + r2, c0 + r, sl, k)[16u * (a0 + a) + l] = o[r2][a].s##r;          \
+      if (!helper && l == 0u) *TF_M(j * GQA + rb, c0 + r, sl, k) = mrow.s##r;                         \
+    }                                                                                                 \
+  }
+  FOR8(TOWN)
+#undef TOWN
+#endif
   // ---- the slice merge (slice order) and the partial write ----
 #if PAIR && KS == 1
   // No slice merge: the dim owners write O for their row blocks, the pair's ds 0 its row maxima and sums.
@@ -1158,7 +1334,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
     uint qq, mm;                                                                        \
     bool oo;                                                                            \
     row_of(rb0 + r3, r, &qq, &mm, &oo);                                                 \
-    if (oo && mm < n_act && (mm < msplit ? live0 : live1)) {                            \
+    if (oo && mm < NROWS && (ROWK(mm) < msplit ? live0 : live1)) {                      \
       __global float* restrict out = PART_AT(j * GQA + qq, mm); \
       _Pragma("unroll") for (uint a = 0; a < NAM; ++a)                                  \
         if (a < na) out[2 + 16u * (a0 + a) + l] = o[r3][a].s##r;                        \
@@ -1169,7 +1345,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
   }
   if (ds == 0u && l == 0u && !helper) {
 #define OUTS(r)                                                                         \
-  if (okv.s##r && ((mv.s##r < msplit) ? live0 : live1)) {                               \
+  if (okv.s##r && ((ROWK(mv.s##r) < msplit) ? live0 : live1)) {                         \
     __global float* restrict out =                                                      \
         PART_AT(j * GQA + qhv.s##r, mv.s##r); \
     out[0] = mrow.s##r;                                                                 \
@@ -1179,13 +1355,37 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #undef OUTS
   }
 #elif PAIR
+#ifdef SLICE_WG
+  // the second work-group: each slice's own state for attn_verify_slice_merge, written as the merge's last slice
+  // writes the partial (header, SLICE_WG); uniform over the work-group
+  if (get_group_id(2) > 0u) {
+#pragma unroll
+    for (uint r2 = 0; r2 < RB; ++r2) {
+#define RAW(r)                                                                          \
+  {                                                                                     \
+    uint qq, mm;                                                                        \
+    bool oo;                                                                            \
+    row_of(r2, r, &qq, &mm, &oo);                                                       \
+    if (oo && mm < NROWS && (ROWK(mm) < msplit ? live0 : live1)) {                      \
+      __global float* restrict out = XPART_AT(k, j * GQA + qq, mm);                     \
+      _Pragma("unroll") for (uint a = 0; a < NAM; ++a)                                  \
+        if (a < na) out[2 + 16u * (a0 + a) + l] = o[r2][a].s##r;                        \
+      if (r2 == rb && ds == 0u && l == 0u && !helper) { out[0] = mrow.s##r; out[1] = lsum.s##r; } \
+    }                                                                                   \
+  }
+      FOR8(RAW)
+#undef RAW
+    }
+    return;
+  }
+#endif
   // Split as P V was (header): the dim owners merge O for every row block, the pair's ds 0 its sums and maxima.
 #if SOLO
   __local float* const macc = (__local float*)qm;   // [rb][r][dim]: q's staging, read last before the barrier below
 #else
   __local float macc[RB * 8 * HD];              // [rb][r][dim]
 #endif
-  __local float mown[KS * RB * 8];              // [slice][rb][r]: the slice's own row maximum
+  __local float mown[KSL * RB * 8];             // [slice][rb][r]: the slice's own row maximum
   __local float msm[RB * 8];                    // [rb][r]: the merged row sum so far
   if (ds == 0u && !helper) {
 #define PM(r) if (l == r) mown[(k * RB + rb) * 8u + r] = mrow.s##r;
@@ -1193,7 +1393,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #undef PM
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint k2 = 0; k2 < KS; ++k2) {
+  for (uint k2 = 0; k2 < KSL; ++k2) {
     if (k == k2) {
       if (k2 > 0) {
 #pragma unroll
@@ -1221,7 +1421,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #undef MRG
         }
       }
-      if (k2 + 1 < KS) {
+      if (k2 + 1 < KSL) {
 #pragma unroll
         for (uint r2 = 0; r2 < RB; ++r2)
 #pragma unroll
@@ -1244,7 +1444,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
     uint qq, mm;                                                                        \
     bool oo;                                                                            \
     row_of(r2, r, &qq, &mm, &oo);                                                       \
-    if (oo && mm < n_act && (mm < msplit ? live0 : live1)) {                            \
+    if (oo && mm < NROWS && (ROWK(mm) < msplit ? live0 : live1)) {                      \
       __global float* restrict out = PART_AT(j * GQA + qq, mm); \
       _Pragma("unroll") for (uint a = 0; a < NAM; ++a)                                  \
         if (a < na) out[2 + 16u * (a0 + a) + l] = o[r2][a].s##r;                        \
@@ -1260,7 +1460,7 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
   }
 #else
 #define OUT(r)                                                                          \
-  if (okv.s##r && ((mv.s##r < msplit) ? live0 : live1)) {                               \
+  if (okv.s##r && ((ROWK(mv.s##r) < msplit) ? live0 : live1)) {                         \
     __global float* restrict out =                                                      \
         PART_AT(j * GQA + qhv.s##r, mv.s##r); \
     _Pragma("unroll") for (uint dd = 0; dd < NDD; ++dd) out[2 + ds * DSPLIT + 16u * dd + l] = o[dd].s##r; \
@@ -1308,4 +1508,139 @@ __kernel void ENTRY(__global const uint* restrict ctrl, __global const float* re
 #undef OUT
 #endif  // PAIR
 }
+
+#ifdef SLICE_WG
+// The second work-group's slices into the first one's partial (header, SLICE_WG): work-group (q head, block), lane d
+// one output dim; per live row, slices KSL .. KS - 1 in order by the walk's merge (the maximum so far against the
+// slice's own, both -INF keeping the later slice's state), the row's maximum and sum on every lane, lane 0 writing them.
+// The live rows are the walk's (its strides, groups and bounds).
+__attribute__((reqd_work_group_size(HD, 1, 1)))
+__kernel void attn_verify_slice_merge(__global const uint* restrict ctrl, __global float* restrict attn_part) {
+  const uint blk = get_group_id(1), qh = get_group_id(0), d = get_local_id(0);
+  const uint pos = ctrl[CTRL_POS];
+  const uint n_act = min(ctrl[CTRL_NACT], (uint)M);
+  if (n_act == 0) return;
+  const uint s0 = v2_ppw(pos + 1), s1 = v2_ppw(pos + n_act);
+  uint msplit = 1;
+  while (msplit < n_act && v2_ppw(pos + msplit + 1) == s0) ++msplit;
+  const bool live0 = blk * s0 < pos + msplit;
+  const bool live1 = msplit < n_act && blk * s1 < pos + n_act;
+  for (uint mm = 0; mm < n_act; ++mm) {
+    if (!(mm < msplit ? live0 : live1)) continue;   // uniform
+    __global float* restrict out = PART_AT(qh, mm);
+    float ma = out[0], sa = out[1], aa = out[2 + d];
+    for (uint s = 0; s < KSL; ++s) {
+      __global const float* restrict sl = XPART_AT(s, qh, mm);
+      const float mb = sl[0];
+      const float nmx = fmax(ma, mb);
+      if (nmx > -INFINITY) {
+        const float ca = exp(ma - nmx), cb = exp(mb - nmx);
+        aa = fma(aa, ca, sl[2 + d] * cb);
+        sa = fma(sa, ca, sl[1] * cb);
+        ma = nmx;
+      } else {
+        aa = sl[2 + d];
+        sa = sl[1];
+        ma = mb;
+      }
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);   // every lane has read the row's maximum and sum
+    out[2 + d] = aa;
+    if (d == 0u) {
+      out[0] = ma;
+      out[1] = sa;
+    }
+  }
+}
+#endif
+
+#ifdef TREE
+// The rows off the top-1 chain (header, TREE): work-group (2 row + sl, q head), sub-group a dim atom. The row's walk
+// values as the walk derives them for its chunk (lane = list row); for each slice its list tile's P V over V in the
+// row's path order from the slice's saved O (the walk's DPAS chain, the row in A row 0: a DPAS output row is its own),
+// then the slice merge in slice order as the walk's, into the row's O words of the block's partial (its maximum and sum
+// are the walk's).
+__attribute__((reqd_work_group_size(SG * NDA, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void attn_verify_tree_pv(__global const uint* restrict ctrl, __global const ushort* restrict kv_v,
+                                  __global const float* restrict tfix, __global float* restrict attn_part) {
+  const uint gm = get_group_id(0) / 2u, sl = get_group_id(0) % 2u, qh = get_group_id(1), j = qh / GQA;
+  const uint dim0 = 16u * get_sub_group_id(), l = get_sub_group_local_id();
+  __global const uchar* const td = (__global const uchar*)(ctrl + CTRL_TREE);
+  const uint pos = ctrl[CTRL_POS];
+  const uint n_tot = min(ctrl[CTRL_NACT], (uint)RCHUNK);
+  const uint am = ((__global const ushort*)(td + TREE_ANC))[gm];
+  if (gm >= n_tot || am == (2u << gm) - 1u) return;   // past the list, or the top-1 chain's row (uniform)
+  const uint dl = min((uint)td[TREE_DEPTH + l], 15u);   // lane l: list row l's depth
+  const uint c0 = gm / RCROWS * RCROWS;
+  const uint n_act = sub_group_reduce_max(l >= c0 && l < min(c0 + (uint)M, n_tot) ? dl + 1u : 0u);
+  const uint s0 = v2_ppw(pos + 1), s1 = v2_ppw(pos + n_act);
+  uint msplit = 1;
+  while (msplit < n_act && v2_ppw(pos + msplit + 1) == s0) ++msplit;
+  const uint d = sub_group_broadcast(dl, gm);
+  const uint g = d < msplit ? 0u : 1u, s = g ? s1 : s0, end = pos + (g ? n_act : msplit);
+  const uint blk = pos / s + sl, bstart = blk * s;
+  if (blk >= TGT || bstart > pos + d) return;   // no block slot sl for the row (uniform)
+  uint pl = 0;                                  // lane t: the list row of the row's ancestor at depth t
+  for (uint a = 0; a < 16u; ++a)
+    if (((am >> a) & 1u) && sub_group_broadcast(dl, a) == l) pl = a;
+  const uint ntile = (min(bstart + s, end) - bstart + KT - 1) / KT;
+  const uint tfirst = pos >= bstart + KT ? (pos - bstart - KT) / KT + 1u : 0u;   // the first tile holding list keys
+  float on[KS], mk[KS];
+#pragma unroll
+  for (uint k = 0; k < KS; ++k) {
+    on[k] = TF_O(qh, gm, sl, k)[dim0 + l];
+    mk[k] = *TF_M(qh, gm, sl, k);
+  }
+#pragma unroll
+  for (uint k = 0; k < KS; ++k) {
+    // the slice's tile holding list keys (tiles k, k + KS, ...; at most two hold them, consecutive)
+    const uint ti = tfirst + (k + KS - tfirst % KS) % KS;
+    if (ti >= ntile) continue;
+    const uint t0 = bstart + ti * KT;
+    // the walk's V tile, its list keys pos + t (t <= d) the V of the row's ancestor at depth t
+    uint vb[16];
+    intel_sub_group_2d_block_read_transform_16b_32r16x1c((__global void*)kv_v, KV_HEADS * HD * 2, (int)end,
+                                                         KV_HEADS * HD * 2, (int2)((int)(j * HD + dim0), (int)t0), vb);
+#pragma unroll
+    for (uint q = 0; q < 2u * 16u; ++q) {
+      const int t = (int)(t0 + q) - (int)pos;
+      if (t >= 0 && t <= (int)d) {
+        const uint w = kv_v[((size_t)(pos + intel_sub_group_shuffle(pl, (uint)t)) * KV_HEADS + j) * HD + dim0 + l];
+        vb[q / 2u] = (q & 1u) ? (vb[q / 2u] & 0xFFFFu) | (w << 16) : (vb[q / 2u] & 0xFFFF0000u) | w;
+      }
+    }
+    __global const ushort* const pp = TF_P(qh, c0 / RCROWS, g, sl, k) + (gm - c0) * 16u + l;
+    short8 pr[4];
+#pragma unroll
+    for (uint i = 0; i < 4u; ++i) {
+      pr[i] = (short8)(0);
+      pr[i].s0 = as_short(pp[i * 128u]);
+    }
+    float8 o = (float8)(0.0f);
+    o.s0 = on[k];
+    o = intel_sub_group_bf16_bf16_matrix_mad_k16(pr[0], as_int8(vload8(0, vb)), o);
+    o = intel_sub_group_bf16_bf16_matrix_mad_k16(pr[1], as_int8(vload8(0, vb + 8u)), o);
+#if PSPLIT
+    o = intel_sub_group_bf16_bf16_matrix_mad_k16(pr[2], as_int8(vload8(0, vb)), o);
+    o = intel_sub_group_bf16_bf16_matrix_mad_k16(pr[3], as_int8(vload8(0, vb + 8u)), o);
+#endif
+    on[k] = o.s0;
+  }
+  float acc = on[0];
+#pragma unroll
+  for (uint k2 = 1; k2 < KS; ++k2) {
+    float ma = mk[0];
+    for (uint k3 = 1; k3 < k2; ++k3) ma = fmax(ma, mk[k3]);
+    const float mb = mk[k2], nmx = fmax(ma, mb);
+    if (nmx > -INFINITY) {
+      const float ca = exp(ma - nmx), cb = exp(mb - nmx);
+      acc = fma(acc, ca, on[k2] * cb);
+    } else {
+      acc = on[k2];
+    }
+  }
+  attn_part[(((size_t)qh * TGT + blk) * RCHUNK + gm) * PART + 2u + dim0 + l] = acc;
+}
+#endif
 #endif  // EAGER

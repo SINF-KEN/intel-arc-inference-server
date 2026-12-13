@@ -29,7 +29,8 @@
 // and the profile groups gemm_sm / gemm_sm_i8w with the GEMVs they replace.
 // `--verify8 1` replaces all of the above with the VERIFY lists at
 // M = 1..8: the model loaded with its MTP head and the int8 lm_head, M = 1..4 over the engine's
-// own 4-slot MtpBuffers and M = 5..8 over a probe-owned 8-slot one (probe_mtp_steps' B70_VERIFY_M8
+// own 4-slot MtpBuffers (its 3 speculative GDN states the probe's where the engine's lists keep the rows pending and
+// hold none) and M = 5..8 over a probe-owned 8-slot one (probe_mtp_steps' B70_VERIFY_M8
 // arrangement), every list driven as Engine::verify(k) + commit(0) drives its own, with pos
 // rewound to the prefill's end before every call:
 //   1v. the unprofiled verify step at M = 1..8, interleaved pairs against M = 1 (the pair's
@@ -107,14 +108,25 @@ int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint3
                                                                 e.kv_cache(), runtime::MtpDims::kMaxSlots)
                         : nullptr;
   auto buf_for = [&](uint32_t M) -> runtime::MtpBuffers& { return M <= 4 ? *mtp4 : *mtp8; };
+  // the slot build's 3 speculative states at M = 1..4: the probe's own where the engine's head buffers hold none
+  // (its lists keep the rows pending: MtpDims::sizes' `pending`)
+  std::unique_ptr<l0::Mem> spec4;
+  runtime::SlotBind bind4;
+  if (!mtp4->gdn_spec) {
+    spec4 = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device,
+                                      size_t(runtime::MtpDims::kSlots - 1) * e.buffers().gdn_state.size());
+    bind4.gdn_spec = spec4->ptr();
+  }
+  auto bind_for = [&](uint32_t M) { return M <= 4 ? bind4 : runtime::SlotBind{}; };
   std::map<uint32_t, runtime::CapturedStep> lists, lists_g;
   for (uint32_t M = 1; M <= max_m; ++M)
-    lists.emplace(M, runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M));
+    lists.emplace(M, runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M, nullptr, {}, bind_for(M)));
   // the same lists forced onto today's gemv (runtime::CaptureOptions) - the earlier step, in the same
   // session, interleaved with the production (gemm_sm) one.
   const runtime::CaptureOptions force_gemv{runtime::LinearForce::Gemv};
   for (uint32_t M = 2; M <= max_m; ++M)
-    lists_g.emplace(M, runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M, nullptr, force_gemv));
+    lists_g.emplace(M, runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M, nullptr, force_gemv,
+                                             bind_for(M)));
   std::printf("verify lists M = 1..8: %zu launches each (M = 5..8 over a probe-owned %u-slot MtpBuffers, %.2f GB)\n",
               lists.at(1).kernel_count, mtp8 ? mtp8->slots : 0, mtp8 ? mtp8->bytes() / 1e9 : 0.0);
   l0::Queue q(ctx);
@@ -188,7 +200,8 @@ int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint3
   std::map<uint32_t, double> tot;
   for (uint32_t M = 1; M <= max_m; ++M) {
     runtime::ProfileEvents prof(ctx);
-    runtime::CapturedStep instr = runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M, &prof);
+    runtime::CapturedStep instr =
+        runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M, &prof, {}, bind_for(M));
     std::vector<double> acc(instr.kernel_count, 0.0);
     const uint32_t n = 16;
     for (uint32_t i = 0; i < n + 4; ++i) {

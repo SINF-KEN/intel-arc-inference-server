@@ -28,7 +28,7 @@ int main() {
   const std::vector<std::string> v = kd::qwen4_moe_draft_variants();
   for (const std::string& s : v) built(s);
   for (const std::string& s : kd::qwen4_moe_draft_variants(true)) built(s);   // the packed int4 export
-  CHECK(kd::linear_variant(2, kd::kM, 10240, 2048) == "gemm_sm_M8_K10240_N2048_S1_L1_wg_mg");
+  CHECK(kd::linear_variant(2, kd::kM, 10240, 2048) == "gemm_sm_M8_K10240_N2048_S1_L1_wg_mg_pf");
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe));
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe, 1));
   CHECK(kd::prep_variant(kd::kQwen4Moe) == "df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320");

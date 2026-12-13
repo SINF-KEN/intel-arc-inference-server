@@ -213,8 +213,7 @@ whenever the request's top-k allows it ([04-architecture.md](04-architecture.md)
 
 - `src/tokenizer/` is a leaf: it depends on nothing else in `src/`, and nothing in `src/` except `server/` depends
   on it. Keep it that way.
-- The build gains a Rust step. It is cached the way `ccache` caches the C++ side
-  ([09-vllm-patch-postmortem.md](09-vllm-patch-postmortem.md)); it is one crate, compiled once.
+- The build gains a Rust step. It is cached the way `ccache` caches the C++ side; it is one crate, compiled once.
 - `tools/` gains a Python script that dumps the golden vectors. Python appears only in `tools/`, as
   [04-architecture.md](04-architecture.md) requires.
 - Owning every dependency is deliberately deferred for this one component, with the parity test as the way back.

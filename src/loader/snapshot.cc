@@ -17,12 +17,12 @@ bool is_file(const std::string& p) {
 }
 }  // namespace
 
-std::string resolve_snapshot(const std::string& arg) {
+std::string resolve_snapshot(const std::string& arg, const std::string& marker) {
   if (is_dir(arg)) {
     std::string dir = arg;
     if (dir.back() != '/') dir += '/';
-    if (!is_file(dir + "config.json"))
-      throw std::runtime_error("snapshot directory has no config.json: " + dir);
+    if (!is_file(dir + marker))
+      throw std::runtime_error("snapshot directory has no " + marker + ": " + dir);
     return dir;
   }
   auto slash = arg.find('/');
@@ -42,8 +42,8 @@ std::string resolve_snapshot(const std::string& arg) {
   if (!ref || !std::getline(ref, rev) || rev.empty())
     throw std::runtime_error("cannot read revision: " + model_dir + "/refs/main");
   std::string snap = model_dir + "/snapshots/" + rev + "/";
-  if (!is_file(snap + "config.json"))
-    throw std::runtime_error("snapshot incomplete (no config.json): " + snap);
+  if (!is_file(snap + marker))
+    throw std::runtime_error("snapshot incomplete (no " + marker + "): " + snap);
   return snap;
 }
 

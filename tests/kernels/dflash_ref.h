@@ -16,11 +16,16 @@
 //                   block's (m, l, acc) in ascending t; the reduce merges blocks ascending, then the block's own
 //                   rows 0..K (non-causal), and divides once; every exp is attn_exp (df_exp), so it is bitwise
 //   silu_mul()      df_silu_mul: g / (1 + exp(-g)) · u
+//   bridge_*()      ds_bridge.cl (DSpine's code bridge): bridge_in (rms, bf16(x / (rms + eps))), bridge_codes (L2 to
+//                   sqrt(code)), bridge_message (the gated message from row t - 1, row 0 from TSV), bridge_out
+//                   (resid + rms · delta, then norm())
 //   topk()          df_topk_stage1/2: the TOPK largest (value desc, then index asc) over indices < used, NaN never
 //                   selected; values then · out_mult and, with a softcap, tanh(v / cap) · cap
 //   select()        df_select: the walk - S[c] = unary[c] + Σ_r (pred[prev][r] · hid[r]) · succ[cand c][r] with the
 //                   rank summed in TOPK x QS lane slices then the QS partials ascending; argmax (ties: lower c) or
 //                   Gumbel-argmax: x = S / T - log(-log1p(-u)), u = murmur3(seed, p + j + 2^30, cand id) in fp32
+//   dspine_scores() df_select's DSPINE build: S[c] = unary[c] + rms · Σ_r sigmoid(q + G[prev] + bias)[r] · V[prev][r]
+//                   · TG[cand c][r], the rank in TOPK x QS lane slices as select(); the pick is choose()'s
 //   gemv_*()        the reused GEMVs' arithmetic: gemv_i8w (Σ q·x ascending, then · s), gemv_bf16 (Σ w·x
 //                   ascending; KSPLIT slices merged by the fixed pairwise tree), gemv_int4 (int4 g64 arm:
 //                   gemv.cl at S 1 - per 64-k group eight 8-k dots summed in order, the group's sum x its f16 scale,
@@ -116,6 +121,44 @@ inline void norm(const float* src, const float* w, uint32_t H, float eps, float*
   }
 }
 
+// The DSpine code bridge (ds_bridge.cl), one row each except bridge_message. Σx² as wg_sumsq; sigmoid through
+// silu_exp's exp (the device's exp is within a bf16 ulp of it).
+// ds_bridge_in: rms = sqrt(max(Σx² / H, FLT_MIN)), xn = bf16(x / (rms + beps)); returns rms.
+inline float bridge_in(const float* x, uint32_t H, float beps, uint16_t* xn) {
+  const float rms = std::sqrt(std::max(wg_sumsq(x, H, kNormWg) / float(H), 1.17549435e-38f));
+  const float d = rms + beps;
+  for (uint32_t i = 0; i < H; ++i) xn[i] = rne(x[i] / d);
+  return rms;
+}
+// ds_codes: codes = bf16(sqrt(code) · p / (||p|| + beps)).
+inline void bridge_codes(const float* p, uint32_t code, float beps, uint16_t* codes) {
+  const float d = std::sqrt(wg_sumsq(p, code, kNormWg)) + beps;
+  const float scale = std::sqrt(float(code));
+  for (uint32_t i = 0; i < code; ++i) codes[i] = rne(scale * p[i] / d);
+}
+// ds_message over rows [0, rows): packed [rows][3 rank] (q | s | v), tsv_anchor the anchor's TSV row (s | v), msg
+// [rows][rank]; row 0 zero, row t >= 1 bf16(sigmoid((q[t] + s[t - 1]) + bias) · v[t - 1]) on bf16-rounded packed.
+inline float (*sigmoid_exp)(float) = [](float x) { return std::exp(x); };
+inline void bridge_message(const float* packed, const uint16_t* tsv_anchor, const float* bias, uint32_t rows,
+                           uint32_t rank, uint16_t* msg) {
+  for (uint32_t j = 0; j < rank; ++j) msg[j] = 0;
+  for (uint32_t t = 1; t < rows; ++t)
+    for (uint32_t j = 0; j < rank; ++j) {
+      const float s = t == 1 ? bf(tsv_anchor[j]) : rf(packed[size_t(t - 1) * 3 * rank + rank + j]);
+      const float v = t == 1 ? bf(tsv_anchor[rank + j]) : rf(packed[size_t(t - 1) * 3 * rank + 2 * rank + j]);
+      const float q = rf(packed[size_t(t) * 3 * rank + j]);
+      const float g = 1.0f / (1.0f + sigmoid_exp(-((q + s) + bias[j])));
+      msg[size_t(t) * rank + j] = rne(g * v);
+    }
+}
+// ds_bridge_out, row r: resid += rms · delta (r >= 1), then df_norm with the next norm's weight.
+inline void bridge_out(float* resid, const float* delta, float rms, uint32_t r, const float* w, uint32_t H, float eps,
+                       float* h, uint16_t* x) {
+  if (r != 0)
+    for (uint32_t i = 0; i < H; ++i) resid[i] = resid[i] + rms * delta[i];
+  norm(resid, w, H, eps, h, x);
+}
+
 // df_conv_prep / df_conv_add on rows [0, rows): co row r holds [side][tap][groups]; `co_side` points at side s of row
 // 0 (co + s · taps · groups) and rows are `co_stride` floats apart; base is [tap][H] for that side.
 inline void conv(const float* src, const float* co_side, uint32_t co_stride, const float* base, uint32_t rows,
@@ -190,6 +233,27 @@ inline void split3_f(float x, float t[3]) {
   const float r1 = x - t[0];
   t[1] = common::bf16_to_f32(common::f32_to_bf16(r1));
   t[2] = common::bf16_to_f32(common::f32_to_bf16(r1 - t[1]));
+}
+// q's device image for the DPAS part's ring forms: the fp32 rows [M][NH][HD], then df_qkv_prep's split of them
+// (df_prep.cl: bf16 hi, mid, lo [M / 8][NH][HD / 16][3][8][16]) - the floats a q buffer is uploaded from.
+inline std::vector<float> q_image(const std::vector<float>& q, uint32_t M, uint32_t NH, uint32_t HD) {
+  std::vector<uint16_t> split(q.size() * 3);
+  for (uint32_t r = 0; r < M; ++r)
+    for (uint32_t h = 0; h < NH; ++h)
+      for (uint32_t d = 0; d < HD; ++d) {
+        const float x = q[(size_t(r) * NH + h) * HD + d];
+        const uint16_t hi = rne(x);
+        const float r1 = x - bf(hi);
+        const uint16_t mid = rne(r1);
+        const size_t at = (((size_t(r / 8) * NH + h) * (HD / 16) + d / 16) * 3 * 8 + r % 8) * 16 + d % 16;
+        split[at] = hi;
+        split[at + 8 * 16] = mid;
+        split[at + 2 * 8 * 16] = rne(r1 - bf(mid));
+      }
+  std::vector<float> img(q.size() + split.size() / 2);
+  std::copy(q.begin(), q.end(), img.begin());
+  std::memcpy(img.data() + q.size(), split.data(), split.size() * 2);
+  return img;
 }
 inline void dpas_block(const AttnDims& a, const float* qr, const float* ring_k, const float* ring_v, uint32_t p,
                        uint32_t r, uint32_t K, uint32_t kvh, uint32_t b, uint32_t ks,
@@ -420,6 +484,28 @@ inline void edge_scores(const uint16_t* pred, const uint16_t* succ, uint32_t ran
   }
 }
 
+// df_select's DSPINE build, one row: m[r] = sigmoid((bf16(q[r]) + G[prev][r]) + bias[r]) · V[prev][r] (G | V = TSV's
+// row), S[c] = unary[c] + rms · Σ_q (Σ_{r in slice q} m[r] · TG[cand c][r]) with QS slices of rank / QS, ascending.
+inline void dspine_scores(const uint16_t* tsv, const uint16_t* tg, uint32_t rank, uint32_t qs, uint32_t prev,
+                          const float* q, const float* bias, float rms, const uint32_t* cand, const float* unary,
+                          uint32_t k, float* s) {
+  const uint32_t per = rank / qs;
+  std::vector<float> m(rank);
+  for (uint32_t r = 0; r < rank; ++r) {
+    const float g = 1.0f / (1.0f + sigmoid_exp(-((rf(q[r]) + bf(tsv[size_t(prev) * 2 * rank + r])) + bias[r])));
+    m[r] = g * bf(tsv[size_t(prev) * 2 * rank + rank + r]);
+  }
+  for (uint32_t c = 0; c < k; ++c) {
+    float tot = 0.0f;
+    for (uint32_t qq = 0; qq < qs; ++qq) {
+      float part = 0.0f;
+      for (uint32_t r = qq * per; r < (qq + 1) * per; ++r) part = part + m[r] * bf(tg[size_t(cand[c]) * rank + r]);
+      tot = tot + part;
+    }
+    s[c] = unary[c] + rms * tot;
+  }
+}
+
 // --- the reused GEMVs' arithmetic (x bf16 [M][K] row-major, weights in the device forms) -----------------------------
 // The loader's int8 order: k-major at an output head's width, n-major for the drafter's linears.
 inline size_t i8_index(uint32_t K, uint32_t N, uint32_t k, uint32_t n) {
@@ -558,6 +644,10 @@ struct Dims {
   double theta = 1e6;
   bool causal = false;
   uint32_t attn_ks = 0;   // 0 the scalar attention part; > 0 df_attn_dpas.cl's order at that KS (Engine)
+  // DSpine: the code bridge after every layer (code width, rank, its eps) and the serial walk over the head's top 16
+  bool dspine = false;
+  uint32_t code = 0;
+  float beps = 1e-6f;
   uint32_t qn() const { return NH * HD; }
   uint32_t kvn() const { return NKV * HD; }
   uint32_t qkvn() const { return qn() + 2 * kvn(); }
@@ -611,6 +701,12 @@ struct Weights {
   std::vector<float> hidden_norm, final_norm, mask_row;
   std::vector<uint16_t> embed;    // the target's bf16 [V][H]
   std::vector<uint16_t> pred, succ;
+  // DSpine: per layer the bridge's read (H -> code) and write (rank -> H), the packed gate || predecessor_gate || prev
+  // (code -> 3 rank), the gate's bias, the serial tables TG [V][rank] and TSV [V][2 rank]
+  std::vector<Lin> bread, bwrite;
+  Lin bpacked;
+  std::vector<float> bbias;
+  std::vector<uint16_t> tg, tsv;
 };
 
 // The drafter's per-layer context ring, positions at slot pos % ring (floats: bf16-widened under Engine).
@@ -661,7 +757,7 @@ inline void project(const Weights& w, Numerics nm, const uint16_t* taps, uint32_
 struct DraftOut {
   std::vector<float> hidden;            // [M][H] the final-norm rows (fp32)
   std::vector<uint32_t> cand;           // [K][topk]
-  std::vector<float> unary, scores;     // [K][topk]
+  std::vector<float> unary, scores;     // [K][topk] (DSpine's unary: the walk's base logits)
   std::vector<uint32_t> chosen, ids;    // [K]
 };
 
@@ -691,10 +787,11 @@ inline DraftOut draft(const Weights& w, Numerics nm, const Ring& ring, const std
       a(size_t(M) * d.I), dn(size_t(M) * H);
   std::vector<uint16_t> xb;
   std::vector<float> ring_k_l, ring_v_l;
+  std::vector<float> rms(M), packed, raw;   // DSpine: the last bridge's rms and packed rows, its raw rows x norm_w
   for (uint32_t l = 0; l < d.layers; ++l) {
     const Layer& L = w.layers[l];
-    // attention sub-block
-    norm_rows(resid, L.in_norm);
+    // attention sub-block (DSpine: a later layer's input norm is the previous bridge's)
+    if (!d.dspine || l == 0) norm_rows(resid, L.in_norm);
     std::vector<float> cin = h;   // the conv's / q||k||v's input (fp32)
     if (v2) {
       co.assign(size_t(M) * d.kpn(), 0.0f);
@@ -756,9 +853,41 @@ inline DraftOut draft(const Weights& w, Numerics nm, const Ring& ring, const std
     } else {
       for (size_t i = 0; i < resid.size(); ++i) resid[i] = resid[i] + dn[i];
     }
+    if (d.dspine) {   // ds_bridge.cl's chain on resid's raw rows
+      const uint32_t C = d.code, R3 = 3 * d.rank;
+      std::vector<uint16_t> xn(size_t(M) * H), codes(size_t(M) * C), msg(size_t(M) * d.rank);
+      for (uint32_t r = 0; r < M; ++r) rms[r] = bridge_in(&resid[size_t(r) * H], H, d.beps, &xn[size_t(r) * H]);
+      if (l + 1 == d.layers) {   // ds_base: the raw rows x the final norm's weight (Reference: fp32)
+        raw.resize(size_t(M) * H);
+        for (uint32_t r = 0; r < M; ++r)
+          for (uint32_t i = 0; i < H; ++i) {
+            const float v = resid[size_t(r) * H + i] * w.final_norm[i];
+            raw[size_t(r) * H + i] = eng ? rf(v) : v;
+          }
+      }
+      auto widen = [](const std::vector<uint16_t>& b) {
+        std::vector<float> f(b.size());
+        for (size_t i = 0; i < b.size(); ++i) f[i] = bf(b[i]);
+        return f;
+      };
+      std::vector<float> proj(size_t(M) * C), delta(size_t(M) * H);
+      const std::vector<float> xnf = widen(xn);
+      w.bread[l].apply(xn.data(), xnf.data(), M, proj.data());
+      for (uint32_t r = 0; r < M; ++r) bridge_codes(&proj[size_t(r) * C], C, d.beps, &codes[size_t(r) * C]);
+      packed.assign(size_t(M) * R3, 0.0f);
+      const std::vector<float> cf = widen(codes);
+      w.bpacked.apply(codes.data(), cf.data(), M, packed.data());
+      bridge_message(packed.data(), &w.tsv[size_t(anchor_id) * 2 * d.rank], w.bbias.data(), M, d.rank, msg.data());
+      const std::vector<float> mf = widen(msg);
+      w.bwrite[l].apply(msg.data(), mf.data(), M, delta.data());
+      const std::vector<float>& nw = l + 1 == d.layers ? w.final_norm : w.layers[l + 1].in_norm;
+      for (uint32_t r = 0; r < M; ++r)
+        bridge_out(&resid[size_t(r) * H], &delta[size_t(r) * H], rms[r], r, nw.data(), H, d.eps, &h[size_t(r) * H],
+                   &x[size_t(r) * H]);
+    }
     (void)eng;
   }
-  norm_rows(resid, w.final_norm);
+  if (!d.dspine) norm_rows(resid, w.final_norm);
   DraftOut out;
   out.hidden = h;
   // the head over rows 1..K (the engine runs rows 1..M-1; rows past K are never read)
@@ -780,12 +909,31 @@ inline DraftOut draft(const Weights& w, Numerics nm, const Ring& ring, const std
       cid[i] = c[i].i;
       un[i] = c[i].v;
     }
-    if (v2)
+    if (d.dspine) {   // the base logits: the candidates' head rows against raw x norm_w (df_rerank's order)
+      for (uint32_t i = 0; i < d.topk; ++i) {
+        const float* xr = &raw[size_t(1 + j) * H];
+        float v = 0.0f;
+        if (!w.head.f32.empty()) {
+          for (uint32_t k = 0; k < H; ++k) v = v + w.head.f32[size_t(cid[i]) * H + k] * xr[k];
+        } else {
+          for (unsigned q = 0; q < 16; ++q) {
+            float a = 0;
+            for (uint32_t k = q; k < H; k += 16) a = a + float(w.head.i8[i8_index(H, w.head.N, k, cid[i])]) * xr[k];
+            v = v + a;
+          }
+          v = v * w.head.scales[cid[i]];
+        }
+        un[i] = v;
+      }
+      dspine_scores(w.tsv.data(), w.tg.data(), d.rank, d.qs, prev, &packed[size_t(1 + j) * 3 * d.rank], w.bbias.data(),
+                    rms[1 + j], cid.data(), un.data(), d.topk, s.data());
+    } else if (v2) {
       edge_scores(w.pred.data(), w.succ.data(), d.rank, d.qs, prev, &hid[size_t(1 + j) * d.rank], cid.data(),
                   un.data(), d.topk, s.data());
-    else
+    } else {
       s = un;
-    const uint32_t ch = choose(s.data(), cid.data(), d.topk, v2 ? T : 0.0f, seed, p + j);
+    }
+    const uint32_t ch = choose(s.data(), cid.data(), d.topk, v2 || d.dspine ? T : 0.0f, seed, p + j);
     out.cand.insert(out.cand.end(), cid.begin(), cid.end());
     out.unary.insert(out.unary.end(), un.begin(), un.end());
     out.scores.insert(out.scores.end(), s.begin(), s.end());

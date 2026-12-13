@@ -183,8 +183,8 @@ int main(int argc, char** argv) {
   CHECK(eng.debug_resid());
   // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8
   // (645 + lever L1's 129) - runtime::decode_launches.
-  CHECK_EQ(eng.step().kernel_count, size_t(12) * kLayers + 6);
-  CHECK_EQ(eng.step().kernel_count, runtime::decode_launches(desc));
+  CHECK_EQ(eng.step().kernel_count + eng.step().folded_launches, size_t(12) * kLayers + 6);
+  CHECK_EQ(eng.step().kernel_count + eng.step().folded_launches, runtime::decode_launches(desc));
   l0::CmdList imm = l0::CmdList::immediate(ctx);
 
   const size_t gdn_stride = kGdnElems * sizeof(float);

@@ -106,8 +106,11 @@ int main(int argc, char** argv) {
   // `prep_norm_finish`. replay_determinism_test pins the same 774 (and the
   // module count, which this test does not); if a lever changes the launch
   // count, BOTH move together.
-  CHECK_EQ(plain.kernel_count, size_t(774));
-  CHECK_EQ(instr.kernel_count, size_t(774));
+  // The 16 full-attention layers' input norm finish folded into q||k||v (gemm_sm.cl NORM_X) leaves 16 of them out.
+  CHECK_EQ(plain.kernel_count + plain.folded_launches, size_t(774));
+  CHECK_EQ(instr.kernel_count + instr.folded_launches, size_t(774));
+  CHECK_EQ(plain.folded_launches, size_t(16));
+  CHECK_EQ(instr.folded_launches, size_t(16));
   CHECK_EQ(plain.labels.size(), plain.kernel_count);
   CHECK_EQ(instr.labels.size(), instr.kernel_count);
   CHECK_EQ(prof.events.size(), instr.kernel_count);

@@ -87,6 +87,18 @@ void check_sizes_qwen38() {
   CHECK_EQ(m.total(), size_t{523176128 + 81920 + 491520 + 640});
   const runtime::EngineSizes e = runtime::EngineDims::sizes(q, runtime::KvCache::Bf16, 1, true, false);
   CHECK_EQ(e.gdn_pend + e.gdn_x + e.conv_x, size_t{103022592 + 150994944 + 47185920});
+  // Qwen3.8's lists keep the rows pending: the engine's head buffers hold no GDN slot, and a snapshot stages in
+  // EngineSizes::snap_stage - the GDN state, the conv ring, hh row 0 and the head's KV row (K and V; bf16 2 x 2048 B,
+  // int8 2 x 1032 B), whatever the sequences.
+  CHECK(runtime::EngineDims::deferred(q));
+  CHECK_EQ(runtime::MtpDims::sizes(16384, q, runtime::KvCache::Bf16, 4, 1, true).gdn_spec, size_t{0});
+  CHECK_EQ(runtime::MtpDims::sizes(16384, q, runtime::KvCache::Bf16, 4, 1, true).total(), m.total() - m.gdn_spec);
+  CHECK_EQ(runtime::MtpDims::sizes(16384, q, runtime::KvCache::Bf16, 4, 3, true).gdn_spec, size_t{0});
+  CHECK_EQ(e.snap_stage, size_t{150994944 + 31457280 + 10240 + 4096});   // 182,466,560
+  CHECK_EQ(runtime::EngineDims::sizes(q, runtime::KvCache::Int8, 4, true, false).snap_stage,
+           size_t{150994944 + 31457280 + 10240 + 2064});
+  CHECK_EQ(runtime::EngineDims::sizes(q, runtime::KvCache::Bf16, 1, false, false).snap_stage, size_t{0});
+  CHECK_EQ(runtime::EngineDims::sizes(q, runtime::KvCache::Bf16, 1, false, true).snap_stage, size_t{0});
   // probe_mtp_steps' 8-slot buffer (verify M = 5..8) - 7 gdn_state copies, the
   // rest as at 4 slots; the default stays the 4 slots above, and [4, 8] is the range.
   const runtime::MtpSizes m8 = runtime::MtpDims::sizes(16384, q, runtime::KvCache::Bf16, 8);
@@ -152,14 +164,16 @@ void check_paths() {
   // MTP: the head's buffers and prefill hidden rows in decode state, and the L0 slab
   // (step_mtp_kv's bf16 linears) on l0-int8. The head's weights are the caller's.
   const runtime::MemoryPlan mtp = runtime::plan(q, 65536, true, kQwenInt8Weights + kMtpWeights);
-  CHECK_EQ(mtp.mtp_buffers, runtime::MtpDims::sizes(65536, q).total());
+  // no GDN slots (the lists keep the rows pending); one snapshot staging instead (EngineSizes::snap_stage)
+  CHECK_EQ(mtp.mtp_buffers, runtime::MtpDims::sizes(65536, q).total() - size_t{3} * 150994944);
+  const size_t stage = runtime::EngineDims::sizes(q, runtime::default_kv_cache(), 1, true, false).snap_stage;
   // + a prompt pass's further runs' rows 0 (runtime::kMaxPassRuns - 1)
   CHECK_EQ(mtp.mtp_hidden, runtime::mtp_prefill_hidden_bytes(q, runtime::PrefillScratchDims::kCDefault) +
                                (runtime::kMaxPassRuns - 1) * size_t{q.hidden} * 2);
   // with the head on bf16 KV the decode scratch holds the deep verify lists' 64 rows, not 16.
   CHECK_EQ(mtp.deep, size_t{103022592 + 150994944 + 47185920});   // Engine's, with the head
-  // + the verify lists' head choice word (64 B, EngineSizes::head_gate)
-  CHECK_EQ(mtp.decode_state, base.decode_state + mtp.mtp_buffers + mtp.mtp_hidden + mtp.deep + 64 +
+  // + the verify lists' head choice word (64 B, EngineSizes::head_gate) and the snapshot staging
+  CHECK_EQ(mtp.decode_state, base.decode_state + mtp.mtp_buffers + mtp.mtp_hidden + mtp.deep + 64 + stage +
                                  runtime::DecodeScratchDims::sizes(65536, q, 64).total() -
                                  runtime::DecodeScratchDims::sizes(65536, q).total());
   CHECK_EQ(mtp.prefill_lazy, s.slab + runtime::route_slab_bytes(q, 0, q.layers));
@@ -247,9 +261,11 @@ void check_kv_int8() {
   CHECK_EQ(runtime::MtpDims::sizes(16384, q, KvCache::Int8).kv_k, size_t{16384} * 1032);
   CHECK_EQ(runtime::MtpDims::sizes(16384, q, KvCache::Int8).total(),
            runtime::MtpDims::sizes(16384, q, KvCache::Bf16).total() - 2 * size_t{16384} * (2048 - 1032));
-  // no deep lists' chain scratch over int8 KV (Engine's: EngineSizes)
+  // no deep lists' chain scratch over int8 KV (Engine's: EngineSizes), and the staging's head KV row at 1032 B, not
+  // 2048
   CHECK_EQ(runtime::EngineDims::sizes(q, KvCache::Int8, 1, true, false).total(),
-           runtime::EngineDims::sizes(q, KvCache::Bf16, 1, true, false).total() - size_t{150994944 + 47185920});
+           runtime::EngineDims::sizes(q, KvCache::Bf16, 1, true, false).total() - size_t{150994944 + 47185920} -
+               2 * (2048 - 1032));
 
   // The layout: rows where they always were, then every layer's scales.
   const runtime::KvLayout l8 = runtime::kv_layout(16384, q, q.fa_layers, KvCache::Int8);

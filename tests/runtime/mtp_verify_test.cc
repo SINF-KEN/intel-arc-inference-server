@@ -137,7 +137,7 @@ std::vector<float> logits_rows(Ctx& c, const float* dev, uint32_t rows) {
 std::vector<float> gdn_slot(Ctx& c, uint32_t s) {
   std::vector<float> v(kGdnBytes / 4);
   const void* src = s == 0 ? c.e.buffers().gdn_state.ptr()
-                           : c.e.mtp_buffers()->gdn_spec.as<uint8_t>() + size_t(s - 1) * kGdnBytes;
+                           : c.e.mtp_buffers()->gdn_spec->as<uint8_t>() + size_t(s - 1) * kGdnBytes;
   c.imm.copy(v.data(), src, kGdnBytes);
   return v;
 }
@@ -343,7 +343,7 @@ BufHashes buf_hashes(Ctx& c) {
   add("attn_part", &b.attn_part), add("attn_out", &b.attn_out), add("logits", &b.logits);
   add("argmax_part", &b.argmax_part);
   if (runtime::MtpBuffers* m = c.e.mtp_buffers()) {
-    add("mtp.hctl", &m->hctl), add("mtp.gdn_spec", &m->gdn_spec), add("mtp.kv_k", &m->kv_k), add("mtp.kv_v", &m->kv_v);
+    add("mtp.hctl", &m->hctl), add("mtp.gdn_spec", m->gdn_spec.get()), add("mtp.kv_k", &m->kv_k), add("mtp.kv_v", &m->kv_v);
     add("mtp.hh", &m->hh), add("mtp.dh", &m->dh), add("mtp.logits", &m->logits);
   }
   return out;
@@ -358,7 +358,8 @@ void zero_scratch(Ctx& c) {
   if (runtime::MtpBuffers* m = c.e.mtp_buffers()) {
     const size_t row = size_t(c.e.model().desc->hidden) * 2;
     c.imm.fill(static_cast<uint8_t*>(m->hh.ptr()) + row, 0u, m->hh.size() - row);
-    for (l0::Mem* x : {&m->gdn_spec, &m->dh, &m->logits}) c.imm.fill(x->ptr(), 0u, x->size());
+    for (l0::Mem* x : {m->gdn_spec.get(), &m->dh, &m->logits})
+      if (x) c.imm.fill(x->ptr(), 0u, x->size());   // no GDN slots where the lists keep the rows pending
   }
 }
 // The whole KV zeroed (main and head; the restore after it writes rows [0, pos) back).

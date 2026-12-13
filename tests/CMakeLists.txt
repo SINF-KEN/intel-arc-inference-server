@@ -484,11 +484,13 @@ add_test(NAME gemm_sm_ref_test COMMAND gemm_sm_ref_test)
 # block's binaries. gemm_sm_test (device): N2 against fp64 and gemv, N3 property R, every row at every built M.
 get_property(B70_GEMM_SM_KERNELS GLOBAL PROPERTY B70_GEMM_SM_KERNELS)
 get_property(B70_GEMM_SM_CONSUMERS GLOBAL PROPERTY B70_GEMM_SM_CONSUMERS)
+get_property(B70_GEMM_SM_NX_KERNELS GLOBAL PROPERTY B70_GEMM_SM_NX_KERNELS)
 if(B70_MTP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES)
   add_executable(gemm_sm_names_test kernels/gemm_sm_names_test.cc)
   target_include_directories(gemm_sm_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   b70_target_kernel_dir(gemm_sm_names_test)
-  add_test(NAME gemm_sm_names_test COMMAND gemm_sm_names_test ${B70_GEMM_SM_KERNELS} -- ${B70_GEMM_SM_CONSUMERS})
+  add_test(NAME gemm_sm_names_test COMMAND gemm_sm_names_test ${B70_GEMM_SM_KERNELS} -- ${B70_GEMM_SM_CONSUMERS} --
+           ${B70_GEMM_SM_NX_KERNELS})
 
   # The capture rule (runtime/gemv_kind.h): M = 1 on gemv for every list, M >= 2 on gemm_sm, the override.
   add_executable(gemv_kind_test runtime/gemv_kind_test.cc)
@@ -507,6 +509,19 @@ if(B70_MTP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_Q4EXP AND "q4m" IN_LIST B70_
   add_dependencies(gemm_sm_test ${_pi8h})
   add_test(NAME gemm_sm_test COMMAND gemm_sm_test)
   set_tests_properties(gemm_sm_test PROPERTIES TIMEOUT 1800)
+
+  # gemm_sm_norm_test (device): the builds with the residual norm in the activation load bitwise the fold + finish +
+  # linear (+ SiLU) they replace, every row at every built M up to 16; --bench the site's time both ways.
+  add_executable(gemm_sm_norm_test kernels/gemm_sm_norm_test.cc)
+  target_include_directories(gemm_sm_norm_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(gemm_sm_norm_test PRIVATE b70_l0)
+  b70_target_kernel_dir(gemm_sm_norm_test)
+  add_dependencies(gemm_sm_norm_test ${B70_GEMM_SM_KERNELS} ${B70_GEMM_SM_NX_KERNELS} ${B70_GEMM_SM_CONSUMERS})
+  foreach(MM 1 2 3 4 5 6 7 8 16)
+    add_dependencies(gemm_sm_norm_test kernel_prep_res_fold_M${MM}_K5120_SP4_G20 kernel_prep_norm_finish_M${MM}_K5120_G20_W20)
+  endforeach()
+  add_test(NAME gemm_sm_norm_test COMMAND gemm_sm_norm_test)
+  set_tests_properties(gemm_sm_norm_test PROPERTIES TIMEOUT 600)
 endif()
 
 # the verify attention's fp64 reference at M rows (bf16 and int8 KV) and
@@ -525,12 +540,23 @@ foreach(MM 2 3 4 5 6 7 8 16 32 64)   # 16: wide list; 32 / 64: deep lists
     endif()
   endforeach()
 endforeach()
-# the 8-row lists' 8 key blocks (runtime::verify_attn_blocks), unpaged and paged, with their reduce
-foreach(SFX "" _KV8 _Q12KV2 _Q12KV2_KV8 _PG${KV_PAGE} _KV8_PG${KV_PAGE})
+# the 8-row lists' 8 key blocks (runtime::verify_attn_blocks), unpaged and paged, with their reduce; a tp card's walk
+# split over two work-groups (kernels::attn_verify_slice_wgs, _SW2)
+foreach(SFX "" _KV8 _Q12KV2 _Q12KV2_KV8 _Q12KV2_SW2 _Q12KV2_KV8_SW2 _PG${KV_PAGE} _KV8_PG${KV_PAGE})
   foreach(K attn_verify_dpas attn_v2)
     if(TARGET kernel_${K}_M8_T8${SFX})
       list(APPEND _vattn_built ${K}_M8_T8${SFX})
     endif()
+  endforeach()
+endforeach()
+# one sequence's one form (runtime::one_form_attn): the pool's key blocks at every M, unpaged
+foreach(MM 1 2 3 4 5 6 7 8 16 32 64)
+  foreach(SFX "" _KV8)
+    foreach(K attn_verify_dpas attn_v2)
+      if(TARGET kernel_${K}_M${MM}_T8${SFX})
+        list(APPEND _vattn_built ${K}_M${MM}_T8${SFX})
+      endif()
+    endforeach()
   endforeach()
 endforeach()
 add_executable(verify_attn_test runtime/verify_attn_test.cc)
@@ -605,6 +631,39 @@ if(B70_VERIFY_DPAS AND B70_MTP AND B70_KV8)
   set_tests_properties(attn_verify_bitwise_test PROPERTIES LABELS kv8 TIMEOUT 900)
 endif()
 
+# a tp card's 8-row DPAS attention with its key slices over two work-groups and their merge (the _SW2 binaries the
+# lists bind) against the one-work-group build, every partial and reduced word, bf16 and int8, unpaged and paged; one
+# card. --bench times the two at 4k and 32k keys.
+if(B70_TP AND B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
+  add_executable(attn_slice_wg_test kernels/attn_slice_wg_test.cc)
+  target_include_directories(attn_slice_wg_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(attn_slice_wg_test PRIVATE b70_l0)
+  b70_target_kernel_dir(attn_slice_wg_test)
+  set(_sw_deps)
+  foreach(KV "" _KV8)
+    foreach(PG "" _PG${KV_PAGE})
+      list(APPEND _sw_deps kernel_attn_verify_dpas_M8_T8_Q12KV2${KV}${PG} kernel_attn_verify_dpas_M8_T8_Q12KV2${KV}_SW2${PG}
+                           kernel_attn_v2_M8_T8_Q12KV2${KV}${PG})
+    endforeach()
+  endforeach()
+  add_dependencies(attn_slice_wg_test ${_sw_deps})
+  add_test(NAME attn_slice_wg_test COMMAND attn_slice_wg_test)
+  set_tests_properties(attn_slice_wg_test PROPERTIES LABELS "kv8;tp" TIMEOUT 900)
+endif()
+
+# the 16-row list's draft-tree attention (attn_prep_M16_TREE, attn_verify_dpas_M16_T8_TREE) against the one form's
+# 16-row binaries: a chain bit for bit, a row's ancestors alone reach it, a row equal to its path's chain (ulps printed)
+if(B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8)
+  add_executable(attn_tree_test kernels/attn_tree_test.cc)
+  target_include_directories(attn_tree_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(attn_tree_test PRIVATE b70_l0)
+  b70_target_kernel_dir(attn_tree_test)
+  add_dependencies(attn_tree_test kernel_attn_verify_dpas_M16_T8 kernel_attn_verify_dpas_M16_T8_TREE
+                   kernel_attn_v2_M16_T8 kernel_attn_v2_M16_T8_TREE kernel_attn_prep_M16 kernel_attn_prep_M16_TREE)
+  add_test(NAME attn_tree_test COMMAND attn_tree_test)
+  set_tests_properties(attn_tree_test PROPERTIES TIMEOUT 600)
+endif()
+
 add_executable(gemv_test kernels/gemv_test.cc)
 target_include_directories(gemv_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)
 target_link_libraries(gemv_test PRIVATE b70_l0)
@@ -646,6 +705,11 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
     list(GET _kn 1 _g)
     add_dependencies(gemv_bf16_test kernel_gemv_bf16_M16_${_n} kernel_gemv_bf16_M${_g}_${_n}_RGS)
   endforeach()
+endif()
+# DSpine's code bridge (its 16-row builds and their ROWG groups)
+if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
+  add_dependencies(gemv_bf16_test kernel_gemv_bf16_M16_K5120_N1024_C16_S16 kernel_gemv_bf16_M8_K5120_N1024_C16_S16_RGS
+                   kernel_gemv_bf16_M16_K512_N5120 kernel_gemv_bf16_M4_K512_N5120_RGS)
 endif()
 add_test(NAME gemv_bf16_test COMMAND gemv_bf16_test)
 
@@ -702,10 +766,17 @@ if(B70_MTP)
       add_dependencies(gdn_step_slots_test kernel_gdn_step_defer_M${MM})
     endif()
   endforeach()
+  if(B70_VERIFY_M8 AND B70_DFLASH)   # and against their 64-column twins at 4, 8 and 16 rows
+    foreach(MM 4 8 16)
+      add_dependencies(gdn_step_slots_test kernel_gdn_step_defer_M${MM} kernel_gdn_step_defer_M${MM}_C64)
+    endforeach()
+    add_dependencies(gdn_step_slots_test kernel_gdn_step_defer_M16_TREE kernel_gdn_step_defer_M16_C64_TREE)
+  endif()
   if(B70_TP AND B70_VERIFY_M8 AND B70_KV8)   # the row lists' deferred build (column form) and its band-tree twin
     foreach(_v M8 M8_W32 M8_GK8V24 M8_W32_GK8V24)
       add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_${_v} kernel_gdn_step_rows_defer_${_v}_BAND)
     endforeach()
+    add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_M8_C64 kernel_gdn_step_rows_defer_M8_W32_C64)
     add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_M8_W32_PREP kernel_gdn_step_rows_defer_M8_W32_GK8V24_PREP)
   endif()
   add_test(NAME gdn_step_slots_test COMMAND gdn_step_slots_test)
@@ -740,7 +811,8 @@ if(B70_VERIFY_M8 AND B70_MTP)
   set(_v19a_reused kernel_argmax_stage2)
   get_property(_v28b_gemm_sm GLOBAL PROPERTY B70_GEMM_SM_KERNELS)   # the verify lists' gemm_sm
   get_property(_v28b_cons GLOBAL PROPERTY B70_GEMM_SM_CONSUMERS)    # and gate||up's SiLU at S 1
-  list(APPEND _v19a_reused ${_v28b_gemm_sm} ${_v28b_cons})
+  get_property(_v28b_nx GLOBAL PROPERTY B70_GEMM_SM_NX_KERNELS)     # and the rows with the norm in their x load
+  list(APPEND _v19a_reused ${_v28b_gemm_sm} ${_v28b_cons} ${_v28b_nx})
   foreach(t ${B70_VERIFY_M8_KERNELS} ${_v19a_reused})
     if(NOT TARGET ${t})
       message(FATAL_ERROR "${t} is not built (src/kernels/CMakeLists.txt)")
@@ -887,6 +959,11 @@ add_test(NAME ab_int4_test COMMAND ab_int4_test)
 # config.json's max_position_embeddings (text_config or top level), the
 # bound of --max-len. Host only; inline JSON.
 # b70-serve --prefix-cache-gb auto: host-only, the size rule over /proc/meminfo text.
+# a drafter's origin on its startup line and the newer drafter named for an outdated one (cli/drafter_origin.h)
+add_executable(drafter_origin_test cli/drafter_origin_test.cc)
+target_include_directories(drafter_origin_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(drafter_origin_test PRIVATE b70_loader)
+add_test(NAME drafter_origin_test COMMAND drafter_origin_test)
 add_executable(prefix_cache_size_test cli/prefix_cache_size_test.cc)
 target_include_directories(prefix_cache_size_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME prefix_cache_size_test COMMAND prefix_cache_size_test)
@@ -2227,6 +2304,9 @@ fi
     --prefix-cache-disk-gb 0 EXPECT "--prefix-cache-disk-gb 0 would store nothing")
   b70_serve_reject(cli_reject_serve_flag_disk_gb_alone ${B70_NO_MODEL} --prefix-cache-disk-gb x
     EXPECT "--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk")
+  # d1-Omni-2B's one-pass route reads no images (tests/model/d1: its model_type stub)
+  b70_serve_reject(cli_reject_serve_d1_vision ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --vision on
+    EXPECT "--vision: d1-Omni-2B answers on text ids and reads no images")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
@@ -2294,7 +2374,8 @@ b70_cli_reject(cli_reject_pipeline_replica_decode ${B70_NO_MODEL} --ids ${B70_OK
 add_executable(tp_plan_test runtime/tp_plan_test.cc)
 target_include_directories(tp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(tp_plan_test PRIVATE b70_plan b70_dflash_plan b70_dflash_loader b70_model)
-add_test(NAME tp_plan_test COMMAND tp_plan_test ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
+add_test(NAME tp_plan_test COMMAND tp_plan_test ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json)
 
 add_executable(tp_desc_test model/tp_desc_test.cc)
 target_include_directories(tp_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -2340,9 +2421,21 @@ target_include_directories(tp_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMA
 target_link_libraries(tp_kernels_test PRIVATE b70_l0 b70_model)
 b70_target_kernel_dir(tp_kernels_test)
 add_dependencies(tp_kernels_test ${TP_TARGETS} kernel_prep_res_fold_M1_K5120_SP4_G20)
+# its draft case and bench-draft: the drafter's crossing at 16 and 32 rows (a flag a chunk, tp.cl TP_CHUNK_FLAG)
+# against its twin with a flag a row (_RF, test-only: the same sums, the send's grid (FOLD_G, M))
+if(B70_TP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
+  foreach(MM 16 32)
+    foreach(R 0 1)
+      add_ocloc_kernel(tp_cross_M${MM}_K5120_G20_S4_F_R${R}_sum_MR32_RF SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/tp.cl
+                       DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_SUM=4 TP_MROWS=32)
+      add_dependencies(tp_kernels_test kernel_tp_cross_M${MM}_K5120_G20_S4_F_R${R}_sum_MR32_RF
+                       kernel_tp_cross_M${MM}_K5120_G20_S4_F_R${R}_sum_MR32)
+    endforeach()
+  endforeach()
+endif()
 add_test(NAME tp_kernels_test COMMAND tp_kernels_test)
 # the folded crossing's tp_send as the linear's tail against the plain linear + tp_send, both sides on ONE card
-# (no checkpoint; ctest -R tp_fold_send_test): bitwise at M 1 (gemv) and the verify rows (gemm_sm) built.
+# (no checkpoint; ctest -R tp_fold_send_test): bitwise at M 1 and the verify rows built (gemm_sm, the capture's rows).
 add_executable(tp_fold_send_test kernels/tp_fold_send_test.cc)
 target_include_directories(tp_fold_send_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(tp_fold_send_test PRIVATE b70_l0 b70_model)
@@ -2356,12 +2449,14 @@ if(B70_MTP)
   endif()
   foreach(MM ${_tfs_m})
     if(NOT MM EQUAL 1)
-      add_dependencies(tp_fold_send_test kernel_gemm_sm_M${MM}_K3072_N5120_S4_L0_mg_b2d
-                       kernel_gemm_sm_M${MM}_K8704_N5120_S4_L0_mg_b2d kernel_tp_cross_M${MM}_K5120_G20_S4_F_R0
-                       kernel_tp_cross_M${MM}_K5120_G20_S4_F_R1)
+      add_dependencies(tp_fold_send_test kernel_tp_cross_M${MM}_K5120_G20_S4_F_R0 kernel_tp_cross_M${MM}_K5120_G20_S4_F_R1)
     endif()
   endforeach()
 endif()
+foreach(MM ${_tfs_m})
+  add_dependencies(tp_fold_send_test kernel_gemm_sm_M${MM}_K3072_N5120_S4_L0_mg_b2d
+                   kernel_gemm_sm_M${MM}_K8704_N5120_S4_L0_mg_b2d)
+endforeach()
 add_test(NAME tp_fold_send_test COMMAND tp_fold_send_test ${_tfs_m})
 set_tests_properties(tp_fold_send_test PROPERTIES LABELS tp SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_executable(tp_decode_test runtime/tp_decode_test.cc)
@@ -3029,6 +3124,18 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
   if("q4m" IN_LIST B70_Q4_SHAPES)
     add_dependencies(qwen4exp_kernels_test kernel_q4_hc_up_mix_M1_I_B_D2048L256 kernel_q4_hc_up_mix_M1_B_D2048L256)
   endif()
+  get_property(_qsa_dp GLOBAL PROPERTY B70_QSA_DP_KERNELS)   # --bench-qsa-dpas's arms
+  if(_qsa_dp)
+    add_dependencies(qwen4exp_kernels_test ${_qsa_dp})
+  endif()
+  get_property(_row1_t0 GLOBAL PROPERTY B70_GDN_ROW1_T0_KERNELS)   # --bench-gdn-row1's arms
+  if(_row1_t0)
+    add_dependencies(qwen4exp_kernels_test ${_row1_t0})
+  endif()
+  get_property(_hc_t0 GLOBAL PROPERTY B70_Q4_HC_T0_KERNELS)   # --bench-hc-norm-tree's arms
+  if(_hc_t0)
+    add_dependencies(qwen4exp_kernels_test ${_hc_t0})
+  endif()
   # the runtime on the card - F4 on decode (plan == allocation, two runs bitwise, the injected capture fed
   # the free run's lists = the free run) on the synthetic checkpoint past the selection's first cut (2200 ids of
   # q4exp_4k); F3 (tokens tie-aware, routing, gate S, PLE ids; free, int8 head, eager, injected) on the synthetic
@@ -3193,8 +3300,8 @@ if(B70_Q4EXP)
     add_dependencies(qwen4exp_kv8_test kernel_attn_prep_M1_Q24KV2 kernel_attn_prep_M1_Q24KV2_KV8
       kernel_pf_attn_prep_q16_Q24KV2 kernel_pf_attn_prep_kv8_Q24KV2 kernel_pf_attn_prep_kv8_Q24KV2_KVO
       kernel_q4_qsa_attn_M1_T32_KV8 kernel_pf_flash_attn_kv8_Q24KV2 kernel_q4_pf_sparse_attn_Q24KV2_KV8
-      kernel_pf_attn_gate_kv8_Q24KV2 kernel_q4_qsa_attn_M1_T32_Q16KV2_KV8 kernel_q4_qsa_attn_M8_T32_Q16KV2_KV8
-      kernel_q4_qsa_attn_M8_T32_Q8KV1_KV8)
+      kernel_pf_attn_gate_kv8_Q24KV2 kernel_q4_qsa_attn_M1_T32_Q16KV2_KV8_DP kernel_q4_qsa_attn_M8_T32_Q16KV2_KV8_DP
+      kernel_q4_qsa_attn_M8_T32_Q8KV1_KV8_DP)
     add_test(NAME qwen4exp_kv8_test COMMAND qwen4exp_kv8_test)
     set_tests_properties(qwen4exp_kv8_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
     # the sparse rows' int8 scores on q quantised in the kernel (q4_pf_attn.cl KV8_I8S_QIN) bitwise the writer's q8
@@ -3627,18 +3734,21 @@ if(B70_Q4EXP AND B70_MTP)
   foreach(MM 1 2 3 4)
     list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gdn_step_defer_M${MM}_G1 kernel_gemv_bf16_M${MM}_K2560_N2560
       kernel_q4_mtp_M${MM}_SINGLE)
-    if(MM EQUAL 4)   # the down GEMVs' rows split (kernels::qwen4exp::hc_down_i8_mr)
+    # the down GEMVs' rows split (kernels::qwen4exp::hc_down_i8_mr); a||b as row groups of two (ab_m_variant: the
+    # 4-row build is only qwen4exp_kernels_test's reference)
+    if(MM EQUAL 4)
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M4_N336_KS32_R2 kernel_q4_hc_down_i8_M4_N320_KS32_R2
-        kernel_gdn_step_defer_M4_G1_RUNS4)
+        kernel_gdn_step_defer_M4_G1_RUNS4 kernel_gemv_bf16_M2_K2560_N128_C16_S16_RGS)
     elseif(NOT MM EQUAL 1)
-      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M${MM}_N336_KS32 kernel_q4_hc_down_i8_M${MM}_N320_KS32)
+      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M${MM}_N336_KS32 kernel_q4_hc_down_i8_M${MM}_N320_KS32
+        kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16)
     endif()
     if(NOT MM EQUAL 1)   # one draft step over several requests: the head's MoE at a row each
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SHB)
     endif()
     if(NOT MM EQUAL 1)
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gemv_M${MM}_K2560_N16384_S1_L0 kernel_gemv_M${MM}_K2560_N13312_S2_L0
-        kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312 kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16
+        kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312
         kernel_gemv_bf16_M${MM}_K2560_N640_C16_S16 kernel_gemv_bf16_M${MM}_K2560_N528_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N12800 kernel_gemv_bf16_M${MM}_K2560_N248320 kernel_gemv_i8w_M${MM}_K2560_N248320
         kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2_MR
@@ -4123,6 +4233,16 @@ set(B70_DFLASH_PACKED_SNAPSHOT "urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound"
 add_test(NAME dflash_load_packed_test COMMAND dflash_load_checkpoint_test ${B70_TEST_SNAPSHOT}
   ${B70_DFLASH_PACKED_SNAPSHOT})
 set_tests_properties(dflash_load_packed_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The int4 DSpine drafter (an export of tencent/Qwen3.8-27B-DSpine-b16 with its serial tables, B70_DSPINE_PACKED_SNAPSHOT)
+set(B70_DSPINE_PACKED_SNAPSHOT "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound" CACHE STRING
+  "The AutoRound int4 DSpine drafter the packed checkpoint tests load")
+# the local export under B70_DATA stands in while the HF id is not in the cache
+set(_dspine_local "$ENV{B70_DATA}/quant/Qwen3.8-27B-DSpine-b16-W4A16-g64-2026-12-11")
+if(B70_DSPINE_PACKED_SNAPSHOT STREQUAL "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound" AND DEFINED ENV{B70_DATA}
+   AND EXISTS "${_dspine_local}/config.json")
+  set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_local}" CACHE STRING
+    "The AutoRound int4 DSpine drafter the packed checkpoint tests load" FORCE)
+endif()
 # the host twin (tests/kernels/dflash_ref.h) against tools/oracle/dflash_ref.py's own outputs
 # (tests/loader/dflash_ref_fixture.safetensors, tools/oracle/dflash_fixture.py). Host only.
 add_executable(dflash_ref_test kernels/dflash_ref_test.cc)
@@ -4148,14 +4268,14 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     list(APPEND _v19b_reused kernel_gemm_sm_i8w_M8_${KN}_wg)
     list(APPEND _v19b_reused kernel_gemm_sm_M8_${KN}_S1_L1_mg kernel_gemv_M8_${KN}_S1_L1)
   endforeach()
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N6144_S4_L1_mg kernel_gemv_M8_K5120_N6144_S4_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K4096_N5120_S4_L1_mg kernel_gemv_M8_K4096_N5120_S4_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N34816_S8_L1_mg kernel_gemv_M8_K5120_N34816_S8_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K17408_N5120_S4_L1_mg kernel_gemv_M8_K17408_N5120_S4_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K25600_N5120_S8_L1_mg kernel_gemv_M8_K25600_N5120_S8_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N2048_S8_L1_mg kernel_gemv_M8_K5120_N2048_S8_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N1280_S16_L1_mg kernel_gemv_M8_K5120_N1280_S16_L1)
-  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N256_S16_L1_mg kernel_gemv_M8_K5120_N256_S16_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N6144_S4_L1_mg_c2_t2_pf_xa kernel_gemv_M8_K5120_N6144_S4_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K4096_N5120_S4_L1_mg_c2_pf_xa kernel_gemv_M8_K4096_N5120_S4_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N34816_S8_L1_mg_c2_pf_xa kernel_gemv_M8_K5120_N34816_S8_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K17408_N5120_S4_L1_mg_c2_t2_pf_xa kernel_gemv_M8_K17408_N5120_S4_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K25600_N5120_S8_L1_mg_c2_t2_pf_xa kernel_gemv_M8_K25600_N5120_S8_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N2048_S8_L1_mg_xa kernel_gemv_M8_K5120_N2048_S8_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N1280_S16_L1_mg_xa kernel_gemv_M8_K5120_N1280_S16_L1)
+  list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N256_S16_L1_mg_xa kernel_gemv_M8_K5120_N256_S16_L1)
   list(APPEND _v19b_reused kernel_gemm_sm_i8w_M7_K5120_N248320_wg)
   list(APPEND _v19b_reused kernel_gemm_sm_M7_K5120_N248320_S1_L1_mg kernel_gemv_M7_K5120_N248320_S1_L1
        kernel_gemm_sm_M7_K5120_N248320_S1_L3_mg)   # the 2-bit candidate head
@@ -4184,12 +4304,24 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   target_link_libraries(dflash_head_kernels_test PRIVATE b70_l0)
   b70_target_kernel_dir(dflash_head_kernels_test)
   add_dependencies(dflash_head_kernels_test kernel_df_candidate_R7_N248320_U248077_K64
-                   kernel_df_rerank_R7_K5120_U248077_C64_Q4)
+                   kernel_df_rerank_R7_K5120_U248077_C64_Q4 kernel_df_attn_M16_Q32KV8_D128_R8192_W8192_P64_H1_B4_C
+                   kernel_df_attn_M16_Q32KV8_D128_R8192_W8192_P64_H4_B4_C)
   # the rerank in today's n-major order, test-only twins - its output must be the production build's
   foreach(CC 64 80)
     add_ocloc_kernel(df_rerank_R7_K5120_U248077_C${CC}_Q4_NM SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_rerank.cl
                      DEFINES K=5120 USED=248077 C=${CC} N=248320 GEMV_KMAJOR=0)
     add_dependencies(dflash_head_kernels_test kernel_df_rerank_R7_K5120_U248077_C${CC}_Q4_NM)
+  endforeach()
+  # its RB2 check and --bench-spine-rb2: DSpine's DPAS part, grid z and RB2, with its reduce - one card and a tp card
+  foreach(_k df_attn_M16_Q32KV8_D128_R8192_W8192_P128_dpas_k1_g256_blk
+             df_attn_M16_Q32KV8_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2
+             df_attn_M16_Q32KV8_D128_R8192_W8192_P128_H1_B4_C
+             df_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk
+             df_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2
+             df_attn_M16_Q16KV4_D128_R8192_W8192_P128_H1_B4_C)
+    if(TARGET kernel_${_k})
+      add_dependencies(dflash_head_kernels_test kernel_${_k})
+    endif()
   endforeach()
   add_test(NAME dflash_head_kernels_test COMMAND dflash_head_kernels_test)
   set_tests_properties(dflash_head_kernels_test PROPERTIES LABELS dflash TIMEOUT 900)
@@ -4201,7 +4333,8 @@ endif()
 add_executable(dflash_plan_test runtime/dflash_plan_test.cc)
 target_include_directories(dflash_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dflash_plan_test PRIVATE b70_dflash_plan b70_dflash_loader)
-add_test(NAME dflash_plan_test COMMAND dflash_plan_test ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
+add_test(NAME dflash_plan_test COMMAND dflash_plan_test ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json)
 set_tests_properties(dflash_plan_test PROPERTIES LABELS dflash)
 # on the card: the draft and projection lists end to end - the real drafter (B70_DFLASH_SNAPSHOT, both formats)
 # beside a synthetic target (random embedding, random int8 / bf16 heads at Qwen3.8's shapes) against the host twin:
@@ -4222,6 +4355,8 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   set_tests_properties(dflash_draft_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   add_test(NAME dflash_draft_packed_test COMMAND dflash_draft_test ${B70_DFLASH_PACKED_SNAPSHOT})
   set_tests_properties(dflash_draft_packed_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  add_test(NAME dspine_draft_test COMMAND dflash_draft_test ${B70_DSPINE_PACKED_SNAPSHOT})
+  set_tests_properties(dspine_draft_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   add_executable(dflash_profile_test runtime/dflash_profile_test.cc)
   target_include_directories(dflash_profile_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(dflash_profile_test PRIVATE b70_dflash_runtime b70_prefill_host b70_runtime)
@@ -4257,6 +4392,16 @@ target_include_directories(dflash_accept_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(dflash_accept_test PRIVATE b70_server)
 add_test(NAME dflash_accept_test COMMAND dflash_accept_test)
 set_tests_properties(dflash_accept_test PROPERTIES LABELS dflash TIMEOUT 600)
+# the GDN visiting order of a draft tree (host only)
+add_executable(tree_schedule_test runtime/tree_schedule_test.cc)
+target_include_directories(tree_schedule_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME tree_schedule_test COMMAND tree_schedule_test)
+set_tests_properties(tree_schedule_test PROPERTIES LABELS dflash)
+# a draft tree from DSpine's pairwise table, its list description and the acceptance along it (host only)
+add_executable(draft_tree_test runtime/draft_tree_test.cc)
+target_include_directories(draft_tree_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME draft_tree_test COMMAND draft_tree_test)
+set_tests_properties(draft_tree_test PROPERTIES LABELS dflash)
 add_executable(dflash_engine_host_test runtime/dflash_engine_host_test.cc)
 target_include_directories(dflash_engine_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dflash_engine_host_test PRIVATE b70_plan b70_server PkgConfig::ZE)
@@ -4278,6 +4423,31 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   add_test(NAME dflash_engine_test COMMAND dflash_engine_test ${B70_TEST_SNAPSHOT} ${B70_DFLASH_SNAPSHOT})
   set_tests_properties(dflash_engine_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77
     ENVIRONMENT "B70_FORCED_JUDGE=${B70_QWEN_FORCED_JUDGE_I8HEAD}" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 5400)
+  # a draft tree in the 16-row tap list against the chain list (the target and the DSpine export, given as args)
+  add_executable(tree_verify_test runtime/tree_verify_test.cc)
+  target_include_directories(tree_verify_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/tests/golden)
+  target_link_libraries(tree_verify_test PRIVATE b70_dflash_runtime b70_prefill_host b70_runtime b70_loader
+    b70_l0 b70_model)
+  add_dependencies(tree_verify_test ${DFLASH_TARGETS} ${_v19b_reused} ${B70_DFLASH_VERIFY_KERNELS})
+  # one card: a verified row is bitwise the plain step's at every list width (2..8, 16 and the tree list), so greedy
+  # speculative text is plain greedy text - the int4 DFlash 2 drafter (8-row lists) and DSpine (its 16-row lists)
+  add_executable(verify_rows_bitwise_test runtime/verify_rows_bitwise_test.cc)
+  target_include_directories(verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/tests/golden)
+  target_link_libraries(verify_rows_bitwise_test PRIVATE b70_dflash_runtime b70_prefill_host b70_runtime b70_loader
+    b70_l0 b70_model)
+  add_dependencies(verify_rows_bitwise_test ${DFLASH_TARGETS} ${_v19b_reused} ${B70_DFLASH_VERIFY_KERNELS})
+  foreach(_vr dflash2 dspine)
+    if(_vr STREQUAL "dflash2")
+      set(_vr_snap ${B70_DFLASH_PACKED_SNAPSHOT})
+    else()
+      set(_vr_snap ${B70_DSPINE_PACKED_SNAPSHOT})
+    endif()
+    add_test(NAME verify_rows_bitwise_${_vr}_test COMMAND verify_rows_bitwise_test ${B70_TEST_SNAPSHOT} ${_vr_snap})
+    set_tests_properties(verify_rows_bitwise_${_vr}_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  endforeach()
   # the drafter beside sequence slots - a session per slot, bitwise the one-slot engine, isolated.
   add_executable(dflash_pool_test runtime/dflash_pool_test.cc)
   target_include_directories(dflash_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -4343,8 +4513,8 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP AND B70_TOKENIZER_ENABLED)
 endif()
 # b70-decode --spec dflash's refusals before the device.
 b70_cli_reject(cli_reject_dflash_bench ${B70_NO_MODEL} --bench --spec dflash EXPECT "--spec belongs to --ids")
-b70_cli_reject(cli_reject_dflash_spec_max ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --spec dflash --spec-max 9
-  EXPECT "expects 1..7")
+b70_cli_reject(cli_reject_dflash_spec_max ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --spec dflash --spec-max 16
+  EXPECT "expects 1..15")
 # Qwen3.8's --spec dflash has no default drafter: the refusal names the two choices.
 b70_cli_reject(cli_reject_dflash_no_draft_model ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --spec dflash
   EXPECT "needs --draft-model")
@@ -4353,7 +4523,7 @@ set_tests_properties(cli_reject_dflash_bench cli_reject_dflash_spec_max
 # b70-serve --spec dflash's refusals before the device (cli/dflash_args.h).
 if(TARGET b70-serve AND COMMAND b70_serve_reject)
   b70_serve_reject(cli_reject_serve_dflash_model_alone ${B70_NO_MODEL} --draft-model x EXPECT "needs --spec dflash")
-  b70_serve_reject(cli_reject_serve_dflash_spec_max ${B70_NO_MODEL} --spec dflash --spec-max 8 EXPECT "expects 1..7")
+  b70_serve_reject(cli_reject_serve_dflash_spec_max ${B70_NO_MODEL} --spec dflash --spec-max 16 EXPECT "expects 1..15")
   set_tests_properties(cli_reject_serve_dflash_model_alone cli_reject_serve_dflash_spec_max
     PROPERTIES LABELS dflash)
   b70_serve_reject(cli_reject_serve_dflash_no_draft_model ${B70_NO_MODEL} --spec dflash
@@ -4505,14 +4675,27 @@ if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     if(DEFINED ENV{B70_DATA})
       set(_q4df_cache "$ENV{B70_DATA}/cache/weights")
     endif()
+    # floor 8 %: request 0 keeps 16.1 % of its drafts alone (27 of 168)
     add_test(NAME qwen4exp_dflash_seqs_tp_test COMMAND qwen4exp_dflash_seqs_test ${B70_Q4EXP_SNAPSHOT}
       urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids
-      tp ${_q4df_cache})
+      tp ${_q4df_cache} floor=8)
     set_tests_properties(qwen4exp_dflash_seqs_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
       SKIP_RETURN_CODE 77 TIMEOUT 3600)
   endif()
 endif()
 # ==== Qwen3.8-Flash-Next's DFlash 2 drafter ==== (end) ====
+
+# ==== Qwen3.8-27B's DSpine drafter (label dflash) ==== (begin) ====
+# The descriptor: the published config (tencent/Qwen3.8-27B-DSpine-b16) held to its kernels and to Qwen3.8-27B; the
+# Qwen3.8 DFlash 2 config is refused as not DSpine. Host only.
+add_executable(qwen38_dspine_desc_test model/qwen38_dspine_desc_test.cc)
+target_include_directories(qwen38_dspine_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen38_dspine_desc_test PRIVATE b70_dflash_model)
+add_test(NAME qwen38_dspine_desc_test
+         COMMAND qwen38_dspine_desc_test ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json
+                 ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
+set_tests_properties(qwen38_dspine_desc_test PROPERTIES LABELS "dflash")
+# ==== Qwen3.8-27B's DSpine drafter ==== (end) ====
 
 # ==== Qwen4-35B-A3B's DFlash 2 drafter (labels qwen4exp;dflash) ==== (begin) ====
 # The descriptor: the published config (RadixArk/Qwen4-35B-A3B-Dflash2) held to its kernels and to Qwen4-35B-A3B. Host only.
@@ -4580,6 +4763,11 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
         RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} seqs:3)
       set_tests_properties(qwen4_moe_dflash_seqs3_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
+      # the same over int8 KV (--kv-cache int8: the sparse attention's DPAS form at every row count)
+      add_test(NAME qwen4_moe_dflash_seqs_kv8_${mode}_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} kv8)
+      set_tests_properties(qwen4_moe_dflash_seqs_kv8_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endforeach()
   endif()
   # the same with our int4 export of the drafter (one card, tp; two requests too)
@@ -4600,6 +4788,19 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endif()
   endforeach()
+  # a verified row is bitwise the plain step's at every list width the drafter reaches (verify(0), 2..8 rows), so
+  # greedy speculative text is plain greedy text: one card (the tp run prints the same check)
+  add_executable(qwen4exp_verify_rows_bitwise_test runtime/qwen4exp_verify_rows_bitwise_test.cc)
+  b70_target_kernel_dir(qwen4exp_verify_rows_bitwise_test)
+  target_include_directories(qwen4exp_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/tests/golden)
+  target_link_libraries(qwen4exp_verify_rows_bitwise_test PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill
+    b70_dflash_runtime b70_l0)
+  target_compile_options(qwen4exp_verify_rows_bitwise_test PRIVATE -freflection)
+  add_test(NAME qwen4exp_verify_rows_bitwise_test COMMAND qwen4exp_verify_rows_bitwise_test
+    "${B70_QWEN4_MOE_SNAPSHOT}" ${_q4_packed_drafter})
+  set_tests_properties(qwen4exp_verify_rows_bitwise_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+    SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
 endif()
 # ==== Qwen4-35B-A3B's DFlash 2 drafter ==== (end) ====
 
@@ -4917,7 +5118,7 @@ foreach(name IN LISTS B70_DFLASH_KERNELS)
   list(APPEND INKLING_DFLASH_DEPS kernel_${name})
 endforeach()
 foreach(t IN LISTS _ink_gemm_sm)
-  if(t MATCHES "_K(2304|9216|6912|4096)_N(2304|6144|13824|576|256|2048)_S[0-9]+_L1_mg(_rc32_pf1_g256)?$|_M31_K2304_N200064_S1_L3_mg_g256$")
+  if(t MATCHES "_K(2304|9216|6912|4096)_N(2304|6144|13824|576|256|2048)_S[0-9]+_L1_mg(_c[0-9]+)?(_t[0-9]+)?(_pf)?(_xa)?(_rc32_pf1_g256)?$|_M31_K2304_N200064_S1_L3_mg_g256$")
     list(APPEND INKLING_DFLASH_DEPS ${t})
   endif()
 endforeach()
@@ -4985,6 +5186,16 @@ if(B70_INKLING_SNAPSHOT)
   endforeach()
 endif()
 
+# DSpark's acceptance on code.ids, one card and tp, against a floor of 25 %: it keeps 36.0 % of its drafts on one card
+# and 70.9 % under tp. Its window layers' attention over half the ring kept 6.5 % and every drafted id still matched.
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_accept_test COMMAND inkling2_decode_test "${B70_INKLING_SNAPSHOT}" accept
+           "${B70_ORACLE}/inkling/golden/code.ids" floor=25)
+  add_test(NAME inkling2_tp_accept_test COMMAND inkling2_decode_test "${B70_INKLING_SNAPSHOT}" accept
+           "${B70_ORACLE}/inkling/golden/code.ids" floor=25 tp)
+  set_tests_properties(inkling2_accept_test inkling2_tp_accept_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77)
+endif()
+
 # the same judgements with the DFlash 2 drafter in DSpark's place (dflash=DIR) - drafted ids equal plain or
 # judged by the f32 golden, both caches, and the accept mode's one-submission round against the three calls.
 if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
@@ -5007,9 +5218,10 @@ if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
              "dflash=${B70_INKLING_DFLASH2}")
     set_tests_properties(inkling2_dflash_golden_${tag}_kv8_draft_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77)
   endforeach()
+  # floor 25 %: code.ids keeps 35.6 % of its drafts, chat.ids 47.1 %
   add_test(NAME inkling2_dflash_accept_test COMMAND inkling2_decode_test "${B70_INKLING_SNAPSHOT}" accept
            "${B70_ORACLE}/inkling/golden/code.ids" "${B70_ORACLE}/inkling/golden/chat.ids"
-           "dflash=${B70_INKLING_DFLASH2}")
+           "dflash=${B70_INKLING_DFLASH2}" floor=25)
   set_tests_properties(inkling2_dflash_accept_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77)
 endif()
 
@@ -5039,6 +5251,21 @@ endif()
 # today's engine, a row step of two requests bitwise each run alone, two requests decoding together against each
 # alone, request 0 isolated from request 1, a prompt into a request's pages from mid-page, snapshots across the engines;
 # bf16, the int8 cache and the int8 prompt pass.
+# a verified row's bits whatever list computes it (one card, 1..8 rows against the plain step, both caches)
+add_executable(inkling2_verify_rows_bitwise_test runtime/inkling2_verify_rows_bitwise_test.cc)
+target_include_directories(inkling2_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_verify_rows_bitwise_test PRIVATE b70_inkling2_runtime)
+foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
+  add_dependencies(inkling2_verify_rows_bitwise_test kernel_${name})
+endforeach()
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_verify_rows_bitwise_test COMMAND inkling2_verify_rows_bitwise_test "${B70_INKLING_SNAPSHOT}"
+           "${B70_ORACLE}/inkling/golden")
+  add_test(NAME inkling2_verify_rows_bitwise_kv8_test COMMAND inkling2_verify_rows_bitwise_test "${B70_INKLING_SNAPSHOT}"
+           "${B70_ORACLE}/inkling/golden" kv8)
+  set_tests_properties(inkling2_verify_rows_bitwise_test inkling2_verify_rows_bitwise_kv8_test PROPERTIES LABELS inkling
+                       SKIP_RETURN_CODE 77 TIMEOUT 3600)
+endif()
 add_executable(inkling2_pool_test runtime/inkling2_pool_test.cc)
 target_include_directories(inkling2_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(inkling2_pool_test PRIVATE b70_inkling2_runtime)
@@ -5410,7 +5637,7 @@ set(B70_HOST_TESTS
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test
   dflash_engine_accept_oracle_test dflash_engine_host_test dflash_head_test dflash_loader_test
   dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_scheduler_test
-  dflash_tp_split_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
+  dflash_tp_split_test drafter_origin_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
   engine_adapter_test expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
   gemm_sm_ref_test gemv_kind_test gpu_state_test gpu_state_unannotated_test gpu_state_unplanned_test greedy_tie_test
   hardware_pair_test inkling2_dflash_desc_test inkling2_ops_test inkling2_variant_names_test inkling_server_test int4_test
@@ -5421,9 +5648,9 @@ set(B70_HOST_TESTS
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
-  probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen4_moe_dflash_desc_test
-  qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test qwen4exp_ple_test
-  qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test qwen4exp_test
+  probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
+  qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
+  qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test qwen4exp_test
   qwen4exp_variant_names_test readme_cells_test reconfigure_server_test replica_engine_test replica_lookup_server_test
   replica_server_test safetensors_test sampling_test scheduler_test served_bench_test session_lookup_test
   session_record_test session_store_build_test session_store_test spec_accept_test spec_judge_test step_k_test
@@ -5434,7 +5661,7 @@ set(B70_HOST_TESTS
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
-  qwen_vision_plan_test vision_side_test cli_reject_serve_qwen4_moe_vision_missing
+  qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
   cli_reject_serve_qwen4exp_vision_on_no_tower
   cli_reject_serve_vision_max_pixels_off cli_reject_serve_vision_max_pixels_off_inkling
@@ -5471,4 +5698,27 @@ if(DEFINED ENV{CI})
   get_directory_property(all_tests TESTS)
   set_tests_properties(${all_tests} PROPERTIES SKIP_REGULAR_EXPRESSION
     "zeInit\\(ZE_INIT_FLAG_GPU_ONLY\\) -> ZE_RESULT_ERROR_UNINITIALIZED|no GPU on Level Zero|no Level Zero driver")
+endif()
+
+# LFM3 (d1-Omni-2B's text model): the prompt pass's kernels against their host twins (GPU).
+if(B70_LFM3)
+  list(TRANSFORM B70_LFM3_KERNELS PREPEND kernel_ OUTPUT_VARIABLE LFM3_KERNEL_TARGETS)
+  set(LFM3_GEMM_TARGETS kernel_pf_gemm_T0 kernel_pf_gemm_T1 kernel_pf_gemm_T0_SILU kernel_pf_gemm_small_A2_B2_S4
+      kernel_pf_gemm_small_A4_B2_S4 kernel_pf_gemm_small_A2_B2_S4_SILU kernel_pf_gemm_small_A4_B2_S4_SILU)
+  add_executable(lfm3_kernels_test kernels/lfm3_kernels_test.cc)
+  target_include_directories(lfm3_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(lfm3_kernels_test PRIVATE b70_prefill_host b70_lfm3_model b70_l0)
+  b70_target_kernel_dir(lfm3_kernels_test)
+  add_dependencies(lfm3_kernels_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS})
+  add_test(NAME lfm3_kernels_test COMMAND lfm3_kernels_test)
+  set_tests_properties(lfm3_kernels_test PROPERTIES LABELS "lfm3;prefill" TIMEOUT 1800)
+endif()
+if(B70_LFM3)
+  # host only: d1-Omni-2B's descriptor, layouts, spans and device bytes
+  add_executable(lfm3_plan_test runtime/lfm3_plan_test.cc)
+  target_include_directories(lfm3_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(lfm3_plan_test PRIVATE b70_lfm3_runtime)
+  add_test(NAME lfm3_plan_test COMMAND lfm3_plan_test)
+  set_tests_properties(lfm3_plan_test PROPERTIES LABELS "lfm3;host")
+  add_dependencies(host_tests lfm3_plan_test)   # defined after B70_HOST_TESTS: host_tests is made above
 endif()

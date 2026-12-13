@@ -40,7 +40,17 @@ namespace model {
 // aux_hidden_state_layer_ids (each the INPUT of that target layer: taps = ids - 1, update_dspark's rule), block_size,
 // mask_token_id and the DSpark keys at the top level. Its confidence head (a per-position acceptance estimate) is read
 // for its shape only: the engine's AdaptiveK picks K from the observed acceptance.
-enum class DFlashForm : uint32_t { Vllm = 0, DSpark = 3, InklingDSpark = 4 };
+//
+// DSpine (`DSpineDraftModel`, tencent/Qwen3.8-27B-DSpine-b16; Tencent/DSpine's dspine_mlx model.py / bridge.py /
+// propose.py, which port sglang_dspine's forward): the DFlash v1 backbone (no convolutions, no selector) with
+//   * causal attention inside the block (is_causal), mask rows at the position they predict (DFlash's rule, rows 1 .. K);
+//   * the code bridge after every layer: the layer's output row read down to a code (code_size), each row's code gated
+//     into the next row's features (rank), written back to the hidden size;
+//   * the serial refinement over the head's top head_topk a row: the pairwise table of the last write's gate between the
+//     predecessor's pick and each candidate, walked left to right - DFlash 2's selector walk with a gated edge
+//     (sel_rank = the bridge's rank, sel_top_k = head_topk).
+// block_size sits at the top level of its config, the rest under dflash_config.
+enum class DFlashForm : uint32_t { Vllm = 0, DSpark = 3, InklingDSpark = 4, DSpine = 5 };
 
 struct DFlashDesc {
   DFlashForm form = DFlashForm::Vllm;
@@ -68,6 +78,9 @@ struct DFlashDesc {
   // Kolibri DSpark only: the confidence head's input width (hidden, + markov_rank with confidence_head_with_markov); 0 =
   // none shipped. The Markov head's rank is sel_rank (the codebooks pred / succ are markov_w1 / markov_w2).
   uint32_t conf_in = 0;
+  // DSpine only: the bridge's code width (selected_prefix_code_bridge.code_size); its rank is sel_rank, the refinement's
+  // candidates a row sel_top_k.
+  uint32_t code_size = 0;
 
   uint32_t q_n() const { return q_heads * head_dim; }
   uint32_t kv_n() const { return kv_heads * head_dim; }
@@ -82,6 +95,7 @@ struct DFlashDesc {
   bool all_sliding() const;             // every layer has a window (a ring suffices)
   uint32_t max_window() const;          // the largest window (0 when none is sliding)
   bool dspark() const { return form == DFlashForm::DSpark; }
+  bool dspine() const { return form == DFlashForm::DSpine; }
   // The context positions a block row reads back from the anchor: window - 1 (the vLLM rule |q - k| <= window - 1).
   uint32_t context_reach(uint32_t layer) const { return window.at(layer) - 1; }
 };
@@ -94,16 +108,22 @@ struct DFlashTargetShape {
 };
 
 // config.json -> the descriptor (refusals above). `architectures[0]` must be DFlashDraftModel or DFlash2DraftModel
-// - or DSparkDraftModel.
+// - or DSparkDraftModel, or DSpineDraftModel.
+// DSpine: DSpineDraftModel, refused by name besides DFlash's rules (config.py's checks): draft_block_causal false, a
+// decode mode other than serial, a terminal write, a feature write mode other than independent, feature writes off,
+// feature layers other than every layer, a code bridge without code_size / rank, a refinement other than
+// exact_sender version 1, a second pass other than serial_table redoing the last layer, and refinement widths that
+// disagree.
 // Kolibri DSpark: DSparkDraftModel (the speculators form above), refused by name besides DFlash's rules: no
 // transformer_layer_config, sample_from_anchor not true (absent is refused too: speculators' default is true, vLLM's
 // update_dspark reads false), a markov_head_type other than vanilla, markov_rank 0, a quantization_config (bf16 first),
 // sliding_window_non_causal true, tie_word_embeddings, aux_hidden_state_layer_ids holding 0, and a target_hidden_size that
 // is not the drafter's hidden size.
 DFlashDesc dflash_desc_from_config(const common::json::Value& config_json);
-// True for those three architectures (a CLI's dispatch reads only this).
+// True for those four architectures (a CLI's dispatch reads only this).
 bool is_dflash_architecture(const std::string& architecture);
 inline constexpr const char* kDSparkArchitecture = "DSparkDraftModel";
+inline constexpr const char* kDSpineArchitecture = "DSpineDraftModel";
 
 // The drafter held to its target: it shares the target's embedding and lm_head, so
 // its hidden size must be the target's and its vocab_size the target's head rows (`target_vocab_rows`); every tap
@@ -138,6 +158,12 @@ inline const std::vector<uint32_t> kQwen4MoeDflashTaps = {19, 23, 27, 31, 35};
 // selector_softcap_mode after_correction, convolutions 16 x 2 taps, selector rank 256 / top 16, rms_norm_eps 1e-6,
 // vocabulary 201024 (the target's embedding rows), the mask id a live token (below 200058).
 void check_inkling_dflash2(const DFlashDesc& d);
+// Qwen3.8-27B's DSpine drafter (tencent/Qwen3.8-27B-DSpine-b16) is the one its kernels are built for
+// (kernels::dflash::kQwen38Spine) - before the device, each refusal naming the key: DSpine, hidden 5120, 32 / 8 heads x
+// 128, intermediate 17408, every layer sliding at 8192 and causal, block 16, the taps 1 / 16 / 31 / 46 / 61, the bridge's
+// code 1024 and rank 512, the head's top 16, rms_norm_eps 1e-6, vocabulary 248320, mask 248070.
+void check_qwen38_dspine(const DFlashDesc& d);
+inline const std::vector<uint32_t> kQwen38DSpineTaps = {1, 16, 31, 46, 61};
 // one `--parallel tp` card's half of a drafter (runtime::dflash::TpDFlashDrafter) - half the q and kv heads
 // and half the MLP; every other field the whole drafter's (its hidden, layers, taps, window, convolutions, selector,
 // vocabulary). Throws unless the heads and the MLP halve into whole 16-row tiles.

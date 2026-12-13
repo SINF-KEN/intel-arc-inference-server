@@ -18,6 +18,7 @@
 //                   out = bf16(acc / l) at attn_out[r][h·HD + d]
 //
 // The block's K / V (df_qkv_prep's kb / vb, fp32) are read here and never written to the ring.
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL FP_CONTRACT OFF
 
 #if !defined(NH) || !defined(NKV) || !defined(HD) || !defined(RING) || !defined(WIN) || !defined(PB)
@@ -40,6 +41,9 @@
 #define TGT (RING / PB)
 #endif
 #define PART (HD + 2)
+#define SG 16                     // df_attn_reduce's sub-group
+#define NBL ((TGT + SG - 1) / SG)  // the blocks a lane of its sub-group 0 weighs
+#define NKL ((M + SG - 1) / SG)    // the block keys a lane weighs
 #if (RING % PB) != 0 || RING < WIN
 #error "RING must be a multiple of PB and at least WIN"
 #endif
@@ -218,6 +222,7 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
 #endif
 
 __attribute__((reqd_work_group_size(HD, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void df_attn_reduce(__global const uint* restrict ctrl, __global const uint* restrict dctl,
                              __global const float* restrict part, __global const float* restrict q,
                              __global const float* restrict kb, __global const float* restrict vb, const float scale,
@@ -245,24 +250,41 @@ __kernel void df_attn_reduce(__global const uint* restrict ctrl, __global const 
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   __global const float* pb = part + ((size_t)h * TGT * M + r) * PART;   // block b at pb + b · M · PART
-  if (d == 0) {
+  // The weights on sub-group 0, a lane per block (blocks lane, lane + 16, ...) and per block key: every block's m and
+  // l read at once and the exps side by side, where one lane walked the blocks twice. The max is exact in any order and
+  // l is summed in the walk's order (blocks ascending, then the keys) by broadcasts: the walk's weights and l, bitwise.
+  if (d < SG) {
+    float mb[NBL], lb[NBL], wk[NKL];
     float m = -INFINITY;
-    for (uint b = 0; b < TGT; ++b) m = fmax(m, pb[(size_t)b * M * PART]);
-    for (uint j = 0; j < M; ++j) m = fmax(m, sb[j]);
+    for (uint k = 0; k < NBL; ++k) {
+      const uint b = d + SG * k;
+      mb[k] = b < TGT ? pb[(size_t)b * M * PART] : -INFINITY;
+      lb[k] = b < TGT ? pb[(size_t)b * M * PART + 1] : 0.0f;
+      m = fmax(m, mb[k]);
+    }
+    for (uint k = 0; k < NKL; ++k) {
+      wk[k] = d + SG * k < M ? sb[d + SG * k] : -INFINITY;
+      m = fmax(m, wk[k]);
+    }
+    m = sub_group_reduce_max(m);
+    for (uint k = 0; k < NBL; ++k) {
+      const float w = mb[k] == -INFINITY ? 0.0f : df_exp(mb[k] - m);
+      if (d + SG * k < TGT) wts[d + SG * k] = w;
+      lb[k] = lb[k] * w;
+    }
+    for (uint k = 0; k < NKL; ++k) {
+      wk[k] = wk[k] == -INFINITY ? 0.0f : df_exp(wk[k] - m);
+      if (d + SG * k < M) wts[TGT + d + SG * k] = wk[k];
+    }
     float l = 0.0f;
-    for (uint b = 0; b < TGT; ++b) {
-      const float mb = pb[(size_t)b * M * PART];
-      const float w = mb == -INFINITY ? 0.0f : df_exp(mb - m);
-      wts[b] = w;
-      l = l + pb[(size_t)b * M * PART + 1] * w;
+    for (uint k = 0; k < NBL; ++k)
+      for (uint t = 0; t < SG && SG * k + t < TGT; ++t) l = l + sub_group_broadcast(lb[k], t);
+    for (uint k = 0; k < NKL; ++k)
+      for (uint t = 0; t < SG && SG * k + t < M; ++t) l = l + sub_group_broadcast(wk[k], t);
+    if (d == 0) {
+      mlsum[0] = m;
+      mlsum[1] = l;
     }
-    for (uint j = 0; j < M; ++j) {
-      const float w = sb[j] == -INFINITY ? 0.0f : df_exp(sb[j] - m);
-      wts[TGT + j] = w;
-      l = l + w;
-    }
-    mlsum[0] = m;
-    mlsum[1] = l;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   float acc = 0.0f;

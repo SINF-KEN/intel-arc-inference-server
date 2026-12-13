@@ -6,7 +6,8 @@
 //      unordered, repeated or out-of-range list is refused.
 //   2. TapVerifyDims: 7 extra GDN slots of one gdn_state each (8 x 151 MB in all on Qwen3.8, slot 0 being
 //      gdn_state) and the prefill staging [kC][taps][hidden] bf16.
-//   3. The planner counts the drafter's verify slots and prefill taps.
+//   3. The planner counts the drafter's verify slots - on Qwen3.8's pending rows only a snapshot's staging (the GDN
+//      state, the conv ring and the drafter's ring) - and prefill taps.
 //   4. The adaptive-K cost row: MtpCost::dflash - verify to M = 8, a draft row flat in K
 //      - parses back from --spec-cost's syntax, and AdaptiveK over it picks K = 7 on agentic-tool-call acceptance
 //      (0.95, DFlash's A4), stays shallow on prose (0.5) and plain on noise (0.1).
@@ -78,7 +79,8 @@ void plan_case() {
   dr.n_taps = 5;
   const runtime::MemoryPlan with = runtime::plan(d, 32768, false, 17'000'000'000ull, {},
                                                  runtime::KvCache::Bf16, dr);
-  CHECK(with.drafter_slots == runtime::TapVerifyDims::gdn_spec_bytes(d));
+  const runtime::PersistentSizes ps = runtime::PersistentDims::sizes(0, d);
+  CHECK(runtime::EngineDims::deferred(d) && with.drafter_slots == ps.gdn_state + ps.conv_ring + dr.ring(32768));
   // one sequence with a drafter on Qwen3.8's shapes makes the deferred GDN rows (Engine::own_.gdn_pend) -
   // planned now (103,022,592 B; plan() left them out before), without the head's deep chain scratch.
   CHECK(with.deep == 2 * runtime::MtpDims::kGdnPendParity && with.deep == size_t{103022592});
@@ -101,7 +103,12 @@ void head_policy_case() {
   int4.format = loader::DraftFormat::Int4G64;
   CHECK(cli::dflash::cost(int4, loader::LmHeadForm::Int8).draft[0] <
         cli::dflash::cost({}, loader::LmHeadForm::Int8).draft[0]);
-
+  // --parallel tp: DFlash 2 its 7 on tp's table; DSpine K up to 15 (the 16-row tap list), not capped at tp's 7
+  CHECK(cli::dflash::cost(int4, loader::LmHeadForm::Int8, true).verify[7] == server::MtpCost::tp_dflash().verify[7]);
+  cli::dflash::Args spine = int4;
+  spine.dspine = true;
+  spine.max_k = 15;
+  CHECK(cli::dflash::cost(spine, loader::LmHeadForm::Int8, true).max_k() == 15);
 }
 
 void cost_case() {

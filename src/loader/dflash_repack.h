@@ -66,6 +66,19 @@ DFlashHostLinear dflash_candidate_head(const int8_t* tiled, const float* row_sca
 DFlashHostLinear dflash_candidate_head2(const int8_t* tiled, const float* row_scales, uint32_t K, uint32_t N);
 
 enum class DFlashLinear { Qkv, O, GateUp, Down, AttnKproj, MlpKproj };
+// DSpine's code bridge linears (bf16 in every format): a layer's read projection (hidden -> code_size) and feature write
+// (sel_rank -> hidden), and the one packed gate || predecessor_gate || prev (code_size -> 3 sel_rank)
+enum class BridgeLinear { Read, Write, Packed };
+inline constexpr const char* kDSpineBridge = "selected_prefix_bridge.";
+// DSpine's serial refinement tables, mapped from serial_tables.safetensors beside the checkpoint (tools/quantize/dflash/
+// finalize.py builds them from the target's bf16 lm_head and the bridge): TG bf16 [vocab][sel_rank] = bf16((head x
+// norm_w) x feature_write_weights[last]), TSV bf16 [vocab][2 sel_rank] = bf16((sqrt(code_size) codebook) x
+// [predecessor_gate; prev]^T)
+struct DSpineTables {
+  MappedFile file;
+  const uint16_t* tg = nullptr;
+  const uint16_t* tsv = nullptr;
+};
 
 class DFlashCheckpoint {
  public:
@@ -97,6 +110,9 @@ class DFlashCheckpoint {
   DFlashHostLinear fc(DraftFormat f, unsigned threads = 0) const;
   DFlashHostLinear layer_linear(uint32_t layer, DFlashLinear which, DraftFormat f, unsigned threads = 0) const;
   DFlashHostLinear selector_projection(DraftFormat f, unsigned threads = 0) const;   // v2
+  DFlashHostLinear bridge_linear(BridgeLinear which, uint32_t layer) const;           // DSpine (Packed: any layer)
+  std::vector<float> bridge_bias() const;                                             // DSpine: gate.bias widened
+  DSpineTables serial_tables() const;                                                 // DSpine
   std::vector<float> hidden_norm() const;
   std::vector<float> final_norm() const;
   std::vector<float> layer_norms(uint32_t layer) const;      // [input_layernorm | post_attention_layernorm]
@@ -114,6 +130,7 @@ class DFlashCheckpoint {
   const uint16_t* bf16(const std::string& canonical) const;
   DFlashHostLinear make_linear(const std::vector<std::string>& parts, uint32_t K, DraftFormat f,
                                unsigned threads) const;
+  DFlashHostLinear bf16_linear(const uint16_t* rows, uint32_t K, uint32_t N, const std::string& what) const;
 
   model::DFlashDesc d_;
   std::string dir_;

@@ -41,7 +41,8 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
   p.decode_state = ps.total() - p.kv +
                    DecodeScratchDims::sizes(max_len, desc, DecodeScratchDims::rows(desc, mtp, kv, 1)).total();
   if (mtp) {
-    p.mtp_buffers = MtpDims::sizes(max_len, desc, kv).total();
+    // no GDN slots where the lists keep the rows pending (Qwen3.8: EngineSizes::snap_stage, below, holds a snapshot)
+    p.mtp_buffers = MtpDims::sizes(max_len, desc, kv, MtpDims::kSlots, 1, EngineDims::deferred(desc)).total();
     // Allocated on the first prefill of an engine with the head (engine_prefill.cc).
     p.mtp_hidden = path.prefill ? engine_prefill_sizes(desc, path.chunk_cap, true, 0).mtp_hid : 0;
     p.decode_state += p.mtp_buffers + p.mtp_hidden;
@@ -65,10 +66,12 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
   }
   // the deferred GDN rows (with either proposer: a drafter's too) and
   // the deep lists' chain scratch - Engine's own (EngineSizes), as the engine allocates them.
-  const EngineSizes es = EngineDims::sizes(desc, kv, 1, mtp, drafter.on());
+  const EngineSizes es = EngineDims::sizes(desc, kv, 1, mtp, drafter.on(), false, drafter.ring(max_len));
   p.deep = es.gdn_pend + es.gdn_x + es.conv_x;
-  p.decode_state += p.deep + es.head_gate;   // and the verify lists' head choice word
-  // the engine's side of a drafter - 7 more GDN slots, and the prefill's tap staging.
+  // and the verify lists' head choice word, and the MTP head's snapshot staging (one for every sequence)
+  p.decode_state += p.deep + es.head_gate + es.snap_stage;
+  // the engine's side of a drafter - its slots or snapshot staging (EngineSizes::df_slots), and the prefill's tap
+  // staging.
   if (drafter.on()) {
     p.drafter_slots = es.df_slots;
     p.decode_state += p.drafter_slots;
@@ -157,8 +160,10 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
     p.prefill_lazy -= extra;
     p.prefill_scratch -= extra;
   }
-  p.slot_state = SlotDims::sizes(desc, seqs, mtp, table_pages).total();
-  if (seqs > 1 && p.drafter_slots != 0) {   // several sequences beside a drafter hold no verify slots
+  // the further sequences' GDN state: MtpBuffers' with MTP off the pending rows, else SlotBuffers' one each
+  const bool pending = EngineDims::deferred(desc);
+  p.slot_state = SlotDims::sizes(desc, seqs, mtp && !pending, table_pages).total();
+  if (seqs > 1 && p.drafter_slots != 0) {   // several sequences beside a drafter hold neither
     p.decode_state -= p.drafter_slots;
     p.drafter_slots = 0;
   }
@@ -170,10 +175,10 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
     p.deep = es.gdn_pend + es.gdn_x + es.conv_x;
     p.decode_state += p.deep;
   }
-  if (mtp) {   // the further slots' GDN states and hh rows: MtpBuffers at `seqs`
+  if (mtp) {   // the further slots' GDN states (off the pending rows) and hh rows: MtpBuffers at `seqs`
     // may be negative - one sequence's hh rows (the deep lists' 65) outweigh the slots'.
-    const int64_t more = int64_t(MtpDims::sizes(p.max_len, desc, kv, MtpDims::kSlots, seqs).total()) -
-                         int64_t(MtpDims::sizes(p.max_len, desc, kv).total());
+    const int64_t more = int64_t(MtpDims::sizes(p.max_len, desc, kv, MtpDims::kSlots, seqs, pending).total()) -
+                         int64_t(MtpDims::sizes(p.max_len, desc, kv, MtpDims::kSlots, 1, pending).total());
     p.slot_state = size_t(int64_t(p.slot_state) + more);
     p.mtp_buffers = size_t(int64_t(p.mtp_buffers) + more);
   }
@@ -242,7 +247,7 @@ std::string describe(const MemoryPlan& p, size_t device_bytes, size_t reserve_by
     s += buf;
   }
   if (p.drafter_slots != 0) {
-    buf = std::format(", drafter's verify slots {:.3f} GB in decode state", p.drafter_slots / gb);
+    buf = std::format(", drafter's verify slots or snapshot staging {:.3f} GB in decode state", p.drafter_slots / gb);
     s += buf;
   }
   if (p.drafter_taps != 0) {

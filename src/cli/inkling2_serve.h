@@ -49,6 +49,7 @@
 #include <utility>
 #include <vector>
 
+#include "cli/round_times.h"
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut: a plain struct
 #include "server/adaptive_k.h"
 #include "server/deps.h"
@@ -165,7 +166,9 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     }
     if (!eng.dflash()) {
       ++iters_at_k_[k];
+      rt_.begin();
       const auto proposed = eng.propose(next_, k);
+      rt_.drafted();
       return verify_run(sampling, n, std::vector<uint32_t>(proposed.begin(), proposed.end()));
     }
     float T = 0.f;
@@ -175,6 +178,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
       T = server::dflash_temperature(sampling);
       seed = rng_();
     }
+    rt_.begin();
     const auto proposed = eng.propose(next_, k, T, seed);
     const runtime::dflash::DFlashDraftOut& o = eng.draft_out();
     server::SparseQ q[kMaxK];
@@ -186,6 +190,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     if (live_) k = server::dflash_stop(calib_, live_->at(n), p, k);   // the best K <= k
     verified_ = k;
     ++iters_at_k_[k];
+    rt_.drafted();
     auto out = verify_run(sampling, n, std::vector<uint32_t>(proposed.begin(), proposed.begin() + k), T > 0.f ? q : nullptr);
     const uint32_t kept = uint32_t(out.size() - 1);
     for (uint32_t j = 0; j < k && j <= kept; ++j) calib_.observe(j, p[j], j < kept);   // up to the first rejection
@@ -226,6 +231,8 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     d.resize(std::min<size_t>(d.size(), std::min(kMaxK, room())));
     ++lookup_iters_;
     if (d.empty()) return {step(sampling)};
+    rt_.begin();
+    rt_.drafted();
     return verify_run(sampling, eng.position(), d);
   }
 
@@ -294,8 +301,10 @@ struct Inkling2EngineAdapterT : server::EngineIface {
                  drafted_ ? double(accepted_) / double(drafted_) : 0.0,
                  iters_ ? 1.0 + double(accepted_) / double(iters_) : 0.0);
       for (uint32_t k = 0; k <= kMaxK; ++k) std::print(stderr, "{}{:d}", k ? "/" : " ", (unsigned long long)iters_at_k_[k]);
+      rt_.print();
       std::print(stderr, "\n");
     }
+    rt_ = {};
     iters_ = lookup_iters_ = accepted_ = drafted_ = 0;
     for (auto& c : iters_at_k_) c = 0;
     if (gen_tokens_ == 0) return;
@@ -405,6 +414,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
       pred = eng.verify(rows, sampling.greedy);
     else
       pred = eng.verify(rows);
+    rt_.verified(k + 1);
     server::AcceptResult a{};
     if (sampling.greedy) {
       a = server::accept_greedy(pred.data(), drafts.data(), k);
@@ -423,6 +433,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
                                           rng_, history);
       }
     }
+    rt_.checked();
     pending_ = true;
     pending_pos_ = n;
     pending_j_ = a.accepted;
@@ -461,6 +472,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   std::vector<uint32_t> pending_drafts_;
   uint64_t iters_ = 0, lookup_iters_ = 0, drafted_ = 0, accepted_ = 0;
   uint64_t iters_at_k_[kMaxK + 1] = {};
+  RoundTimes rt_;   // the rounds' parts since the last report (a lookup round's drafts, the host's, before it)
 };
 
 }  // namespace cli::inkling2

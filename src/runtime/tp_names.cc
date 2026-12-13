@@ -40,15 +40,18 @@ bool wide(uint32_t M) { return M > DecodeScratchDims::kM; }
 std::string pg(const std::string& n, bool paged) { return paged ? kernels::kv_paged(n) : n; }
 
 // The attention pair at M rows over a cache of q / kv heads: v2, and where a DPAS build exists at M (verify_attn_kind
-// forced) the DPAS kernel with the v2 binary's reduce at its key blocks. `rows`: the row lists' v2 row build (paged).
-void attention(Names& out, uint32_t M, bool kv8, uint32_t q, uint32_t kv, bool paged = false, bool rows = false) {
-  if (rows && wide(M)) {   // DPAS over runs at 4 key blocks, the partials of 8-row groups for v2's reduce
-    out.insert(kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(kTpRowsAttnBlocks, kv8, q, kv)));
-    out.insert(kernels::kv_paged(kernels::attn_v2_rows_variant(8, kTpRowsAttnBlocks, kv8, q, kv)));
-    return;
-  }
+// forced) the DPAS kernel with the v2 binary's reduce at its key blocks; a slot's list of several (`paged`) the
+// pool's one form at every M (pool_attn). `rows`: the row lists' v2 row build (paged) and the target's DPAS row
+// build over runs at the pool's key blocks, the partials of 8-row groups for v2's reduce. `head`: the MTP head's
+// draft attention (v2 in every list).
+void attention(Names& out, uint32_t M, bool kv8, uint32_t q, uint32_t kv, bool paged = false, bool rows = false,
+               bool head = false) {
   if (rows) {
-    out.insert(kernels::kv_paged(kernels::attn_v2_rows_variant(M, kT, kv8, q, kv)));
+    if (!head) {
+      out.insert(kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(kTpRowsAttnBlocks, kv8, q, kv)));
+      out.insert(kernels::kv_paged(kernels::attn_v2_rows_variant(8, kTpRowsAttnBlocks, kv8, q, kv)));
+    }
+    if (!wide(M)) out.insert(kernels::kv_paged(kernels::attn_v2_rows_variant(M, kT, kv8, q, kv)));
     return;
   }
   const auto v2 = [&](uint32_t T) {
@@ -60,13 +63,18 @@ void attention(Names& out, uint32_t M, bool kv8, uint32_t q, uint32_t kv, bool p
     out.insert(pg(kernels::attn_verify_dpas_variant(M, T, kv8, q, kv), paged));
     out.insert(v2(T));
   }
+  if (paged && !head && pool_attn(M, q, kv)) {
+    out.insert(pg(kernels::attn_verify_dpas_variant(M, kPoolAttnBlocks, kv8, q, kv), paged));
+    out.insert(v2(kPoolAttnBlocks));
+  }
 }
 
 // capture.cc's TP walk at M rows on card `rank` (Mode::Tp, TpVerify, TpVerifyTaps): `slots` 0 binds gdn_step, else
 // gdn_step_slots over that many state slots. `paged`: a sequence slot's list over the KV pages; `rows`: the row
-// lists' walk (Mode::TpRows: gdn_step's row build, the KV writer and attention row builds, paged).
+// lists' walk (Mode::TpRows: gdn_step's row build, the KV writer and attention row builds, paged). `wide_taps`: the
+// 16-row tap list of a block of 16 (bf16 KV, the deferred step, the attention in the one form at the pool's blocks).
 void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool folded, uint32_t rank, uint32_t slots,
-          bool paged = false, bool rows = false) {
+          bool paged = false, bool rows = false, bool wide_taps = false) {
   const uint32_t H = d.hidden, k = d.gdn_k_heads, v = d.gdn_v_heads, q = d.fa_q_heads, kv = d.fa_kv_heads;
   out.insert(kernels::embed_gather_variant(M, H));
   out.insert(kernels::prep_res_fold_variant(M, H, 0, kG));   // layer 0's input norm; every later fold is the crossing's
@@ -74,14 +82,22 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
   out.insert(kernels::tp_cross_variant(M, H, kG, d.shape(LinearId::Down).S, folded, rank,
                                        wide(M) ? kernels::kTpWideMRows : kernels::kTpMRows, wide(M) && folded));
   const bool small_m = linear_kind(M, {}) == kernels::LinearKind::SmallM;
+  // capture.cc small_m at one row: the row lists' form (the row walk keeps gemv)
+  const auto tuning = [&](uint32_t K, uint32_t N, uint32_t S, uint32_t layout) -> const kernels::SmallMTuning* {
+    return small_m ? kernels::small_m_tuning(K, N, S, layout)
+           : !rows ? kernels::pool_plain_tuning(K, N, S, layout)
+                   : nullptr;
+  };
   for (LinearId id : {LinearId::QkvZ, LinearId::OutProj, LinearId::Qkv, LinearId::OProj, LinearId::GateUp,
                       LinearId::Down}) {
     const model::GemvShape& s = d.shape(id);
     const uint32_t key_s = id == LinearId::GateUp ? kernels::tp_gate_up_s(M, s.S) : s.S;
-    const kernels::SmallMTuning* t = small_m ? kernels::small_m_tuning(s.K, s.N, key_s, s.layout) : nullptr;
+    const kernels::SmallMTuning* t = tuning(s.K, s.N, key_s, s.layout);
     std::string n = t ? kernels::gemm_sm_variant(M, *t) : kernels::gemv_variant(M, s.K, s.N, s.S, s.layout);
     if (folded && loader::tp_row_parallel(id) && !wide(M)) n = kernels::tp_fold_send_variant(n, t != nullptr);
     out.insert(n);
+    // the residual norm before it folded into its activation load (capture.cc res_norm's defer)
+    if (t && kernels::gemm_sm_norm_x(M, *t)) out.insert(kernels::gemm_sm_norm_x_variant(M, *t, kG));
     if (id == LinearId::GateUp)
       out.insert(kernels::gemm_sm_silu_variant(M, d.intermediate, t ? kernels::gemm_sm_out_s(*t) : s.S, s.S));
   }
@@ -90,6 +106,7 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
   if (rows && wide(M)) out.insert(kernels::gdn_rows_prep_variant(d.gdn_layers, k, v));
   out.insert(rows && wide(M) ? kernels::gdn_step_rows_wide_variant(d.gdn_layers, k, v)
              : rows    ? kernels::gdn_step_rows_variant(M, d.gdn_layers, k, v)
+             : wide_taps ? kernels::gdn_step_defer_variant(M, d.gdn_layers, k, v)
              : slots ? kernels::gdn_step_slots_variant(M, d.gdn_layers, k, v, slots)
                      : kernels::gdn_step_variant(M, k, v));
   out.insert(kernels::prep_gated_head_variant(M, k, v));
@@ -97,9 +114,15 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
   out.insert(rows  ? kernels::kv_paged(kernels::attn_prep_rows_variant(M, false, kv8, q, kv, true))
              : kv8 ? pg(kernels::attn_prep_kv8_variant(M, q, kv, true), paged)
                    : pg(kernels::attn_prep_variant(M, q, kv, true), paged));
-  attention(out, M, kv8, q, kv, paged, rows);
+  if (wide_taps) {
+    out.insert(kernels::attn_verify_dpas_variant(M, kPoolAttnBlocks, false, q, kv));
+    out.insert(kernels::attn_v2_variant(M, kPoolAttnBlocks, q, kv));
+    out.insert(kernels::attn_v2_variant(M, kT, q, kv));   // the capture's v2 check
+  } else {
+    attention(out, M, kv8, q, kv, paged, rows);
+  }
   const model::GemvShape& lm = d.lm_int8.shape;
-  const kernels::SmallMTuning* t = small_m ? kernels::small_m_tuning(lm.K, lm.N, 1, 2) : nullptr;
+  const kernels::SmallMTuning* t = tuning(lm.K, lm.N, 1, 2);
   out.insert(t ? kernels::gemm_sm_variant(M, *t) : kernels::gemv_i8w_variant(M, lm.K, lm.N));
   out.insert(kernels::tp_argmax_variant(M, half_rows(d), half_used(d, rank), rank * half_rows(d)));
 }
@@ -128,7 +151,7 @@ void draft(Names& out, const model::ModelDesc& d, const model::ModelDesc& h, boo
            bool paged = false, bool rows = false) {
   const uint32_t H = h.hidden, I = h.mtp_intermediate;
   head_front(out, h, M, kv8, paged, rows);
-  attention(out, M, kv8, h.fa_q_heads, h.fa_kv_heads, paged, rows);
+  attention(out, M, kv8, h.fa_q_heads, h.fa_kv_heads, paged, rows, true);
   out.insert(bf16(M, h.fa_value_dim(), H));
   out.insert(kernels::prep_res_fold_variant(M, H, 1, kG));
   out.insert(kernels::prep_norm_finish_variant(M, H, kG, kG));
@@ -162,6 +185,8 @@ const std::set<std::string>& tp_decode_names() {
         }
         draft(out, folded, h, kv8, rank);
         for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M) walk(out, folded, M, kv8, true, rank, TapVerifyDims::kSlots);
+        if (!kv8)   // a block of 16's tap list (TpEngine::verify at k 8..15)
+          walk(out, folded, DecodeScratchDims::kWideM, kv8, true, rank, 0, false, false, true);
         // a TpEngine with sequence slots (its KV page pool): every slot's own lists above over its pages, the row
         // lists across slots with the head's KV fill (its gather is head_front's embed_gather), the row draft lists.
         walk(out, folded, 1, kv8, true, rank, 0, true);

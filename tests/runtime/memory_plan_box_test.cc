@@ -126,9 +126,11 @@ void check_engine(l0::Context& ctx, const std::string& arg, const Opts& o,
   if (mtp) {
     const runtime::MtpBuffers* mb = eng.mtp_buffers();
     CHECK(mb != nullptr);
-    const runtime::MtpSizes ms = runtime::MtpDims::sizes(L, d);
+    // no GDN slots where the lists keep the rows pending (Qwen3.8); a snapshot stages in EngineSizes::snap_stage
+    const runtime::MtpSizes ms = runtime::MtpDims::sizes(L, d, eng.kv_cache(), runtime::MtpDims::kSlots, 1,
+                                                         runtime::EngineDims::deferred(d));
     CHECK_EQ(mb->hctl.size(), ms.hctl);
-    CHECK_EQ(mb->gdn_spec.size(), ms.gdn_spec);
+    CHECK_EQ(mb->gdn_spec ? mb->gdn_spec->size() : 0, ms.gdn_spec);
     CHECK_EQ(mb->kv_k.size(), ms.kv_k);
     CHECK_EQ(mb->kv_v.size(), ms.kv_v);
     CHECK_EQ(mb->hh.size(), ms.hh);

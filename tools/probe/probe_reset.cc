@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
   std::printf("  persistent: control %zu  gdn_state %.3f GB  conv_ring %.3f GB  kv_k %.3f / %.3f GB  kv_v same\n",
               ps.control.size(), gb(ps.gdn_state.size()), gb(ps.conv_ring.size()), gb(ps.kv_k.size()),
               gb(pb.kv_k.size()));
-  std::printf("  mtp: gdn_spec %.3f GB  kv_k %.3f / %.3f GB  hh %zu  dh %zu  logits %zu\n", gb(ms.gdn_spec.size()),
+  std::printf("  mtp: gdn_spec %.3f GB  kv_k %.3f / %.3f GB  hh %zu  dh %zu  logits %zu\n", gb(ms.gdn_spec->size()),
               gb(ms.kv_k.size()), gb(mb.kv_k.size()), ms.hh.size(), ms.dh.size(), ms.logits.size());
   std::printf("  reset() bytes: %.3f GB / %.3f GB\n", gb(ps.bytes() + ms.bytes()), gb(pb.bytes() + mb.bytes()));
 

@@ -62,20 +62,20 @@ struct Arm {
   uint32_t M;
   runtime::ProfileEvents prof;
   runtime::CapturedStep wall, instrumented;
-  Arm(l0::Context& ctx, runtime::Engine& engine, uint32_t rows, uint32_t depth)
-      : M(rows), prof(ctx), wall(capture(ctx, engine, rows, depth, nullptr)),
-        instrumented(capture(ctx, engine, rows, depth, &prof)) {
+  Arm(l0::Context& ctx, runtime::Engine& engine, uint32_t rows, uint32_t depth, const runtime::SlotBind& bind)
+      : M(rows), prof(ctx), wall(capture(ctx, engine, rows, depth, nullptr, bind)),
+        instrumented(capture(ctx, engine, rows, depth, &prof, bind)) {
     if (wall.labels != instrumented.labels || wall.kernel_count != prof.events.size())
       throw std::runtime_error("profile capture changed launches");
   }
   static runtime::CapturedStep capture(l0::Context& ctx, runtime::Engine& e, uint32_t M,
-                                       uint32_t depth, runtime::ProfileEvents* prof) {
+                                       uint32_t depth, runtime::ProfileEvents* prof, const runtime::SlotBind& bind) {
     if (M == 1) return runtime::build(ctx, e.model(), e.buffers(), nullptr, prof);
     const auto& md = *e.model().desc;
     const bool deep = runtime::verify_attn_kind(M, depth + 1,
         e.kv_cache() == runtime::KvCache::Int8, md.fa_q_heads, md.fa_kv_heads) == runtime::VerifyAttn::Dpas;
     const auto options = deep ? runtime::attn_forced(runtime::VerifyAttnForce::Dpas) : runtime::CaptureOptions{};
-    return runtime::build_verify(ctx, e.model(), e.buffers(), *e.mtp_buffers(), M, prof, options);
+    return runtime::build_verify(ctx, e.model(), e.buffers(), *e.mtp_buffers(), M, prof, options, bind);
   }
 };
 
@@ -178,6 +178,15 @@ int main(int argc, char** argv) try {
   auto* ctl = b.control.as<runtime::Control>();
   auto* mtp = engine.mtp_buffers();
   auto* hctl = mtp->hctl.as<runtime::Control>();
+  // the verify arms' slot build writes 3 speculative GDN states: the probe's own where the engine's head buffers hold
+  // none (its lists keep the rows pending: MtpDims::sizes' `pending`)
+  std::unique_ptr<l0::Mem> spec;
+  runtime::SlotBind bind;
+  if (!mtp->gdn_spec) {
+    spec = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device,
+                                     size_t(runtime::MtpDims::kSlots - 1) * b.gdn_state.size());
+    bind.gdn_spec = spec->ptr();
+  }
   // Allocate eager scratch; paired cache benchmarks require fully restored arms
   // because cold prefill also allocates the lazy slab.
   engine.prepare_prefill();
@@ -201,7 +210,7 @@ int main(int argc, char** argv) try {
     };
     const size_t na = ms.size();
     std::vector<std::unique_ptr<Arm>> arms(na);
-    for (size_t a = 0; a < na; ++a) arms[a] = std::make_unique<Arm>(ctx, engine, ms[a], depth);
+    for (size_t a = 0; a < na; ++a) arms[a] = std::make_unique<Arm>(ctx, engine, ms[a], depth, bind);
     auto submit = [&](Arm& arm, bool profile) {
       ctl->pos = depth;
       ctl->n_active = arm.M;

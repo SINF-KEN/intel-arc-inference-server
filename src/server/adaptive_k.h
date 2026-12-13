@@ -18,7 +18,9 @@ namespace server {
 // (verify[0] = the plain step), draft[k - 1] for k drafts. Data, not code: defaults per
 // head form, overridable with `the cost table` so the test machine can calibrate.
 struct MtpCost {
-  static constexpr uint32_t kMaxRows = 8;   // a verify step's rows at most: runtime::DecodeScratchDims::kM
+  // a verify step's rows at most: the tap verify's 16-row list (a drafter's block of 16, K up to 15); every other
+  // table covers the 8-row lists (runtime::DecodeScratchDims::kM)
+  static constexpr uint32_t kMaxRows = 16, kListRows = 8;
   // the verify rows on gemm_sm (the small-M GEMM) - measured 2026-11-01 by probe_mtp_steps at depth 4096,
   // bf16 head (busy-machine timing on one card, to be re-checked on a quiet machine; before the small-M GEMM: 1.17 / 1.52 / 1.74).
   std::inplace_vector<double, kMaxRows> verify{1.00, 1.04, 1.09, 1.13};
@@ -72,6 +74,28 @@ struct MtpCost {
   // The packed AutoRound drafter (urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound, the default; 2026-11-14, card 0,
   // busy machine): the draft pass 0.151481 of a plain step at depth 4096 (4.41 ms; int8 0.210086 in the same run).
   static constexpr double kDFlashDraftCandidateInt4 = 0.151481;
+  // Qwen3.8-27B's DSpine drafter (its packed int4 export, a block of 16) on one card, the int8 head and bf16 KV: K <= 7
+  // verifies on the 8-row lists, K 8..15 on the one 16-row tap list (kDSpineVerify16 whatever K); the draft pass drafts
+  // all 15 rows (kDSpineDraft at K 8..15, kDSpineDraft8 at K <= 7, where the attention's second row block stops).
+  // Measured 2026-12-12, card 0, depth 4096 (probe_dflash_iter --verify-pairs, uninstrumented interleaved pairs against
+  // a 28.45 ms plain step): 2..8 rows 1.0139 .. 1.0883, the 16-row list 35.38 ms; the draft pass 4.71 ms at K 7, 4.87
+  // at K 15. Its own 8-row lists: the DFlash 2 table's (1.22 at 8 rows) priced K 7 within 3 % of K 15, so AdaptiveK's
+  // hysteresis kept every sampled request at K 15.
+  static MtpCost dspine();
+  static constexpr double kDSpineVerify16 = 1.2432, kDSpineDraft = 0.1711, kDSpineDraft8 = 0.1653;
+  // DSpine under --parallel tp (each card's half of the drafter, bf16 KV), in units of tp's K = 0 iteration (verify at
+  // M = 1 + commit): K <= 7 on the 8-row tap lists, K 8..15 on the 16-row tap list - tp_dflash_test cost at depth 4096.
+  // Measured 2026-12-12, both cards, depth 4096 (medians of 5 interleaved rounds of 16, a 17.64 ms K = 0 iteration):
+  // 2..8 rows 1.0657 .. 1.2779, the 16-row list 24.72 ms (1.3978 .. 1.4038 at K 8..15, their median here); the draft
+  // pass 3.50 ms at K 7, 3.63 at K 15. DFlash 2's tp table (tp_dflash) covers K <= 7 only, which capped AdaptiveK there.
+  static MtpCost tp_dspine();
+  static constexpr double kTpDSpineVerify16 = 1.4016, kTpDSpineDraft = 0.2055, kTpDSpineDraft8 = 0.1984;
+  // A draft tree's 16-row round over the chain's, in plain steps at depth 4096: 512 greedy ids of code.ids on card 1,
+  // DSpine's chain of 15 54 rounds in 2.315 s (42.87 ms a round), its trees of 15 52 rounds in 2.270 s (43.66 ms):
+  // 0.79 ms a round more (the tree's build on the host, the GDN saves and restores, the attention's path gathers),
+  // over a 28.06 ms plain step. The kernel benches agree: the GDN tree build of 15 nodes with 2 restores 35.5 against
+  // 25.2 us a layer, the attention of a random tree of 15 151.8 against 135.5 us.
+  static constexpr double kDSpineTree = 0.79 / 28.06;
 
   // Kolibri DSpark: Kolibri-1's rows with the bf16 DSpark drafter, DERIVED from the bytes a step reads (loader/kolibri1_layout.h
   // at 50 layers, int4 attention; TODO(card): the first card run measures them): a plain step reads 1.7696 GB of layers
@@ -99,8 +123,9 @@ struct MtpCost {
 
   uint32_t max_k() const;              // the deepest K both lists cover
   double cost(uint32_t k) const;       // K = 0: 1 (a plain step)
-  // verify / draft extended to kMaxRows / kMaxRows - 1 (the last step repeated), so a K <= 3 head's table can be the
-  // prior of a LiveCost that prices 8 verify widths (the extra rows are never chosen: max_k clamps to the head's).
+  // verify / draft extended to kListRows / kListRows - 1 (the last step repeated), so a K <= 3 head's table can be the
+  // prior of a LiveCost that prices 8 verify widths (the extra rows are never chosen: max_k clamps to the head's); a
+  // table of 16 rows is kept as it is.
   MtpCost padded() const;
 };
 
@@ -172,7 +197,7 @@ struct AdaptiveKOptions {
 // rows, 1 the plain step) and of the draft pass at each K, a running average over the last ~kWindow rounds at depths
 // 4096 x 2^i (4,096 .. 1,048,576; a round counts at the nearest), in plain steps of the same depth, interpolated
 // between the depths at a round's position. `prior` (a (depth, table) list ascending, plain-step units, the rows
-// MtpCost::kMaxRows) stands in for what no round has timed yet - a width, a K's draft or a depth - and for the plain
+// MtpCost::kListRows, or MtpCost::kMaxRows for a drafter's block of 16 - its rows past 8 are never timed) stands in for what no round has timed yet - a width, a K's draft or a depth - and for the plain
 // step's own time at a depth only drafted rounds reached (there: each timed width's time over its prior ratio,
 // averaged). seed() enters a load-time measurement at its depth and scales the prior by its ratios to it. A time over
 // 4x its width's average (a stall) is not counted. Locked: replica's two cards report into one.
@@ -188,7 +213,7 @@ struct AdaptiveKOptions {
 // (row_cost) - `row_prior` stands in for a wide width no round timed. One class, both readers.
 class LiveCost {
  public:
-  static constexpr uint32_t kRows = MtpCost::kMaxRows, kWideRows = 32, kFirstDepth = 4096, kDepths = 9, kWindow = 32,
+  static constexpr uint32_t kRows = MtpCost::kListRows, kWideRows = 32, kFirstDepth = 4096, kDepths = 9, kWindow = 32,
                             kStale = 64;
   explicit LiveCost(std::vector<std::pair<uint32_t, MtpCost>> prior, RowCost row_prior = {});
   // verify_ms[m - 1]: an m-row verify; draft_ms: the draft pass at K kRows - 1.

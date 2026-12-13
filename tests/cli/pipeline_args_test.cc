@@ -87,7 +87,7 @@ void check_names_and_spec() {
   CHECK(d.kind == SpecKind::DFlash && d.adaptive && d.max_k == 7u);   // the 4-row and 8-row verify lists
   CHECK(cli::resolve_spec("off", false, 0, false).kind == SpecKind::Off);
   CHECK(says([] { cli::resolve_spec("mtp", true, 4, false); }, "expects 1..3"));
-  CHECK(says([] { cli::resolve_spec("dflash", true, 8, false); }, "expects 1..7"));
+  CHECK(says([] { cli::resolve_spec("dflash", true, 16, false); }, "expects 1..15"));
   CHECK(says([] { cli::resolve_spec("off", true, 2, false); }, "--spec off has none"));
   CHECK(says([] { cli::resolve_spec("mtp", false, 0, true); }, "--draft-model needs --spec dflash"));
   CHECK(says([] { cli::parse_spec("eagle"); }, "--spec expects auto, off, mtp or dflash"));

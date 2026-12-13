@@ -95,7 +95,7 @@ WriterOut run_writer(pf_harness::Dev& d, const std::string& variant, uint32_t S,
                      const PrepInputs& in) {
   l0::Module mod(d.ctx, kernels::path(variant));
   l0::Kernel k = mod.kernel("attn_prep_kv8");
-  k.group_size(256);
+  k.group_size(pf ? kernels::kPfPrepWg : 256);
   l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
   auto* c = ctrl.as<runtime::Control>();
   *c = runtime::Control{};

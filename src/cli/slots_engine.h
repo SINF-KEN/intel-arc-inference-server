@@ -455,13 +455,15 @@ class SlotsEngineT : public server::BatchEngineIface {
     if (active <= 1) return 0;   // the slot's own verify lists
     return active > mtp_active_max_ ? active : step_rows(active);
   }
-  double row_cost(const std::vector<uint32_t>& ks) override {
-    // Qwen4 beside the drafter verifies every step of several requests in one 16-row list, its rows split by the drafts
-    // (two requests 8 each, three one at 8, four 4 each), or two requests at 4 rows each in an 8-row list at its
-    // measured price; a draft past what the lists take costs infinity - the deal gives the 8 rows of three to the
-    // request likeliest to keep its drafts, and two requests the 8-row list unless their drafts pay for the 16.
-    if constexpr (requires { Traits::row_price(e_, ks); })
-      if (df_) return Traits::row_price(e_, ks);
+  double row_cost(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) override {
+    // Qwen4 beside the drafter verifies a step of several requests a row group at a time (tp past 4 requests two
+    // groups, by slot, one after the other): the group's batched draft passes, then its 16-row list split by the drafts
+    // (two requests 8 each, three one at 8, four 4 each), or two requests at 4 rows each an 8-row list, a group's lone
+    // request its own verify - each at its measured ms; a draft past what the lists take costs infinity - the deal
+    // gives the 8 rows of three to the request likeliest to keep its drafts, and two requests the 8-row list unless
+    // their drafts pay for the 16.
+    if constexpr (requires { Traits::row_price(e_, slots, ks); })
+      if (df_) return Traits::row_price(e_, slots, ks);
     if constexpr (Traits::kLookupInside) {   // Inkling's 8-row lists: the model's table (the plain step the unit)
       if (!live_) return 0;
       server::RowCost c = live_->row_cost(live_pos_);
@@ -814,6 +816,8 @@ class SlotsEngineT : public server::BatchEngineIface {
     std::vector<float> temps(rows.size(), 0.0f);
     std::vector<std::vector<uint32_t>> drafts(rows.size());
     std::vector<bool> looked(rows.size(), false);   // the row verifies its request's lookup drafts
+    std::vector<uint32_t> slots;                    // each row's request
+    for (const SpecRow& r : rows) slots.push_back(r.slot);
     // A row the lookup answers verifies its drafts within the step's rows: its K, then the rows the deal left unused.
     uint32_t spare = step_rows(uint32_t(rows.size()));
     for (const SpecRow& r : rows) spare = spare > r.k + 1 ? spare - (r.k + 1) : 0;
@@ -823,8 +827,8 @@ class SlotsEngineT : public server::BatchEngineIface {
       e_.select(r.slot);
       xs[i] = Traits::pending(e_, a, *r.sampling);
       uint32_t kmax = e_.max_verify_k();
-      if constexpr (requires { Traits::row_k(e_, 2u); })   // the row lists' drafts a run of this step
-        kmax = std::min(kmax, Traits::row_k(e_, uint32_t(rows.size())));
+      if constexpr (requires { Traits::row_k(e_, slots, 0u); })   // the row lists' drafts this run of the step takes
+        kmax = std::min(kmax, Traits::row_k(e_, slots, r.slot));
       uint32_t k = std::min({r.k, a.mtp_k(), kmax});
       if (r.dflash_lookup && r.propose != nullptr) {
         if (r.lookup_cap != nullptr) *r.lookup_cap = a.lookup_cap(*r.sampling);
@@ -860,7 +864,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       }
     std::vector<std::array<float, server::DraftCalib::kPositions>> p(rows.size());
     const bool cut = calib_ && !draft.empty() && std::ranges::none_of(looked, [](bool b) { return b; }) &&
-                     row_cost(std::vector<uint32_t>(rows.size(), 0)) > 0;
+                     row_cost(slots, std::vector<uint32_t>(rows.size(), 0)) > 0;
     if (cut) {   // the confidence cut (set_draft_calib)
       std::vector<std::vector<double>> kept(rows.size());
       std::vector<uint32_t> want(rows.size());
@@ -872,14 +876,14 @@ class SlotsEngineT : public server::BatchEngineIface {
         const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, rows[i].slot);
         double s = 1.0;
         for (uint32_t j = 0; j < want[i]; ++j) {
-          p[i][j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK,
+          p[i][j] = float(server::dflash_q(o.cand_row(j), o.scores_row(j), runtime::dflash::DFlashDraftOut::kTopK,
                                            temps[i] > 0 ? temps[i] : 1.0f)
-                              .prob(o.ids[j]));
+                              .prob(o.id(j)));
           kept[i].push_back(s *= calib_->rate(j, p[i][j]));
         }
       }
       const std::vector<uint32_t> ks =
-          server::deal_by_cost(kept, want, budget, [&](const std::vector<uint32_t>& x) { return row_cost(x); });
+          server::deal_by_cost(kept, want, budget, [&](const std::vector<uint32_t>& x) { return row_cost(slots, x); });
       for (size_t i = 0; i < rows.size(); ++i) {
         runs[i].k = ks[i];
         drafts[i].resize(ks[i]);
@@ -912,7 +916,7 @@ class SlotsEngineT : public server::BatchEngineIface {
           const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, r.slot);
           server::SparseQ q[E::kMaxRows];
           for (uint32_t j = 0; j < k; ++j)
-            q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, temps[i]);
+            q[j] = server::dflash_q(o.cand_row(j), o.scores_row(j), runtime::dflash::DFlashDraftOut::kTopK, temps[i]);
           acc = top ? server::accept_sparse(*top, q, drafts[i].data(), k, vocab_used_, *r.sampling, Traits::rng(a))
                     : server::accept_sparse(p_host, q, drafts[i].data(), k, vocab_used_, V, *r.sampling,
                                             Traits::rng(a), history);

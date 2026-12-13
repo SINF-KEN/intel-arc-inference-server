@@ -46,6 +46,12 @@ class Walk {
   CapturedStep tail(const void* control, size_t control_bytes) {
     check_common();
     require(tp_ == nullptr && control_bytes >= sizeof(Control), "the tail is captured without a crossing");
+    candidates_copy(false);
+    if (d_.dspine()) {   // the serial walk and its table over the merged picks and their base logits
+      M_ = kd::kSpineM;
+      spine_walk(control);
+      return finish(tail_launches(d_), "DSpine tail");
+    }
     if (d_.v2()) gemv(*w_.sel_proj, b_.x.ptr(), b_.hid->ptr());
     select(control);
     return finish(tail_launches(d_), "tail");
@@ -59,6 +65,7 @@ class Walk {
             "the batched tail is built for 2..4 slots of the int4 DFlash 2 drafter at four blocks");
     ctrls_ = &ctrls;
     M_ = kd::kSeqsRows;
+    candidates_copy(false);
     gemv(*w_.sel_proj, b_.x.ptr(), b_.hid->ptr());
     select(ctrls[0]);
     return finish(tail_launches(d_), "batched tail");
@@ -93,7 +100,7 @@ class Walk {
       select(control, hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
       return finish(head_launches(d_) + 4, "split head over the vocabulary halves");
     }
-    rerank(t, hs_->x->ptr(), hs_->candidate->ptr(), hs_->cand->ptr(), hs_->unary->ptr());
+    rerank(t, hs_->x->ptr(), hs_->candidate->ptr(), hs_->tpart->ptr(), hs_->cand->ptr(), hs_->unary->ptr());
     if (d_.v2()) gemv(*w_.sel_proj, hs_->x->ptr(), hs_->hid->ptr());
     select(control, hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
     return finish(head_launches(d_), "split head");
@@ -130,6 +137,7 @@ class Walk {
   }
   // a further slot's Control lives in the engine's slot block, not an allocation of its own.
   CapturedStep draft(const DFlashTarget& t, const void* ctrl, size_t ctrl_bytes) {
+    if (d_.dspine()) return spine_draft(t, ctrl, ctrl_bytes);
     check_common();
     require(t.embed && t.head, "the target's embedding and head are not given");
     require(t.head->kind == model::WeightKind::Int8 || t.head->kind == model::WeightKind::Bf16,
@@ -296,7 +304,7 @@ class Walk {
                 hs_->cand0->ptr(), hs_->unary0->ptr());
       step_.list.barrier_signal(hs_->c_ready);
       // the session's blocks go back to the host after the head's list alone (it writes the readback)
-      return finish(draft_launches(d_, true) - head_launches(d_) + 1, "split draft's layers over the vocabulary halves",
+      return finish(draft_launches(d_, true) - head_launches(d_) + 2, "split draft's layers over the vocabulary halves",
                     false);
     }
     if (w_.candidate_head) {
@@ -323,13 +331,11 @@ class Walk {
         step_.list.copy(hs_->candidate->ptr(), b_.candidate->ptr(), hs_->candidate->size());
         return finish(draft_launches(d_, true) - head_launches(d_), "split draft's layers");
       }
-      if (tp_) {
-        auto& k = kernel(kd::rerank_half_variant(used, tp_->rank * kd::kTpVocabHalf, w_.candidates), "df_rerank",
-                         kd::rerank_wg(w_.candidates));
-        rerank_args(k, t, b_.x.ptr(), b_.candidate->ptr(), b_.cand.ptr(), b_.unary.ptr());
-      } else {
-        rerank(t, b_.x.ptr(), b_.candidate->ptr(), b_.cand.ptr(), b_.unary.ptr());
-      }
+      if (tp_)
+        rerank(kd::rerank_half_variant(used, tp_->rank * kd::kTpVocabHalf, w_.candidates), t, b_.x.ptr(),
+               b_.candidate->ptr(), b_.tpart.ptr(), b_.cand.ptr(), b_.unary.ptr());
+      else
+        rerank(t, b_.x.ptr(), b_.candidate->ptr(), b_.tpart.ptr(), b_.cand.ptr(), b_.unary.ptr());
     } else {
       // the target's head over rows 1..7 (the mask rows), at M 7
       {
@@ -368,11 +374,218 @@ class Walk {
     return finish(draft_launches(d_, bool(w_.candidate_head)), "draft");
   }
 
-  // df_rerank(head, scales, x rows 1.., candidate, out_mult, softcap, cand, unary), grid (R): the candidates rescored
-  // exactly against the int8 head (the whole head's form; `x` the final norm's rows)
-  void rerank(const DFlashTarget& t, const void* x, const void* candidate, const void* cand, const void* unary) {
-    auto& k = kernel(kd::rerank_variant(w_.candidates, d_.hidden), "df_rerank", kd::rerank_wg(w_.candidates));
-    rerank_args(k, t, x, candidate, cand, unary);
+  // DSpine's draft list (tencent/Qwen3.8-27B-DSpine-b16 at kQwen38Spine, one card): the 16-row block (row 0 the anchor
+  // in Control::wide_cur[0], rows 1..15 the mask row), DFlash v1's layers with causal attention over the 8192-slot
+  // ring, the code bridge after every layer (ds_bridge.cl: in, the read projection, codes, the packed gate ||
+  // predecessor_gate || prev, message, the feature write, out with the next layer's input norm or the final norm),
+  // the candidate head over rows 1..15 (the 2-bit pass, its top C rescored on the int8 head: the head's top 16 a row),
+  // the base logits (df_rerank of the 16 picks on bf16(raw x norm_w), raw the last layer's rows before its write) and
+  // the serial walk (df_select's DSPINE build) into wide_cur[1..K] and the readback.
+  CapturedStep spine_draft(const DFlashTarget& t, const void* ctrl, size_t ctrl_bytes) {
+    M_ = kd::kSpineM;
+    check_common();
+    require(!hs_ && !ctrls_ && w_.bridge && w_.candidate_head && w_.candidate_bits == 2 &&
+                w_.format == loader::DraftFormat::Int4G64 && t.head && t.head->kind == model::WeightKind::Int8 &&
+                t.head->shape.N == (tp_ ? kd::kTpVocabHalf : d_.vocab) && t.embed && ctrl_bytes >= sizeof(Control),
+            "DSpine's draft list is built for one card or a tp card's half: the int4 export with its bridge and serial "
+            "tables, the 2-bit candidate head over the target's int8 head (a tp card's: its vocabulary half)");
+    for (const std::string& v : tp_ ? kd::tp_spine_draft_variants(tp_->rank, w_.candidates)
+                                    : kd::spine_draft_variants(w_.candidates))
+      require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
+    const loader::DSpineBridgeWeights& br = *w_.bridge;
+    const uint32_t M = M_, H = d_.hidden, R = d_.sel_rank, last = d_.layers - 1;
+    const std::string bv = kd::bridge_variant(sh_);
+    layer_ = -1;
+    {   // df_embed(ctrl, embed, mask_row, in_scale, resid), grid (1, M) - the anchor from wide_cur[0]
+      l0::Kernel& k = kernel(prep(), "df_embed", kd::kWg);
+      k.arg_ptr(0, ctrl);
+      k.arg_ptr(1, t.embed->ptr());
+      k.arg_ptr(2, w_.mask_row->ptr());
+      k.arg(3, d_.in_scale);
+      k.arg_ptr(4, b_.resid.ptr());
+      launch(k, 1, M);
+    }
+    const size_t ring_layer = size_t(d_.window[0]) * d_.kv_n() * 2;
+    for (uint32_t l = 0; l < d_.layers; ++l) {
+      layer_ = int(l);
+      const loader::DFlashLayerWeights& L = w_.layers[l];
+      const float* norms = L.norms.as<float>();
+      if (l == 0) norm(b_.resid.ptr(), norms);   // later layers' input norm is the bridge's ds_bridge_out
+      gemv(L.qkv, b_.x.ptr(), b_.gout.ptr());
+      {   // df_qkv_prep(ctrl, qkv, qn_kn, rope, q, kb, vb), grid (NH + 2 NKV, M), WG HD
+        l0::Kernel& k = kernel(prep(), "df_qkv_prep", d_.head_dim);
+        k.arg_ptr(0, ctrl);
+        k.arg_ptr(1, b_.gout.ptr());
+        k.arg_ptr(2, at(w_.qk_norm->ptr(), loader::dflash_qk_norm_off(d_, l, 0) * 4));
+        k.arg_ptr(3, b_.rope.ptr());
+        k.arg_ptr(4, b_.q.ptr());
+        k.arg_ptr(5, b_.kb.ptr());
+        k.arg_ptr(6, b_.vb.ptr());
+        launch(k, d_.q_heads + 2 * d_.kv_heads, M);
+      }
+      {   // df_attn_part(ctrl, dctl, q, ring_k, ring_v, scale, part), grid (NKV, ring / PB, M / 8), WG 16 G KS (DPAS);
+          // one card's RB2 form: both row blocks a work-group, grid (NKV, ring / PB), WG 2 x 16 G
+        const bool rb2 = kd::spine_attn_rb2(sh_);
+        const uint32_t wg = 16 * (d_.q_heads / d_.kv_heads) * kd::kSpineAttnKs;
+        l0::Kernel& k = rb2 ? kernel(kd::attn_dpas_rb2_variant(sh_), "df_attn_part", 2 * wg)
+                            : kernel(kd::attn_dpas_variant(sh_, kd::kSpineAttnKs), "df_attn_part", wg);
+        k.arg_ptr(0, ctrl);
+        k.arg_ptr(1, s_.dctl->ptr());
+        k.arg_ptr(2, b_.q.ptr());
+        k.arg_ptr(3, at(s_.ring_k->ptr(), l * ring_layer));
+        k.arg_ptr(4, at(s_.ring_v->ptr(), l * ring_layer));
+        k.arg(5, scale_);
+        k.arg_ptr(6, b_.part.ptr());
+        launch(k, d_.kv_heads, d_.window[l] / kd::kSpineAttnPb, rb2 ? 1u : M / 8);
+      }
+      {   // df_attn_reduce(ctrl, dctl, part, q, kb, vb, scale, out), grid (NH, M), WG HD
+        l0::Kernel& k = kernel(kd::attn_dpas_reduce_variant(sh_), "df_attn_reduce", d_.head_dim);
+        k.arg_ptr(0, ctrl);
+        k.arg_ptr(1, s_.dctl->ptr());
+        k.arg_ptr(2, b_.part.ptr());
+        k.arg_ptr(3, b_.q.ptr());
+        k.arg_ptr(4, b_.kb.ptr());
+        k.arg_ptr(5, b_.vb.ptr());
+        k.arg(6, scale_);
+        k.arg_ptr(7, b_.xa.ptr());
+        launch(k, d_.q_heads, M);
+      }
+      gemv(L.o, b_.xa.ptr(), b_.gout.ptr());
+      cross(L.o);   // a tp card's: the two cards' partial sums, whole on both
+      fold(b_.gout.ptr(), nullptr);
+      norm(b_.resid.ptr(), norms + H);
+      gemv(L.gate_up, b_.x.ptr(), b_.gout.ptr());
+      {   // df_silu_mul(gu, a), grid (ceil(I / 256), M)
+        l0::Kernel& k = kernel(prep(), "df_silu_mul", kd::kWg);
+        k.arg_ptr(0, b_.gout.ptr());
+        k.arg_ptr(1, b_.xa.ptr());
+        launch(k, (d_.inter + kd::kWg - 1) / kd::kWg, M);
+      }
+      gemv(L.down, b_.xa.ptr(), b_.gout.ptr());
+      cross(L.down);
+      fold(b_.gout.ptr(), nullptr);
+      // the bridge write after the layer: resid's rows are its raw rows
+      {   // ds_bridge_in(resid, xn, rms), grid (1, M)
+        l0::Kernel& k = kernel(bv, "ds_bridge_in", kd::kWg);
+        k.arg_ptr(0, b_.resid.ptr());
+        k.arg_ptr(1, b_.x.ptr());
+        k.arg_ptr(2, b_.ds_rms->ptr());
+        launch(k, 1, M);
+      }
+      if (l == last) {   // ds_base(resid, norm_w, xb), grid (ceil(H / 256), M): the base logits' rows
+        l0::Kernel& k = kernel(bv, "ds_base", kd::kWg);
+        k.arg_ptr(0, b_.resid.ptr());
+        k.arg_ptr(1, w_.final_norm->ptr());
+        k.arg_ptr(2, b_.ds_raw->ptr());
+        launch(k, (H + kd::kWg - 1) / kd::kWg, M);
+      }
+      gemv(br.read[l], b_.x.ptr(), b_.gout.ptr());
+      {   // ds_codes(proj, codes), grid (1, M)
+        l0::Kernel& k = kernel(bv, "ds_codes", kd::kWg);
+        k.arg_ptr(0, b_.gout.ptr());
+        k.arg_ptr(1, b_.xa.ptr());
+        launch(k, 1, M);
+      }
+      gemv(*br.packed, b_.xa.ptr(), b_.ds_packed->ptr());
+      {   // ds_message(ctrl, packed, tsv, bias, msg), grid (ceil(RANK / 256), M)
+        l0::Kernel& k = kernel(bv, "ds_message", kd::kWg);
+        k.arg_ptr(0, ctrl);
+        k.arg_ptr(1, b_.ds_packed->ptr());
+        k.arg_ptr(2, br.tsv->ptr());
+        k.arg_ptr(3, br.bias->ptr());
+        k.arg_ptr(4, b_.xa.ptr());
+        launch(k, (R + kd::kWg - 1) / kd::kWg, M);
+      }
+      gemv(br.write[l], b_.xa.ptr(), b_.gout.ptr());
+      {   // ds_bridge_out(resid, delta, rms, w, h, x), grid (1, M) - w the next layer's input norm or the final norm
+        l0::Kernel& k = kernel(bv, "ds_bridge_out", kd::kWg);
+        k.arg_ptr(0, b_.resid.ptr());
+        k.arg_ptr(1, b_.gout.ptr());
+        k.arg_ptr(2, b_.ds_rms->ptr());
+        k.arg_ptr(3, l == last ? w_.final_norm->ptr() : w_.layers[l + 1].norms.ptr());
+        k.arg_ptr(4, b_.h.ptr());
+        k.arg_ptr(5, b_.x.ptr());
+        launch(k, 1, M);
+      }
+    }
+    layer_ = -1;
+    // the head's top 16 a row over rows 1..15: the 2-bit pass, its top C, their exact int8 rescore (a tp card's: over its
+    // vocabulary half, its ids global - the host merges both halves' 16 with their base logits before the tail)
+    const uint32_t N = t.head->shape.N;
+    const uint32_t used = tp_ ? (tp_->rank == 0 ? kd::kTpVocabHalf : kd::kQwen38.used - kd::kTpVocabHalf) : 0;
+    const uint32_t first = tp_ ? tp_->rank * kd::kTpVocabHalf : 0;
+    const std::string cv = tp_ ? kd::candidate_half_variant(used, w_.candidates) : kd::candidate_topk_variant(w_.candidates);
+    i4_linear(M - 1, H, N, w_.candidate_head->mem.ptr(), at(b_.x.ptr(), size_t(H) * 2), b_.logits.ptr(), 3);
+    {
+      auto& k = kernel(cv, "df_candidate_select1", kd::kWg);
+      k.arg_ptr(0, b_.logits.ptr());
+      k.arg_ptr(1, b_.tpart.ptr());
+      launch(k, (N + kd::kTopkChunk - 1) / kd::kTopkChunk, M - 1);
+    }
+    {
+      auto& k = kernel(cv, "df_candidate_select2", kd::kWg);
+      k.arg_ptr(0, b_.tpart.ptr());
+      k.arg_ptr(1, b_.candidate->ptr());
+      launch(k, M - 1);
+    }
+    if (tp_)
+      rerank(kd::rerank_half_variant(used, first, w_.candidates), t, b_.x.ptr(), b_.candidate->ptr(), b_.tpart.ptr(),
+             b_.cand.ptr(), b_.unary.ptr());
+    else
+      rerank(t, b_.x.ptr(), b_.candidate->ptr(), b_.tpart.ptr(), b_.cand.ptr(), b_.unary.ptr());
+    {   // df_rerank(head, scales, raw rows 1.., cand, base), grid (16 / kRerankCands, R): the walk's base logits
+      auto& k = kernel(tp_ ? kd::rerank_half_variant(used, first, kd::kTopK) : kd::rerank_variant(kd::kTopK, H),
+                       "df_rerank", kd::kRerankCands * 16);
+      k.arg_ptr(0, t.head->mem.ptr());
+      k.arg_ptr(1, t.head->scales->ptr());
+      k.arg_ptr(2, at(b_.ds_raw->ptr(), size_t(H) * 2));
+      k.arg_ptr(3, b_.cand.ptr());
+      k.arg_ptr(4, b_.ds_base->ptr());
+      launch(k, kd::kTopK / kd::kRerankCands, M - 1);
+    }
+    if (tp_) return finish(tp_draft_launches(d_), "TP DSpine draft");   // the walk is the tail's
+    spine_walk(ctrl);
+    return finish(draft_launches(d_, true), "DSpine draft");
+  }
+
+  // DSpine's serial walk over the 16 picks a row and their base logits (a tp card's: both halves' merged): df_select's
+  // DSPINE build into wide_cur[1..K] and the readback, then ds_table - a tree's pairwise table.
+  void spine_walk(const void* ctrl) {
+    const loader::DSpineBridgeWeights& br = *w_.bridge;
+    {   // df_select(ctrl, dctl, cand, base, packed, rms, tsv, tg, bias, out), grid (1), WG 256
+      l0::Kernel& k = kernel(kd::select_dspine_variant(sh_), "df_select", kd::kWg);
+      k.arg_ptr(0, ctrl);
+      k.arg_ptr(1, s_.dctl->ptr());
+      k.arg_ptr(2, b_.cand.ptr());
+      k.arg_ptr(3, b_.ds_base->ptr());
+      k.arg_ptr(4, b_.ds_packed->ptr());
+      k.arg_ptr(5, b_.ds_rms->ptr());
+      k.arg_ptr(6, br.tsv->ptr());
+      k.arg_ptr(7, br.tg->ptr());
+      k.arg_ptr(8, br.bias->ptr());
+      k.arg_ptr(9, s_.out->ptr());
+      launch(k, 1);
+    }
+    {   // ds_table(ctrl, cand, base, packed, rms, tsv, tg, bias, out), grid (15 rows, 16 senders), WG 256: a tree's table
+      l0::Kernel& k = kernel(kd::select_dspine_variant(sh_), "ds_table", kd::kWg);
+      k.arg_ptr(0, ctrl);
+      k.arg_ptr(1, b_.cand.ptr());
+      k.arg_ptr(2, b_.ds_base->ptr());
+      k.arg_ptr(3, b_.ds_packed->ptr());
+      k.arg_ptr(4, b_.ds_rms->ptr());
+      k.arg_ptr(5, br.tsv->ptr());
+      k.arg_ptr(6, br.tg->ptr());
+      k.arg_ptr(7, br.bias->ptr());
+      k.arg_ptr(8, s_.out->ptr());
+      launch(k, M_ - 1, kd::kTopK);
+    }
+  }
+
+  // the candidates rescored exactly against the int8 head (the whole head's form; `x` the final norm's rows, `score`
+  // the select's spent parts)
+  void rerank(const DFlashTarget& t, const void* x, const void* candidate, const void* score, const void* cand,
+              const void* unary) {
+    rerank(kd::rerank_variant(w_.candidates, d_.hidden), t, x, candidate, score, cand, unary);
   }
   // card r's vocabulary half of the split head (DFlashHeadSide::halves): the 2-bit pass over its rows `rows` (x's
   // draft rows 1..), its 64 candidates a row and their rescore on its int8 half - its top 16 a row, ids global, into
@@ -403,19 +616,28 @@ class Walk {
     }
     DFlashTarget th = t;
     th.head = hs_->heads[r];
-    auto& k = kernel(rv, "df_rerank", kd::rerank_wg(w_.candidates));
-    rerank_args(k, th, x, candidate, cand, unary);
+    rerank(rv, th, x, candidate, tpart, cand, unary);
   }
-  void rerank_args(l0::Kernel& k, const DFlashTarget& t, const void* x, const void* candidate, const void* cand,
-                   const void* unary) {
-    k.arg_ptr(0, t.head->mem.ptr());
-    k.arg_ptr(1, t.head->scales->ptr());
-    k.arg_ptr(2, at(x, size_t(d_.hidden) * 2));
-    k.arg_ptr(3, candidate);
-    k.arg(4, d_.out_mult);
-    k.arg(5, d_.softcap);
-    k.arg_ptr(6, cand);
-    k.arg_ptr(7, unary);
+  // build `v`'s df_rerank(head, scales, x rows 1.., candidate, score), grid (C / kRerankCands, R), then
+  // df_rerank_top(candidate, score, out_mult, softcap, cand, unary), grid (R)
+  void rerank(const std::string& v, const DFlashTarget& t, const void* x, const void* candidate, const void* score,
+              const void* cand, const void* unary) {
+    {
+      auto& k = kernel(v, "df_rerank", kd::kRerankCands * 16);
+      k.arg_ptr(0, t.head->mem.ptr());
+      k.arg_ptr(1, t.head->scales->ptr());
+      k.arg_ptr(2, at(x, size_t(d_.hidden) * 2));
+      k.arg_ptr(3, candidate);
+      k.arg_ptr(4, score);
+      launch(k, w_.candidates / kd::kRerankCands, M_ - 1);
+    }
+    auto& k = kernel(v, "df_rerank_top", w_.candidates);
+    k.arg_ptr(0, candidate);
+    k.arg_ptr(1, score);
+    k.arg(2, d_.out_mult);
+    k.arg(3, d_.softcap);
+    k.arg_ptr(4, cand);
+    k.arg_ptr(5, unary);
     launch(k, M_ - 1);
   }
 
@@ -466,6 +688,7 @@ class Walk {
     return project();
   }
   CapturedStep project() {
+    if (d_.dspine()) M_ = kd::kSpineM;
     check_common();
     const unsigned fmt = w_.format == loader::DraftFormat::Int4G64 ? 2u : w_.format == loader::DraftFormat::Int8 ? 1u : 0u;
     for (const std::string& v : {prep(), kd::linear_variant(fmt, M_, d_.fc_k(w_.target_hidden), d_.hidden, lkind()),
@@ -527,7 +750,7 @@ class Walk {
       k.arg_ptr(3, b_.rope.ptr());
       k.arg_ptr(4, s_.ring_k->ptr());
       k.arg_ptr(5, s_.ring_v->ptr());
-      launch(k, d_.layers * 2 * d_.kv_heads, kd::kM);
+      launch(k, d_.layers * 2 * d_.kv_heads, M_);
     }
     return finish(project_launches(d_), "projection");
   }
@@ -543,10 +766,13 @@ class Walk {
                 d_.layers == 5 && d_.taps.size() == 5 && w_.target_hidden == s.H,
             "the drafter's shapes are not z-lab/Qwen3.8-27B-DFlash2's, incoai/Qwen3.8-Flash-Next-DFlash2's or "
             "RadixArk/Qwen4-35B-A3B-Dflash2's (the kernels bake them)");
-    require(d_.block == kd::kM, "the drafter's block is " + std::to_string(d_.block) + " rows; the lists are 8");
+    require(d_.block == s.M, "the drafter's block is " + std::to_string(d_.block) + " rows; the lists are " +
+                                 std::to_string(s.M));
+    require(d_.dspine() == (s.M == kd::kSpineM), "a 16-row block is DSpine's (kernels::dflash::kQwen38Spine)");
     for (uint32_t l = 0; l < d_.layers; ++l) {
-      require(d_.window[l] == s.win, "layer " + std::to_string(l) + " is not a 2048-window sliding layer (a full "
-                                     "layer needs every position's context - its stage, not this list)");
+      require(d_.window[l] == s.win, "layer " + std::to_string(l) + " is not a " + std::to_string(s.win) +
+                                     "-window sliding layer (a full layer needs every position's context - its "
+                                     "stage, not this list)");
       require(d_.causal[l] == s.causal, "layer " + std::to_string(l) + (d_.causal[l] ? " is" : " is not") +
                                             " causal: the lists' attention is built " +
                                             (s.causal ? "causal" : "non-causal") + " inside the block at these shapes");
@@ -556,6 +782,9 @@ class Walk {
       require(d_.conv_group == s.group && d_.conv_taps == s.ctaps && d_.sel_rank == s.rank &&
                   d_.sel_top_k == kd::kTopK && d_.vocab == s.vocab,
               "the convolutions / selector are not the published drafter's (group 16, 2 taps, rank 256, top 16)");
+    if (d_.dspine())
+      require(d_.code_size == 1024 && d_.sel_rank == s.rank && d_.sel_top_k == kd::kTopK && d_.vocab == s.vocab,
+              "the code bridge is not tencent/Qwen3.8-27B-DSpine-b16's (code 1024, rank 512, top 16)");
     require(b_.desc.layers == d_.layers && b_.target_hidden == w_.target_hidden && b_.ring_k.size() == b_.sz.ring_k,
             "the buffers were sized for another drafter");
     require(b_.max_len >= 1, "the buffers' max_len is 0");
@@ -563,7 +792,9 @@ class Walk {
 
   // after a row-parallel linear of a TP card's half - tp_send (its gout slices summed into the link's
   // `own` and pushed into the peer's landing buffer) and tp_sum (the wait, then card 0's part + card 1's in fp32 into
-  // gout's slice 0, zeros in the rest): both cards then fold the same whole output. Nothing on one card.
+  // gout's slice 0, zeros in the rest): both cards then fold the same whole output. Nothing on one card. Past the
+  // block's 8 rows (DSpine's 16, the batched draft's 32: the 32-row landing) tp_send's work-group g sends its chunk for
+  // every row under one flag (tp.cl TP_CHUNK_FLAG), grid (FOLD_G, 1).
   void cross(const loader::DeviceWeight& w) {
     if (!tp_) return;
     const uint32_t s = w.kind == model::WeightKind::Int4 ? w.shape.S : 1u;
@@ -574,7 +805,7 @@ class Walk {
       k.arg_ptr(1, tp_->peer_land);
       k.arg_ptr(2, tp_->send_ctr);
       k.arg_ptr(3, tp_->own);
-      launch(k, DecodeBuffers::kNormGroups, M_);
+      launch(k, DecodeBuffers::kNormGroups, M_ > kd::kM ? 1u : M_);
     }
     {   // tp_sum(mine, land, out, ctr, state, spin_limit), grid (FOLD_G, M)
       l0::Kernel& k = kernel(v, "tp_sum", kd::kWg);
@@ -616,7 +847,7 @@ class Walk {
     l0::Kernel& k = kernel(kd::prep_variant(sh_, fold()), "df_add", kd::kWg);
     k.arg_ptr(0, src);
     k.arg_ptr(1, b_.resid.ptr());
-    launch(k, (d_.hidden + kd::kWg - 1) / kd::kWg, kd::kM);
+    launch(k, (d_.hidden + kd::kWg - 1) / kd::kWg, M_);
   }
   bool int4() const { return w_.format == loader::DraftFormat::Int4G64; }
   // the int4 linears' split-K slices folded by their consumers (kernels::dflash::int4_folds: not at Flash-Next's shapes)
@@ -637,7 +868,7 @@ class Walk {
   // The row-wise prep kernels' binary: the block's, or the wide list's SEQS build - FOLD's strides
   // are its M.
   std::string prep() const {
-    return M_ == kd::kM ? kd::prep_variant(sh_, fold()) : prep_seqs();
+    return M_ == sh_.M ? kd::prep_variant(sh_, fold()) : prep_seqs();
   }
   kd::Shape wsh() const {   // the attention's shape at the list's rows
     kd::Shape w = sh_;
@@ -688,7 +919,7 @@ class Walk {
     k.arg_ptr(2, x);
     k.arg_ptr(3, out);
     if (t)
-      launch(k, N / kernels::gemm_sm_cols(*t), kernels::gemm_sm_grid_y(*t));
+      launch(k, N / kernels::gemm_sm_cols(M, *t), kernels::gemm_sm_grid_y(*t));
     else
       launch(k, N / 64, S);
   }
@@ -702,11 +933,17 @@ class Walk {
     } else {
       require(w.kind == model::WeightKind::Bf16, "a drafter linear is not int4, int8 or bf16");
       const kernels::GemvBf16Tiling tl = kernels::gemv_bf16_tiling(s.N);
-      l0::Kernel& k = kernel(kernels::gemv_bf16_variant(kd::kM, s.K, s.N, tl), "gemv_bf16", tl.cols * tl.ksplit);
+      // DSpine's bridge at its 16 rows: row groups on grid dimension 0 where they measured faster (spine_bridge_rows)
+      const uint32_t rows = d_.dspine() && M_ == kd::kSpineM ? kd::spine_bridge_rows(s.K, s.N) : M_;
+      l0::Kernel& k = kernel(rows < M_ ? kd::spine_bridge_variant(s.K, s.N) : kernels::gemv_bf16_variant(M_, s.K, s.N, tl),
+                             "gemv_bf16", tl.cols * tl.ksplit);
       k.arg_ptr(0, w.mem.ptr());
       k.arg_ptr(1, x);
       k.arg_ptr(2, out);
-      launch(k, s.N / tl.cols);
+      if (rows < M_)
+        launch(k, M_ / rows, s.N / tl.cols);
+      else
+        launch(k, s.N / tl.cols);
     }
   }
 
@@ -740,6 +977,20 @@ class Walk {
     pending_entry_.clear();
     ++step_.kernel_count;
   }
+  // a TP half's candidates (DFlashBuffers::cand_host ...): to the host after its draft list's last launch, back before
+  // its tail's first
+  void candidates_copy(bool to_host) {
+    if (!b_.cand_host) return;
+    const auto copy = [&](l0::Mem& dev, l0::Mem& host) {
+      if (to_host)
+        step_.list.copy(host.ptr(), dev.ptr(), dev.size());
+      else
+        step_.list.copy(dev.ptr(), host.ptr(), dev.size());
+    };
+    copy(b_.cand, *b_.cand_host);
+    copy(b_.unary, *b_.unary_host);
+    if (b_.ds_base_host) copy(*b_.ds_base, *b_.ds_base_host);
+  }
   // `blocks_back` false: the session's control block and readback stay on the device (another list copies them)
   CapturedStep finish(size_t want, const char* what, bool blocks_back = true) {
     require(step_.kernel_count == want, std::string("the ") + what + " list has " +
@@ -747,10 +998,11 @@ class Walk {
                                             std::to_string(want) + " runtime::dflash's formula gives");
     require(step_.kernels.size() == step_.kernel_count && step_.labels.size() == step_.kernel_count,
             "a kernel went unlaunched or unlabelled");
+    if (tp_) candidates_copy(true);   // a TP half's draft list: its candidates to the host's merge
     for (const DFlashBuffers::Session& x : list_sessions())   // and the blocks back, after its last
       if (x.dctl_host && blocks_back) {
         step_.list.copy(x.dctl_host->ptr(), x.dctl->ptr(), x.dctl->size());
-        step_.list.copy(x.out_host->ptr(), x.out->ptr(), x.out->size());
+        step_.list.copy(x.out_host->ptr(), x.out->ptr(), d_.dspine() ? x.out->size() : kDraftOutRows8);
       }
     step_.list.close();
     return std::move(step_);
@@ -792,7 +1044,8 @@ class Walk {
   const TpLink* tp_;
   const DFlashHeadSide* hs_;   // a split draft's head side (the layers' list copies into it, the head's list reads it)
   // The kernels' shapes: the whole drafter's, a TP card's half by its descriptor, or Flash-Next's drafter's.
-  const kd::Shape& sh_ = d_.q_heads == kd::kQwen38Tp.NH && d_.inter == kd::kQwen38Tp.I ? kd::kQwen38Tp
+  const kd::Shape& sh_ = d_.dspine() ? (d_.q_heads == kd::kQwen38SpineTp.NH ? kd::kQwen38SpineTp : kd::kQwen38Spine)
+                         : d_.q_heads == kd::kQwen38Tp.NH && d_.inter == kd::kQwen38Tp.I ? kd::kQwen38Tp
                          : d_.hidden == kd::kFlashNext.H && d_.inter == kd::kFlashNext.I ? kd::kFlashNext
                          : d_.hidden == kd::kQwen4Moe.H && d_.inter == kd::kQwen4Moe.I ? kd::kQwen4Moe
                                                                                          : kd::kQwen38;
@@ -926,7 +1179,9 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDraft
   const uint32_t H = d.hidden, KV = 2 * d.kv_n(), cap = s.cap, scaled = w.format == loader::DraftFormat::Int8;
   const bool q4 = w.format == loader::DraftFormat::Int4G64;
   const std::string v = kernels::dflash::proj_wide_variant(
-      H == kernels::dflash::kFlashNext.H              ? kernels::dflash::kFlashNext
+      d.dspine() ? (d.kv_heads == kernels::dflash::kQwen38SpineTp.NKV ? kernels::dflash::kQwen38SpineTp
+                                                                       : kernels::dflash::kQwen38Spine)   // its 8192 ring
+      : H == kernels::dflash::kFlashNext.H            ? kernels::dflash::kFlashNext
       : H == kernels::dflash::kQwen4Moe.H             ? kernels::dflash::kQwen4Moe
       : d.kv_heads == kernels::dflash::kQwen38Tp.NKV ? kernels::dflash::kQwen38Tp   // a TP card's half
                                                      : kernels::dflash::kQwen38);

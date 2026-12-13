@@ -65,7 +65,9 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
     for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
       for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
-  if (!d.dense()) b.insert(kq::gdn_defer_runs_variant(sh));
+  if (!d.dense())   // the GDN step over their runs: 4 rows each, or beside the drafter one or two at 8
+    for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})
+      for (unsigned n : {2u, 3u}) b.insert(kq::gdn_defer_runs_variant(M, n, sh));
   if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
     for (bool int8 : {false, true})
       for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M) add(kq::draft_rows_variants(M, int8, kernels::gemv_kind(M), sh));
@@ -113,7 +115,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
         b.insert(kq::tp_wide_moe_variant(M, true, true, sh));
         b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
       }
-    b.insert(kq::tp_gdn_defer_runs_variant(sh));   // the drafter's list over several requests' 4-row runs
+    for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
+      for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
   }
   for (bool ple_bf16 : {false, true})
     for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));

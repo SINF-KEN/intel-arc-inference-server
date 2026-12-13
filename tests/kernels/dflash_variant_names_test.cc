@@ -49,7 +49,9 @@ int main(int argc, char** argv) {
     CHECK_EQ(kd::int4_slices(K, N), S);
     const auto* t = kernels::small_m_tuning(K, N, S, 1);
     CHECK(t && kernels::gemm_sm_out_s(*t) == S);
-    CHECK((kernels::gemm_sm_built_m(*t) == std::vector<unsigned>{8, 32}));   // the batched pass's 32
+    // the batched pass's 32; DSpine's block of 16 on the shapes it shares (all but the conv and selector projections)
+    const bool spine = N != 1280 && N != 256;
+    CHECK((kernels::gemm_sm_built_m(*t) == (spine ? std::vector<unsigned>{8, 16, 32} : std::vector<unsigned>{8, 32})));
     CHECK_EQ(kd::linear_variant(2u, 8, K, N), kernels::gemm_sm_variant(8, *t));
   }
   for (const auto& [K, N, S] : {std::array<unsigned, 3>{2304, 6144, 4}, {4096, 2304, 4}, {2304, 13824, 4},
@@ -91,6 +93,8 @@ int main(int argc, char** argv) {
   }
   const auto wide = kd::seqs_variants(kd::kSeqsRows, true);
   bound.insert(wide.begin(), wide.end());
+  const auto spine = kd::spine_draft_variants();   // DSpine's 16-row draft and projection lists
+  bound.insert(spine.begin(), spine.end());
   int bad = 0;
   for (const std::string& v : bound)
     if (!kernel_declared(v)) {
@@ -106,6 +110,8 @@ int main(int argc, char** argv) {
         for (const auto& v : kd::tp_draft_variants(fmt, rank, 2, c)) all.insert(v);
   for (unsigned rank : {0u, 1u})   // the batched draft under tp
     for (const auto& v : kd::tp_seqs_variants(rank)) all.insert(v);
+  for (unsigned rank : {0u, 1u})   // DSpine's halves under tp
+    for (const auto& v : kd::tp_spine_draft_variants(rank)) all.insert(v);
   for (bool int8 : {false, true})
     for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
@@ -129,6 +135,12 @@ int main(int argc, char** argv) {
     for (const auto& v : kd::dspark_draft_variants(int8)) all.insert(v);
   for (const char* probe : {"df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k4", "df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_g256"})
     all.insert(probe);
+  // DSpine's scalar and tiled attention: the DPAS part's twins in tests/kernels/dflash_head_kernels_test.cc
+  for (unsigned heads : {1u, 4u}) all.insert(kd::attn_variant(kd::kQwen38Spine, heads, 4));
+  // DSpine's DPAS part in the other row-block form a shape does not bind: dflash_head_kernels_test --bench-spine-rb2's
+  // sides (one card's grid-z part, a tp card's RB2 twin)
+  all.insert(kd::attn_dpas_variant(kd::kQwen38Spine, kd::kSpineAttnKs));
+  all.insert("df_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2");
   for (const auto& v : kd::kVariants)
     if (!all.count(std::string(v.name))) {
       std::fprintf(stderr, "%.*s is a row of the DFlash kernel table but no drafter's list binds it\n", int(v.name.size()),

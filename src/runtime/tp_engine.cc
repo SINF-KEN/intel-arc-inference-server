@@ -113,10 +113,12 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     if (crossing_ != model::TpCrossing::Folded)
       throw std::invalid_argument("runtime::TpEngine: DFlash under tensor parallel is built for the folded crossing");
     const uint32_t mk = drafter->card(0).max_k();
-    if (mk == 0 || mk + 1 > TapVerifyDims::kSlots || drafter->card(1).max_k() != mk)
+    // 1..7 on the 8-row lists; a block of 16 up to 15 (8..15 on the 16-row tap list, where it is built)
+    const uint32_t most = drafter->card(0).wide_block() ? DecodeScratchDims::kWideM - 1 : TapVerifyDims::kSlots - 1;
+    if (mk == 0 || mk > most || drafter->card(1).max_k() != mk)
       throw std::invalid_argument("runtime::TpEngine: the drafter's halves draft " + std::to_string(mk) + " / " +
                                   std::to_string(drafter->card(1).max_k()) + " ids a block; the verify lists take "
-                                  "1.." + std::to_string(TapVerifyDims::kSlots - 1) + " on both cards");
+                                  "1.." + std::to_string(most) + " on both cards");
     drafter_ = drafter;
   }
   if (opt.timeout_ms == 0 || opt.spin_limit == 0)
@@ -132,7 +134,9 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   const bool folded = crossing_ == model::TpCrossing::Folded;
   // the 16- and 32-row lists beside several sequences with a proposer (the class comment's **Sequence slots**)
   wide_ = (mtp_ || drafter_) && lens.size() > 1;
-  const uint32_t wide_seqs = wide_ ? uint32_t(lens.size()) : 0;
+  // a drafter's block of 16 on one sequence: its 16-row tap list (pending rows, bf16 KV) crosses on the 32-row landing
+  wide_taps_ = drafter_ && drafter_->card(0).wide_block() && lens.size() == 1 && kv == KvCache::Bf16;
+  const uint32_t wide_seqs = wide_ ? uint32_t(lens.size()) : wide_taps_ ? 1 : 0;
   // with a proposer every sequence's verify lists keep its committed delta-net rows pending (one card's verify lists)
   const uint32_t pend_seqs = mtp_ || drafter_ ? uint32_t(lens.size()) : 0;
   cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
@@ -161,23 +165,17 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     // from model::qwen38(), the one model TP is built for).
     link.head = mtp_ ? &model::qwen38() : nullptr;
     c.link = link;
-    if (wide_) {   // the same crossing on the landing laid out for 32 rows
+    if (wide_ || wide_taps_) {   // the same crossing on the landing laid out for 32 rows
       link.peer_land = peer.land_w->ptr();
       link.land = c.land_w->ptr();
       link.send_ctr = c.send_ctr_w->ptr();
       link.fold_ctr = c.fold_ctr_w->ptr();
       c.link_w = link;
     }
-    // the head's buffers (every slot's states and hidden rows), the drafter's slots at the card's shapes
+    // the head's buffers (every slot's hidden rows; no GDN slot: every list keeps its rows pending)
     if (mtp_)
       c.mtp = std::make_unique<MtpBuffers>(c.ctx, max_len_, *c.model.desc, model::qwen38(), kv_,
                                            uint32_t(lens.size()));
-    // with several slots every slot's 8 states but slot 0's state 0 (the card's own): GDN index i >= 1 at state i - 1
-    if (drafter_)
-      c.df_slots = std::make_unique<l0::Mem>(
-          c.ctx, l0::MemKind::Device,
-          TapVerifyDims::gdn_spec_bytes(*c.model.desc) +
-              (lens.size() - 1) * TapVerifyDims::kSlots * c.persist.gdn_state.size());
   }
   setup_slots(lens, pool_pages);
   // every slot's own lists on both cards, then the row lists; then every slot reset (slot 0 last: selected).
@@ -200,9 +198,9 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
     seqs_[q].len = lens[q];
     slots_layout_.slots.push_back({lens[q], mtp_});
     seqs_[q].base = slots_layout_.kv_base(q);   // with several slots, a page boundary
-    // its GDN states: MTP's kSlots, the drafter's 8, else 1; `first` numbers them as the row lists' pool does (index
-    // i >= 1 at the pool's state i - 1)
-    seqs_[q].states = mtp_ ? MtpBuffers::kSlots : drafter_ ? TapVerifyDims::kSlots : 1;
+    // its one GDN state: with a proposer every list keeps its rows pending and reads state 0 alone (MTP's 3 more and
+    // 4 a further slot, the drafter's 7 more and 8 a further slot, 0.0755 GB a state of a card, were never read);
+    // `first` numbers them as the row lists' pool does (index i >= 1 at the pool's state i - 1)
     seqs_[q].first = q == 0 ? 0 : seqs_[q - 1].first + seqs_[q - 1].states;
   }
   for (uint32_t r = 0; r < model::kTpSize; ++r) {   // slot 0: the card's own state, today's binding
@@ -213,12 +211,9 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
     z.ring = c.persist.conv_ring.as<uint8_t>();
     if (mtp_) {
       z.hctl = c.mtp->hctl.as<Control>();
-      z.spec = c.mtp->gdn_spec.as<uint8_t>();
       z.hh = c.mtp->hh.as<uint8_t>();
     }
-    if (drafter_) {   // the drafter's slots, its half's taps
-      z.spec = c.df_slots->as<uint8_t>();
-      z.tv.gdn_spec = c.df_slots.get();
+    if (drafter_) {   // its half's taps
       z.tv.slots = TapVerifyDims::kSlots;
       z.tv.taps = &drafter_->card(r).taps();
       z.tv.layers = drafter_->card(r).tap_layers();
@@ -244,37 +239,30 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
     const size_t state = c.persist.gdn_state.size(), ring = c.persist.conv_ring.size();
-    c.slot_bufs = std::make_unique<SlotBuffers>(c.ctx, d, S, mtp_ || drafter_, n_pages);   // states: the pool below
+    c.slot_bufs = std::make_unique<SlotBuffers>(c.ctx, d, S, false, n_pages);   // states: the pool below
     c.imm.copy(c.slot_bufs->pages.ptr(), pages_.data(), size_t(n_pages) * 4);
     const uint32_t* table = c.slot_bufs->pages.as<uint32_t>();
     seqs_[0].card[r].bind.pages = table;
-    // GDN index i >= 1 at pool + (i - 1) whole states: with MTP MtpBuffers::gdn_spec (slot 0's three, then every
-    // further slot's four), with a drafter its slots (slot 0's seven, then every further slot's eight), without either
-    // SlotBuffers::states (one a further slot).
-    uint8_t* pool = mtp_      ? c.mtp->gdn_spec.as<uint8_t>()
-                    : drafter_ ? c.df_slots->as<uint8_t>()
-                               : c.slot_bufs->states->as<uint8_t>();
-    if (drafter_) seqs_[0].card[r].bind.gdn_spec = seqs_[0].card[r].spec;   // slot 0's states in the pool too
+    // GDN index i >= 1 at pool + (i - 1) whole states: SlotBuffers::states, one a further slot (with a proposer too).
+    uint8_t* pool = c.slot_bufs->states->as<uint8_t>();
     for (uint32_t q = 1; q < S; ++q) {
       Seq& s = seqs_[q];
       SlotCard& x = s.card[r];
       x.ctl = reinterpret_cast<Control*>(c.slot_bufs->control_block(SlotDims::control_at(S, q)));
       x.state0 = pool + (size_t(s.first) - 1) * state;
       x.ring = c.slot_bufs->rings.as<uint8_t>() + size_t(q - 1) * ring;
-      if (s.states > 1) x.spec = x.state0 + state;
       if (mtp_) {
         x.hctl = reinterpret_cast<Control*>(c.slot_bufs->control_block(SlotDims::head_control_at(S, q)));
         x.hh = c.mtp->hh.as<uint8_t>() + size_t(q) * (DecodeScratchDims::kM + 1) * hid;
       }
       x.bind.control = x.ctl;
       x.bind.gdn_state = x.state0;
-      x.bind.gdn_spec = x.spec;
       x.bind.conv_ring = x.ring;
       x.bind.kv_base = s.base;
       x.bind.hctl = x.hctl;
       x.bind.hh = x.hh;
       x.bind.pages = table + s.base / kKvPage;
-      if (drafter_) {   // its tap verify lists: its states (the binding's), its session's taps
+      if (drafter_) {   // its tap verify lists: its session's taps
         drafter_->select(q);
         x.tv.slots = TapVerifyDims::kSlots;
         x.tv.taps = &drafter_->card(r).taps();
@@ -313,9 +301,9 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
     }
     rows_wide_bind_[r] = b;
     rows_wide_bind_[r].attn_blocks = kTpRowsAttnBlocks;
-    // beside the wide lists the 2..8-row lists' attention on its DPAS row build too (Engine's: a run's keys read
-    // once, not once a row)
-    if (wide_) {
+    // the 2..8-row lists' attention on its DPAS row build at the pool's one form (Engine's: a run's keys read once,
+    // not once a row, and the bits of the slots' own lists)
+    if (pool_attn(kMaxRows, d.fa_q_heads, d.fa_kv_heads)) {
       b.dpas = true;
       b.attn_blocks = kTpRowsAttnBlocks;
     }
@@ -437,7 +425,6 @@ void TpEngine::zero_slot() {
       std::memset(x.hctl, 0, sizeof(Control));
       c.imm.fill(x.hh, 0u, size_t(DecodeScratchDims::kM + 1) * d.hidden * 2);
     }
-    if (s.states > 1) c.imm.fill(x.spec, 0u, state * (s.states - 1));   // MTP's or the drafter's
     if (drafter_) drafter_->card(r).reset(c.imm);   // the slot's session: a cold drafter
     if (held != 0) c.imm.copy(c.slot_bufs->pages.as<uint32_t>() + first, pages_.data() + first, size_t(held) * 4);
     const auto range = [&](const KvLayout& L, l0::Mem& k, l0::Mem& v) {
@@ -546,8 +533,9 @@ void TpEngine::capture_tap_lists(uint32_t card, Seq& s, const CaptureOptions& op
   x.verify_deep.clear();
   x.verify_deep_from.clear();
   const model::ModelDesc& d = *c.model.desc;
-  for (uint32_t M = 1; M <= drafter_->card(card).max_k() + 1; ++M) {
-    const uint32_t from = opt.force_attn == VerifyAttnForce::Auto && opt.profile == nullptr
+  x.wide.reset();
+  for (uint32_t M = 1; M <= std::min(drafter_->card(card).max_k(), TapVerifyDims::kSlots - 1) + 1; ++M) {
+    const uint32_t from = opt.force_attn == VerifyAttnForce::Auto && opt.profile == nullptr && !x.bind.pages
                               ? verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads)
                               : kDpasNever;
     x.verifies.push_back(build_tp_verify_taps(c.ctx, c.model, c.buffers, x.tv, c.link, M, opt, x.bind));
@@ -557,6 +545,10 @@ void TpEngine::capture_tap_lists(uint32_t card, Seq& s, const CaptureOptions& op
                                                : nullptr);
     x.verify_deep_from.push_back(from);
   }
+  // a block of 16's tap list at 16 rows (verify(k) at k 8..15)
+  if (wide_taps_)
+    x.wide.emplace(build_tp_verify_taps(c.ctx, c.model, c.buffers, x.tv, c.link_w, DecodeScratchDims::kWideM, opt,
+                                        x.bind));
 }
 
 void TpEngine::recapture_verify(const std::array<CaptureOptions, model::kTpSize>& opt) {
@@ -577,7 +569,8 @@ void TpEngine::capture_mtp_lists(uint32_t card, Seq& s) {
   const model::ModelDesc& d = *c.model.desc;
   for (uint32_t M = 1; M <= MtpBuffers::kSlots; ++M) {
     x.verifies.push_back(build_tp_verify(c.ctx, c.model, c.buffers, *c.mtp, c.link, M, {}, x.bind));
-    const uint32_t from = verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads);
+    const uint32_t from =
+        x.bind.pages ? kDpasNever : verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads);
     x.verify_deep.push_back(from != kDpasNever ? std::make_unique<CapturedStep>(build_tp_verify(
                                                      c.ctx, c.model, c.buffers, *c.mtp, c.link, M,
                                                      attn_forced(VerifyAttnForce::Dpas), x.bind))
@@ -740,16 +733,18 @@ const dflash::DFlashDraftOut& TpEngine::draft_tap(uint32_t k, float temperature,
                              std::to_string(max_verify_k()) + "] at pos " + std::to_string(pos()));
   if (pending_tail_[0] || pending_tail_[1])
     throw std::logic_error("runtime::TpEngine::draft_tap: the last block's drafts were never verified");
+  if (drafter_->card(0).wide_block())   // a block of 16 reads its anchor from wide_cur[0]
+    for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->wide_cur[0] = sc(r).ctl->cur_token[0];
   run_aux(drafter_->draft_lists(k, temperature, seed), "draft list");
   pending_tail_ = drafter_->merge();
   return drafter_->readback();
 }
 
 const TpLink& TpEngine::link(uint32_t card, bool wide) const {
-  if (wide && !wide_) throw std::logic_error("runtime::TpEngine::link: no 16- / 32-row lists (their landing)");
+  if (wide && !wide_ && !wide_taps_)
+    throw std::logic_error("runtime::TpEngine::link: no 16- / 32-row lists (their landing)");
   return wide ? cd(card).link_w : cd(card).link;
 }
-const l0::Mem* TpEngine::drafter_slots(uint32_t card) const { return cd(card).df_slots.get(); }
 
 // The head's merge of a step's `n` rows: argmax.cl's comparator over the two halves' winners, into both Controls.
 void TpEngine::merge(Control& a, Control& b, uint32_t n) {
@@ -1109,7 +1104,13 @@ void TpEngine::require_spec(const char* what) const {
                              "drafter (--spec dflash)");
 }
 
-uint32_t TpEngine::max_draft() const { return mtp_ ? kMaxDraft : drafter_ ? drafter_->card(0).max_k() : 0; }
+// past 7 only on the 16-row tap list (a block of 16 on one sequence)
+uint32_t TpEngine::max_draft() const {
+  return mtp_       ? kMaxDraft
+         : drafter_ ? std::min(drafter_->card(0).max_k(), wide_taps_ ? DecodeScratchDims::kWideM - 1
+                                                                     : TapVerifyDims::kSlots - 1)
+                    : 0;
+}
 
 uint32_t TpEngine::max_verify_k() const {
   const uint32_t pos = sc(0).ctl->pos;
@@ -1118,16 +1119,23 @@ uint32_t TpEngine::max_verify_k() const {
   const uint64_t room = pool_ ? std::min<uint64_t>(max_len(), (uint64_t(pages_held(cur_)) + pages_free()) * kKvPage)
                               : max_len();
   if ((!mtp_ && !drafter_) || (mtp_ && pos == 0) || pos + 1 >= room) return 0;
-  return uint32_t(std::min<uint64_t>(max_draft(), room - pos - 1));
+  const uint32_t k = uint32_t(std::min<uint64_t>(max_draft(), room - pos - 1));
+  // a drafter's k 8..15 runs the 16-row list, whose 16 rows must fit
+  return k >= DecodeBuffers::kM && pos + DecodeScratchDims::kWideM > room ? DecodeBuffers::kM - 1 : k;
 }
 
-const uint32_t* TpEngine::verify_ids() const { return sc(0).ctl->out_token; }
+const uint32_t* TpEngine::verify_ids() const {
+  return seq().verify_m == DecodeScratchDims::kWideM ? sc(0).ctl->wide_out : sc(0).ctl->out_token;
+}
 
 void TpEngine::set_draft_input(uint32_t i, uint32_t id) {
   if (i >= std::max(kMaxDraft, max_draft()) || id >= model::Qwen35::kVocab)   // a drafter's 7
     throw std::runtime_error("runtime::TpEngine::set_draft_input: draft " + std::to_string(i) + ", id " +
                              std::to_string(id));
-  for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->cur_token[1 + i] = id;
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    if (1 + i < DecodeBuffers::kM) sc(r).ctl->cur_token[1 + i] = id;
+    if (wide_taps_) sc(r).ctl->wide_cur[1 + i] = id;   // the 16-row list's ids
+  }
 }
 
 void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
@@ -1191,7 +1199,10 @@ void TpEngine::verify(uint32_t k) {
   require_spec("verify");
   Seq& s = seq();
   const uint32_t pos = sc(0).ctl->pos;
-  if (k > max_draft() || (mtp_ && pos == 0) || size_t(pos) + k + 1 > max_len())
+  // a drafter's k 8..15: its 16-row tap list (ids Control::wide_cur, rows past k verify stale drafts, never committed)
+  const bool wide = drafter_ && k >= DecodeBuffers::kM;
+  const uint32_t rows = wide ? DecodeScratchDims::kWideM : k + 1;
+  if (k > max_draft() || (mtp_ && pos == 0) || size_t(pos) + rows > max_len())
     throw std::runtime_error("runtime::TpEngine::verify: k " + std::to_string(k) + " at pos " + std::to_string(pos) +
                              " (max_verify_k() = " + std::to_string(max_verify_k()) + "; k <= " +
                              std::to_string(max_draft()) + ", pos >= 1 with the MTP head, and pos + k + 1 <= max_len " +
@@ -1200,15 +1211,18 @@ void TpEngine::verify(uint32_t k) {
   const bool tails = pending_tail_[0] != nullptr;
   if (tails != (pending_tail_[1] != nullptr))
     throw std::logic_error("runtime::TpEngine::verify: the drafter's tail is pending on one card only");
+  const auto ids = [wide](Control* c) { return wide ? c->wide_cur : c->cur_token; };
+  if (wide)
+    for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->wide_cur[0] = sc(r).ctl->cur_token[0];
   for (uint32_t r = 0; r <= (tails ? 0 : k); ++r)
-    if (sc(0).ctl->cur_token[r] >= model::Qwen35::kVocab || sc(1).ctl->cur_token[r] != sc(0).ctl->cur_token[r])
+    if (ids(sc(0).ctl)[r] >= model::Qwen35::kVocab || ids(sc(1).ctl)[r] != ids(sc(0).ctl)[r])
       throw std::runtime_error("runtime::TpEngine::verify: row " + std::to_string(r) + "'s id " +
-                               std::to_string(sc(0).ctl->cur_token[r]) +
+                               std::to_string(ids(sc(0).ctl)[r]) +
                                " is outside the vocabulary or differs between the cards");
-  need_pages(cur_, kv_write_from(cur_), pos + k + 1, "verify");   // the rows' KV, before anything is written
+  need_pages(cur_, kv_write_from(cur_), pos + rows, "verify");   // the rows' KV, before anything is written
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     SlotCard& x = sc(r);
-    x.ctl->n_active = k + 1;
+    x.ctl->n_active = rows;
     if (!mtp_) continue;
     // The head's KV fill of the same rows at pos - 1 .. pos + k - 1 (Engine::verify).
     x.hctl->pos = pos - 1;
@@ -1217,21 +1231,29 @@ void TpEngine::verify(uint32_t k) {
   }
   s.verify_pos = pos;
   s.verify_k = k;
+  s.verify_m = rows;
   s.from_rows = false;
   // the deep list (DPAS bound) once row 0's keys reach the table's threshold - the same M on both cards.
   std::array<l0::CmdList*, model::kTpSize> lists{};
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     SlotCard& x = sc(r);
-    lists[r] = x.verify_deep[k] && pos + 1 >= x.verify_deep_from[k] ? &x.verify_deep[k]->list : &x.verifies[k].list;
+    lists[r] = wide                                                  ? &x.wide->list
+               : x.verify_deep[k] && pos + 1 >= x.verify_deep_from[k] ? &x.verify_deep[k]->list
+                                                                      : &x.verifies[k].list;
   }
-  run_lists(lists, true, "verify step", {sc(0).ctl, sc(1).ctl}, take_front(true));
+  if (wide) {   // its ids in wide_out, values in deep_out[0..15] (tp_argmax_M16): the row lists' merge
+    run_lists(lists, true, "verify step", {}, take_front(true));
+    merge_rows(*sc(0).ctl, *sc(1).ctl, rows, rows);
+  } else {
+    run_lists(lists, true, "verify step", {sc(0).ctl, sc(1).ctl}, take_front(true));
+  }
   // the list replayed the committed rows: a second replay must not (gdn_step.cl, DEFERRED)
   for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->gdn_pend &= ~0xFFu;
   if (tails)
     for (uint32_t r = 1; r <= k; ++r)
-      if (sc(1).ctl->cur_token[r] != sc(0).ctl->cur_token[r])
-        fail("the drafter's tails wrote draft " + std::to_string(r) + " as " + std::to_string(sc(0).ctl->cur_token[r]) +
-             " on card 0 and " + std::to_string(sc(1).ctl->cur_token[r]) + " on card 1");
+      if (ids(sc(1).ctl)[r] != ids(sc(0).ctl)[r])
+        fail("the drafter's tails wrote draft " + std::to_string(r) + " as " + std::to_string(ids(sc(0).ctl)[r]) +
+             " on card 0 and " + std::to_string(ids(sc(1).ctl)[r]) + " on card 1");
 }
 
 void TpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
@@ -1326,10 +1348,11 @@ void TpEngine::verify_rows(const std::vector<Run>& runs) {
     const Seq& s = seqs_[r.slot];
     const Control& c0 = *s.card[0].ctl;
     const uint32_t pos = c0.pos;
-    if (r.k > max_draft() || r.k + 1 > s.states || (mtp_ && pos == 0) || size_t(pos) + r.k + 1 > s.len)
+    // a run's rows are pending rows, not states: the slot's one state bounds no k (Engine::max_draft_of's rule)
+    if (r.k > max_draft() || (mtp_ && pos == 0) || size_t(pos) + r.k + 1 > s.len)
       throw std::runtime_error("runtime::TpEngine::verify_rows: slot " + std::to_string(r.slot) + ": k " +
                                std::to_string(r.k) + " at pos " + std::to_string(pos) + " (k <= " +
-                               std::to_string(std::min(max_draft(), s.states - 1)) +
+                               std::to_string(max_draft()) +
                                ", pos >= 1 with the MTP head, pos + k + 1 <= its " + std::to_string(s.len) +
                                " positions)");
     for (uint32_t j = 0; j <= r.k; ++j)
@@ -1415,6 +1438,7 @@ void TpEngine::verify_rows(const std::vector<Run>& runs) {
   for (const RowRun& x : rr) {
     Seq& s = seqs_[x.slot];
     s.verify_k = x.rows - 1;
+    s.verify_m = 0;
     s.verify_pos = x.pos;
     s.from_rows = true;
     s.rows_row0 = r0;
@@ -1648,6 +1672,7 @@ float* TpEngine::host_rows(size_t floats) {
 
 const CapturedStep& TpEngine::verify_step(uint32_t card, uint32_t M) const {
   require_spec("verify_step");
+  if (M == DecodeScratchDims::kWideM && sc(card).wide) return *sc(card).wide;   // a block of 16's tap list
   return sc(card).verifies.at(M - 1);
 }
 const CapturedStep& TpEngine::draft_step(uint32_t card, uint32_t i) const {
@@ -1684,7 +1709,7 @@ MemoryComponents TpEngine::memory_use(uint32_t card) const {
   MemoryComponents m;
   m.model = model_device_bytes(c.model);
   m.kv = c.persist.kv_k.size() + c.persist.kv_v.size();
-  // the card's own allocations (TpCardSizes: the crossing, the tap, drafter slots), one of each
+  // the card's own allocations (TpCardSizes: the crossing, the tap, the pending rows), one of each
   // name (here: Card is private to the engine).
   static_assert(gs::buffers_problem<l0::Mem, Card, TpCardSizes>().empty(),
                 gs::buffers_problem<l0::Mem, Card, TpCardSizes>());

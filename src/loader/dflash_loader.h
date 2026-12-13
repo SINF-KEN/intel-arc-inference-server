@@ -25,6 +25,14 @@ struct DFlashLayerWeights {
   l0::Mem norms;                                       // fp32 [input_layernorm | post_attention_layernorm][hidden]
 };
 
+// DSpine's code bridge (loader/dflash_layout.h: bf16 in every format) and its serial refinement tables.
+struct DSpineBridgeWeights {
+  std::vector<DeviceWeight> read, write;   // per layer: hidden -> code_size, sel_rank -> hidden
+  std::unique_ptr<DeviceWeight> packed;    // code_size -> 3 sel_rank: gate || predecessor_gate || prev
+  std::unique_ptr<l0::Mem> bias;           // fp32 [sel_rank]: gate.bias
+  std::unique_ptr<l0::Mem> tg, tsv;        // bf16 [vocab][sel_rank], [vocab][2 sel_rank]
+};
+
 struct DFlashWeights {
   model::DFlashDesc desc;
   DraftFormat format = DraftFormat::Int8;
@@ -44,6 +52,7 @@ struct DFlashWeights {
   std::unique_ptr<l0::Mem> conv_base;                // DFlash 2: fp32 [layers][attn, mlp][side][tap][hidden]
   std::unique_ptr<DeviceWeight> sel_proj;            // DFlash 2: hidden -> sel_rank
   std::unique_ptr<l0::Mem> pred, succ;               // DFlash 2: bf16 [vocab][sel_rank] each
+  std::unique_ptr<DSpineBridgeWeights> bridge;       // DSpine
   std::unique_ptr<l0::Mem> mask_row;                 // fp32 [hidden]
   bool mask_from_checkpoint = false;
   size_t bytes = 0;                                  // body weights plus the optional candidate head

@@ -180,11 +180,12 @@ inline std::vector<uint32_t> run_lengths(std::span<const BatchRow> rows) {
 //
 // The code's own formulas (buffer_sizes.h, memory_plan.h) per slot and shared:
 //   kv       per slot, K and V at the slot's max_len over the FA layers + the MTP head's layer when the slot has MTP
-//   state    per slot, the GDN states (MtpDims::kSlots with MTP, 1 without) and one conv ring
+//   state    per slot, the GDN states (MtpDims::kSlots with MTP off the pending rows' shapes, else 1) and one conv ring
 //   weights  the loaded weights in the serving form (the int8 head), the MTP head's when any slot has MTP, the RoPE
 //            table at the longest slot
 //   scratch  runtime::plan's decode state without the persistent state and the head's KV / spec states, + its prefill
-//            scratch + int8 (the default backend's: l0, so none) - shared by the slots, one prefill at a time
+//            scratch + int8 (the default backend's: l0, so none) - shared by the slots, one prefill at a time (the MTP
+//            head's snapshot staging too)
 // `weights` excludes the MTP head and the RoPE table: memory_plan_test's kQwenInt8Weights.
 struct BatchMemory {
   size_t kv = 0, state = 0, weights = 0, scratch = 0;
@@ -195,10 +196,11 @@ inline BatchMemory batch_memory(const model::ModelDesc& d, const std::vector<Slo
   BatchMemory m;
   uint32_t longest = 0;
   bool any_mtp = false;
+  const bool pending = EngineDims::deferred(d);
   for (const SlotSpec& s : slots) {
     const PersistentSizes ps = PersistentDims::sizes(s.max_len, d, kv);
     m.kv += ps.kv_k + ps.kv_v;
-    m.state += ps.gdn_state * (s.mtp ? MtpDims::kSlots : 1) + ps.conv_ring;
+    m.state += ps.gdn_state * (s.mtp && !pending ? MtpDims::kSlots : 1) + ps.conv_ring;
     if (s.mtp) {
       const MtpSizes ms = MtpDims::sizes(s.max_len, d, kv);
       m.kv += ms.kv_k + ms.kv_v;
@@ -211,7 +213,7 @@ inline BatchMemory batch_memory(const model::ModelDesc& d, const std::vector<Slo
   const PersistentSizes ps = PersistentDims::sizes(longest, d, kv);
   m.scratch = p.decode_state - ps.gdn_state - ps.conv_ring + p.prefill_scratch + p.int8;
   if (any_mtp) {
-    const MtpSizes ms = MtpDims::sizes(longest, d, kv);
+    const MtpSizes ms = MtpDims::sizes(longest, d, kv, MtpDims::kSlots, 1, pending);
     m.scratch -= ms.gdn_spec + ms.kv_k + ms.kv_v;
   }
   return m;
