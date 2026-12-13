@@ -14,7 +14,8 @@
 // d1-Omni-2B's one pass on one card, bf16: a sequence's state and questions through LFM3's 24 layers at once (no
 // cache, no decode - d1 answers at slot rows), the `set` mask on the full layers (a state row sees every row, every
 // row the state, a question row its own question), the window of 256 on the sliding ones. Returns the final-normed
-// hidden of the rows asked and the tied head's logits at the code slots.
+// hidden of the rows asked and the tied head's logits at the code slots: over the whole vocabulary, or only at the ids
+// each slot asks (an option's softmax reads nothing else; the vocabulary's logsumexp cancels in it).
 //
 // W8A8 (`w8a8`): every layer linear int8 x int8 from our AutoRound export (urakozz/d1-Omni-2B-W8A8-AutoRound,
 // d1-w8a8.safetensors: the int8 of W R_K per output channel, VNNI-4, one slab over all its padded columns), the
@@ -30,12 +31,13 @@ struct Sequence {
   std::vector<int32_t> question;      // each token's question, -1 on the state; a question's tokens contiguous
   std::vector<uint32_t> slot_rows;    // rows whose hidden is returned
   std::vector<uint32_t> head_rows;    // rows projected through the head (bf16 logits over the vocabulary)
+  std::vector<std::vector<uint32_t>> head_ids;   // each head row's asked ids (only their logits), or none: the vocabulary
   uint32_t state_rows = 0;            // rows [0, state_rows) returned as well (pointer reads)
 };
 
 struct Answer {
   std::vector<uint16_t> slot_hidden;    // [slot_rows][2048] bf16
-  std::vector<uint16_t> logits;         // [head_rows][vocab] bf16
+  std::vector<uint16_t> logits;         // [head_rows][vocab] bf16, or each head row's head_ids in order
   std::vector<uint16_t> state_hidden;   // [state_rows][2048] bf16
   double ms = 0;                        // the pass on the card, the head included
   // B70_PREFILL_PROFILE=2: (stage, entry) -> launches, device ms, the pass's launches by the stage they ran in
@@ -81,6 +83,7 @@ class Pass {
   uint32_t cap_ = 0;
   std::unique_ptr<l0::Mem> ids_, resid_, x_, part_, y_, h_, aq_, k_, v_, gate_, span_, sumsq_r_, head_x_,
       logits_, xq_, xs_, sk_;   // sk_: W8A8 split-K's int32 slices
+  std::unique_ptr<l0::Mem> head_idx_, head_w_;   // the head rows then the asked ids (each once); their embedding rows
   std::map<uint32_t, l0::Mem> signs_;   // W8A8: R_K's signs a rotated K
 };
 

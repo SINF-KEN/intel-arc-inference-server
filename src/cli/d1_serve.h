@@ -32,9 +32,10 @@ inline std::string base64(const void* data, size_t n) {
 
 // b70-serve d1: POST /v1/d1/slots runs one sequence -
 //   {"ids": [...], "state_len": S, "question": [...] (-1 on the state), "slot_rows": [...], "head_rows": [...],
-//    "state_rows": R}
+//    "head_ids": [[...], ...] (optional, one list a head row), "state_rows": R}
 // and answers {"slot_hidden", "logits", "state_hidden": base64 of little-endian bf16 ([rows][2048], [head rows]
-// [vocab], [R][2048]), "ms"}; d1's own host code (prompts, packing, pointer reads, calibration) stays the client's.
+// [vocab] or each head row's head_ids in order, [R][2048]), "ms"}; d1's own host code (prompts, packing, pointer
+// reads, calibration) stays the client's.
 // `listening` runs once the model is loaded, before the port is taken; `server` is set while it listens.
 inline int serve(const std::string& path, bool w8a8, const std::string& host, int port,
                  const std::function<void()>& listening, httplib::Server*& server) {
@@ -54,6 +55,7 @@ inline int serve(const std::string& path, bool w8a8, const std::string& host, in
       s.question = j.at("question").get<std::vector<int32_t>>();
       s.slot_rows = j.value("slot_rows", std::vector<uint32_t>{});
       s.head_rows = j.value("head_rows", std::vector<uint32_t>{});
+      s.head_ids = j.value("head_ids", std::vector<std::vector<uint32_t>>{});
       s.state_rows = j.value("state_rows", 0u);
       const std::lock_guard<std::mutex> g(one_pass);
       const runtime::lfm3::Answer a = pass.run(s);

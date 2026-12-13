@@ -89,7 +89,7 @@ bool part_w(pf_harness::Dev& d) {
 
   l0::Module mod(d.ctx, kernels::path(kernels::pf_attn_prep_kv8_i8s_variant()));
   l0::Kernel k = mod.kernel("attn_prep_kv8");
-  k.group_size(256);
+  k.group_size(kernels::kPfPrepWg);
   l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
   *ctrl.as<runtime::Control>() = runtime::Control{};
   ctrl.as<runtime::Control>()->pos = pos;

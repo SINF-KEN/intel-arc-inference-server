@@ -127,8 +127,21 @@
 #define KV8_SC(key, x) x
 #endif
 
+// PREP_SG (on for every prompt-pass writer, KV8_PREP with PF = 1, unless the command line sets it 0): the writer one
+// sub-group a (head, row), its header at the kernel.
+#ifndef PREP_SG
+#if KV8_PREP && defined(PF) && PF
+#define PREP_SG 1
+#else
+#define PREP_SG 0
+#endif
+#endif
+#if PREP_SG && !(KV8_PREP && defined(PF) && PF)
+#error "kv8 PREP_SG: the prompt pass's writer (KV8_PREP, PF = 1) only"
+#endif
+
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
-#if KV8_DEC || KV8_FLASH
+#if KV8_DEC || KV8_FLASH || PREP_SG
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #endif
@@ -243,7 +256,24 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 //   decode (PF = 0): attn_q fp32 [M][24][256] = rotate(roped q); attn_gate as attn_prep.
 //   prefill (PF = 1): attn_q is bf16 [C][24][256] = rne_bf16(rotate(roped q)); no gate
 //     (pf_attn_gate_kv8 reads it out of qkv_partials); one slice at row base m * QKV_N.
+//   RUNS (with KV_PAGED, decode, not BATCH_ROWS): the list over several requests' runs in one launch, attn.cl's
+//     attn_prep's RUNS (its header): ctrl1..3, pages1..3, run_r0 and run_n after the other arguments; row m at row
+//     m - run_r0[z] of its request z (RoPE, the K / V row, the limit), at row m of the partials, attn_q and attn_gate.
 // ---------------------------------------------------------------------------
+#if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_OWN || KV8_I8S)
+#error "attn_prep_kv8 RUNS: the decode pool form (KV_PAGED)"
+#endif
+#ifdef RUNS
+// row m's request in the segment table (attn.cl's attn_prep, RUNS)
+inline uint run_of(uint m, uint run_r0) {
+  uint z = 0;
+  for (uint i = 1; i < 4; ++i) {
+    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
+    if (r0 != 0 && m >= r0) z = i;
+  }
+  return z;
+}
+#endif
 #ifndef CTRL_POS
 #error "kv8 prep: CTRL_POS must be defined"
 #endif
@@ -309,6 +339,182 @@ inline void kv8_store_q(float y, uint i, __local float* red, __global char* rest
 }
 #endif
 
+#if PREP_SG
+// PREP_SG: the prompt pass's writer one sub-group a (head, row) - grid (q-heads + kv-heads, rows) as below, work-group
+// 16 (kernels::kPfPrepWg). Lane l holds dims l + 16 j in its j-th value, every value in registers: the norm's 256-lane
+// tree keeps its pairs (d + 128 .. d + 16 in the lane's registers, then d + 8 .. d + 1 across the lanes by xor
+// shuffles: the two lanes of a pair add the same two values), the FWHT its stages h = 1, 2, .. 128 in order (1 .. 8
+// across the lanes, 16 .. 128 in the registers), each pair (a + c, a - c), and the amax is exact in any order - every
+// output byte the work-group form's (the kernel after #else, decode's text).
+#if HD != 256
+#error "kv8 PREP_SG: head_dim 256 (16 values a lane)"
+#endif
+#define SGJ 16   /* the values a lane holds */
+inline void sg_in(__global const float* restrict p, float* x) {   // p[l + 16 j]
+  vstore8(as_float8(intel_sub_group_block_read8((const __global uint*)p)), 0, x);
+  vstore8(as_float8(intel_sub_group_block_read8((const __global uint*)(p + 128))), 1, x);
+}
+inline void sg_out16(__global ushort* restrict p, const float* x) {   // rne_bf16(x) at p[l + 16 j]
+  ushort b[SGJ];
+#pragma unroll
+  for (uint j = 0; j < SGJ; ++j) b[j] = rne_bf16(x[j]);
+  intel_sub_group_block_write_us8(p, vload8(0, b));
+  intel_sub_group_block_write_us8(p + 128, vload8(1, b));
+}
+inline void sg_rotate(float* v, uint l) {
+#pragma unroll
+  for (uint h = 1u; h < 16u; h <<= 1) {
+#pragma unroll
+    for (uint j = 0; j < SGJ; ++j) {
+      const float o = intel_sub_group_shuffle_xor(v[j], h);
+      v[j] = (l & h) ? (o - v[j]) : (v[j] + o);
+    }
+  }
+#pragma unroll
+  for (uint h = 1u; h < SGJ; h <<= 1) {
+#pragma unroll
+    for (uint j = 0; j < SGJ; ++j)
+      if (!(j & h)) {
+        const float a = v[j], c = v[j + h];
+        v[j] = a + c;
+        v[j + h] = a - c;
+      }
+  }
+#pragma unroll
+  for (uint j = 0; j < SGJ; ++j) v[j] = kv8_flip(v[j], l + 16u * j) * 0.0625f;
+}
+// kv8_store / kv8_store_q of the head's 256 values: the scale from their amax, the int8 row (a block write)
+inline float sg_amax(const float* y) {
+  float a = fabs(y[0]);
+#pragma unroll
+  for (uint j = 1; j < SGJ; ++j) a = fmax(a, fabs(y[j]));
+  return sub_group_reduce_max(a);
+}
+inline void sg_codes(const float* y, float sf, __global char* restrict row) {
+  uchar c[SGJ];
+#pragma unroll
+  for (uint j = 0; j < SGJ; ++j) {
+    float r = sf == 0.0f ? 0.0f : rint(y[j] / sf);
+    r = fmin(fmax(r, -127.0f), 127.0f);
+    c[j] = as_uchar((char)(int)r);
+  }
+  intel_sub_group_block_write_uc16((__global uchar*)row, vload16(0, c));
+}
+inline void sg_store(const float* y, uint l, __global char* restrict row, __global ushort* restrict scale) {
+  const ushort s16 = kv8_f16_rne(sg_amax(y) / 127.0f);
+  sg_codes(y, kv8_f16f(s16), row);
+  if (l == 0) *scale = s16;
+}
+
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void attn_prep_kv8(__global const uint* restrict ctrl,
+                            __global const float* restrict qkv_partials,
+                            __global const float* restrict fa_small,
+                            __global const float* restrict rope,
+                            __global float* restrict attn_q, __global float* restrict attn_gate,
+                            __global char* restrict kv_k, __global char* restrict kv_v,
+                            __global ushort* restrict k_scale, __global ushort* restrict v_scale
+#if KV8_I8S
+                            , __global float* restrict q_scale
+#endif
+#if KV8_OWN
+                            , __global ushort* restrict kr, __global ushort* restrict vr
+#endif
+#ifdef KV_PAGED
+                            , __global const uint* restrict pages
+#endif
+                            ) {
+#ifdef KV_ONLY
+  const uint wg = Q_HEADS + get_group_id(0);
+#else
+  const uint wg = get_group_id(0);
+#endif
+  const uint m = get_group_id(1);
+  const uint l = get_sub_group_local_id();
+  const uint pos = ctrl[CTRL_POS];
+  if (m >= ctrl[CTRL_NACT]) return;   // uniform across the work-group
+
+  const bool is_q = wg < Q_HEADS;
+  const uint h = is_q ? wg : wg - Q_HEADS;
+  const size_t base = is_q ? (size_t)h * 2 * HD : (size_t)K_OFF + (size_t)h * HD;
+
+  // attn_prep's chain, unchanged: the linear's bf16, the norm (tree, 1/sqrt, (1+w)), RoPE.
+  float x[SGJ], w[SGJ], s[SGJ];
+  sg_in(qkv_partials + (size_t)m * QKV_N + base, x);
+  sg_in(fa_small + (is_q ? QNORM_OFF : KNORM_OFF), w);
+#pragma unroll
+  for (uint j = 0; j < SGJ; ++j) {
+    x[j] = bf16f(rne_bf16(x[j]));
+    s[j] = fma(x[j], x[j], 0.0f);   // x x, rounded once
+  }
+#pragma unroll
+  for (uint j = 0; j < 8u; ++j) s[j] += s[j + 8u];   // the tree's strides 128, 64, 32, 16
+#pragma unroll
+  for (uint j = 0; j < 4u; ++j) s[j] += s[j + 4u];
+#pragma unroll
+  for (uint j = 0; j < 2u; ++j) s[j] += s[j + 2u];
+  float t = s[0] + s[1];
+#pragma unroll
+  for (uint d = 8u; d > 0u; d >>= 1) t += sub_group_shuffle_xor(t, d);   // 8, 4, 2, 1
+  const float mean = t / (float)HD;
+  const float rstd = 1.0f / sqrt(mean + 1e-6f);
+  float y[SGJ];
+#pragma unroll
+  for (uint j = 0; j < SGJ; ++j) y[j] = bf16f(rne_bf16(x[j] * rstd * w[j]));
+
+  // RoPE over dims 0..63 (values 0..3): cos / sin of dim l + 16 j at l + 16 (j % 2)
+  __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
+  const float2 c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
+  const float2 sn = as_float2(intel_sub_group_block_read2((const __global uint*)(cs + ROT_HALF)));
+  float o[SGJ];
+  {
+    const float t0 = y[2] * sn.s0, t1 = y[3] * sn.s1;
+    o[0] = fma(y[0], c.s0, -t0);
+    o[1] = fma(y[1], c.s1, -t1);
+    const float t2 = y[0] * sn.s0, t3 = y[1] * sn.s1;
+    o[2] = fma(y[2], c.s0, t2);
+    o[3] = fma(y[3], c.s1, t3);
+  }
+#pragma unroll
+  for (uint j = 4; j < SGJ; ++j) o[j] = y[j];
+
+  if (is_q) {
+    sg_rotate(o, l);
+#if KV8_I8S
+#pragma unroll
+    for (uint j = 0; j < SGJ; ++j) o[j] = bf16f(rne_bf16(o[j]));
+    const float sf = sg_amax(o) / 127.0f;   // kv8_store_q's scale: fp32, no fp16 rounding
+    sg_codes(o, sf, (__global char*)attn_q + ((size_t)m * Q_HEADS + h) * HD);
+    if (l == 0) q_scale[(size_t)m * Q_HEADS + h] = sf;
+#else
+    sg_out16((__global ushort*)attn_q + ((size_t)m * Q_HEADS + h) * HD, o);
+#endif
+  } else {
+#if defined(KV_PAGED)
+    const uint vp = pos + m;
+    const size_t row = ((size_t)pages[vp / KV_PAGED] * KV_PAGED + vp % KV_PAGED) * KV_HEADS + h;
+#else
+    const size_t row = (size_t)(pos + m) * KV_HEADS + h;
+#endif
+#pragma unroll
+    for (uint j = 0; j < SGJ; ++j) o[j] = bf16f(rne_bf16(o[j]));
+    sg_rotate(o, l);
+    sg_store(o, l, kv_k + row * HD, k_scale + row);
+    float v[SGJ];
+    sg_in(qkv_partials + (size_t)m * QKV_N + V_OFF + (size_t)h * HD, v);
+#pragma unroll
+    for (uint j = 0; j < SGJ; ++j) v[j] = bf16f(rne_bf16(v[j]));
+    sg_rotate(v, l);
+    sg_store(v, l, kv_v + row * HD, v_scale + row);
+#if KV8_OWN
+    const size_t own_row = ((size_t)(pos + m) * KV_HEADS + h) * HD;   // the scratch's sequence position
+    sg_out16(kr + own_row, o);
+    sg_out16(vr + own_row, v);
+#endif
+  }
+}
+#else  // PREP_SG
 __attribute__((reqd_work_group_size(KV8_WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(KV8_SG)))
 __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
@@ -330,6 +536,12 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #ifdef KV_PAGED
                             , __global const uint* restrict pages
 #endif
+#ifdef RUNS
+                            , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
+                            __global const uint* restrict ctrl3, __global const uint* restrict pages1,
+                            __global const uint* restrict pages2, __global const uint* restrict pages3,
+                            const uint run_r0, const uint run_n
+#endif
                             ) {
 #ifdef KV_ONLY
   const uint wg = Q_HEADS + get_group_id(0);
@@ -342,14 +554,24 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
   __local float nrm[HD];       // the normalised head, fp32 - RoPE needs dim i+-32
   __local float xch[KV8_XCH];  // the FWHT's exchange
 
+#ifdef RUNS
+  const uint run_z = run_of(m, run_r0);   // the row's request and its row in its run (header, RUNS)
+  if (run_z == 1) ctrl = ctrl1, pages = pages1;
+  if (run_z == 2) ctrl = ctrl2, pages = pages2;
+  if (run_z == 3) ctrl = ctrl3, pages = pages3;
+  const uint mr = m - ((run_r0 >> (8 * run_z)) & 0xFFu);
+  uint n_act = min(ctrl[CTRL_NACT], (run_n >> (8 * run_z)) & 0xFFu);
+#else
+  const uint mr = m;           // the row's position past pos
+  uint n_act = ctrl[CTRL_NACT];
+#endif
 #ifndef BATCH_ROWS
   const uint pos = ctrl[CTRL_POS];
 #endif
-  uint n_act = ctrl[CTRL_NACT];
 #if !PF
   if (n_act > M) n_act = M;    // the compiled variant is the ceiling
 #endif
-  if (m >= n_act) return;      // uniform across the work-group
+  if (mr >= n_act) return;     // uniform across the work-group
 #ifdef BATCH_ROWS
   const uint pm = rows[m * BROW_WORDS + BROW_POS];    // the row's position (BATCH_ROWS, above)
   const uint kvb = rows[m * BROW_WORDS + BROW_KVB];   // its slot's first KV position
@@ -374,7 +596,7 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
   barrier(CLK_LOCAL_MEM_FENCE);
 
 #ifndef BATCH_ROWS
-  __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)(pos + mr) * 2 * ROT_HALF;
 #else
   __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
 #endif
@@ -407,7 +629,7 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
   } else {
 #if defined(KV_PAGED)
 #ifndef BATCH_ROWS
-    const uint vp = pos + m;
+    const uint vp = pos + mr;
 #else
     const uint vp = kvb + pm;
 #endif
@@ -429,6 +651,7 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #endif
   }
 }
+#endif  // PREP_SG
 #endif  // KV8_PREP
 
 #if KV8_DEC

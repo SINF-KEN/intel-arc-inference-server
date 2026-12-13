@@ -91,6 +91,9 @@ inline std::string pf_gated_head_variant(unsigned gdn_k = kRefGdnKHeads,
 inline std::string pf_attn_prep_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_attn_prep" + fa_suffix(q, kv);
 }
+// Every prompt-pass writer (pf_attn_prep.cl, kv8.cl PF = 1) runs one sub-group a (head, row): its work-group size,
+// grid (q-heads + kv-heads, C) unchanged.
+constexpr unsigned kPfPrepWg = 16;
 // The bf16-`attn_q` build of the SAME source, bound by the composed
 // attention path. It writes no `attn_gate`: `pf_attn_gate` reads
 // the gate columns straight out of `qkv_partials`.

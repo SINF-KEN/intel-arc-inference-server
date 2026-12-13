@@ -33,7 +33,7 @@ std::vector<uint16_t> run(Dev& d, bool kv_only, uint32_t pos, uint32_t C, const 
   const std::string name = kernels::pf_attn_prep_q16_variant(kQ, kKv);
   l0::Module m(d.ctx, kernels::path(kv_only ? kernels::kv_only(name) : name));
   l0::Kernel kn = m.kernel("pf_attn_prep");
-  kn.group_size(256);
+  kn.group_size(kernels::kPfPrepWg);
   kn.arg_ptr(0, ctrl.ptr());
   kn.arg_ptr(1, p.ptr());
   kn.arg_ptr(2, small.ptr());

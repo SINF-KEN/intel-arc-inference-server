@@ -729,6 +729,14 @@ class Walk {
       require(src_ == (d_.dense() ? HcSrc::Slices : HcSrc::Y), "the PLE prologue follows an MLP block");
       combine(src_, false, nullptr);   // _Y_NN (a dense model: _S<S>_NN)
     }
+    ple_gather(b_->ple_e.ptr());
+    const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
+    bf16_linear(at(*L.ple, o.kv), d_.ple_e(), d_.ple_kv_n(), b_->ple_e.ptr(), b_->ple_kv.ptr(), b_->ple_kv.size());
+    ple_mix(L, b_->ple_kv.ptr(), b_->H.ptr());
+    src_ = HcSrc::None;
+  }
+  // the rows' embeddings into `e`
+  void ple_gather(void* e) {
     const bool bf16s = m_.ple.scale == loader::Q4PleScale::Bf16, staged = b_->ple_stage != nullptr;
     {
       // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out), grid (16 heads, M); the 16-row list's is the prefill
@@ -742,15 +750,17 @@ class Walk {
       k.arg_ptr(1, b_->ple_ids_ring());
       k.arg_ptr(2, tp_ && tp_->link->rank == 1 ? m_.ple_ptrs1->ptr() : m_.ple.ptrs->ptr());
       k.arg_ptr(3, b_->ple_consts.ptr());
-      k.arg_ptr(4, b_->ple_e.ptr());
+      k.arg_ptr(4, e);
       k.arg_ptr(5, b_->ple_ids.ptr());
       if (wide()) k.arg_ptr(6, at(b_->control, offsetof(Control, wide_cur)));
       if (staged) k.arg_ptr(wide() ? 7 : 6, b_->ple_stage);
       if (staged && b_->ple_ready) step_.list.wait_event(b_->ple_ready);   // the step's rows have landed
       launch(k, d_.ple_heads, M_);
     }
+  }
+  // the block over the rows' key||value projections `kv` and their H rows `H` (in place)
+  void ple_mix(const loader::Q4Layer& L, const void* kv, void* H) {
     const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
-    bf16_linear(at(*L.ple, o.kv), d_.ple_e(), d_.ple_kv_n(), b_->ple_e.ptr(), b_->ple_kv.ptr(), b_->ple_kv.size());
     require(o.norm_query == o.norm_key + size_t(d_.hc_n()) * 4 && o.norm_conv == o.norm_query + size_t(d_.hc_n()) * 4 &&
                 o.conv == o.norm_conv + size_t(d_.hc_n()) * 4,
             "the PLE block's norms / taps are not contiguous after norm_key (q4_ple.cl / q4_pf_ple.cl index them so)");
@@ -759,8 +769,8 @@ class Walk {
       // q4_ple_block(ctrl, H, kv, pw, conv_ring), grid (4 streams, M)
       l0::Kernel& k = kernel(kq::ple_block_variant(1, sh()), "q4_ple_block", kq::kPleBlockWg);
       k.arg_ptr(0, ctrl_);
-      k.arg_ptr(1, b_->H.ptr());
-      k.arg_ptr(2, b_->ple_kv.ptr());
+      k.arg_ptr(1, H);
+      k.arg_ptr(2, kv);
       k.arg_ptr(3, pw);
       k.arg_ptr(4, b_->ple_conv_ring());
       launch(k, d_.hc, 1);
@@ -771,8 +781,8 @@ class Walk {
       {
         l0::Kernel& k = kernel(v, "q4_pf_ple_gate", kq::kPfPleWg);
         k.arg_ptr(0, ctrl_);
-        k.arg_ptr(1, b_->ple_kv.ptr());
-        k.arg_ptr(2, b_->H.ptr());
+        k.arg_ptr(1, kv);
+        k.arg_ptr(2, H);
         k.arg_ptr(3, pw);
         k.arg_ptr(4, b_->ple_gated->ptr());
         k.arg_ptr(5, b_->ple_gn->ptr());
@@ -786,7 +796,7 @@ class Walk {
         k.arg_ptr(2, b_->ple_gn->ptr());
         k.arg_ptr(3, b_->ple_conv_ring());
         k.arg_ptr(4, pw);
-        k.arg_ptr(5, b_->H.ptr());
+        k.arg_ptr(5, H);
         launch(k, d_.hc_n() / kq::kPfPleWg, M_);
       }
       // q4_pf_ple_ring(ctrl, gn, ids, ring, id_ring), grid (10240 / 256, 16): the rows' gn into the conv ring and their
@@ -801,23 +811,23 @@ class Walk {
         launch(k, d_.hc_n() / kq::kPfPleWg, kPleRing);
       }
     }
-    src_ = HcSrc::None;
   }
 
-  // A verify over several requests: H materialised over every row, then each run's PLE block on its own rows (its
-  // rings, its staged rows) - its H rows into its buffers and back.
+  // A verify over several requests: H materialised over every row, each run's gather (its ids, its staged rows) into
+  // its rows of the list's embeddings, the key||value projections once over the list's rows, then each run's block on
+  // its own rows of them and of H (its rings).
   void ple_rows(const loader::Q4Layer& L) {
+    require(bool(L.ple), "the PLE layer holds no PLE block");
     if (src_ != HcSrc::None) {
       require(src_ == (d_.dense() ? HcSrc::Slices : HcSrc::Y), "the PLE prologue follows an MLP block");
       combine(src_, false, nullptr);
       src_ = HcSrc::None;
     }
-    const size_t row = size_t(d_.hc_n()) * 2;
-    each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) {
-      step_.list.copy(b_->H.ptr(), at(sh.H, r0 * row), M_ * row);
-      ple(L);
-      step_.list.copy(at(sh.H, r0 * row), b_->H.ptr(), M_ * row);
-    });
+    const size_t er = size_t(d_.ple_e()) * 2, kr = size_t(d_.ple_kv_n()) * 4, hr = size_t(d_.hc_n()) * 2;
+    each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) { ple_gather(at(sh.ple_e, r0 * er)); });
+    const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
+    bf16_linear(at(*L.ple, o.kv), d_.ple_e(), d_.ple_kv_n(), b_->ple_e.ptr(), b_->ple_kv.ptr(), b_->ple_kv.size());
+    each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) { ple_mix(L, at(sh.ple_kv, r0 * kr), at(sh.H, r0 * hr)); });
   }
 
   void gdn(uint32_t l, const loader::Q4Layer& L) {
@@ -1036,58 +1046,92 @@ class Walk {
   // key into the tail ring, a completing block's compressed key).
   // The 16-row list's prep is q4_qsa.cl's prefill form at the GEMV's pitch: no tail write (wide_commit's ring).
   std::string qsa_bin() const { return wide() ? kq::wide_qsa_variant(M_, sh()) : kq::qsa_variant(M_, false, sh()); }
+  // A list over several requests: one launch over every run's rows (the RUNS builds at the list's rows, kq::runs_variant)
+  // - run z's Control and page table its own (run 0's the plain arguments, 1..3 three more each after them, the unused
+  // ones repeating run 0's), then the segment table: byte z of `r0` its first row in the list, of `n` its rows.
+  struct Runs {
+    void* ctrl[4];
+    const uint32_t* pages[4];
+    void* tail[4];   // the indexer's tail rings (q4_qsa_prep)
+    uint32_t r0 = 0, n = 0, rows = 0;
+  };
+  // the runs' arguments after argument i - 1: ctrl1..3, (`tails`) tail1..3, (`pages`) pages1..3, r0, n
+  static void bind_runs(l0::Kernel& k, uint32_t i, const Runs& r, bool pages, bool tails = false) {
+    for (uint32_t z = 1; z < 4; ++z) k.arg_ptr(i++, r.ctrl[z]);
+    if (tails)
+      for (uint32_t z = 1; z < 4; ++z) k.arg_ptr(i++, r.tail[z]);
+    if (pages)
+      for (uint32_t z = 1; z < 4; ++z) k.arg_ptr(i++, r.pages[z]);
+    k.arg(i++, r.r0);
+    k.arg(i, r.n);
+  }
   void qsa_prep(const loader::Q4Layer& L, uint32_t S, const QsaTarget& t, const void* idx) {
-    {
-      // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v), grid (24 + 2, M)
-      // d.kv8: kv8.cl's attn_prep_kv8 (q rotated; K, V rotated int8 + their scales, two more arguments)
-      const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh()) : kq::attn_prep_q4_variant(M_, S, sh());
-      l0::Kernel& k = d_.kv8 ? kernel(pg(t, kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
-                             : kernel(pg(t, pv), "attn_prep", kWgAttnPrep);
-      k.arg_ptr(0, ctrl_);
-      k.arg_ptr(1, b_->partials.ptr());
-      k.arg_ptr(2, L.qsa_small->ptr());
-      k.arg_ptr(3, part_.rope->ptr());
-      k.arg_ptr(4, b_->attn_q.ptr());
-      k.arg_ptr(5, b_->attn_gate.ptr());
-      k.arg_ptr(6, t.k);
-      k.arg_ptr(7, t.v);
-      if (d_.kv8) {
-        k.arg_ptr(8, t.ks);
-        k.arg_ptr(9, t.vs);
-      }
-      if (t.pages) k.arg_ptr(d_.kv8 ? 10 : 8, t.pages);
-      launch(k, card() ? c_.q_heads + c_.kv_heads : d_.q_heads + d_.kv_heads, M_);
+    attn_prep(L, S, t);
+    idx_prep(L, t, idx);
+  }
+  // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v), grid (24 + 2, M)
+  // d.kv8: kv8.cl's attn_prep_kv8 (q rotated; K, V rotated int8 + their scales, two more arguments); `r`: every run's
+  // rows of the list in one launch (each at its request's position, its K / V through its page table)
+  void attn_prep(const loader::Q4Layer& L, uint32_t S, const QsaTarget& t, const Runs* r = nullptr) {
+    const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh()) : kq::attn_prep_q4_variant(M_, S, sh());
+    const auto bin = [&](const std::string& v) { return pg(t, r ? kq::runs_variant(v) : v); };
+    l0::Kernel& k = d_.kv8 ? kernel(bin(kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
+                           : kernel(bin(pv), "attn_prep", kWgAttnPrep);
+    k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
+    k.arg_ptr(1, b_->partials.ptr());
+    k.arg_ptr(2, L.qsa_small->ptr());
+    k.arg_ptr(3, part_.rope->ptr());
+    k.arg_ptr(4, b_->attn_q.ptr());
+    k.arg_ptr(5, b_->attn_gate.ptr());
+    k.arg_ptr(6, t.k);
+    k.arg_ptr(7, t.v);
+    if (d_.kv8) {
+      k.arg_ptr(8, t.ks);
+      k.arg_ptr(9, t.vs);
     }
-    {
-      // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys), grid (5, M)
-      l0::Kernel& k = kernel(pg(t, qsa_bin()), "q4_qsa_prep", d_.idx_dim);   // a lane a dim (kPrepWg at 128)
-      k.arg_ptr(0, ctrl_);
-      k.arg_ptr(1, idx);
-      k.arg_ptr(2, L.qsa_small->ptr());
-      k.arg_ptr(3, part_.rope->ptr());
-      k.arg_ptr(4, b_->idx_q.ptr());
-      k.arg_ptr(5, t.tail);
-      k.arg_ptr(6, t.keys);
-      if (t.pages) k.arg_ptr(7, t.pages);
-      launch(k, d_.idx_heads + 1, M_);
-    }
+    const uint32_t pa = d_.kv8 ? 10 : 8;
+    if (t.pages) k.arg_ptr(pa, r ? r->pages[0] : t.pages);
+    if (r) bind_runs(k, pa + 1, *r, true);
+    launch(k, card() ? c_.q_heads + c_.kv_heads : d_.q_heads + d_.kv_heads, r ? r->rows : M_);
+  }
+  // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys), grid (5, M); over several requests' runs of at most
+  // 4 rows (`r`) the 4-row form's RUNS build at the list's rows
+  void idx_prep(const loader::Q4Layer& L, const QsaTarget& t, const void* idx, const Runs* r = nullptr) {
+    l0::Kernel& k = kernel(pg(t, r ? kq::runs_variant(kq::qsa_variant(M_, false, sh())) : qsa_bin()), "q4_qsa_prep",
+                           d_.idx_dim);   // a lane a dim (kPrepWg at 128)
+    k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
+    k.arg_ptr(1, idx);
+    k.arg_ptr(2, L.qsa_small->ptr());
+    k.arg_ptr(3, part_.rope->ptr());
+    k.arg_ptr(4, b_->idx_q.ptr());
+    k.arg_ptr(5, r ? r->tail[0] : t.tail);
+    k.arg_ptr(6, t.keys);
+    if (t.pages) k.arg_ptr(7, r ? r->pages[0] : t.pages);
+    if (r) bind_runs(k, 8, *r, true, true);
+    launch(k, d_.idx_heads + 1, r ? r->rows : M_);
   }
   // q4_qsa_score + q4_qsa_select: every row's own selection into `listp` / `diagp`.
-  void qsa_select(const QsaTarget& t, void* listp, void* diagp) {
+  // Over several requests' runs of at most 4 rows (`r`): the RUNS build at the list's rows, each run's rows of the
+  // list's scores, candidates, lists and diagnostics.
+  void qsa_select(const QsaTarget& t, void* listp, void* diagp, const Runs* r = nullptr) {
     const uint32_t stride = b_->max_len / d_.idx_compress;
-    const std::string qv = pg(t, qsa_bin());   // q4_qsa_select reads no KV: the paged binary's is the same kernel
+    // q4_qsa_select reads no KV: the paged binary's is the same kernel
+    const std::string qv = pg(t, r ? kq::runs_variant(kq::qsa_variant(M_, false, sh())) : qsa_bin());
+    void* const ctl = r ? r->ctrl[0] : ctrl_;
+    const uint32_t rows = r ? r->rows : M_;
     {
       // q4_qsa_score(ctrl, idx_q, idx_keys, scores, stride), grid (ceil(max_len / 4 / 256), M); work-groups past
       // the row's complete blocks exit on their first instruction
       l0::Kernel& k = kernel(qv, "q4_qsa_score", kq::kScoreWg);
-      k.arg_ptr(0, ctrl_);
+      k.arg_ptr(0, ctl);
       k.arg_ptr(1, b_->idx_q.ptr());
       k.arg_ptr(2, t.keys);
       k.arg_ptr(3, b_->scores.ptr());
       k.arg<uint32_t>(4, stride);
-      if (t.pages) k.arg_ptr(5, t.pages);
+      if (t.pages) k.arg_ptr(5, r ? r->pages[0] : t.pages);
+      if (r) bind_runs(k, 6, *r, true);
       // the prefill form: kPfScoreRows rows a work-group
-      launch(k, (stride + kq::kScoreWg - 1) / kq::kScoreWg, wide() ? kq::pf_score_groups(M_) : M_);
+      launch(k, (stride + kq::kScoreWg - 1) / kq::kScoreWg, wide() && !r ? kq::pf_score_groups(M_) : rows);
     }
     // the deep select's candidates after the scratch's score rows (scratch_sizes)
     void* const cand = static_cast<uint8_t*>(b_->scores.ptr()) + size_t(b_->rows) * stride * 4;
@@ -1095,33 +1139,38 @@ class Walk {
       // q4_qsa_cand(ctrl, scores, stride, cand), grid (kSelG, M): from 2 x kSelG x 513 blocks each slice's top 513;
       // below that its work-groups exit on their first instructions
       l0::Kernel& k = kernel(qv, "q4_qsa_cand", kq::kSelectWg);
-      k.arg_ptr(0, ctrl_);
+      k.arg_ptr(0, ctl);
       k.arg_ptr(1, b_->scores.ptr());
       k.arg<uint32_t>(2, stride);
       k.arg_ptr(3, cand);
-      launch(k, kq::kSelG, M_);
+      if (r) bind_runs(k, 4, *r, false);
+      launch(k, kq::kSelG, rows);
     }
     {
       // q4_qsa_select_cand(ctrl, scores, stride, cand, list, diag), grid (1, M): q4_qsa_select's lists, over the
       // candidates deep in the cache
       l0::Kernel& k = kernel(qv, "q4_qsa_select_cand", kq::kSelectWg);
-      k.arg_ptr(0, ctrl_);
+      k.arg_ptr(0, ctl);
       k.arg_ptr(1, b_->scores.ptr());
       k.arg<uint32_t>(2, stride);
       k.arg_ptr(3, cand);
       k.arg_ptr(4, listp);
       k.arg_ptr(5, diagp);
-      launch(k, 1, M_);
+      if (r) bind_runs(k, 6, *r, false);
+      launch(k, 1, rows);
     }
   }
-  // The attention over each row's list (q4_qsa_attn + q4_qsa_reduce) -> attn_out.
-  void qsa_attend(const QsaTarget& t, const void* listp) {
+  // The attention over each row's list (q4_qsa_attn + q4_qsa_reduce) -> attn_out; `r`: every run's rows of the list in
+  // one launch each (each its request's n_active, its K / V through its page table).
+  void qsa_attend(const QsaTarget& t, const void* listp, const Runs* r = nullptr) {
     const std::string av0 = card() ? kq::tp_qsa_attn_variant(M_, sh()) : kq::qsa_attn_variant(M_, sh());
-    const std::string av = pg(t, d_.kv8 ? kq::list_kv8_variant(av0) : av0);   // q4_qsa_reduce reads no KV
+    const std::string av1 = d_.kv8 ? kq::list_kv8_variant(av0) : av0;
+    const std::string av = pg(t, r ? kq::runs_variant(av1) : av1);   // q4_qsa_reduce reads no KV
+    const uint32_t rows = r ? r->rows : M_;
     {
       // q4_qsa_attn(ctrl, attn_q, kv_k, kv_v, list, part[, k_scale, v_scale]), grid (2 kv heads, TGT, M)
       l0::Kernel& k = kernel(av, "q4_qsa_attn", kq::kAttnWg);
-      k.arg_ptr(0, ctrl_);
+      k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
       k.arg_ptr(1, b_->attn_q.ptr());
       k.arg_ptr(2, t.k);
       k.arg_ptr(3, t.v);
@@ -1131,18 +1180,21 @@ class Walk {
         k.arg_ptr(6, t.ks);
         k.arg_ptr(7, t.vs);
       }
-      if (t.pages) k.arg_ptr(d_.kv8 ? 8 : 6, t.pages);
-      launch(k, card() ? c_.kv_heads : d_.kv_heads, kq::kAttnTgt, M_);
+      const uint32_t pa = d_.kv8 ? 8 : 6;
+      if (t.pages) k.arg_ptr(pa, r ? r->pages[0] : t.pages);
+      if (r) bind_runs(k, pa + 1, *r, true);
+      launch(k, card() ? c_.kv_heads : d_.kv_heads, kq::kAttnTgt, rows);
     }
     {
       // q4_qsa_reduce(ctrl, part, attn_gate, list, attn_out), grid (24, M)
       l0::Kernel& k = kernel(av, "q4_qsa_reduce", kq::kAttnWg);
-      k.arg_ptr(0, ctrl_);
+      k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
       k.arg_ptr(1, b_->attn_part.ptr());
       k.arg_ptr(2, b_->attn_gate.ptr());
       k.arg_ptr(3, listp);
       k.arg_ptr(4, b_->attn_out.ptr());
-      launch(k, card() ? c_.q_heads : d_.q_heads, M_);
+      if (r) bind_runs(k, 5, *r, false);
+      launch(k, card() ? c_.q_heads : d_.q_heads, rows);
     }
   }
 
@@ -1159,21 +1211,49 @@ class Walk {
       if (!injected_) qsa_select(t, listp, at(b_->diag, b_->diag_off(qi)));
       qsa_attend(t, listp);
     };
-    if (rows()) {   // each run's rows of q||gate||k||v's slices into its buffers, its attention, its output rows back
-      const uint32_t N = L.qsa_qkvg->shape.N, Mall = M_;
-      const size_t ir = size_t(d_.idx_n()) * 4, orow = size_t(c_.q_n()) * 2;
-      each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) {
-        for (uint32_t sl = 0; sl < S; ++sl)
-          step_.list.copy(at(b_->partials, size_t(sl) * M_ * N * 4), at(sh.partials, (size_t(sl) * Mall + r0) * N * 4),
-                          size_t(M_) * N * 4);
-        if (wide()) {   // an 8-row run: its indexer rows where its commit list reads them
-          step_.list.copy(b_->wide_idx_layer(l), at(sh.idx_f32, r0 * ir), M_ * ir);
-          attend(b_->wide_idx_layer(l));
-        } else {
-          attend(at(sh.idx_f32, r0 * ir));
-        }
-        step_.list.copy(at(sh.attn_out, r0 * orow), b_->attn_out.ptr(), M_ * orow);
+    if (rows()) {   // the K / V write and the attention one launch over every run's rows of the list (Runs); the
+                    // indexer and selection too when every run has at most 4 rows, else each run's on its own rows
+      const size_t ir = size_t(d_.idx_n()) * 4;
+      Runs r{};
+      std::vector<QsaTarget> ts;
+      bool narrow = true;
+      each_run([&](Qwen4ExpBuffers&, uint32_t r0) {
+        const uint32_t z = uint32_t(ts.size());
+        ts.push_back({b_->k_layer(l), b_->v_layer(l), b_->tail_layer(l), b_->idx_keys_layer(l), b_->k_scale_layer(l),
+                      b_->v_scale_layer(l), b_->pages});
+        r.ctrl[z] = ctrl_;
+        r.pages[z] = b_->pages;
+        r.tail[z] = ts.back().tail;
+        r.r0 |= r0 << (8 * z);
+        r.n |= M_ << (8 * z);
+        r.rows = r0 + M_;
+        narrow = narrow && !wide();
       });
+      require(ts.size() >= 2 && ts.size() <= 4, "the attention over several requests takes 2..4");
+      for (const QsaTarget& t : ts)
+        require(t.pages && t.k == ts[0].k && t.v == ts[0].v && t.ks == ts[0].ks && t.vs == ts[0].vs &&
+                    t.keys == ts[0].keys,
+                "the attention over several requests reads one KV page pool, each run through its page table");
+      for (size_t z = ts.size(); z < 4; ++z) r.ctrl[z] = r.ctrl[0], r.pages[z] = r.pages[0], r.tail[z] = r.tail[0];
+      attn_prep(L, S, ts[0], &r);
+      if (narrow) {
+        idx_prep(L, ts[0], b_->idx_f32.ptr(), &r);
+        qsa_select(ts[0], at(b_->list, b_->list_off(qi)), at(b_->diag, b_->diag_off(qi)), &r);
+      } else {
+        size_t z = 0;
+        each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) {
+          const QsaTarget& t = ts[z++];
+          if (wide()) {   // an 8-row run: its indexer rows where its commit list reads them
+            step_.list.copy(b_->wide_idx_layer(l), at(sh.idx_f32, r0 * ir), M_ * ir);
+            idx_prep(L, t, b_->wide_idx_layer(l));
+          } else {
+            idx_prep(L, t, at(sh.idx_f32, r0 * ir));
+          }
+          qsa_select(t, at(sh.list, sh.list_off(qi) + size_t(r0) * kListRow * 4),
+                     at(sh.diag, sh.diag_off(qi) + size_t(r0) * 2 * 4));
+        });
+      }
+      qsa_attend(ts[0], at(b_->list, b_->list_off(qi)), &r);
     } else {
       attend(idx);
     }

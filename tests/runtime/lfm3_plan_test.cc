@@ -102,6 +102,7 @@ int main() {
     CHECK_EQ(b.state_len, 104u);
     CHECK_EQ(b.head_rows.size(), size_t(16));
     CHECK_EQ(b.head_rows.back(), 199u);
+    CHECK(b.head_ids.size() == 16 && b.head_ids[0].size() == cli::d1::kAsked && b.head_ids[0][51] < d.vocab);
     (void)runtime::lfm3::question_spans(b);
   }
   std::printf("3. question spans (state rows see all, a question its own run; a split question refused) and the "

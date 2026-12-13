@@ -95,6 +95,8 @@ inline std::string prefill_attn(bool local) { return prefill_name("prefill_attn"
 // 16 rows - grid (ceil(rows / 16), kv heads, 1).
 inline constexpr uint32_t kPrefillAttnGroup = 16 * 2 * (D::q_heads / D::kv_heads);
 inline constexpr std::string_view kPrefillPrep = variant(kPrefillVariants, "prefill_prep");
+// The prompt prep (and tp's) runs one sub-group a (head, row): grid (heads, rows).
+inline constexpr uint32_t kPrefillPrepGroup = 16;
 // The prompt pass's glue (its rows between kernels bf16) and the drafter's context store.
 inline constexpr std::string_view kPrefillGlue = variant(kPrefillVariants, "prefill_glue");
 inline constexpr std::string_view kDraftContextPrefill = variant(kPrefillVariants, "draft_context_prefill");

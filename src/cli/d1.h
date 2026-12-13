@@ -27,7 +27,9 @@ inline bool is_d1(const std::string& path) {
 }
 
 // A sequence of `len` tokens: `questions` questions of q tokens each after the state (q = len / (2 x questions), at
-// most 32), every question's last row through the head; ids drawn below the vocabulary.
+// most 32), every question's last row through the head at kAsked ids (a choice of 26 options in two forms, d1's
+// readout: A and " A"); ids drawn below the vocabulary.
+inline constexpr uint32_t kAsked = 52;
 inline runtime::lfm3::Sequence synthetic(uint32_t len, uint32_t questions, uint32_t vocab) {
   runtime::lfm3::Sequence s;
   const uint32_t q = std::max(1u, std::min(32u, len / (2 * questions)));
@@ -42,6 +44,9 @@ inline runtime::lfm3::Sequence synthetic(uint32_t len, uint32_t questions, uint3
   }
   for (uint32_t j = 0; j < questions; ++j) s.head_rows.push_back(s.state_len + (j + 1) * q - 1);
   s.slot_rows = s.head_rows;
+  std::vector<uint32_t> asked;
+  for (uint32_t i = 0; i < kAsked; ++i) asked.push_back(uint32_t((0x9E3779B9ull * (i + 1)) % vocab));
+  s.head_ids.assign(questions, asked);
   return s;
 }
 

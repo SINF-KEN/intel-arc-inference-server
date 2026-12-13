@@ -3049,6 +3049,20 @@ if(B70_Q4EXP)
       _q4p_add(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     endif()
+    if(MM EQUAL 16)   # the list over several requests' verifies: the K / V write, the indexer and selection of runs of
+                      # at most 4 rows (each run's Control words) and the attention one launch (RUNS)
+      _q4p_add(attn_prep_M16_Q24KV2_RUNS4 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS} RUNS=4)
+      _q4p_add(q4_qsa_M16_T512_W1024_I4H_RUNS4 SOURCE ${Q4_CL}/q4_qsa.cl
+               DEFINES ${CTRL_DEFINES} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1 RUNS=4)
+      _q4p_add(q4_qsa_attn_M16_T32_RUNS4 SOURCE ${Q4_CL}/q4_qsa_attn.cl
+               DEFINES ${_ac} M=16 TGT=32 ${Q4_LIST_DEFINES} RUNS=4)
+      if(B70_KV8)
+        _q4p_add(attn_prep_M16_Q24KV2_KV8_RUNS4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8a} M=16 QKV_S=2 ${Q4_FA_HEADS} RUNS=4)
+        _q4p_add(q4_qsa_attn_M16_T32_KV8_RUNS4 SOURCE ${Q4_CL}/q4_qsa_attn.cl
+                 DEFINES ${_ac} M=16 TGT=32 ${Q4_LIST_DEFINES} KV8=1 RUNS=4)
+      endif()
+    endif()
     if(B70_TP)   # a tp card's 12 q / 1 kv heads
       _q4p_add(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
       _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
@@ -5483,9 +5497,36 @@ function(add_paged_twin NAME PROP)
   add_ocloc_kernel(${_n} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} KV_PAGED=${KV_PAGE} OPTIONS ${P_OPTIONS}
                    INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
 endfunction()
+# The list over several requests' verifies at a list's rows: NAME's paged twin over every run in one launch, its
+# command line + RUNS=4 (the segment table: attn.cl / kv8.cl's attn_prep, q4_qsa.cl's and q4_qsa_attn.cl's RUNS), as
+# NAME_RUNS4_PG<page>. With FROM (q4_qsa's 4-row decode form): FROM's command line at NAME's rows. A twin another block
+# builds (a shared name) is that block's.
+function(add_runs_twin NAME PROP)
+  set(_n ${NAME}_RUNS4_PG${KV_PAGE})
+  set_property(GLOBAL APPEND PROPERTY ${PROP} kernel_${_n})
+  if(TARGET kernel_${_n})
+    return()
+  endif()
+  set(_from ${NAME})
+  if(ARGC GREATER 2)
+    set(_from ${ARGV2})
+  endif()
+  get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${_from})
+  if(NOT _a)
+    message(FATAL_ERROR "add_runs_twin(${_from}): no add_ocloc_kernel line builds it")
+  endif()
+  cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_a})
+  if(ARGC GREATER 2)
+    string(REGEX MATCH "_M([0-9]+)_" _m ${NAME})
+    list(FILTER P_DEFINES EXCLUDE REGEX "^M=")
+    list(APPEND P_DEFINES M=${CMAKE_MATCH_1})
+  endif()
+  add_ocloc_kernel(${_n} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} KV_PAGED=${KV_PAGE} RUNS=4 OPTIONS ${P_OPTIONS}
+                   INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
+endfunction()
 # (QH KVH: the set's heads; IDX: its indexer tag (kernels::qwen4exp::qsa_tag); TPQ TPKV: its card's heads, or 0; KV8:
-# the int8 KV forms too; then the indexer's width, the 16-row list's pitch)
-function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
+# the int8 KV forms too; RUNS: a MoE set's lists over several requests; then the indexer's width, the 16-row list's pitch)
+function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
   if(NOT B70_KV8)
     set(KV8 0)
   endif()
@@ -5542,6 +5583,25 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
         add_paged_twin(q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV}_KV8_DP ${_p})
       endif()
     endif()
+    # a MoE set's lists over several requests' verifies (16 rows, and 8 for two at 4 rows beside the drafter): the
+    # K / V write, the indexer and selection (runs of at most 4 rows) and the attention one launch over every run
+    # (RUNS), one card and its tp card
+    if(RUNS AND (MM EQUAL 16 OR (MM EQUAL 8 AND _v8)))
+      set(_r attn_prep_M${MM}${_f} q4_qsa_attn_M${MM}_T32${_a})
+      if(KV8)
+        list(APPEND _r attn_prep_M${MM}${_f}_KV8 q4_qsa_attn_M${MM}_T32${_a}_KV8_DP)
+      endif()
+      if(TPQ GREATER 0 AND B70_TP AND (MM EQUAL 16 OR _tp8))
+        list(APPEND _r attn_prep_M${MM}_Q${TPQ}KV${TPKV} q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV})
+        if(KV8)
+          list(APPEND _r attn_prep_M${MM}_Q${TPQ}KV${TPKV}_KV8 q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV}_KV8_DP)
+        endif()
+      endif()
+      foreach(n IN LISTS _r)
+        add_runs_twin(${n} ${_p})
+      endforeach()
+      add_runs_twin(q4_qsa_M${MM}_T512_W1024${IDX}_I4H ${_p} q4_qsa_M4_T512_W1024${IDX}_I4H)
+    endif()
   endforeach()
   foreach(C 2048 4096 8192)   # the set's walk widths
     add_paged_twin(q4_qsa_M${C}_T512_W256${IDX}_PF_I4H ${_p})
@@ -5580,10 +5640,10 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
 endfunction()
 if(B70_Q4EXP)
   if("q4d" IN_LIST B70_Q4_SHAPES)
-    add_q4_shape_set_pool(q4d 24 4 _H16D256 0 0 0 4352)
+    add_q4_shape_set_pool(q4d 24 4 _H16D256 0 0 0 0 4352)
   endif()
   if("q4m" IN_LIST B70_Q4_SHAPES)
-    add_q4_shape_set_pool(q4m 16 2 "" 8 1 1 640)
+    add_q4_shape_set_pool(q4m 16 2 "" 8 1 1 1 640)
   endif()
 endif()
 # ==== The qwen4_exp shape sets on the KV page pool ==== (end) ====

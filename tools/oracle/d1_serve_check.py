@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """d1-Omni-2B through b70-serve: d1's own runner over the engine's POST /v1/d1/slots, and the golden slot gate.
 
-    python -m tools.oracle.d1_serve_check run URL SNAPSHOT GOLDEN OUT
+    python -m tools.oracle.d1_serve_check run URL SNAPSHOT GOLDEN OUT [--asked]
     python -m tools.oracle.d1_serve_check gate GOLDEN OUT
 
 `run` answers every request of the golden set (GOLDEN/requests.json, d1_golden.py) with d1's runner (`system_one`:
 prompts, `set` packing, readouts, pointer reads, calibration - d1_ref's runner) whose backbone and head are the
 engine's: each sequence of a batch one POST, its slot rows' hidden, its code slots' logits and its state rows'
-hidden back as bf16. It writes OUT/<name>.d1.safetensors and .d1.json in d1_ref.write_run's format.
+hidden back as bf16. It writes OUT/<name>.d1.safetensors and .d1.json in d1_ref.write_run's format. `--asked` sends
+each code slot's readout ids (`head_ids`) and gets their logits alone, the rest of the vocabulary -inf: the same
+logits at those ids and the same option softmax up to rounding, but `slot.lse` is then over the asked ids only, so
+`gate` needs a run without it.
 
 `gate` holds OUT to the golden references: every decision (`decided`: the pick, not its probability) equal to the
 bf16 reference's (d1_ref's runner on the CPU, bitwise transformers' d1) or, where bf16 and fp32 decide apart, to
@@ -37,8 +40,8 @@ def bf16(text, *shape):
     return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).view(*shape)
 
 
-def engine_reader(package, url):
-    """d1_ref's runner with `_pass` over the engine."""
+def engine_reader(package, url, asked=False):
+    """d1_ref's runner with `_pass` over the engine (`asked`: the head at each code slot's readout ids only)."""
 
     class EngineRef(reader(package)):
         def _pass(self, seqs, batch, slots, pointer):
@@ -55,15 +58,21 @@ def engine_reader(package, url):
                 mine = [j for j, s in enumerate(slots) if s[0] == r]
                 heads = [j for j in code_slots if slots[j][0] == r]
                 want = min(len(sids), max(state_len, width if r in p_rows else 0))
+                ask = [list(package.prompt.readout_table(self.tokenizer, slots[j][2])[0]) for j in heads]
                 body = json.dumps({"ids": sids, "state_len": state_len, "question": question[: len(sids)],
                                    "slot_rows": [slots[j][3] for j in mine], "head_rows": [slots[j][3] for j in heads],
-                                   "state_rows": want}).encode()
+                                   "state_rows": want} | ({"head_ids": ask} if asked and heads else {})).encode()
                 req = urllib.request.Request(url + "/v1/d1/slots", body, {"Content-Type": "application/json"})
                 with urllib.request.urlopen(req) as resp:
                     out = json.loads(resp.read())
                 if mine:
                     at[mine] = bf16(out["slot_hidden"], len(mine), d)
-                if heads:
+                if heads and asked:
+                    got = bf16(out["logits"], sum(map(len, ask)))
+                    for j, ids in zip(heads, ask):
+                        codes[code_slots.index(j)] = float("-inf")
+                        codes[code_slots.index(j), ids], got = got[: len(ids)], got[len(ids):]
+                elif heads:
                     codes[[code_slots.index(j) for j in heads]] = bf16(out["logits"], len(heads), vocab)
                 st = bf16(out["state_hidden"], want, d)
                 state_rows.append(st[:state_len])
@@ -145,6 +154,7 @@ def main():
     q.add_argument("snapshot", type=Path)
     q.add_argument("golden", type=Path)
     q.add_argument("out", type=Path)
+    q.add_argument("--asked", action="store_true", help="the head at each code slot's readout ids only")
     q = sub.add_parser("gate")
     q.add_argument("golden", type=Path)
     q.add_argument("out", type=Path)
@@ -153,7 +163,8 @@ def main():
         sys.exit(gate(args.golden, args.out))
     torch.set_num_threads(8)
     with torch.inference_mode():
-        run(engine_reader(d1_package(), args.url.rstrip("/"))(args.snapshot, torch.bfloat16), args.golden, args.out)
+        run(engine_reader(d1_package(), args.url.rstrip("/"), args.asked)(args.snapshot, torch.bfloat16), args.golden,
+            args.out)
 
 
 if __name__ == "__main__":

@@ -998,6 +998,10 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
   pass on the card. d1's own host code (prompts, packing, pointer reads, calibration) stays in the client.
   `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served.
+- `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
+  row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
+  embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a
+  log-probability needs the vocabulary's logsumexp, so leave `head_ids` out for those.
 - `--prefill-backend l0-int8` loads our W8A8 export (`d1-w8a8.safetensors`, AutoRound INT8 over the rotated model)
   beside the bf16 checkpoint: every layer linear int8 x int8, the attention, norms, convolution taps and head bf16.
 - `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes.

@@ -1,5 +1,6 @@
 #include "runtime/lfm3/lfm3_pass.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -232,7 +233,8 @@ size_t Pass::scratch_bytes(const model::Lfm3Desc& d, uint32_t rows, uint32_t hea
   const size_t q8 = w8a8 ? R * 8192 + R * 4 + kSplitKBytes : 0;
   return R * 4 + R * H * 2 * 3 /* resid, x, y */ + R * 3 * H * 4 + R * d.inter * 2 + R * d.q_n() * 2 +
          R * d.kv_n() * 2 * 2 + R * d.q_heads * 4 + R * 8 + size_t(kl::kG) * kMaxRows * 4 +
-         hr * H * 2 + hr * d.vocab * 4 + q8;
+         hr * H * 2 + hr * d.vocab * 4 + q8 +
+         (hr == 0 ? 0 : size_t(d.vocab) * (H * 2 + 4));   // the asked ids and their embedding rows: at most the vocabulary
 }
 
 size_t Pass::weights_bytes(const model::Lfm3Desc& d, bool w8a8) {
@@ -288,6 +290,18 @@ Answer Pass::run(const Sequence& s) {
     if (r >= C) throw std::invalid_argument("d1 pass: a slot row past the sequence");
   for (uint32_t r : s.head_rows)
     if (r >= C) throw std::invalid_argument("d1 pass: a head row past the sequence");
+  const bool asked = !s.head_ids.empty();
+  if (asked && s.head_ids.size() != s.head_rows.size())
+    throw std::invalid_argument("d1 pass: head_ids needs one list a head row");
+  // the head's columns: the asked ids, each once, or the whole vocabulary
+  std::vector<uint32_t> cols;
+  for (const auto& ids : s.head_ids)
+    for (uint32_t id : ids) {
+      if (id >= d_.vocab) throw std::invalid_argument("d1 pass: an asked id past the vocabulary");
+      cols.push_back(id);
+    }
+  std::sort(cols.begin(), cols.end());
+  cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
   if (s.state_rows > C) throw std::invalid_argument("d1 pass: state rows past the sequence");
   for (uint32_t id : s.ids)
     if (id >= d_.vocab) throw std::invalid_argument("d1 pass: a token id past the vocabulary");
@@ -296,6 +310,22 @@ Answer Pass::run(const Sequence& s) {
   l0::CmdList imm = l0::CmdList::immediate(ctx_);
   imm.copy(ids_->ptr(), s.ids.data(), size_t(C) * 4);
   imm.copy(span_->ptr(), span.data(), span.size() * 4);
+  // the head: x [pad256(nh)][H] against the tied embedding's N rows (the vocabulary, or the asked ids'), ldc a row
+  const uint32_t nh = uint32_t(s.head_rows.size()), N = asked ? uint32_t(cols.size()) : d_.vocab,
+                 ldc = asked ? pad256(N) : d_.vocab;
+  const bool head = nh != 0 && N != 0;
+  auto grow = [&](std::unique_ptr<l0::Mem>& m, size_t bytes) {
+    if (!m || m->size() < bytes) m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, bytes);
+  };
+  if (head) {   // head_idx_: the head rows, then the asked ids
+    std::vector<uint32_t> idx = s.head_rows;
+    idx.insert(idx.end(), cols.begin(), cols.end());
+    grow(head_idx_, idx.size() * 4);
+    grow(head_x_, size_t(pad256(nh)) * H * 2);
+    grow(logits_, size_t(pad256(nh)) * ldc * 4);
+    if (asked) grow(head_w_, size_t(ldc) * H * 2);
+    imm.copy(head_idx_->ptr(), idx.data(), idx.size() * 4);
+  }
   auto* ctrl = ctrl_->as<runtime::Control>();
   ctrl->pos = 0;
   ctrl->n_active = C;
@@ -373,9 +403,13 @@ Answer Pass::run(const Sequence& s) {
           PtrArg(v_->ptr()), PtrArg(gate_->ptr())});
       stage(sliding ? "flash_sliding" : "flash_full");
       // the query in the lane, 16 rows a sub-group (lfm3_kernels_test --bench-flash, card 1, the window against the
-      // 8-row form: 1k rows 103.8 -> 69.1 us, 4k 436.2 -> 309.5, 16k 1831.8 -> 1129.2)
-      const uint32_t rpw = kl::kSetRpw;
-      go(sliding ? kl::flash_window_variant() : kl::flash_set_variant(false), "kol_pf_flash_attn", (C + rpw - 1) / rpw,
+      // 8-row form: 1k rows 103.8 -> 69.1 us, 4k 436.2 -> 309.5, 16k 1831.8 -> 1129.2); bf16's window keeps the 8-row
+      // form: its sum order there leaves the 60 golden requests 3 decisions off fp32 (5 on the query-in-the-lane walk),
+      // W8A8 6 -> 5 on it
+      const bool qlane = !sliding || w8a8_;
+      const uint32_t rpw = qlane ? kl::kSetRpw : kl::kRpw;
+      go(!sliding ? kl::flash_set_variant(false) : w8a8_ ? kl::flash_window_variant() : kl::flash_variant(true),
+         "kol_pf_flash_attn", (C + rpw - 1) / rpw,
          d_.kv_heads, d_.q_heads / d_.kv_heads / kl::kHpw,
          {PtrArg(aq_->ptr()), PtrArg(k_->ptr()), PtrArg(v_->ptr()), PtrArg(y_->ptr()), arg_val(0u), arg_val(C),
           arg_val(s.state_len), PtrArg(span_->ptr()), PtrArg(gate_->ptr())});
@@ -393,20 +427,20 @@ Answer Pass::run(const Sequence& s) {
     sandwich(*L.norm_post_ffn, last ? *final_norm_ : *layers_[l + 1].norm_op, w8a8_ && !last);   // the head: bf16
   }
 
-  // the head at the code slots: their rows gathered, x [pad256(n)][H] against the tied embedding [vocab][H]
-  const uint32_t nh = uint32_t(s.head_rows.size());
-  if (nh != 0) {
-    const uint32_t R = pad256(nh);
-    if (!head_x_ || head_x_->size() < size_t(R) * H * 2) {
-      head_x_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, size_t(R) * H * 2);
-      logits_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, size_t(R) * d_.vocab * 4);
-    }
-    cx_.wait();
-    for (uint32_t j = 0; j < nh; ++j)
-      imm.copy(head_x_->as<uint16_t>() + size_t(j) * H, x_->as<uint16_t>() + size_t(s.head_rows[j]) * H, size_t(H) * 2);
+  // the head at the code slots: their rows gathered on the pass's list (the embedding's gather over x: a row index is
+  // below kMaxRows, inside its bound of the vocabulary), not copied on the host after a wait for the pass; asked ids:
+  // their embedding rows gathered and the same GEMM over those alone, each logit the whole head's (its column's sums
+  // in the same order)
+  if (head) {
     stage("head");
-    const GemmBatch gb{nh, H, d_.vocab, 1, H, H, d_.vocab, 0, 0, 0};
-    prefill::gemm_l0(cx_, kc_, gb, head_x_->as<uint16_t>(), embed_->as<uint16_t>(), logits_->as<float>(), true);
+    go(kl::embed_variant(), "pf_embed_gather", 1, nh, 1,
+       {PtrArg(head_idx_->ptr()), PtrArg(x_->ptr()), PtrArg(head_x_->ptr()), arg_val(nh)});
+    if (asked)
+      go(kl::embed_variant(), "pf_embed_gather", 1, N, 1,
+         {PtrArg(head_idx_->as<uint32_t>() + nh), PtrArg(embed_->ptr()), PtrArg(head_w_->ptr()), arg_val(N)});
+    const GemmBatch gb{nh, H, N, 1, H, H, ldc, 0, 0, 0};
+    prefill::gemm_l0(cx_, kc_, gb, head_x_->as<uint16_t>(), (asked ? head_w_ : embed_)->as<uint16_t>(),
+                     logits_->as<float>(), true);
   }
   cx_.wait();
   Answer out;
@@ -423,11 +457,17 @@ Answer Pass::run(const Sequence& s) {
     imm.copy(out.slot_hidden.data() + j * H, x_->as<uint16_t>() + size_t(s.slot_rows[j]) * H, size_t(H) * 2);
   out.state_hidden.resize(size_t(s.state_rows) * H);
   if (s.state_rows != 0) imm.copy(out.state_hidden.data(), x_->ptr(), out.state_hidden.size() * 2);
-  if (nh != 0) {
-    std::vector<float> lg(size_t(nh) * d_.vocab);
+  if (head) {
+    std::vector<float> lg(size_t(nh) * ldc);
     imm.copy(lg.data(), logits_->ptr(), lg.size() * 4);
-    out.logits.resize(lg.size());
-    for (size_t i = 0; i < lg.size(); ++i) out.logits[i] = common::f32_to_bf16(lg[i]);
+    if (!asked) {
+      out.logits.resize(lg.size());
+      for (size_t i = 0; i < lg.size(); ++i) out.logits[i] = common::f32_to_bf16(lg[i]);
+    }
+    for (uint32_t j = 0; asked && j < nh; ++j)
+      for (uint32_t id : s.head_ids[j])
+        out.logits.push_back(common::f32_to_bf16(
+            lg[size_t(j) * ldc + size_t(std::lower_bound(cols.begin(), cols.end(), id) - cols.begin())]));
   }
   return out;
 }

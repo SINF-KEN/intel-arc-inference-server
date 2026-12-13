@@ -504,6 +504,11 @@ inline bool qsa_kv8_dpas(const std::string& v) {
 }
 // The int8-KV binary a list binds: kv8_variant's, the DPAS form where qsa_kv8_dpas.
 inline std::string list_kv8_variant(const std::string& v) { return kv8_variant(v) + (qsa_kv8_dpas(v) ? "_DP" : ""); }
+// The list over several requests' verifies: a list binary's build over every request's run in one launch (attn_prep /
+// attn_prep_kv8, q4_qsa's and q4_qsa_attn's RUNS: the segment table, each run's Control and page table), at the list's
+// rows; bound in its paged form (kernels::kv_paged). q4_qsa's is its 4-row decode form at the list's rows
+// (qsa_variant(M)): runs of at most 4 rows.
+inline std::string runs_variant(const std::string& v) { return v + "_RUNS4"; }
 // A sparse flash also adds its _KV8_I8SQ build (q4_pf_attn.cl KV8_I8S_QIN): the sparse rows' int8 scores on a chunk
 // with dense rows.
 inline std::vector<std::string> kv8_variants(std::vector<std::string> v, bool kv8) {
@@ -1468,6 +1473,18 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
         add(n);
         if (kv8) add(list_kv8_variant(n));
       }
+    // a MoE set's lists over several requests' verifies - 16 rows, and Qwen4-35B-A3B's 8 for two requests at 4 rows
+    // beside its drafter: the K / V write, the indexer and selection and the attention over every run in one launch
+    // (runs_variant), one card and Qwen4-35B-A3B's tp card (Flash-Next's tp runs no list over several requests)
+    if (!sh.dense && mtp && m8 && (M == kWideRows || (M == 8 && &sh == &kQwen4Moe))) {
+      std::vector<std::string> r{attn_prep_q4_variant(M, 2, sh), qsa_attn_variant(M, sh)};
+      if (tp && &sh == &kQwen4Moe) r.insert(r.end(), {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)});
+      for (const std::string& n : r) {
+        add(runs_variant(n));
+        if (kv8) add(runs_variant(list_kv8_variant(n)));
+      }
+      add(runs_variant(qsa_variant(M, false, sh)));
+    }
   }
   for (const unsigned C : {kPfC, kPfCWide, 8192u, kPfCMax})   // a set's walks: 2048, 4096 and 8192 rows
     if (&sh == &kFlashNext || C <= 8192u) add(pf_qsa_variant(C, false, sh));

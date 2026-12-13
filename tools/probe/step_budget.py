@@ -80,6 +80,7 @@ MODELS = {
 }
 HIDDEN = HC = LOW = INTER = HEAD_DIM = IDX_DIM = IDX_HEADS = TOPB = VOCAB = GROUP = 0
 LIST = 2048   # the positions a QSA row attends (the 4k prompt: kernels::qwen4exp::kListMax's 2048 at most)
+DEPTH = 4096  # the positions the indexer scores (the prompt's length)
 
 
 def use_model(name):
@@ -168,11 +169,12 @@ def launch_bytes(entry, v, rows, tp, experts):
         return "head", M * 1024
     if entry in ("q4_qsa_attn", "q4_qsa_reduce", "attn_prep_kv8", "attn_prep") or entry.startswith("q4_qsa_"):
         kv = num(r"KV(\d+)", v, 2)
-        reqs = max(1, rows // 8)
         if entry == "q4_qsa_attn":   # each row its own list of up to LIST positions: int8 K and V with their scales
             return "QSA core", M * LIST * kv * (HEAD_DIM * 2 + 4) + M * 16 * HEAD_DIM * 2 * 2
-        if entry == "q4_qsa_score":
-            return "QSA core", reqs * 4096 * IDX_HEADS * IDX_DIM / 2
+        if entry == "q4_qsa_score":   # each request's int4 index keys of the depth once (a block of 4 positions: the
+            # nibbles and an fp32 scale a 64-dim group); a RUNS build scores every request of the list (runs of 4 rows)
+            reqs = rows // 4 if "_RUNS" in v else 1
+            return "QSA core", reqs * DEPTH // 4 * (IDX_DIM // 2 + IDX_DIM // 64 * 4)
         return "QSA core", M * 16 * HEAD_DIM * 2 * 2
     if "argmax" in entry:
         return "head", M * num(r"_N(\d+)", v, VOCAB) * 4
@@ -262,7 +264,7 @@ PROMPT = {
     "inkling-2-mini": dict(kind="ink", H=2304, layers=48, attn=8, q=24, kv=8, hd=128, window=1024, E=128, k=8, I=1152,
                            vocab=201024),
     "d1-omni-2b": dict(kind="lfm3", H=2048, layers=24, attn=11, conv=13, full=6, sliding=5, window=256, q=16, kv=4, hd=128,
-                       qkvg=3088, inter=7680, vocab=128000),
+                       qkvg=3088, inter=7680, vocab=128000, asked=52),
 }
 LFM3_LINEARS = {"conv_in": "conv in_proj (2048 -> 6144)", "qkvg": "q||k||v||gate (2048 -> 3088)",
                 "conv_out": "out_proj + o_proj (2048 -> 2048)", "o_proj": "out_proj + o_proj (2048 -> 2048)",
@@ -310,6 +312,12 @@ def prompt_work(name, n, chunk, tp, int8):
         K, V = gk * dh * 2, gv * dh * 2
         add(g, n * layers * gv * (2 * 64 * dh * 3 + 6 * dh * dh), "bf16", n * layers * (7 * K + 13 * V + 2 * gv * 4))
 
+    def prep(layers):   # the writer a row and layer: q, k and v's fp32 sums in; q out (int8 + its scale, or bf16), K and V
+        # into the cache (int8 + an fp16 scale a head, or bf16)
+        q, kv, hd = m["q"] // t, max(1, m["kv"] // t), m["hd"]
+        out = q * (hd + 4) + 2 * kv * (hd + 2) if int8 else (q + 2 * kv) * hd * 2
+        add("attention prep", 0.0, "bf16", n * layers * ((q + 2 * kv) * hd * 4 + out))
+
     def attention(g, layers, cap, kv_bytes, int8_scores):   # QK^T and PV over each row's positions, K and V once a chunk
         q, kv, hd = m["q"] // t, max(1, m["kv"] // t), m["hd"]
         f = 2 * q * hd * span(n, cap) * layers
@@ -330,6 +338,7 @@ def prompt_work(name, n, chunk, tp, int8):
             chunks * L * (E + 1) * 3 * H * I * 0.53 / t + n * L * H * 2 * 2)
         add("MoE glue", n * L * 2 * H * E, "bf16", n * L * (H * 2 + E * 4 * 2))
         gdn("GDN core", G)
+        prep(A)
         attention("attention core", A, m["budget"], 2, False)
         add("QSA indexer + select", 2 * m["idxh"] * m["idxd"] * span(n, n) / m["comp"] * A, "bf16",
             A * (span(n, n) / m["comp"] * 4 * 2 + n * m["budget"] * 4))
@@ -343,6 +352,7 @@ def prompt_work(name, n, chunk, tp, int8):
                                   (H, (2 * q * hd + 2 * kv * hd) // t, A), (q * hd // t, H, A),
                                   (H, 2 * I // t, L), (I // t, H, L)], lin, 1 if int8 else 0.5)
         gdn("GDN core", G)
+        prep(A)
         attention("attention core", A, n, 1 if int8 else 2, int8)
         add("norms, residual, SiLU", 0.0, "bf16", n * L * 2 * (H * 4 * 2 + H * 2))   # SiLU: the gate||up's epilogue
         add("PLE, embed", 0.0, "bf16", n * H * 2)
@@ -371,13 +381,21 @@ def prompt_work(name, n, chunk, tp, int8):
         add("attention core (full, set)", 4 * q * hd * n * n * F, "bf16", F * per_row)
         add("attention core (sliding 256)", 4 * q * hd * span(n, m["window"]) * S, "bf16", S * per_row)
         add("PLE, embed", 0.0, "bf16", n * H * 2 * 2)
-        add("head", 2 * H * m["vocab"], "bf16", H * m["vocab"] * 2 + m["vocab"] * 4)
+        # the head at the bench's asked ids (cli/d1.h kAsked): their embedding rows gathered (read and written), read
+        # by the GEMM, the slot's row in, fp32 logits out
+        add("head", 2 * H * m["asked"], "bf16", m["asked"] * H * 2 * 3 + H * 2 + m["asked"] * 4)
     else:
         q, kv, hd, E, k, I = m["q"], m["kv"], m["hd"], m["E"], m["k"], m["I"]
         linears("dense linears", [(H, (2 * q + 2 * kv) * hd // t, L), (q * hd // t, H, L)], "int8", 1)   # q, gate, k, v; o
         add("experts", n * L * k * 6 * H * I / t, lin,
             chunks * L * E * 3 * H * I * 0.6 / t + n * L * H * 2 * 2)
         add("MoE glue", n * L * 2 * H * E, "bf16", n * L * (H * 2 + E * 4 * 2))
+        # the prep a row and visit: q and relative read and written (fp32), k and v's projections in (fp32), K and V
+        # into the cache (the window visits bf16, the full ones int8 + an fp16 scale a head on the int8 pass)
+        qh, kvh, hd = q // t, kv // t, m["hd"]
+        full = 2 * kvh * (hd + 2) if int8 else 2 * kvh * hd * 2
+        add("attention prep", 0.0, "bf16",
+            n * (L * (qh * hd * 8 + qh * 16 * 8 + 2 * kvh * hd * 4) + (L - A) * 2 * kvh * hd * 2 + A * full))
         attention("attention core", L - A, m["window"], 2, False)
         attention("attention core", A, n, 1 if int8 else 2, int8)
         add("glue (mixes, controllers, norms)", 0.0, "bf16", n * L * H * 2 * 8)
@@ -398,7 +416,9 @@ def prompt_group(model, stage, entry):
         if stage.startswith("linear") or entry in ("pf_gemm", "pf_gemm_i8", "pf_gemm_small", "ink_quant_rot") or \
                 entry.startswith("pf_ink_"):
             return "dense linears"
-        if stage in ("window", "full") or entry.startswith("kol_pf_flash") or entry == "ink_qkv_prep":
+        if entry == "ink_qkv_prep":
+            return "attention prep"
+        if stage in ("window", "full") or entry.startswith("kol_pf_flash"):
             return "attention core"
         if entry in ("kol_route", "kol_pf_gather", "pf_moe_hist", "pf_moe_scan", "pf_moe_scatter", "pf_moe_gather_i8g",
                      "ink_prefill_moe_combine") or entry.startswith("pf_moe_"):
@@ -419,6 +439,8 @@ def prompt_group(model, stage, entry):
         return "GDN core"
     if entry.startswith("q4_qsa_"):
         return "QSA indexer + select"
+    if entry in ("attn_prep_kv8", "pf_attn_prep"):
+        return "attention prep"
     if entry.startswith(("pf_flash_attn", "q4_pf_sparse_attn", "pf_attn", "attn_prep", "pf_softmax")):
         return "attention core"
     if entry.startswith(("q4_hc_combine_norm", "q4_hc_up_act", "q4_hc_up_fin")):
@@ -658,6 +680,7 @@ def main():
     ap.add_argument("--experts", type=float, help="distinct routed experts a layer")
     ap.add_argument("--gbs", type=float, default=600.0)
     ap.add_argument("--list", type=int, default=2048, help="the positions a QSA row attends")
+    ap.add_argument("--depth", type=int, default=4096, help="the positions the QSA indexer scores (the prompt's length)")
     ap.add_argument("--cross-us", type=float, default=5.0,
                     help="a crossing's fixed cost (the P2P writes' latency, measured ~5 us)")
     ap.add_argument("--link-gbs", type=float, default=8.0, help="the P2P link's rate (measured 6.5-9 GB/s)")
@@ -682,8 +705,8 @@ def main():
     if a.model == "inkling-2-mini":
         return inkling(a)
     model = use_model(a.model)
-    global LIST
-    LIST = a.list
+    global LIST, DEPTH
+    LIST, DEPTH = a.list, a.depth
     lines = open(a.profile).read().splitlines()
     rx = re.compile(r"^launch (\d+)-row\s+([\d.]+) us\s+d(\d+) (\S+) (\S+) (\S+)")
     launches = [m.groups() for m in map(rx.match, lines) if m]

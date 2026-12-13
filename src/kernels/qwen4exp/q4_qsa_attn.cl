@@ -45,6 +45,18 @@
 // int8 scales) are the layer's whole cache of the KV page pool and a last argument `pages` maps its pages - list
 // position p is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The lists stay positions; every value read and
 // every order is the contiguous kernel's.
+//
+// **RUNS** (with KV_PAGED; undefined on every other command line): the list over several requests' runs in one launch
+// of the build at the list's rows (M). The segment table is two words after the other arguments: byte z of `run_r0`
+// is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, at most 4); row m is the
+// last run's whose first row is at or below it. Its Control (n_active) and page table are that request's - request 0's
+// the plain arguments, 1.. the three after them (q4_qsa_attn: ctrl1..3 then pages1..3; q4_qsa_reduce: ctrl1..3) - and
+// it runs while its row in the run is below the run's rows and its n_active; attn_q, the list, the partials, the gate and
+// attn_out are the list's rows. A work-group's code is the one-request kernel's at that row, so every row is bitwise
+// its request's own launch.
+#if defined(RUNS) && !defined(KV_PAGED)
+#error "q4_qsa_attn RUNS: the pool form (KV_PAGED)"
+#endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
@@ -198,6 +210,18 @@ inline uint n_rows(__global const uint* restrict ctrl) {
   const uint n = ctrl[CTRL_NACT];
   return n > M ? M : n;
 }
+#ifdef RUNS
+// row m's request in the segment table (header, RUNS)
+inline uint run_of(uint m, uint run_r0) {
+  uint z = 0;
+  for (uint i = 1; i < 4; ++i) {
+    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
+    if (r0 != 0 && m >= r0) z = i;
+  }
+  return z;
+}
+#define RUN_BYTE(w, z) (((w) >> (8 * (z))) & 0xFFu)
+#endif
 // List entries per slice: whole waves, at most TGT slices for any count <= LIST_ROW.
 inline uint slice_len(uint c) {
   uint p = (c + TGT - 1) / TGT;
@@ -213,6 +237,12 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 #ifdef KV_PAGED
                           , __global const uint* restrict pages
 #endif
+#ifdef RUNS
+                          , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
+                          __global const uint* restrict ctrl3, __global const uint* restrict pages1,
+                          __global const uint* restrict pages2, __global const uint* restrict pages3,
+                          const uint run_r0, const uint run_n
+#endif
                           ) {
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
@@ -220,7 +250,15 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   const uint lid = get_local_id(0);
   const uint sgid = lid / SG;
   const uint lane = lid % SG;
+#ifdef RUNS
+  const uint run_z = run_of(m, run_r0);   // the row's request, uniform (header, RUNS)
+  if (run_z == 1) ctrl = ctrl1, pages = pages1;
+  if (run_z == 2) ctrl = ctrl2, pages = pages2;
+  if (run_z == 3) ctrl = ctrl3, pages = pages3;
+  if (m - RUN_BYTE(run_r0, run_z) >= min(n_rows(ctrl), RUN_BYTE(run_n, run_z))) return;
+#else
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   __global const uint* restrict row = list + (size_t)m * LIST_ROW;
   const uint c = row[COUNT_W];
   const uint ppw = slice_len(c);
@@ -686,11 +724,24 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void q4_qsa_reduce(__global const uint* restrict ctrl, __global const float* restrict part,
                             __global const float* restrict attn_gate, __global const uint* restrict list,
-                            __global ushort* restrict attn_out) {
+                            __global ushort* restrict attn_out
+#ifdef RUNS
+                            , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
+                            __global const uint* restrict ctrl3, const uint run_r0, const uint run_n
+#endif
+                            ) {
   const uint h = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
+#ifdef RUNS
+  const uint run_z = run_of(m, run_r0);   // the row's request, uniform (header, RUNS)
+  if (run_z == 1) ctrl = ctrl1;
+  if (run_z == 2) ctrl = ctrl2;
+  if (run_z == 3) ctrl = ctrl3;
+  if (m - RUN_BYTE(run_r0, run_z) >= min(n_rows(ctrl), RUN_BYTE(run_n, run_z))) return;
+#else
   if (m >= n_rows(ctrl)) return;   // uniform
+#endif
   __local float hmx[TGT], hsm[TGT];
   const uint c = list[(size_t)m * LIST_ROW + COUNT_W];
   const uint ppw = slice_len(c);
