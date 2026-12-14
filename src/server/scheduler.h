@@ -137,6 +137,7 @@ struct SchedulerOptions {
   // under replica: prompt lookup inside a tap drafter per request (server.cc's lookup inside DFlash, one
   // request a card) - the drafter's window (BatchEngineIface::dflash_window); 0 = off. Not beside mtp_lookup or lookup.
   uint32_t dflash_lookup_window = 0;
+  bool reuse_prompt_kv = false;   // slots can rewind to any prefilled position
 };
 
 struct Finish {
@@ -232,7 +233,7 @@ class Job {
 };
 
 // Per slot: the scheduler's prefix-cache calls. PrefixSlots is the implementation
-// over PrefixCache; a null cache means reset() and a full prefill per request.
+// over PrefixCache. With no host store, only rewindable slots can reuse a prompt.
 struct SlotCacheIface {
   virtual ~SlotCacheIface() = default;
   // Positions of `prompt` the slot's resident session already holds (slot affinity).
@@ -335,11 +336,11 @@ class Scheduler {
   struct Impl;
   struct PrefillCall;   // one prefill call's requests and chunks
   void grant(const std::shared_ptr<Job>& job, uint32_t slot);
-  BatchEngineIface::Chunk next_chunk(const Job& job, bool cut);
+  BatchEngineIface::Chunk next_chunk(Job& job, bool cut);
   bool prefill_plan(PrefillCall& call);
   void pack_pass(PrefillCall& call);   // a pass engine's call over call.jobs (oldest first)
   void prefill_done(PrefillCall& call, std::exception_ptr error);
-  void peek_first(const std::shared_ptr<Job>& job);
+  void peek_pending(const std::shared_ptr<Job>& job, bool first);
   // The guard's close of the reasoning for requests whose on_token left force_due() true, after their step's runs are
   // consumed: `at_start` before the first id (budget 0).
   void force(const std::shared_ptr<Job>& job, bool at_start = false);

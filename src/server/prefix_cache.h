@@ -200,8 +200,22 @@ class PrefixCache {
   double promoted_ms_ = 0;
 };
 
-// The request path with the cache on; with budget 0 it is today's server:
-// reset() and a full prefill.
+// The final prompt id goes through decode, whose rounding can differ from prefill.
+// Reuse only ids prefilled on the previous request and always regenerate the new logits.
+uint32_t common_prefill(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& previous);
+
+// A short side request can overwrite just the start of a long prompt. Keep those rows
+// in the slot's unused tail and the rest in place. Only completed prompts populate ids.
+struct PromptKv {
+  static constexpr uint32_t kLong = 256;
+  std::vector<uint32_t> ids, saved;
+  uint32_t rows = 0;
+
+  uint32_t match(const std::vector<uint32_t>& prompt) const;
+  uint32_t begin(const std::vector<uint32_t>& prompt, uint32_t max_len, uint32_t max_tokens,
+                 const std::function<void(uint32_t rows, uint32_t restore_at)>& move);
+};
+
 class PrefixSession {
  public:
   // `disk`: the disk tier's directory and cap (null: no disk tier).
@@ -225,7 +239,8 @@ class PrefixSession {
   // Throws what the engine throws; the resident session is then unknown.
   // `defer_prompt_end` (without split_last): the prompt-end snapshot keeps its head image in the hook, its state and
   // KV wait for store_deferred() - which the caller makes before the first decode step, after the first id is out.
-  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false);
+  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
+               bool reuse_prompt_kv = false, uint32_t max_tokens = UINT32_MAX);
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written
@@ -242,6 +257,7 @@ class PrefixSession {
   EngineIface& engine_;
   std::unique_ptr<PrefixCache> cache_;
   std::vector<uint32_t> resident_;
+  PromptKv prompt_kv_;
   bool valid_ = false;
   const std::vector<uint32_t>* prompt_ = nullptr;   // the prompt being prefilled
   size_t head_at_ = 0;                  // the prompt-end hook's pos whose snapshot keeps the head (0: none)

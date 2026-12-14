@@ -197,6 +197,9 @@ struct EngineIface {
     return {step(s)};
   }
   virtual void truncate_to(uint32_t pos) { (void)pos; }
+  // Full attention only. Save the first rows at the end of the slot (restore_at == 0),
+  // or put them back and resume at restore_at, including the untouched rows in between.
+  virtual void move_prompt_kv(uint32_t /*rows*/, uint32_t /*restore_at*/) { unsupported<int>(); }
   // The drafts the last step_many(s, k) verified: k, or fewer when the engine's drafter stopped at a draft it was
   // unsure of (Inkling's DFlash 2: the walk's confidence). The policy learns from the drafts that were verified.
   virtual uint32_t drafted(uint32_t k) { return k; }

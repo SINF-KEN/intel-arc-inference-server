@@ -215,6 +215,7 @@ struct Scheduler::Impl {
   std::thread thread;
   // Tick thread only.
   std::vector<std::shared_ptr<Job>> slots;
+  std::vector<PromptKv> prompts;   // completed prompts on each rewindable slot
   std::set<uint32_t> eos;
   uint32_t n_slots = 0, max_len = 0;
   std::vector<uint32_t> slot_len;             // slot_max_len per slot
@@ -266,6 +267,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     impl_->max_len = std::max(impl_->max_len, impl_->slot_len.back());
   }
   impl_->slots.resize(impl_->n_slots);
+  if (opts_.reuse_prompt_kv) impl_->prompts.resize(impl_->n_slots);
   impl_->overlap = engine_.overlaps_prefill();
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     impl_->slot_card.push_back(impl_->overlap ? engine_.card_of(s) : 0);
@@ -465,6 +467,12 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
     if (avoid >= 0 && same_pool(s, static_cast<uint32_t>(avoid))) continue;
     if (only >= 0 && pair_of(s) != static_cast<uint32_t>(only)) continue;
     uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
+    if (opts_.reuse_prompt_kv) {
+      m = impl_->prompts[s].match(job.req.prompt);
+      // A shared chat header should not displace a long session while a slot is empty.
+      // Still reuse those rows at grant if this slot wins.
+      if (m < 32 && m + 1 < job.req.prompt.size() && impl_->prompts[s].ids.size() >= PromptKv::kLong) m = 0;
+    }
     // in a pool only a match that continues the slot's session counts - a shorter one (a shared first id)
     // would drop that session from the card for nothing, while a slot holding no pages is free.
     if (pooled(s) && m < cache_held(s)) m = 0;
@@ -473,7 +481,8 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
       busy_running = std::min(busy_running, running_on[pair_of(s)]);
       continue;
     }
-    const uint32_t h = pooled(s) ? engine_.pages_held(s) : cache_ ? cache_->held(s) : 0;   // pages held
+    uint32_t h = pooled(s) ? engine_.pages_held(s) : cache_held(s);
+    if (opts_.reuse_prompt_kv) h = uint32_t(impl_->prompts[s].ids.size() + impl_->prompts[s].saved.size());
     // with a pool a card's room is its free pages, not its free slots.
     const uint32_t f = pooled(s) ? engine_.card_pages_free(impl_->slot_card[s]) : free_on[pair_of(s)];
     const uint32_t r = running_on[pair_of(s)];
@@ -581,8 +590,16 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
       const uint32_t m = cache_ ? cache_->match(slot, job->req.prompt) : 0;
       if (!cache_ || m < cache_held(slot)) evict(slot, m);
     }
-    if (cache_) restart = cache_->begin(slot, job->req.prompt);
-    else engine_.reset(slot);
+    if (cache_) {
+      restart = cache_->begin(slot, job->req.prompt);
+    } else {
+      if (opts_.reuse_prompt_kv) {
+        restart = impl_->prompts[slot].begin(job->req.prompt, impl_->slot_len[slot], job->max_tokens,
+                                             [&](uint32_t rows, uint32_t at) { engine_.move_prompt_kv(slot, rows, at); });
+      }
+      if (restart) engine_.truncate_to(slot, restart);
+      else engine_.reset(slot);
+    }
     // the reservation the admission made room for (tick: reserve_upto) - a restore onto shared pages may
     // need one more, its first write's private copy: idle sessions on the card make it.
     const uint32_t upto = reserve_upto(*job, slot);
@@ -645,6 +662,10 @@ void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, s
       } catch (const std::exception&) {
       }
     }
+    if (opts_.reuse_prompt_kv) {
+      if (reason == Finish::Stop || reason == Finish::Length) impl_->prompts[slot].ids = std::move(job->req.prompt);
+      else impl_->prompts[slot] = {};
+    }
     impl_->slots[slot] = nullptr;
     impl_->ended[slot] = ++impl_->ends;
     std::lock_guard<std::mutex> lock(impl_->mu);
@@ -665,17 +686,18 @@ void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, s
 // The next prefill call's chunk for a prefilling request: up to len (or len - 1 under
 // split-last, then the replay of the last id), cut by the engine's rule when it has one,
 // else at `chunk` when `cut` (Interleave while rows decode); at most prefill_rows when set.
-BatchEngineIface::Chunk Scheduler::next_chunk(const Job& j, bool cut) {
+BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   const uint32_t len = static_cast<uint32_t>(j.req.prompt.size());
   const uint32_t slot = static_cast<uint32_t>(j.slot);
   const uint32_t end = j.split ? len - 1 : len;
-  if (j.prefilled >= end) return {slot, j.req.prompt.data() + len - 1, 1, true, true, &j.req.sampling};
+  if (j.prefilled >= end) return {slot, j.req.prompt.data() + len - 1, 1, true, true, &j.req.sampling, &j.rng};
   uint32_t n = end - j.prefilled;
   const uint32_t engine_cut = engine_.prefill_cut(slot, j.prefilled, n);
   if (engine_cut != 0) n = std::min(n, engine_cut);
-  else if (cut && opts_.chunk != 0) n = std::min(n, opts_.chunk);
+  else if (cut && opts_.chunk != 0) n = std::min(n, engine_.interleave_rows(opts_.chunk));
   if (opts_.prefill_rows != 0) n = std::min(n, opts_.prefill_rows);
-  return {slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false, &j.req.sampling};
+  return {slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false, &j.req.sampling,
+          &j.rng};
 }
 
 bool Scheduler::prefill_plan(PrefillCall& call) {
@@ -831,32 +853,34 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
     if (!c.last) continue;
     j->state = Job::State::Decoding;
     if (j->max_tokens == 0) finish(j, Finish::Length);
-    else peek_first(j);
+    else peek_pending(j, /*first=*/true);
   }
 }
 
-// server.cc's generate_tail: the prompt's last chunk left the first id pending. It goes through the per-id
-// rules - and out through on_token - now, before the first step; that step returns it first and the round consumes it
-// as before (fed, counted), so the engine and the cache get the same calls in the same order. An id that ends the
-// request still waits for that step: the slot holds it, as the serial server's session does.
-void Scheduler::peek_first(const std::shared_ptr<Job>& j) {
-  if (j->req.force_due && j->req.force_due()) {   // thinking budget 0: the close of the reasoning comes first
+// Emit the first id before the first step. A prompt-only cache can also emit the
+// last pending id without a step, since its KV and successor are never read.
+void Scheduler::peek_pending(const std::shared_ptr<Job>& j, bool first) {
+  if (first && j->req.force_due && j->req.force_due()) {
     force(j, /*at_start=*/true);
     if (j->finished_ || j->state != Job::State::Decoding) return;
   }
   try {
-    j->first = engine_.pending_id(static_cast<uint32_t>(j->slot), j->req.sampling);
-    if (!j->first) return;
-    const uint32_t id = *j->first;
-    if (impl_->eos.contains(id) && !j->req.ignore_eos && j->req.min_tokens == 0) {
-      j->first_ends = Finish::Stop;
-      return;
+    const auto pending = engine_.pending_id(static_cast<uint32_t>(j->slot), j->req.sampling);
+    if (first) j->first = pending;
+    if (!pending) return;
+    const uint32_t id = *pending;
+    std::optional<Finish::Reason> end;
+    if (impl_->eos.contains(id) && !j->req.ignore_eos && j->fin.completion_tokens >= j->req.min_tokens) {
+      end = Finish::Stop;
+    } else {
+      ++j->fin.completion_tokens;
+      if (impl_->lookup && opts_.lookup_history != 0) j->out.push_back(id);
+      if (impl_->pool) j->kept.push_back(id);
+      if (j->req.on_token && !j->req.on_token(id)) end = Finish::Stop;
+      else if (j->steps + 1 >= j->max_tokens) end = Finish::Length;
     }
-    ++j->fin.completion_tokens;
-    if (impl_->lookup && opts_.lookup_history != 0) j->out.push_back(id);
-    if (impl_->pool) j->kept.push_back(id);
-    if (j->req.on_token && !j->req.on_token(id)) j->first_ends = Finish::Stop;
-    else if (j->max_tokens <= 1) j->first_ends = Finish::Length;
+    if (opts_.reuse_prompt_kv && end) finish(j, *end);
+    else j->first_ends = end;
   } catch (const std::exception& error) {
     finish(j, Finish::Error, error.what());
   }
@@ -876,7 +900,7 @@ void Scheduler::force(const std::shared_ptr<Job>& j, bool at_start) {
       finish(j, Finish::Length);
       return;
     }
-    engine_.prefill({BatchEngineIface::Chunk{slot, ids.data(), n, true, true, &j->req.sampling}});
+    engine_.prefill({BatchEngineIface::Chunk{slot, ids.data(), n, true, true, &j->req.sampling, &j->rng}});
     (void)engine_.pending_id(slot, j->req.sampling);   // a sampled request draws its next id from the replay's row now
     // before the first id the peek that follows is the first step: the steps taken before it grow with the close
     if (at_start) j->granted_steps += n;
@@ -1217,9 +1241,17 @@ bool Scheduler::decode_round() {
   std::vector<std::shared_ptr<Job>> jobs;
   std::vector<BatchEngineIface::Row> rows;
   const std::vector<bool> busy = chunk_on_card();
+  bool finished = false;
   for (std::shared_ptr<Job> j : impl_->slots) {   // a copy: grow() may finish the job and empty its slot
     if (!j || j->state != Job::State::Decoding || busy[impl_->slot_card[static_cast<uint32_t>(j->slot)]]) continue;
     const uint32_t slot = static_cast<uint32_t>(j->slot);
+    if (opts_.reuse_prompt_kv && j->steps != 0 && j->steps + 1 == j->max_tokens) {
+      peek_pending(j, /*first=*/false);
+      if (j->finished_) {
+        finished = true;
+        continue;
+      }
+    }
     if (pooled(slot) && !grow(j, engine_.pos(slot) + 1)) continue;   // the page the step writes
     jobs.push_back(j);
     rows.push_back({slot, &j->req.sampling, &j->rng});
@@ -1229,7 +1261,7 @@ bool Scheduler::decode_round() {
       jobs.erase(jobs.begin() + std::ptrdiff_t(i));
       rows.erase(rows.begin() + std::ptrdiff_t(i));
     }
-  if (rows.empty()) return false;
+  if (rows.empty()) return finished;
   std::vector<uint32_t> ids;
   std::vector<std::string> failed(rows.size());
   try {
