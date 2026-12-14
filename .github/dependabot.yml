@@ -1,0 +1,39 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /src/tokenizer/rs
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: all
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /tools/oracle
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: all
+    groups:
+      oracle:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /tools/oracle
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]

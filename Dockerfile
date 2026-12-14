@@ -22,7 +22,6 @@
 #   mount the cache as above. The server listens on port 8000. The entrypoint is b70-serve, so the arguments after
 #   the image name are the model and its flags.
 
-ARG UBUNTU=ubuntu:26.04
 ARG GCC_VERSION=16.2.0
 ARG RUST_VERSION=1.93.1
 
@@ -30,7 +29,7 @@ ARG RUST_VERSION=1.93.1
 # Built from the GNU source tarball with the configuration of the development box. No distribution ships GCC 16.2
 # yet and the build needs it (C++26 with -freflection and contracts). It installs as /usr/local/bin/g++-16.2, the
 # path the top-level CMakeLists.txt looks for.
-FROM ${UBUNTU} AS gcc
+FROM ubuntu:26.04 AS gcc
 ARG GCC_VERSION
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl xz-utils bzip2 file flex bison texinfo \
@@ -45,7 +44,7 @@ RUN mkdir build && cd build \
 
 # ---- Toolchain -----------------------------------------------------------------------------------------------------
 # Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
-FROM ${UBUNTU} AS toolchain
+FROM ubuntu:26.04 AS toolchain
 ARG RUST_VERSION
 # Intel's compute stack from the graphics PPA, pinned to what the development box runs: compute runtime
 # 26.40.40196.15 (ocloc and the Level Zero driver, which pull in the matching IGC) and Level Zero loader 1.34.0.
@@ -76,7 +75,7 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
     && cmake --build build -j"$(nproc)"
 
 # ---- Runtime -------------------------------------------------------------------------------------------------------
-FROM ${UBUNTU} AS runtime
+FROM ubuntu:26.04 AS runtime
 # libssl3t64 (libssl.so.3) and ca-certificates: b70-serve's new-version check (HTTPS to api.github.com, verified
 # against the system CA store). ca-certificates already pulls libssl3t64 in through openssl; named so it stays.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
