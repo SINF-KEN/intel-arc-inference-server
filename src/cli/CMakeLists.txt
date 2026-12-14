@@ -63,6 +63,12 @@ if(TARGET b70-serve)
   target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime)
 endif()
 
+# Qwen3-8B (Qwen3ForCausalLM, e.g. Goedel-Prover-V2-8B)
+target_link_libraries(b70-decode PRIVATE b70_qwen3_runtime)
+if(TARGET b70-serve)
+  target_link_libraries(b70-serve PRIVATE b70_qwen3_runtime)
+endif()
+
 # Static reflection (P2996 + P3394 annotations, cli/flags.h): each binary's flags are one struct.
 target_compile_options(b70-decode PRIVATE -freflection)
 if(TARGET b70-serve)
