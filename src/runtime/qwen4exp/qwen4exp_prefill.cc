@@ -7,6 +7,7 @@
 #include <tuple>
 #include <utility>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -2102,7 +2103,8 @@ void Q4LendState::append_batch() {
   const uint32_t slot = (head_ + inflight_) % 2;
   ev->host_reset(slot);
   size_t bytes = 0;
-  for (; next_ < copies.size() && bytes < kLendBatchBytes; ++next_) {
+  static const size_t batch = std::getenv("B70_Q4_SMALL_BATCH") ? size_t(32) << 20 : kLendBatchBytes;
+  for (; next_ < copies.size() && bytes < batch; ++next_) {
     const Copy& c = copies[next_];
     if (c.cls >= 4 - level_) continue;   // in place: the table's level holds it
     ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));

@@ -6,6 +6,8 @@ through `b70-serve` unless a row says otherwise. How the sets are built and time
 
 **Prefill** is the model reading your prompt, **decode** is the model writing its answer
 
+For the single-card Qwen4-35B-A3B offload experiments, see [Arc B580 placement and routing](qwen4-b580.md).
+
 Served decode since 1.6.1 is measured with BetterBench (below). The code / prose / tool-call tables further down
 (Qwen3.8-Flash-Next's MTP rows among them) and the served prefill tables come from the repository's own sets
 (`tools/bench/served_bench.py`) and llama-benchy and are not re-measured with BetterBench.
@@ -811,10 +813,20 @@ this path. Qwen3.8 and Qwen4 already use fused SiLU for the corresponding slab w
 snapshot, recurrent or paged state cannot use Qwen3's in-place prompt rewind unchanged.
 
 Use the same client and sources for both servers, as above. The interrupted run checks the return and
-edited prefix lengths as well as output IDs.
+edited prefix lengths as well as output IDs. The optional NumPy probe reads the checkpoint and the generated
+IDs on the CPU.
 
 ```sh
 python3 tools/bench/qwen3_prefix.py --pid "$PID" --interrupted > before.json
 # Start the updated server and use its PID.
 python3 tools/bench/qwen3_prefix.py --pid "$PID" --interrupted --reference before.json > after.json
+python3 tools/probe/qwen3_bfp.py "$HOME/models/goedel-prover-v2-8b-w4g64" before.json
 ```
+
+**Block floating point.** The probe reconstructs first-layer RMSNorm inputs to the query projection.
+It truncates to signed eight-bit mantissas with one exponent per 64 values. The eight signed bit-plane
+contributions reproduced the integer dot products exactly across 7,808 groups. A packed row would take
+4,160 bytes versus 8,192 in bf16. Relative L2 error was 2.90% on activations and 1.15% on the first query
+head, including applying the weight scales after each group dot product. This is a precision check on
+one head. It gives no device timing or model-level accuracy estimate. Production activation precision
+is unchanged.
