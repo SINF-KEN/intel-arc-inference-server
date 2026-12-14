@@ -357,8 +357,8 @@ void usage() {
              "  (the repo id, or the directory's). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
-             "  is refused at startup, naming why. Cards: Intel Arc Pro B70 or B65. Two cards must be\n"
-             "  the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
+             "  is refused at startup, naming why. Cards: Intel Arc Pro B70, B65 or Intel Arc B580. Two cards must\n"
+             "  be the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
              "\n"
              "{}",
              cli::flags::help<Flags>(18));

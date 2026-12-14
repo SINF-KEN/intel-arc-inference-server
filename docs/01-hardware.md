@@ -41,6 +41,11 @@ The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This en
 on a B65. Two visible cards must be the same model and have peer access in both directions. To use a single
 card in a mixed system, select it with `ZE_AFFINITY_MASK`.
 
+## Arc B580
+
+The Intel Arc B580 (`0xE20B`, Battlemage G21) is recognized as an untested card. Because the default CMake
+kernel target is `bmg-g31`, build with `-DB70_OCLOC_DEVICE=bmg-g21` when targeting a B580 directly.
+
 ## Memory bandwidth
 
 Bandwidth matters more than anything else here, because generating one token means reading every weight once

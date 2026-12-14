@@ -46,9 +46,12 @@ inline Hardware hardware_gate() {
   if (hw.experimental)
     std::println(stderr, "warning: Intel Arc Pro B60 support is experimental (ALLOW_B60_EXPERIMENT=1): not yet properly "
                          "tested; it runs the same kernels as the B65. No guarantees - at your own risk");
-  if (hw.untested)
-    std::println(stderr, "note: this engine is tuned and tested on the Intel Arc Pro B70; the B65 runs the same "
-                         "kernels but has not been tested");
+  if (hw.untested) {
+    const CardModel* m = hw.gpus.empty() ? nullptr : card_model(hw.gpus[0].device_id);
+    const char* name = m ? m->name : "this card";
+    std::println(stderr, "note: this engine is tuned and tested on the Intel Arc Pro B70; the {} runs the same "
+                         "kernels but has not been tested", name);
+  }
   return hw;
 }
 
