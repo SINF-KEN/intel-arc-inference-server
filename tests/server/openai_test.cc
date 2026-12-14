@@ -360,7 +360,7 @@ int main() {
     CHECK(on.temperature == 0.7f && !on.greedy);
   }
   {
-    // The model's sampling defaults reach a request that names none; a seed is the request's alone.
+    // The server's sampling defaults reach a request that names none, its seed too; a field the request names wins.
     server::Sampling d;
     d.greedy = false;
     d.temperature = 0.6f;
@@ -370,8 +370,9 @@ int main() {
     d.seed = 9;
     const server::Request q = server::parse_request(R"({"prompt":"p"})", false, d);
     CHECK(!q.sampling.greedy && q.sampling.temperature == 0.6f && q.sampling.top_k == 7 && q.sampling.top_p == 0.5f);
-    CHECK(!q.sampling.has_seed && q.sampling.seed == 0);
-    CHECK(server::parse_request(R"({"prompt":"p","temperature":0})", false, d).sampling.greedy);
+    CHECK(q.sampling.has_seed && q.sampling.seed == 9);
+    const server::Request own = server::parse_request(R"({"prompt":"p","temperature":0,"seed":3})", false, d);
+    CHECK(own.sampling.greedy && own.sampling.seed == 3);
   }
 
   // The bytes of every body and chunk (keys sorted: nlohmann::json's object order).

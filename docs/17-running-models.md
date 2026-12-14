@@ -41,6 +41,13 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
+| `--temperature T` | the model's | the sampling temperature of the requests that name none; `0` is greedy. A request's own `temperature` wins |
+| `--top-k K` | the model's | the top-k of the requests that name none (`0`: no cap). A request's own `top_k` wins |
+| `--top-p P` | the model's | the top-p (nucleus) of the requests that name none, in `(0, 1]`. A request's own `top_p` wins |
+| `--presence-penalty P` | the model's | the presence penalty of the requests that name none, in `[-2, 2]`. A request's own wins |
+| `--frequency-penalty P` | the model's | the frequency penalty of the requests that name none, in `[-2, 2]`. A request's own wins |
+| `--repetition-penalty P` | the model's | the repetition penalty of the requests that name none, `> 0`. A request's own wins |
+| `--seed N` | none | the seed of the requests that name none, so two runs write the same text. A request's own `seed` wins |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
@@ -94,7 +101,9 @@ Point opencode, or any other OpenAI-compatible client, at `http://<host>:8000/v1
 repo id (or the snapshot directory's name) and answers to any model name in a request.
 A request without `temperature`, `top_p` or `top_k` samples with the model's `generation_config.json` defaults
 (printed at startup); a request's own fields win, and `"temperature": 0` is greedy. A field the file does not name
-takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0.
+takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0. `--temperature`, `--top-k`, `--top-p`,
+`--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` and `--seed` set the server's defaults for the
+requests that name none; a request's own field still wins.
 
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
 vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), or any repetition,
