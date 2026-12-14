@@ -7,4 +7,4 @@
 # The image (tools/oracle/requirements.txt) carries tokenizers 0.23.3, huggingface_hub 2.5.0 and safetensors 0.8.0,
 # all inside those bounds, so the site holds transformers alone: a huggingface_hub copied into it would shadow the
 # image's and import httpx, which the image does not have.
-transformers==5.19.0
+transformers==5.27.0
