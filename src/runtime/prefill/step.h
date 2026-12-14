@@ -14,6 +14,7 @@
 
 namespace runtime::prefill {
 
+class Bf16Stream;
 class Int8State;   // runtime/prefill/int8.h, h8 path
 
 // ONE chunk of at most `s.chunk_cap()` positions, at absolute position
@@ -80,12 +81,26 @@ struct PassRun {
   const PrefillSlot* slot = nullptr;
   const PrefillTaps* taps = nullptr;
 };
+// Optional capture of per-layer GDN (qkvz_partials, ab_out) inputs during a short
+// speculative verify pass so partial rejection can replay only gdn_chunk (~1.5 ms)
+// from a single pre-verify state backup without re-running any weight GEMMs.
+struct GdnRecord {
+  void* qkvz = nullptr;
+  size_t qkvz_layer_bytes = 0;
+  void* ab = nullptr;
+  size_t ab_layer_bytes = 0;
+};
 void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t max_len,
                std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
-               l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q)
+               l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
+               Bf16Stream* stream = nullptr, const GdnRecord* gdn_rec = nullptr)
+  pre(!stream || backend == PrefillBackend::L0)
   pre((q != nullptr) == (backend == PrefillBackend::L0Int8))
   pre(!runs.empty() && runs.front().row0 == 0)
   pre(size_t(runs.back().row0) + runs.back().rows <= s.chunk_cap());
+void replay_gdn_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
+                       uint32_t pos, uint32_t rows, const GdnRecord& rec,
+                       l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem);
 void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
                 uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C,
                 l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
@@ -180,7 +195,7 @@ void step_tp_mtp_kv(Context& cx, KernelCache& kc, PrefillScratch& s, const loade
 // written there (step_mtp_kv normalises every row); the two norm launches are skipped
 // and lm_head reads it. Null is the walk above, unchanged.
 void step_head(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
-               void* ctrl, uint32_t last_row, const void* normed_row = nullptr);
+               void* ctrl, uint32_t last_row, const void* normed_row = nullptr, const void* lm_packed = nullptr);
 // step_head's final norm of row `row` alone (its two launches), into `out` (bf16 [hidden]) - for a head that runs
 // later from `normed_row` (a pass's ending runs: Engine::prefill_runs).
 void step_head_norm(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t row,
