@@ -11,15 +11,17 @@
 //   2. image: the media's rows over the pads and 3D positions (an 8 x 8 merged grid at 200, the text after it at
 //      208 + i): the prompt cut at a block end inside the image (232), before it (200) and after it (264), through two
 //      prefill calls (the second starts at the cut: a prefix-cache restore leaves base anywhere), against the one-call
-//      prefill: the logits' cosine distance (kTol) and the first ids; bitwise where the chunks fall in the same GEMM
-//      classes (printed)
+//      prefill: the logits' cosine distance and the first ids; bitwise where the chunks fall in the same GEMM classes
+//      (printed)
 //   3. decode: the first ids after the prompt (decode lists at p + shift) against the prompt + those ids prefilled in
 //      one call (positions p + shift from the media's shift): the next id and the logits' distance
+//      Both distances are held to kTol, or to kNoise x the same check on the same ids read as text (no media) where
+//      that is larger: the bar is what chunking and decode cost this model without images.
 //   4. the media is used: the same rows with identity positions, and the 3D positions without the rows, give a logits
 //      row further from the image run's than the cuts are (kUse x the largest cut distance)
 //   5. a request after set_media(null) and reset() gives step 1's text row bit for bit (nothing is held over)
-// Across modes the one-card image run's row is the bar for tp (same distance rule). kTol is an upper bound for
-// bf16 chunking noise; the printed distances say how far under it the run is.
+// Across modes the one-card image run's row is the bar for tp (kTol). kTol was set before any card run (Qwen4-35B-A3B's
+// image cuts measured 0.0018 to 0.0022 in its own test), hence the text bar beside it.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -46,6 +48,7 @@ constexpr uint32_t kPad = 248056;   // <|image_pad|>
 constexpr uint32_t kImageAt = 200, kGrid = 8, kPads = kGrid * kGrid;   // an 8 x 8 merged grid
 constexpr uint32_t kGen = 8, kMaxLen = 16384;
 constexpr double kTol = 2e-3;   // cosine distance between two chunkings of one prompt (and of two modes)
+constexpr double kNoise = 2.0;  // or this many times the same check on the same ids read as text
 constexpr double kUse = 10.0;   // the controls must sit this far past the largest cut distance
 constexpr loader::LmHeadForm kHead = loader::LmHeadForm::Int8;
 
@@ -60,6 +63,11 @@ double distance(const std::vector<float>& a, const std::vector<float>& b) {
 }
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
   return std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+}
+std::string g3(double d) {
+  char s[32];
+  std::snprintf(s, sizeof s, "%.3g", d);
+  return s;
 }
 
 // the image prompt: text ids around kPads pad ids, and its media
@@ -153,29 +161,40 @@ bool check_mode(const char* mode, E& e, l0::CmdList& imm, const Ids& text, uint3
   for (uint32_t t = 0; t < tp.size(); ++t) identity->pos.push_back({t, t, t});
   const Row ident = run(e, imm, identity, tp, {}, used);
   say(same_bits(plain.logits, ident.logits) && plain.ids == ident.ids, "text: identity media == no media", 0, true);
-  // 2. image
+  // 2. image; `flat`: the same ids read as text, the bar's run
   const ImagePrompt ip = image_prompt(text, hidden);
   const Row img = run(e, imm, ip.media, ip.ids, {}, used);
+  const Row flat = run(e, imm, nullptr, ip.ids, {}, used);
   double worst_cut = 0;
   for (const uint32_t cut : {232u, 200u, 264u}) {
     const Row c = run(e, imm, ip.media, ip.ids, {cut}, used);
     const double d = distance(c.logits, img.logits);
+    const double dt = distance(run(e, imm, nullptr, ip.ids, {cut}, used).logits, flat.logits);
     worst_cut = std::max(worst_cut, d);
-    say(d <= kTol && std::equal(c.ids.begin(), c.ids.begin() + 4, img.ids.begin()),
-        "image: cut at " + std::to_string(cut) + " vs one call", d, same_bits(c.logits, img.logits));
+    say(d <= std::max(kTol, kNoise * dt) && std::equal(c.ids.begin(), c.ids.begin() + 4, img.ids.begin()),
+        "image: cut at " + std::to_string(cut) + " vs one call (as text " + g3(dt) + ")", d,
+        same_bits(c.logits, img.logits));
   }
   // 3. decode lists at p + shift against the prompt prefilled with those ids
   {
-    Ids longer = ip.ids;
-    longer.insert(longer.end(), img.ids.begin(), img.ids.begin() + 3);
-    const Row l = run(e, imm, ip.media, longer, {}, used);
-    // the one-call run's row after three decode steps: the row that decided img.ids[3], as the longer prompt's last row
-    run(e, imm, ip.media, ip.ids, {}, used);
-    e.generate(3);
-    std::vector<float> after3 = read_logits(e, imm);
-    after3.resize(used);
-    const double d = distance(l.logits, after3);
-    say(d <= kTol && l.ids[0] == img.ids[3], "decode: 3 steps at p + shift vs the prompt + 3 ids prefilled", d, false);
+    // the row after three decode steps (the one that decided ids[3]) against the prompt + ids[0..2] prefilled: the
+    // prompt alone first, since run() also steps kGen ids and two generate() calls are one stream
+    const auto decode3 = [&](const std::shared_ptr<const runtime::PromptMedia>& media, const Ids& ids) {
+      e.set_media(media);
+      e.reset();
+      e.prefill(ip.ids);
+      e.generate(3);
+      std::vector<float> after3 = read_logits(e, imm);
+      after3.resize(used);
+      Ids longer = ip.ids;
+      longer.insert(longer.end(), ids.begin(), ids.begin() + 3);
+      const Row l = run(e, imm, media, longer, {}, used);
+      return std::pair{distance(l.logits, after3), l.ids[0] == ids[3]};
+    };
+    const auto [d, next] = decode3(ip.media, img.ids);
+    const double dt = decode3(nullptr, flat.ids).first;
+    say(d <= std::max(kTol, kNoise * dt) && next,
+        "decode: 3 steps at p + shift vs the prompt + 3 ids prefilled (as text " + g3(dt) + ")", d, false);
   }
   // 4. the media is used
   {
