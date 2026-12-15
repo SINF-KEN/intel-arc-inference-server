@@ -314,9 +314,7 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
 
   Request out;
   out.chat = chat;
-  out.sampling = defaults;
-  out.sampling.has_seed = false;
-  out.sampling.seed = 0;
+  out.sampling = defaults;   // the server's defaults, a field the body names replacing its own
   Head head;
   json_struct::read(request, head, invalid);
   out.model = head.model.value_or("");
