@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
   if (gpus >= 2) d1 = std::make_unique<l0::Context>(d0, 1u);
   const bool peers = d1 && d0.can_access_peer(*d1) && d1->can_access_peer(d0);
   if (modes.empty()) modes = peers ? std::vector<std::string>{"one", "tp"} : std::vector<std::string>{"one"};
-  const Ids src = golden::read_ids("tests/golden/prompts/prose.ids");
+  const Ids src = golden::read_ids("tests/golden/prompts/long.ids");   // 2,820 ids; the image prompt takes 400
   CHECK(src.size() >= 400);
   bool ok = true;
   Row one_card;
