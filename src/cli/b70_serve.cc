@@ -12,8 +12,6 @@
 
 #include <csignal>
 #include <cstdlib>
-#include <cmath>
-#include <cfloat>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -297,21 +295,11 @@ struct Flags {
                "answers (llama.cpp's flag; a request's reasoning_budget_tokens, thinking_budget_tokens or\n"
                "thinking_token_budget wins). -1: no cap, 0: no reasoning at all.")]]
   std::string reasoning_budget = "-1";
-  [[=Help("T", "the sampling temperature of the requests that name none; 0 is greedy. A request's own\n"
-               "temperature wins.")]]
-  Arg<std::string> temperature;
-  [[=Help("K", "the top-k of the requests that name none (0: no cap). A request's own top_k wins.")]]
-  Arg<uint32_t> top_k;
-  [[=Help("P", "the top-p (nucleus) of the requests that name none, in (0, 1]. A request's own top_p wins.")]]
-  Arg<std::string> top_p;
-  [[=Help("P", "the presence penalty of the requests that name none, in [-2, 2]. A request's own wins.")]]
-  Arg<std::string> presence_penalty;
-  [[=Help("P", "the frequency penalty of the requests that name none, in [-2, 2]. A request's own wins.")]]
-  Arg<std::string> frequency_penalty;
-  [[=Help("P", "the repetition penalty of the requests that name none, > 0. A request's own wins.")]]
-  Arg<std::string> repetition_penalty;
-  [[=Help("N", "the seed of the requests that name none (reproducible). A request's own seed wins.")]]
-  Arg<std::string> seed;
+  [[=Help("JSON", "vLLM's flag: sampling defaults over the model's generation_config.json, e.g.\n"
+                  "'{\"temperature\": 0.6, \"top_p\": 0.95, \"top_k\": 20, \"presence_penalty\": 1.5}' (also\n"
+                  "min_p, repetition_penalty, frequency_penalty). A request's own fields win. Any penalty, or\n"
+                  "top_k above 64, reads each token's whole vocabulary row back: slower decode.")]]
+  std::string override_generation_config;
   [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
                     "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
@@ -401,90 +389,33 @@ std::vector<uint32_t> eos_ids(const std::string& snapshot_dir) {
   }
 }
 
-// The sampling flags' values, parsed and checked as the request's fields are (server/openai.cc's rules).
-double flag_number(const char* flag, const std::string& v) {
-  char* end = nullptr;
-  const double d = std::strtod(v.c_str(), &end);
-  if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(d))
-    throw std::runtime_error(std::string(flag) + " expects a number, got '" + v + "'");
-  return d;
-}
-
-uint64_t flag_seed(const char* flag, const std::string& v) {
-  if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos)
-    throw std::runtime_error(std::string(flag) + " expects a non-negative integer, got '" + v + "'");
-  try {
-    return std::stoull(v);
-  } catch (const std::out_of_range&) {
-    throw std::runtime_error(std::string(flag) + " is out of range: " + v);
-  }
-}
-
-// The sampling flags over the generation_config's defaults: each field the flag names replaces the file's, a request's
-// own field still winning. Checked as the request's fields are. True when a flag that decides what a request samples
-// with was given (--seed alone does not: a greedy server never draws).
-bool sampling_flags(server::Sampling& s, const Flags& f) {
-  const bool any = f.temperature.given || f.top_k.given || f.top_p.given || f.presence_penalty.given ||
-                   f.frequency_penalty.given || f.repetition_penalty.given;
-  if (f.temperature.given) {
-    const double t = flag_number("--temperature", f.temperature.value);
-    if (t < 0.0)
-      throw std::runtime_error("--temperature expects a non-negative number, got '" + f.temperature.value + "'");
-    s.temperature = float(t);
-    s.greedy = s.temperature == 0.0f;
-  }
-  if (f.top_k.given) s.top_k = f.top_k.value;
-  if (f.top_p.given) {
-    const double p = flag_number("--top-p", f.top_p.value);
-    if (p <= 0.0 || p > 1.0)
-      throw std::runtime_error("--top-p expects a number in (0, 1], got '" + f.top_p.value + "'");
-    s.top_p = float(p);
-  }
-  if (f.presence_penalty.given) {
-    const double p = flag_number("--presence-penalty", f.presence_penalty.value);
-    if (p < -2.0 || p > 2.0)
-      throw std::runtime_error("--presence-penalty expects a number in [-2, 2], got '" + f.presence_penalty.value + "'");
-    s.presence_penalty = float(p);
-  }
-  if (f.frequency_penalty.given) {
-    const double p = flag_number("--frequency-penalty", f.frequency_penalty.value);
-    if (p < -2.0 || p > 2.0)
-      throw std::runtime_error("--frequency-penalty expects a number in [-2, 2], got '" + f.frequency_penalty.value + "'");
-    s.frequency_penalty = float(p);
-  }
-  if (f.repetition_penalty.given) {
-    const double p = flag_number("--repetition-penalty", f.repetition_penalty.value);
-    if (p <= 0.0 || p > FLT_MAX)
-      throw std::runtime_error("--repetition-penalty expects a finite number > 0, got '" + f.repetition_penalty.value + "'");
-    s.repetition_penalty = float(p);
-  }
-  if (f.seed.given) {
-    s.seed = flag_seed("--seed", f.seed.value);
-    s.has_seed = true;
-  }
-  return any;
-}
-
-// Every model's sampling defaults: its generation_config.json's (greedy when the file does not ask to sample), over the
-// sampling flags. A request's own temperature / top_p / top_k / penalties / seed win; "temperature": 0 is greedy.
-// Printed at startup.
+// Every model's sampling defaults: its generation_config.json's (greedy when the file does not ask to sample), then
+// --override-generation-config's fields over them (vLLM's order). A request's own fields win; "temperature": 0 is
+// greedy. Printed at startup.
 server::Sampling generation_defaults(const std::string& snapshot_dir, const Flags& f) {
   server::Sampling s;
+  const bool over = !f.override_generation_config.empty();
   try {
     s = server::generation_sampling(generation_config(snapshot_dir));
+    if (over) s = server::override_generation(s, nlohmann::json::parse(f.override_generation_config));
+  } catch (const nlohmann::json::parse_error& error) {
+    throw std::runtime_error(std::string("--override-generation-config is not JSON: ") + error.what());
   } catch (const std::invalid_argument& error) {
     throw std::runtime_error(error.what());
   }
-  const bool over = sampling_flags(s, f);
+  const char* source = over ? "generation_config.json + --override-generation-config" : "generation_config.json";
   if (s.greedy) {
-    std::print(stderr, "sampling defaults: greedy ({})\n", over ? "the flags" : "generation_config.json does not sample");
+    std::print(stderr, "sampling defaults: greedy ({})\n",
+               over ? "no temperature above 0 in generation_config.json or --override-generation-config"
+                    : "generation_config.json does not sample");
   } else {
     std::print(stderr, "sampling defaults: temperature {:.2f}, top-p {:.2f}, top-k {:d}", s.temperature, s.top_p,
                s.top_k);
+    if (s.min_p != 0.0f) std::print(stderr, ", min-p {:.2f}", s.min_p);
     if (s.repetition_penalty != 1.0f) std::print(stderr, ", repetition penalty {:.2f}", s.repetition_penalty);
-    if (f.seed.given) std::print(stderr, ", seed {:d}", s.seed);
-    std::print(stderr, " ({}; a request's own fields win, \"temperature\": 0 is greedy)\n",
-               over ? "the flags" : "generation_config.json");
+    if (s.presence_penalty != 0.0f) std::print(stderr, ", presence penalty {:.2f}", s.presence_penalty);
+    if (s.frequency_penalty != 0.0f) std::print(stderr, ", frequency penalty {:.2f}", s.frequency_penalty);
+    std::print(stderr, " ({}; a request's own fields win, \"temperature\": 0 is greedy)\n", source);
   }
   return s;
 }

@@ -59,6 +59,10 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
 // before it, Sampling{}'s top_k 20 / top_p 0.95, which no served model's file left to the default).
 // Throws std::invalid_argument naming a field of the wrong type or range.
 Sampling generation_sampling(const nlohmann::json& generation_config);
+// vLLM's --override-generation-config: the JSON object's fields over a model's generation_config.json defaults
+// (temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty), each checked as a
+// request's field is; any other key is refused. A temperature samples (0: greedy); a request's own fields still win.
+Sampling override_generation(Sampling defaults, const nlohmann::json& overrides);
 // generation_config.json's `eos_token_id` - an integer or a non-empty list of integers (HF allows both); anything
 // else throws std::invalid_argument naming the key. (b70-serve's eos_ids, which used to hold this, calls it.)
 std::vector<uint32_t> generation_eos_ids(const nlohmann::json& generation_config);
