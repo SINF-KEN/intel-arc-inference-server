@@ -41,7 +41,9 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
+| `--override-generation-config JSON` | none | vLLM's flag: sampling defaults over the model's `generation_config.json`, e.g. `'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'`; also `min_p`, `repetition_penalty`, `frequency_penalty`, each checked as a request's field. A temperature above 0 samples, `0` is greedy. A request's own fields win. Any penalty, or a `top_k` above 64, reads each token's whole vocabulary row back (slower decode, below) |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
+| `--served-model-name NAME` | none | the name `/v1/models` lists the model under (vLLM's flag); without it the model's own - the repo id, or the snapshot directory's name |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
@@ -91,10 +93,11 @@ in host memory, so a conversation's next turn does not reprocess its whole histo
 ### Connecting a client
 
 Point opencode, or any other OpenAI-compatible client, at `http://<host>:8000/v1`. The server lists the model under its
-repo id (or the snapshot directory's name) and answers to any model name in a request.
+repo id (or the snapshot directory's name; `--served-model-name` gives it another) and answers to any model name in a request.
 A request without `temperature`, `top_p` or `top_k` samples with the model's `generation_config.json` defaults
 (printed at startup); a request's own fields win, and `"temperature": 0` is greedy. A field the file does not name
-takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0.
+takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0. `--override-generation-config` (vLLM's flag)
+puts its fields over the file's; a request's own field still wins.
 
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
 vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), or any repetition,

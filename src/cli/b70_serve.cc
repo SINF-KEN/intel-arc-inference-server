@@ -270,6 +270,9 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("H", "the address to listen on.")]] std::string host = "0.0.0.0";
   [[=Help("P", "the port to listen on.")]] uint32_t port = 8000;
+  [[=Help("NAME", "the name /v1/models lists the model under (vLLM's flag); without it the model's own - the\n"
+              "repo id, or the directory's.")]]
+  std::string served_model_name;
   [[=Help("DIR", "write DIR/NNNNNN.json per request (timings, ids, text).")]] std::string log_requests;
   [[=Help("", "record each request's token ids under ~/.cache/b70/session-lookup (at most 256 MiB per\n"
               "vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a\n"
@@ -295,6 +298,11 @@ struct Flags {
                "answers (llama.cpp's flag; a request's reasoning_budget_tokens, thinking_budget_tokens or\n"
                "thinking_token_budget wins). -1: no cap, 0: no reasoning at all.")]]
   std::string reasoning_budget = "-1";
+  [[=Help("JSON", "vLLM's flag: sampling defaults over the model's generation_config.json, e.g.\n"
+                  "'{\"temperature\": 0.6, \"top_p\": 0.95, \"top_k\": 20, \"presence_penalty\": 1.5}' (also\n"
+                  "min_p, repetition_penalty, frequency_penalty). A request's own fields win. Any penalty, or\n"
+                  "top_k above 64, reads each token's whole vocabulary row back: slower decode.")]]
+  std::string override_generation_config;
   [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
                     "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
@@ -361,10 +369,11 @@ void usage() {
   std::print(stderr,
              "usage: b70-serve <snapshot-or-repo> [--spec auto|off|mtp|dflash] [--max-num-seqs N]\n"
              "                 [--max-len auto|L] [--parallel auto|1|replica|replica-tp|tp] [--host 0.0.0.0] [--port 8000]\n"
+             "                 [--served-model-name NAME]\n"
              "\n"
              "  The model is chosen from the checkpoint's config.json (Qwen3.8, Qwen3.8-Flash-Next,\n"
-             "  Qwen4-35B-A3B, Inkling 2 Mini) and served under its name\n"
-             "  (the repo id, or the directory's). Everything else - the device memory the plan leaves free,\n"
+             "  Qwen4-35B-A3B, Inkling 2 Mini) and served under its name (the repo id, or the\n"
+             "  directory's; --served-model-name gives it another). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
              "  is refused at startup, naming why. Cards: Intel Arc Pro B70, B65 or Intel Arc B580. Two cards must\n"
@@ -390,22 +399,33 @@ std::vector<uint32_t> eos_ids(const std::string& snapshot_dir) {
   }
 }
 
-// Every model's sampling defaults: its generation_config.json's (greedy when the file does not ask to sample). A
-// request's own temperature / top_p / top_k / repetition_penalty win; "temperature": 0 is greedy. Printed at startup.
-server::Sampling generation_defaults(const std::string& snapshot_dir) {
+// Every model's sampling defaults: its generation_config.json's (greedy when the file does not ask to sample), then
+// --override-generation-config's fields over them (vLLM's order). A request's own fields win; "temperature": 0 is
+// greedy. Printed at startup.
+server::Sampling generation_defaults(const std::string& snapshot_dir, const Flags& f) {
   server::Sampling s;
+  const bool over = !f.override_generation_config.empty();
   try {
     s = server::generation_sampling(generation_config(snapshot_dir));
+    if (over) s = server::override_generation(s, nlohmann::json::parse(f.override_generation_config));
+  } catch (const nlohmann::json::parse_error& error) {
+    throw std::runtime_error(std::string("--override-generation-config is not JSON: ") + error.what());
   } catch (const std::invalid_argument& error) {
     throw std::runtime_error(error.what());
   }
+  const char* source = over ? "generation_config.json + --override-generation-config" : "generation_config.json";
   if (s.greedy) {
-    std::print(stderr, "sampling defaults: greedy (generation_config.json does not sample)\n");
+    std::print(stderr, "sampling defaults: greedy ({})\n",
+               over ? "no temperature above 0 in generation_config.json or --override-generation-config"
+                    : "generation_config.json does not sample");
   } else {
     std::print(stderr, "sampling defaults: temperature {:.2f}, top-p {:.2f}, top-k {:d}", s.temperature, s.top_p,
                s.top_k);
+    if (s.min_p != 0.0f) std::print(stderr, ", min-p {:.2f}", s.min_p);
     if (s.repetition_penalty != 1.0f) std::print(stderr, ", repetition penalty {:.2f}", s.repetition_penalty);
-    std::print(stderr, " (generation_config.json; a request's own fields win, \"temperature\": 0 is greedy)\n");
+    if (s.presence_penalty != 0.0f) std::print(stderr, ", presence penalty {:.2f}", s.presence_penalty);
+    if (s.frequency_penalty != 0.0f) std::print(stderr, ", frequency penalty {:.2f}", s.frequency_penalty);
+    std::print(stderr, " ({}; a request's own fields win, \"temperature\": 0 is greedy)\n", source);
   }
   return s;
 }
@@ -597,7 +617,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   constexpr uint32_t chunk = ri::kPrefillRows;
   const std::vector<uint32_t> eos = eos_ids(snapshot_dir);
-  const server::Sampling defaults = generation_defaults(snapshot_dir);
+  const server::Sampling defaults = generation_defaults(snapshot_dir, f);
   TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
   if (tokenizer.vocab_used() != D::vocab_used)
     throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) + " ids; Inkling 2 Mini's "
@@ -2214,7 +2234,7 @@ int run(int argc, char** argv) {
   const uint32_t q4_layers = have_q4_layers && !q4_layers_auto ? cli::flags::parse_u32("--layers", f.layers.value) : 0;
   if (have_q4_layers && !q4_layers_auto && q4_layers == 0) throw std::runtime_error("--layers 0 would load no layer");
   if (options.host.empty()) throw std::runtime_error("--host must not be empty");
-  options.served_model = cli::served_name(path);
+  options.served_model = f.served_model_name.empty() ? cli::served_name(path) : f.served_model_name;
   // GET /health answers 503 from here until the model is loaded and the server takes the port over (port 0, a test's
   // any port, has nothing to hand over).
   server::LoadingListener loading(options);
@@ -2619,7 +2639,7 @@ int run(int argc, char** argv) {
   if (is_q4) {
     cli::qwen4exp::ServeArgs qs;
     qs.snapshot_dir = loader::resolve_snapshot(path);
-    options.sampling_defaults = generation_defaults(qs.snapshot_dir);
+    options.sampling_defaults = generation_defaults(qs.snapshot_dir, f);
     cli::qwen4exp::DecodeArgs& qa = qs.args;
     qa.path = qs.snapshot_dir;
     qa.max_len = max_len_arg;
@@ -2654,7 +2674,7 @@ int run(int argc, char** argv) {
   options.chat_format = server::ChatFormat::for_model_type(model_type);
   prepare_qwen();
   auto& [snapshot_dir, eos, trained, desc, tokenizer, chat_template] = *qwen_files;
-  options.sampling_defaults = generation_defaults(snapshot_dir);
+  options.sampling_defaults = generation_defaults(snapshot_dir, f);
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   const cli::Hardware& hw = get_hardware();
   if (pipe.tp()) cli::require_not_four_for_tp(hw.cards);   // as given: auto picks its own pair

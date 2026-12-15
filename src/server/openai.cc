@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <format>
 #include <iterator>
 #include <limits>
 #include <utility>
@@ -259,6 +260,40 @@ Sampling generation_sampling(const json& g) {
     sample = g.at("do_sample").get<bool>();
   }
   s.greedy = !sample || s.temperature == 0.0f;
+  return s;
+}
+
+Sampling override_generation(Sampling s, const json& o) {
+  if (!o.is_object()) throw std::invalid_argument("--override-generation-config is not a JSON object");
+  const auto number = [&](const std::string& key, double lo, double hi, bool open_lo) {
+    const json& v = o.at(key);
+    const bool ok = v.is_number() && std::isfinite(v.get<double>()) &&
+                    (open_lo ? v.get<double>() > lo : v.get<double>() >= lo) && v.get<double>() <= hi;
+    if (!ok)
+      throw std::invalid_argument("--override-generation-config " + key + " is not a number in " + (open_lo ? "(" : "[") +
+                                  std::format("{:g}, {:g}]", lo, hi));
+    return static_cast<float>(v.get<double>());
+  };
+  for (const auto& [key, value] : o.items()) {
+    if (key == "temperature") {
+      s.temperature = number(key, 0.0, 1e6, false);
+      s.greedy = s.temperature == 0.0f;
+    } else if (key == "top_p") {
+      s.top_p = number(key, 0.0, 1.0, true);
+    } else if (key == "top_k") {
+      if (!is_uint(value)) throw std::invalid_argument("--override-generation-config top_k is not a non-negative integer");
+      s.top_k = value.get<uint32_t>();
+    } else if (key == "min_p") {
+      s.min_p = number(key, 0.0, 1.0, false);
+    } else if (key == "repetition_penalty") {
+      s.repetition_penalty = number(key, 0.0, FLT_MAX, true);
+    } else if (key == "presence_penalty" || key == "frequency_penalty") {
+      (key == "presence_penalty" ? s.presence_penalty : s.frequency_penalty) = number(key, -2.0, 2.0, false);
+    } else {
+      throw std::invalid_argument("--override-generation-config " + key + ": not a sampling field (temperature, top_p, "
+                                  "top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty)");
+    }
+  }
   return s;
 }
 

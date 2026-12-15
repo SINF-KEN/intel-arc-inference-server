@@ -360,7 +360,7 @@ int main() {
     CHECK(on.temperature == 0.7f && !on.greedy);
   }
   {
-    // The model's sampling defaults reach a request that names none; a seed is the request's alone.
+    // The server's sampling defaults reach a request that names none; a seed is the request's alone.
     server::Sampling d;
     d.greedy = false;
     d.temperature = 0.6f;
@@ -371,7 +371,34 @@ int main() {
     const server::Request q = server::parse_request(R"({"prompt":"p"})", false, d);
     CHECK(!q.sampling.greedy && q.sampling.temperature == 0.6f && q.sampling.top_k == 7 && q.sampling.top_p == 0.5f);
     CHECK(!q.sampling.has_seed && q.sampling.seed == 0);
-    CHECK(server::parse_request(R"({"prompt":"p","temperature":0})", false, d).sampling.greedy);
+    const server::Request own = server::parse_request(R"({"prompt":"p","temperature":0,"seed":3})", false, d);
+    CHECK(own.sampling.greedy && own.sampling.has_seed && own.sampling.seed == 3);
+  }
+  {
+    // --override-generation-config (vLLM's): its fields over the model file's, a request's own still winning.
+    using json = nlohmann::json;
+    const server::Sampling file = server::generation_sampling({{"do_sample", true}, {"temperature", 0.7}, {"top_k", 20}});
+    const server::Sampling o = server::override_generation(
+        file, json::parse(R"({"temperature":0.6,"top_p":0.95,"min_p":0.05,"presence_penalty":1.5,)"
+                          R"("frequency_penalty":-0.5,"repetition_penalty":1.1})"));
+    CHECK(!o.greedy && o.temperature == 0.6f && o.top_k == 20 && o.top_p == 0.95f && o.min_p == 0.05f);
+    CHECK(o.presence_penalty == 1.5f && o.frequency_penalty == -0.5f && o.repetition_penalty == 1.1f);
+    CHECK(server::override_generation(file, json::parse(R"({"temperature":0})")).greedy);
+    CHECK(!server::override_generation(server::generation_sampling(json::object()),
+                                       json::parse(R"({"temperature":0.8})")).greedy);
+    CHECK(server::override_generation(server::generation_sampling(json::object()), json::parse(R"({"top_p":0.9})")).greedy);
+    const server::Request q = server::parse_request(R"({"prompt":"p","presence_penalty":0})", false, o);
+    CHECK(q.sampling.presence_penalty == 0.0f && q.sampling.temperature == 0.6f);
+    for (const char* bad : {R"({"top_p":0})", R"({"top_p":1.5})", R"({"top_k":-1})", R"({"presence_penalty":3})",
+                            R"({"repetition_penalty":0})", R"({"temperature":-1})", R"({"seed":1})", R"([1])"}) {
+      bool threw = false;
+      try {
+        (void)server::override_generation(file, json::parse(bad));
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
   }
 
   // The bytes of every body and chunk (keys sorted: nlohmann::json's object order).
