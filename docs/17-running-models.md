@@ -42,6 +42,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
+| `--model-name NAME` | none | the name the server answers to (`/v1/models`, the responses' `model` field); without it the model's own - the repo id, or the snapshot directory's name |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
@@ -91,7 +92,7 @@ in host memory, so a conversation's next turn does not reprocess its whole histo
 ### Connecting a client
 
 Point opencode, or any other OpenAI-compatible client, at `http://<host>:8000/v1`. The server lists the model under its
-repo id (or the snapshot directory's name) and answers to any model name in a request.
+repo id (or the snapshot directory's name; `--model-name` gives it another) and answers to any model name in a request.
 A request without `temperature`, `top_p` or `top_k` samples with the model's `generation_config.json` defaults
 (printed at startup); a request's own fields win, and `"temperature": 0` is greedy. A field the file does not name
 takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0.
