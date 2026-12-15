@@ -267,9 +267,9 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("H", "the address to listen on.")]] std::string host = "0.0.0.0";
   [[=Help("P", "the port to listen on.")]] uint32_t port = 8000;
-  [[=Help("NAME", "the name the server answers to (/v1/models, the responses' `model` field); without it the\n"
-              "model's own - the repo id, or the directory's.")]]
-  std::string model_name;
+  [[=Help("NAME", "the name /v1/models lists the model under (vLLM's flag); without it the model's own - the\n"
+              "repo id, or the directory's.")]]
+  std::string served_model_name;
   [[=Help("DIR", "write DIR/NNNNNN.json per request (timings, ids, text).")]] std::string log_requests;
   [[=Help("", "record each request's token ids under ~/.cache/b70/session-lookup (at most 256 MiB per\n"
               "vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a\n"
@@ -354,11 +354,11 @@ void usage() {
   std::print(stderr,
              "usage: b70-serve <snapshot-or-repo> [--spec auto|off|mtp|dflash] [--max-num-seqs N]\n"
              "                 [--max-len auto|L] [--parallel auto|1|replica|replica-tp|tp] [--host 0.0.0.0] [--port 8000]\n"
-             "                 [--model-name NAME]\n"
+             "                 [--served-model-name NAME]\n"
              "\n"
              "  The model is chosen from the checkpoint's config.json (Qwen3.8, Qwen3.8-Flash-Next,\n"
              "  Qwen4-35B-A3B, Inkling 2 Mini) and served under its name (the repo id, or the\n"
-             "  directory's; --model-name gives it another). Everything else - the device memory the plan leaves free,\n"
+             "  directory's; --served-model-name gives it another). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
              "  is refused at startup, naming why. Cards: Intel Arc Pro B70 or B65. Two cards must be\n"
@@ -2208,7 +2208,7 @@ int run(int argc, char** argv) {
   const uint32_t q4_layers = have_q4_layers && !q4_layers_auto ? cli::flags::parse_u32("--layers", f.layers.value) : 0;
   if (have_q4_layers && !q4_layers_auto && q4_layers == 0) throw std::runtime_error("--layers 0 would load no layer");
   if (options.host.empty()) throw std::runtime_error("--host must not be empty");
-  options.served_model = f.model_name.empty() ? cli::served_name(path) : f.model_name;
+  options.served_model = f.served_model_name.empty() ? cli::served_name(path) : f.served_model_name;
   // GET /health answers 503 from here until the model is loaded and the server takes the port over (port 0, a test's
   // any port, has nothing to hand over).
   server::LoadingListener loading(options);
