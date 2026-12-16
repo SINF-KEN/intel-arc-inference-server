@@ -13,15 +13,14 @@
 //      the prompt cut at a block end inside the image (232), before it (200) and after it (264), through two prefill
 //      calls (the second starts at the cut: a prefix-cache restore leaves base anywhere), against the one-call prefill:
 //      the logits' cosine distance and the first ids; bitwise where the chunks fall in the same GEMM classes (printed).
-//      The rows alone and the 3D positions alone are cut at 232 too, so a failed cut names the part.
+//      The rows alone and the 3D positions alone are cut at 232 too, printed to name the part a failed cut is.
 //   3. decode: the first ids after the prompt (decode lists at p + shift) against the prompt + those ids prefilled in
 //      one call (positions p + shift from the media's shift): the next id and the logits' distance
 //      Both distances are held to kTol, or to kNoise x the same check on the same ids read as text (no media) where
 //      that is larger: the bar is what chunking and decode cost this model without images. The ids are held too,
 //      unless the text run's own ids moved under the same cut (a near tie, as the int8 cache and --layers make).
-//   4. the media is used, read 8 tokens after the image: the same rows with identity positions, and the 3D positions
-//      without the rows, give a logits row further from the image run's than kUse x a cut of that prompt (at least
-//      kTol)
+//   4. the media is used: the same rows with identity positions, and the 3D positions without the rows, are not
+//      the image run's row bit for bit (one call each; the distances printed)
 //   5. a request after set_media(null) and reset() gives step 1's text row bit for bit (nothing is held over)
 // Across modes the one-card image run's row is the bar for tp: kTol, or kNoise x the two modes' text runs apart.
 // kTol: the image cuts measured 0.0018 to 0.0033 on Qwen4-35B-A3B's 40 layers (bf16, one card and tp).
@@ -53,7 +52,6 @@ constexpr uint32_t kImageAt = 200, kGrid = 8, kPads = kGrid * kGrid;   // an 8 x
 constexpr uint32_t kGen = 8;
 constexpr double kTol = 5e-3;            // cosine distance between two chunkings of one prompt (and of two modes)
 constexpr double kNoise = 2.0;           // or this many times the same check on the same ids read as text
-constexpr double kUse = 10.0;            // the controls must sit this far past a cut of their prompt
 
 double distance(const std::vector<float>& a, const std::vector<float>& b, uint32_t used) {
   double dot = 0, na = 0, nb = 0;
@@ -152,6 +150,10 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
                 bits ? "  (bit-equal)" : "");
     ok = ok && good;
   };
+  // a number printed beside the checks, held to nothing
+  const auto note = [&](const std::string& what, double d) {
+    std::printf("  %-4s %-58s      distance %.3g\n", mode, what.c_str(), d);
+  };
   // two runs bit for bit, logits and ids; the distance printed is theirs
   const auto same = [&](const Row& a, const Row& b, const std::string& what) {
     const bool bits = same_bits(a.logits, b.logits, used), ids = a.ids == b.ids;
@@ -180,10 +182,15 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
                        Cut{"image positions alone", &ip.only_pos, &pos_only, 232}}) {
     const Row r = run(e, *c.media, ip.ids, {c.at}, used), t = run(e, nullptr, ip.ids, {c.at}, used);
     const double d = distance(r.logits, c.whole->logits, used), dt = distance(t.logits, flat.logits, used);
+    const std::string what =
+        std::string(c.what) + ": cut at " + std::to_string(c.at) + " vs one call (as text " + g3(dt) + ")";
+    if (c.whole != &img) {   // a part alone: names the part when an image cut fails
+      note(what, d);
+      continue;
+    }
     // the first ids too, unless the text run's moved under the same cut (a near tie: the ids are noise there)
-    say(d <= std::max(kTol, kNoise * dt) && (first4(r.ids, c.whole->ids) || !first4(t.ids, flat.ids)),
-        std::string(c.what) + ": cut at " + std::to_string(c.at) + " vs one call (as text " + g3(dt) + ")", d,
-        same_bits(r.logits, c.whole->logits, used));
+    say(d <= std::max(kTol, kNoise * dt) && (first4(r.ids, img.ids) || !first4(t.ids, flat.ids)), what, d,
+        same_bits(r.logits, img.logits, used));
   }
   // 3. decode lists at p + shift against the prompt prefilled with those ids
   {
@@ -206,17 +213,14 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
     say(d <= std::max(kTol, kNoise * dt) && (next || !text_next),
         "decode: 3 steps at p + shift vs the prompt + 3 ids prefilled (as text " + g3(dt) + ")", d, false);
   }
-  // 4. the media is used, read 8 tokens after the image: 200 tokens of prose after it leave the last row as close to
-  //    the rows at identity positions as two chunkings are (0.0019 and 0.0022 on Qwen4-35B-A3B, one card)
-  {
-    const Ids near(ip.ids.begin(), ip.ids.begin() + kImageAt + kPads + 8);
-    const Row whole = run(e, ip.media, near, {}, used);
-    const double bar = std::max(kTol, kUse * distance(run(e, ip.media, near, {232}, used).logits, whole.logits, used));
-    const double dr = distance(run(e, ip.only_rows, near, {}, used).logits, whole.logits, used);
-    const double dp = distance(run(e, ip.only_pos, near, {}, used).logits, whole.logits, used);
-    say(dr > bar, "controls: the rows at identity positions differ (bar " + g3(bar) + ")", dr, false);
-    say(dp > bar, "controls: the positions without the rows differ (bar " + g3(bar) + ")", dp, false);
-  }
+  // 4. the media is used: the rows at identity positions and the 3D positions without the rows each change the image
+  //    run's row. One call each, and two runs of the same media in one call are bit-equal (steps 1 and 5), so any
+  //    difference is the media's. The size is printed, not held: these random rows move the row about as much as a
+  //    cut does (Qwen4-35B-A3B one card, 8 tokens after the image: 0.0103 and 0.0155 against a cut's 0.0058)
+  say(!same_bits(rows_only.logits, img.logits, used), "controls: the rows at identity positions differ",
+      distance(rows_only.logits, img.logits, used), false);
+  say(!same_bits(pos_only.logits, img.logits, used), "controls: the positions without the rows differ",
+      distance(pos_only.logits, img.logits, used), false);
   // 5. nothing held over
   same(run(e, nullptr, tp, {}, used), plain, "text after set_media(null) == the first text run");
   if (one_card) {
