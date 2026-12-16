@@ -209,8 +209,9 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
   // 6. nothing held over
   {
     const Row again = run(e, nullptr, p.text);
-    say(same_bits(again.logits, plain.logits) && again.ids == plain.ids,
-        "text after set_media(null) == the first text run", 0, true);
+    const bool bits = same_bits(again.logits, plain.logits), ids = again.ids == plain.ids;
+    say(bits && ids, std::string("text after set_media(null) == the first text run") + (ids ? "" : " (the ids differ)"),
+        distance(again.logits, plain.logits), bits);
   }
   if (one_card) {
     if (one_card->logits.empty()) {
