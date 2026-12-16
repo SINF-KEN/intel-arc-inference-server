@@ -106,6 +106,7 @@ ImagePrompt image_prompt(const Ids& text, uint32_t hidden) {
   m->rows.push_back(rows);
   p.media = m;
   auto r = std::make_shared<runtime::PromptMedia>();   // rows at identity positions
+  for (uint32_t t = 0; t < end; ++t) r->pos.push_back({t, t, t});   // given: set_media keeps rows inside the positions
   r->rows = m->rows;
   p.only_rows = r;
   auto q = std::make_shared<runtime::PromptMedia>(*m);   // positions without the rows
