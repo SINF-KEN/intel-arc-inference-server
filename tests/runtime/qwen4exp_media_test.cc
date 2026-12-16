@@ -17,7 +17,8 @@
 //   3. decode: the first ids after the prompt (decode lists at p + shift) against the prompt + those ids prefilled in
 //      one call (positions p + shift from the media's shift): the next id and the logits' distance
 //      Both distances are held to kTol, or to kNoise x the same check on the same ids read as text (no media) where
-//      that is larger: the bar is what chunking and decode cost this model without images. The ids are held too,
+//      that is larger: the bar is what chunking and decode cost this model without images (decode's also takes
+//      the mode's largest text cut: one text decode is a loose sample on the int8 cache). The ids are held too,
 //      unless the text run's own ids moved under the same cut (a near tie, as the int8 cache and --layers make).
 //   4. the media is used: the same rows with identity positions, and the 3D positions without the rows, are not
 //      the image run's row bit for bit (one call each; the distances printed)
@@ -171,6 +172,7 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
   const Row img = run(e, ip.media, ip.ids, {}, used);
   const Row flat = run(e, nullptr, ip.ids, {}, used);
   const Row rows_only = run(e, ip.only_rows, ip.ids, {}, used), pos_only = run(e, ip.only_pos, ip.ids, {}, used);
+  double text_cuts = 0;   // the largest distance a cut moved the text run
   struct Cut {
     const char* what;
     const std::shared_ptr<const runtime::PromptMedia>* media;
@@ -182,6 +184,7 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
                        Cut{"image positions alone", &ip.only_pos, &pos_only, 232}}) {
     const Row r = run(e, *c.media, ip.ids, {c.at}, used), t = run(e, nullptr, ip.ids, {c.at}, used);
     const double d = distance(r.logits, c.whole->logits, used), dt = distance(t.logits, flat.logits, used);
+    text_cuts = std::max(text_cuts, dt);
     const std::string what =
         std::string(c.what) + ": cut at " + std::to_string(c.at) + " vs one call (as text " + g3(dt) + ")";
     if (c.whole != &img) {   // a part alone: names the part when an image cut fails
@@ -210,7 +213,9 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
     };
     const auto [d, next] = decode3(ip.media, img.ids);
     const auto [dt, text_next] = decode3(nullptr, flat.ids);
-    say(d <= std::max(kTol, kNoise * dt) && (next || !text_next),
+    // the text twin is one sample of decode against prefill, and on the int8 cache it is a loose one (0.043 one
+    // card, 0.119 tp, the same prompt on Qwen4-35B-A3B): the bar takes the mode's text cuts too
+    say(d <= std::max(kTol, kNoise * std::max(dt, text_cuts)) && (next || !text_next),
         "decode: 3 steps at p + shift vs the prompt + 3 ids prefilled (as text " + g3(dt) + ")", d, false);
   }
   // 4. the media is used: the rows at identity positions and the 3D positions without the rows each change the image
