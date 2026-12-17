@@ -34,9 +34,11 @@ struct VisionIface {
 struct ImagePrompt {
   std::vector<uint32_t> ids;    // each image's pad expanded to its tokens: what the engine prefills
   // `ids` with each image's tokens replaced by ids from its digest (bit 31 set: outside every vocabulary; token j takes
-  // the digest's word j % 8) - what the prefix cache matches, in RAM and on disk. An image of 8 tokens or more carries
-  // 248 bits of its digest, a smaller one 31 bits a token (a one-token image 31 bits): a restore past an image that is
-  // not the one cached needs a digest collision in those bits behind an identical prefix
+  // the digest's word j % 8) - what the prefix cache matches, in RAM, on disk and in a slot's resident session. The 8
+  // keys before an image's first token (the prompt's first 8 when it starts sooner) are also XORed with 31 bits each
+  // of the sha256 of its digest: a restore past an image's first token, 8 or more positions into the prompt (every
+  // restore point of a chat prompt with an image is), compares 248 bits that depend on the image whatever its token
+  // count, and another image in its place restores no further than 8 positions before it
   std::vector<uint32_t> keys;
   std::shared_ptr<runtime::PromptMedia> media;
 };

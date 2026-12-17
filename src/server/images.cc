@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "server/sha256.h"
+
 namespace server {
 
 namespace {
@@ -10,6 +12,16 @@ namespace {
 uint32_t image_key(const std::array<uint8_t, 32>& digest, uint32_t j) {
   const uint8_t* w = digest.data() + 4 * (j % 8);
   return 0x80000000u | ((uint32_t(w[0]) << 24 | uint32_t(w[1]) << 16 | uint32_t(w[2]) << 8 | w[3]) & 0x7fffffffu);
+}
+
+// The 8 keys before the image's first token at `at` (the prompt's first 8 when it starts sooner) XORed with the words
+// of the sha256 of its digest, bit 31 set: a restore past the image's first token, 8 or more positions into the
+// prompt, compares 8 keys that each hold 31 bits of it, whatever the image's token count. A fixed mask per key keeps
+// the keys of different text apart.
+void key_window(std::vector<uint32_t>& keys, uint32_t at, const std::array<uint8_t, 32>& digest) {
+  const std::array<uint8_t, 32> mask = sha256(digest.data(), digest.size());
+  const size_t from = at >= 8 ? at - 8 : 0, to = std::min(keys.size(), from + 8);
+  for (size_t p = from; p < to; ++p) keys[p] ^= image_key(mask, uint32_t(p - from));
 }
 }  // namespace
 
@@ -47,6 +59,7 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
     c += std::max(rows, cols);
   }
   m.shift = int32_t(int64_t(top) + 1 - int64_t(out.ids.size()));
+  for (size_t i = 0; i < images.size(); ++i) key_window(out.keys, m.rows[i].at, images[i].digest);
   return out;
 }
 
@@ -73,6 +86,7 @@ ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::v
       out.keys.push_back(image_key(im.digest, j));
     }
   }
+  for (size_t i = 0; i < images.size(); ++i) key_window(out.keys, out.media->rows[i].at, images[i].digest);
   return out;
 }
 

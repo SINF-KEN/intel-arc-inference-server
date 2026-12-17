@@ -20,17 +20,22 @@
 //   8. a refusal whose text is not valid UTF-8 is a 400 with a JSON body, and the serial server serves the next
 //      request (its turn was given back);
 //   9. a server of several requests: an image request on a slot, then POST /v1/control/reset or reconfigure, then a
-//      text request on that slot - the engine's images cleared (set_media(null)) and the answer a fresh server's.
+//      text request on that slot - the engine's images cleared (set_media(null)) and the answer a fresh server's;
+//  10. two one-token images whose digests differ only in the last byte: neither restores the other's KV, from RAM or
+//      from the disk tier after a restart, while each restores past itself.
 //
 // usage: images_server_test
 #include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -71,9 +76,10 @@ struct PiecesTok : MockTok {
 };
 
 // "data:image/png;base64,<name>": a 4 x 4 patch grid (4 tokens), 4 x 6 for names starting "wide" (6 tokens), 32 x 32
-// for names starting "huge" (256 tokens); the digest and every feature value from the name. Names starting "bad" are
-// refused, and a URL that is no data URL with its first 24 bytes quoted (which may end inside a character). `encodes`
-// counts the images encoded.
+// for names starting "huge" (256 tokens), 2 x 2 for names "dot<c>" (one token, the digest sha256("dot") with its last
+// byte c); otherwise the digest from the name, and every feature value from the whole digest. Names starting "bad"
+// are refused, and a URL that is no data URL with its first 24 bytes quoted (which may end inside a character).
+// `encodes` counts the images encoded.
 struct FakeVision : server::VisionIface {
   explicit FakeVision(uint32_t pad = kPad) : pad(pad) {}
   const uint32_t pad;
@@ -85,13 +91,17 @@ struct FakeVision : server::VisionIface {
     if (name.starts_with("bad")) throw std::invalid_argument("cannot decode '" + name + "'");
     ++encodes;
     Image im;
+    const bool dot = name.size() == 4 && name.starts_with("dot");
     im.grid_t = 1;
-    im.grid_h = name.starts_with("huge") ? 32 : 4;
-    im.grid_w = name.starts_with("huge") ? 32 : name.starts_with("wide") ? 6 : 4;
-    im.digest = server::sha256(name.data(), name.size());
+    im.grid_h = name.starts_with("huge") ? 32 : dot ? 2 : 4;
+    im.grid_w = name.starts_with("huge") ? 32 : name.starts_with("wide") ? 6 : dot ? 2 : 4;
+    im.digest = dot ? server::sha256("dot", 3) : server::sha256(name.data(), name.size());
+    if (dot) im.digest[31] = uint8_t(name[3]);
+    uint16_t seed = 0;
+    for (const uint8_t d : im.digest) seed = uint16_t(seed * 31 + d);
     const size_t tokens = im.grid_h * im.grid_w / 4;
     std::vector<uint16_t> f(tokens * kMockHidden);
-    for (size_t i = 0; i < f.size(); ++i) f[i] = uint16_t(im.digest[i % 32] * 131 + i);
+    for (size_t i = 0; i < f.size(); ++i) f[i] = uint16_t(seed + im.digest[i % 32] * 131 + i);
     im.features = std::make_shared<const std::vector<uint16_t>>(std::move(f));
     return im;
   }
@@ -146,8 +156,9 @@ struct Reply {
 struct Fixture {
   // cache_bytes 0: the cache off. `batch`: a server of several requests over it.
   // `format`: Qwen4's, Inkling's over its template and image token, or the Qwen family's over its template.
+  // `disk`: the prefix cache's disk tier in that directory (empty: none).
   explicit Fixture(size_t cache_bytes, bool vision = true, server::BatchEngineIface* batch = nullptr,
-                   server::ChatFormat format = server::ChatFormat::qwen4()) {
+                   server::ChatFormat format = server::ChatFormat::qwen4(), const std::string& disk = {}) {
     const bool inkling = format.kind == server::ChatFormat::Kind::Inkling;
     tok.index["<|unused_200054|>"] = kInkPad;
     tok.index["<|content_image|>"] = kInkImage;
@@ -161,6 +172,11 @@ struct Fixture {
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = true;
+    if (!disk.empty()) {
+      options.prefix_disk.dir = disk;
+      options.prefix_disk.cap_bytes = size_t(1) << 30;
+      options.prefix_disk.model = "mock";
+    }
     // the control routes switch only the server's own settings (spec-fixed-k on a server of several requests)
     options.reconfigure = [](const nlohmann::json&, server::Options&) { return server::Reconfigured{}; };
     if (vision) options.vision = fake = std::make_shared<FakeVision>(inkling ? kInkPad : kPad);
@@ -189,6 +205,9 @@ struct Fixture {
       r.out_ids = j.at("choices").at(0).at("token_ids").get<std::vector<uint32_t>>();
     }
     return r;
+  }
+  Reply tokenize(const json& messages) {   // rendered as chat() renders them
+    return post("/tokenize", {{"messages", messages}, {"chat_template_kwargs", {{"enable_thinking", false}}}});
   }
   Reply chat(const json& messages, uint32_t max_tokens = 8) {
     return post("/v1/chat/completions", {{"model", "mock-model"}, {"messages", messages}, {"max_tokens", max_tokens},
@@ -397,6 +416,50 @@ int main() {
       CHECK(r.out_ids == want.out_ids);
       std::printf("%s: the next text request on the image's slot answers as on a fresh server\n", route.c_str());
     }
+  }
+  {   // 10: one-token images whose digests differ only in the last byte never restore each other's KV: in RAM, and
+      // from the disk tier after a restart (each server numbers the words first in the same order: the mock tokenizer
+      // numbers words as it first sees them)
+    const json system = turn("system", "you look at pictures and say what is in them in a few words please");
+    const auto conv = [&](const char* name) {
+      return json::array({system, turn("user", json::array({text("look at this"), image(name), text("what is it")}))});
+    };
+    Fixture off(0);
+    CHECK_EQ(off.chat(conv("dot1")).status, 200);
+    const Reply want = off.chat(conv("dot2"));
+    CHECK_EQ(want.status, 200);
+    const size_t at = pads(want.prompt_ids)[0];
+    CHECK_EQ(pads(want.prompt_ids)[1] - at, size_t(1));
+    const auto apart = [&](const Reply& r, const char* where) {
+      CHECK_EQ(r.status, 200);
+      CHECK(r.cached <= at);
+      CHECK(r.out_ids == want.out_ids);
+      std::printf("%s: the other one-token image restores %u ids, its first token at %zu\n", where, r.cached, at);
+    };
+    {
+      Fixture ram(size_t(1) << 20);
+      CHECK_EQ(ram.chat(conv("dot1")).status, 200);
+      apart(ram.chat(conv("dot2")), "RAM");
+      CHECK(ram.chat(conv("dot1")).cached > at);   // the same image restores past itself
+    }
+    const std::string dir = (std::filesystem::temp_directory_path() /
+                             ("images_server_test." + std::to_string(::getpid()))).string();
+    std::filesystem::create_directories(dir);
+    {
+      Fixture first(size_t(1) << 20, true, nullptr, server::ChatFormat::qwen4(), dir);
+      CHECK_EQ(first.chat(conv("dot1")).status, 200);
+    }   // its entries written out as it stops
+    {
+      Fixture second(size_t(1) << 20, true, nullptr, server::ChatFormat::qwen4(), dir);
+      CHECK_EQ(second.tokenize(conv("dot1")).status, 200);
+      apart(second.chat(conv("dot2")), "disk");
+    }
+    {
+      Fixture third(size_t(1) << 20, true, nullptr, server::ChatFormat::qwen4(), dir);
+      CHECK_EQ(third.tokenize(conv("dot1")).status, 200);
+      CHECK(third.chat(conv("dot1")).cached > at);   // the disk tier restores the same image past itself
+    }
+    std::filesystem::remove_all(dir);
   }
   return 0;
 }

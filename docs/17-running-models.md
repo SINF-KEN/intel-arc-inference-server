@@ -279,8 +279,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
-  Each token's key is a 31-bit word of that digest: an image of 8 tokens or more carries 248 bits of it, a smaller one
-  31 bits a token.
+  Each token's key is a 31-bit word of that digest, and the 8 keys before the image take 31 bits each of a sha256 of
+  it: a restore past an image's first token compares 248 bits of it whatever its token count (a one-token image too),
+  in RAM, on disk and in a slot's own session. Another image in its place restores no further than 8 tokens before it.
 - **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images (digits, a
   colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
   image token count.
@@ -1138,8 +1139,8 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   only the anchor (a generated token). transformers has no drafter or MTP head for Inkling, so there is nothing else to
   match. A step (verify, append, the `--prefix-split-last` ingest) takes the table's row: only a prompt pass reads
   image rows, and a chat prompt ends in text.
-- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's), so a turn restores past an
-  unchanged image and no further than the start of another.
+- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's, the 8 keys before it included),
+  so a turn restores past an unchanged image and no further than 8 tokens before another.
 - **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images count against the
   context as they are encoded, a JPEG of more than 100 scans is refused, and images are decoded and encoded on their
   requests' threads one at a time across the server.
