@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
                                                    std::vector<uint32_t>(agentic.end() - 200, agentic.end())};
   l0::Context card0(0);
   l0::Context card1(card0, 1);
-  const uint32_t chunk = Tp::chunk_rows(0);
+  const uint32_t chunk = 2048;   // the tp chunk below 8k prompts (TpEngine::chunk_rows)
   // T1: a request alone
   const auto plain = [](Tp& e, uint32_t next) {
     std::vector<uint32_t> out{next};
