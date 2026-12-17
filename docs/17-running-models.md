@@ -262,13 +262,16 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   text alone, a context of its own, while Qwen4-35B-A3B's and Qwen3.8-Flash-Next's card 1 loads card 0's plan, made with
   the tower's bytes kept off card 0, and leaves those bytes free. Under `replica-tp` Qwen3.8-27B's second pair plans the
   text alone; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's two pairs load one plan, made with the tower's bytes kept off
-  each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, the planner's 32.53 GB
-  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 163,072 positions become 145,152; the full 262,144
-  fits today only with `--kv-cache int8`, and still does with it and no proposer or MTP (with the DFlash drafter:
-  239,104 positions with the tower, 236,032 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool
-  (198,656 to 178,176 positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its
-  context on one card (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the
-  host tier instead; see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where
+  each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, through b70-serve's own
+  planners on the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 163,072
+  positions become 145,152 (`replica`'s card 1 keeps 163,072); the full 262,144 fits today only with `--kv-cache int8`,
+  and still does with it and no proposer or MTP (with the DFlash 2 drafter's int4 export: 250,624 positions with the
+  tower, 247,552 on `l0-int8`; DSpine 227,840 and 224,768). Four requests on one card's pool lose about 10 % of the pool
+  (186,368 to 167,936 positions, bf16 KV, no proposer). An explicit `--max-len 262144` that starts without the tower is
+  refused with it on one card (and `replica`'s card 0) beside a drafter, or four requests with MTP, on the int8 cache;
+  the refusal names the tower's share and `--vision off`. `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps
+  its context on one card (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to
+  the host tier instead; see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where
   Qwen3.8-27B's prompt pass keeps its linears' slabs for the session, is counted after the tower on card 0: with
   `--vision on` it may keep fewer of them there and make the rest again each chunk, with the same bytes out.
 - **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
