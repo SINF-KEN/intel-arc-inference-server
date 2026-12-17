@@ -175,7 +175,6 @@ InklingDesc inkling_vision_desc(const std::string& snapshot_dir) {
     throw std::runtime_error(path + ": vision_config.projector_bias is not false: the Inkling vision kernels run the "
                                     "projector without a bias");
   InklingDesc d = built;
-  d.text_hidden = 4608;   // transformers' default when the config does not say
   if (const common::json::Value* o = vc->find("text_hidden_size"); o != nullptr) {
     if (!o->is_number() || o->num() < 1 || o->num() != double(uint32_t(o->num())))
       throw std::runtime_error(path + ": vision_config.text_hidden_size is not a width");

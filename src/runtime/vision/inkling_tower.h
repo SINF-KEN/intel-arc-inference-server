@@ -14,10 +14,12 @@
 // vision::preprocess_inkling (src/vision/inkling_image.h), which also says how many tokens an image becomes.
 namespace runtime::vision {
 
-// config.json's vision_config, held to what the kernels are built for.
+// config.json's vision_config, held to what the kernels are built for. text_hidden (the projector's output, the text
+// model's width) is not built in: transformers' default is 4,608 (Inkling-2-Small's), and Inkling 2 Mini's config
+// gives 2,304.
 struct InklingDesc {
   uint32_t depth = 23, hidden = 1024, heads = 16, head_dim = 64, mlp = 4096, patch = 20, merge = 2, in_channels = 3,
-           proj_hidden = 4096, text_hidden = 2304, pos_side = 32;
+           proj_hidden = 4096, text_hidden = 4608, pos_side = 32;
   float rope_theta = 10000.f, eps = 1e-5f;
   uint32_t patch_dim() const { return in_channels * patch * patch; }   // 1,200
   uint32_t tile() const { return patch * merge; }                      // 40: the pixels along an image token

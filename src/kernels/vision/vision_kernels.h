@@ -5,7 +5,7 @@
 // kernel's `__kernel` entry is the file's name (vis_epi's five forms share the entry `vis_epi`).
 namespace kernels::vision {
 
-inline constexpr unsigned kHidden = 1152, kHeads = 16, kHeadDim = 72, kMerge = 2;
+inline constexpr unsigned kHeads = 16, kMerge = 2;
 
 // vis_epi's epilogue after the GEMM's fp32 sums; ResidScaled (Inkling's layer scale) takes the scale vector as one more
 // argument
