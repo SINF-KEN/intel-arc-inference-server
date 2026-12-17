@@ -51,7 +51,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
   for (const auto id : ids) contract_assert(id < D::vocab);
   std::copy(ids.begin(), ids.end(), staging);
-  media_stage_.clear();
+  begin_media_stage(media_rows(media_.get(), committed_, committed_ + uint32_t(ids.size()), D::hidden));
 
   const auto first = kernels_.size();
   const uint32_t end = committed_ + uint32_t(ids.size());
@@ -130,7 +130,6 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     report_profile("prompt profile: " + std::to_string(ids.size()) + " ids",
                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
   while (kernels_.size() > first) kernels_.pop_back();
-  media_stage_.clear();
   committed_ = ctrl_->pos = end;
   prefill_logits_ = true;
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
@@ -171,7 +170,9 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   }
   if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
   const auto first = kernels_.size();
-  media_stage_.clear();
+  uint64_t image_rows = 0;
+  for (const PassRun& r : pass) image_rows += media_rows(r.media, r.position, r.position + r.rows, D::hidden);
+  begin_media_stage(image_rows);
   {
     auto list = l0::CmdList::immediate_async(ctx_);
     PrefillWalk w = prefill_walk(PrefillChunk{pass[0].position, rows, desc_.visits}, staging, false, buffers_.prefill);
@@ -183,7 +184,6 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     list.host_synchronize();
   }
   while (kernels_.size() > first) kernels_.pop_back();
-  media_stage_.clear();
   for (size_t k = 0; k < runs.size(); ++k) {
     select(runs[k].slot);
     committed_ = ctrl_->pos = pass[k].end;
@@ -366,6 +366,12 @@ void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk&
   }
 }
 
+void Engine::begin_media_stage(uint64_t rows) {
+  media_staged_ = 0;
+  if (rows * D::hidden * f32 > (media_stage_ ? media_stage_->size() : 0))
+    media_stage_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, rows * D::hidden * f32);
+}
+
 void Engine::inject_media(l0::CmdList& list, void* x, const PassRun& run) {
   if (!run.media) return;
   constexpr size_t H = D::hidden;
@@ -373,13 +379,14 @@ void Engine::inject_media(l0::CmdList& list, void* x, const PassRun& run) {
     const uint32_t a = std::max(r.at, run.position);
     const uint32_t b = std::min<uint32_t>(r.at + r.bf16.size() / H, run.position + run.rows);
     if (a >= b) continue;
+    contract_assert((media_staged_ + (b - a)) * H * f32 <= media_stage_->size());
     // bf16 to fp32 is a shift: the rows reach x exactly as the tower made them
-    auto& stage =
-        *media_stage_.emplace_back(std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, size_t(b - a) * H * f32));
+    auto* to = media_stage_->as<uint32_t>() + media_staged_ * H;
     const uint16_t* from = r.bf16.data() + size_t(a - r.at) * H;
-    auto* to = stage.as<uint32_t>();
     for (size_t i = 0; i < size_t(b - a) * H; ++i) to[i] = uint32_t(from[i]) << 16;
-    list.copy(static_cast<std::byte*>(x) + size_t(run.row0 + a - run.position) * H * f32, stage.ptr(), stage.size());
+    list.copy(static_cast<std::byte*>(x) + size_t(run.row0 + a - run.position) * H * f32, to,
+              size_t(b - a) * H * f32);
+    media_staged_ += b - a;
   }
 }
 

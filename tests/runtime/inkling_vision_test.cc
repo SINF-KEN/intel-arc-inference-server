@@ -126,15 +126,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: %s <snapshot dir | repo id> <oracle dir> [case ...]\n", argv[0]);
     return 2;
   }
-  uint32_t gpus = 0;
-  try {
-    gpus = l0::Context::gpu_count();
-  } catch (const std::exception&) {   // no Level Zero driver at all
-  }
-  if (gpus == 0) {
-    std::printf("SKIP: no Level Zero GPU\n");
-    return 77;
-  }
   std::string snap;
   try {
     snap = loader::resolve_snapshot(argv[1]);
@@ -159,6 +150,16 @@ int main(int argc, char** argv) {
   }
   if (cases.empty()) {
     std::printf("SKIP: no oracle cases under %s (tools/oracle/inkling2_vision_ref.py writes them)\n", root.c_str());
+    return 77;
+  }
+  // the card last: a box without the snapshot or the oracle skips on those
+  uint32_t gpus = 0;
+  try {
+    gpus = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no Level Zero driver at all
+  }
+  if (gpus == 0) {
+    std::printf("SKIP: no Level Zero GPU\n");
     return 77;
   }
 

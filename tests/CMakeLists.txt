@@ -5846,3 +5846,12 @@ if(B70_LFM3)
   endforeach()
   add_dependencies(host_tests d1_decide_test)
 endif()
+# host: the shapes the vision towers' kernels and the M-RoPE builds bake in (16 heads, the 2 x 2 merge walk,
+# MROPE_H_END / MROPE_W_END), read from src/kernels against kernels::vision's mirror of them, and the checkpoint
+# configs vision_desc refuses for them.
+add_executable(vision_kernel_shapes_test vision/kernel_shapes_test.cc)
+target_include_directories(vision_kernel_shapes_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_kernel_shapes_test PRIVATE b70_vision_tower b70_l0)
+add_test(NAME vision_kernel_shapes_test COMMAND vision_kernel_shapes_test ${CMAKE_SOURCE_DIR}/src/kernels)
+set_tests_properties(vision_kernel_shapes_test PROPERTIES LABELS "vision;host")
+add_dependencies(host_tests vision_kernel_shapes_test)   # defined after B70_HOST_TESTS: host_tests is made above

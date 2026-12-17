@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,17 @@ inline void check_media(const PromptMedia& m, uint32_t hidden) {
     if (r.at < end) bad("the row blocks overlap or are not ascending");
     end = uint64_t(r.at) + r.bf16.size() / hidden;
   }
+}
+
+// the rows of `m`'s blocks among tokens [from, to): what a prompt pass over them stages (Engine::inject_media)
+inline uint64_t media_rows(const PromptMedia* m, uint32_t from, uint32_t to, uint32_t hidden) {
+  uint64_t n = 0;
+  if (m != nullptr)
+    for (const PromptMedia::Rows& r : m->rows) {
+      const uint64_t a = std::max<uint64_t>(r.at, from), b = std::min<uint64_t>(r.at + r.bf16.size() / hidden, to);
+      if (a < b) n += b - a;
+    }
+  return n;
 }
 
 }  // namespace runtime::inkling2

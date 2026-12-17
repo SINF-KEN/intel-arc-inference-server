@@ -74,23 +74,24 @@ InklingProcessorConfig inkling_processor_config(const std::string& snapshot_dir)
   return cfg;
 }
 
-InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessorConfig& cfg) {
+InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessorConfig& cfg, uint32_t max_tokens) {
   if (height == 0 || width == 0) refuse("image has no pixels");
-  return {(height + cfg.tile - 1) / cfg.tile, (width + cfg.tile - 1) / cfg.tile};
+  const InklingGrid grid{(height + cfg.tile - 1) / cfg.tile, (width + cfg.tile - 1) / cfg.tile};
+  if (grid.tokens() > max_tokens)
+    refuse("image is " + std::to_string(width) + " x " + std::to_string(height) + " pixels: " +
+           std::to_string(grid.cols) + " x " + std::to_string(grid.rows) + " = " + std::to_string(grid.tokens()) +
+           " image tokens (" + std::to_string(cfg.tile) + " x " + std::to_string(cfg.tile) +
+           " pixels each), over the limit of " + std::to_string(max_tokens) +
+           ": send a smaller image or raise --vision-max-pixels");
+  return grid;
 }
 
 Patches preprocess_inkling(const Picture& picture, const InklingProcessorConfig& cfg, uint32_t patch,
-                           uint32_t max_tokens) {
+                           uint32_t max_tokens) try {
   const Image& im = picture.image;
   const uint32_t tile = cfg.tile;
   if (patch == 0 || tile % patch != 0) refuse("the patch size does not divide the image token's tile");
-  const InklingGrid grid = inkling_grid(im.height, im.width, cfg);
-  if (grid.tokens() > max_tokens)
-    refuse("image is " + std::to_string(im.width) + " x " + std::to_string(im.height) + " pixels: " +
-           std::to_string(grid.cols) + " x " + std::to_string(grid.rows) + " = " + std::to_string(grid.tokens()) +
-           " image tokens (" + std::to_string(tile) + " x " + std::to_string(tile) +
-           " pixels each), over the limit of " + std::to_string(max_tokens) +
-           ": send a smaller image or raise --vision-max-pixels");
+  const InklingGrid grid = inkling_grid(im.height, im.width, cfg, max_tokens);
 
   // The processor folds the 1/255 rescale into mean and std in float32, then computes (x - mean) / std on the float32
   // pixel: the 256 possible results per channel, and that of the -1 it pads with, rounded to bf16 once.
@@ -132,6 +133,9 @@ Patches preprocess_inkling(const Picture& picture, const InklingProcessorConfig&
   });
   out.digest = patches_digest(out.grid_t, out.grid_h, out.grid_w, out.bf16);
   return out;
+} catch (const std::bad_alloc&) {
+  // the patches of an image this size cannot be allocated: the image's size at fault, refused as its other faults are
+  refuse("image needs more host memory to preprocess than the server can allocate: send a smaller image");
 }
 
 }  // namespace vision

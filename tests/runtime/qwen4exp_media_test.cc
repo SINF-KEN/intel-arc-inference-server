@@ -277,13 +277,18 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (l0::Context::gpu_count() < 1) {
+  uint32_t gpus = 0;
+  try {
+    gpus = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no Level Zero driver at all
+  }
+  if (gpus < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;
   }
   const bool whole_flash_next = name == "Qwen3.8-Flash-Next" && layers == 0;   // routed experts partly in host memory
   if (modes.empty()) {
-    if (l0::Context::gpu_count() >= 2) modes = {"one", "tp"};
+    if (gpus >= 2) modes = {"one", "tp"};
     else modes = {"one"};
     if (whole_flash_next) modes.erase(modes.begin());
   }
@@ -294,7 +299,7 @@ int main(int argc, char** argv) {
   bool ok = true;
   OneCard one_card;
   for (const std::string& mode : modes) {
-    if (mode != "one" && l0::Context::gpu_count() < 2) {
+    if (mode != "one" && gpus < 2) {
       std::printf("SKIP %s: one GPU\n", mode.c_str());
       continue;
     }

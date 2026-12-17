@@ -4,8 +4,8 @@
 // The real checkpoint (any model runtime::Engine serves: Qwen3.8-27B), loaded as
 // b70-serve loads it (int8 head, max_len 16384); each mode named (default: one, then tp when two cards with peer
 // access are present; tp is Qwen3.8's) gets its engine in turn. `--mtp` loads the MTP head, so the decode lists are the
-// verify and commit lists. SKIP 77 without a card (or without two for tp). What it checks, per mode (a text
-// prompt, then the prompt with 64 image pad ids at 200):
+// verify and commit lists. SKIP 77 without the checkpoint or a card (or without two for tp). What it checks, per mode
+// (a text prompt, then the prompt with 64 image pad ids at 200):
 //   1. text: set_media(null), and media with every position equal to the index, give the same logits row and ids bit
 //      for bit (the _MR kernels at identity positions are the plain kernels' bits)
 //   2. image: the media's rows over the pads and 3D positions (an 8 x 8 merged grid at 200, the text after it at
@@ -40,6 +40,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "loader/loader.h"
+#include "loader/snapshot.h"
 #include "model/qwen35.h"
 #include "runtime/engine.h"
 #include "runtime/prompt_media.h"
@@ -257,7 +258,13 @@ bool check_mode(const char* mode, E& e, l0::CmdList& imm, const Ids& text, uint3
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string ckpt = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
+  std::string ckpt;
+  try {
+    ckpt = loader::resolve_snapshot(argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ");
+  } catch (const std::exception& e) {
+    std::printf("SKIP: %s\n", e.what());
+    return 77;
+  }
   std::vector<std::string> modes;
   bool mtp = false;
   for (int i = 2; i < argc; ++i) {
@@ -271,7 +278,11 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  const uint32_t gpus = l0::Context::gpu_count();
+  uint32_t gpus = 0;
+  try {
+    gpus = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no Level Zero driver at all
+  }
   if (gpus < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;
