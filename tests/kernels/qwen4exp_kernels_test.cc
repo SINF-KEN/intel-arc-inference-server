@@ -1192,7 +1192,7 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   const uint32_t H = sh.idx_heads, D = sh.idx_dim, RB = H * D * 4;   // a query row's footprint (2048 B at 4 x 128)
   const size_t slot = qr::qsa_key_slot(D);                               // the packed keys' slot stride (72 B at 128)
   const uint32_t QO = 512, KO = QO + D, PQ = H * qr::qsa_key_slot(D);   // the norms; a row's packed bytes
-  const std::string name = qk::qsa_variant(1, false, qk::without_mrope(sh));
+  const std::string name = qk::qsa_variant(1, false, sh);
   l0::Module m(d.ctx, kernels::path(name));
   // -- prep: the packed query heads, the packed compressed keys, the raw tail (bf16, as the bf16 form's)
   {
@@ -1249,7 +1249,7 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   }
   // -- the prefill form: SCORE_R rows a work-group, 10 rows straddling block ends (rows past C untouched)
   {
-    const std::string pf = qk::pf_qsa_variant(qk::kPfC, false, qk::without_mrope(sh));
+    const std::string pf = qk::pf_qsa_variant(qk::kPfC, false, sh);
     l0::Module mp(d.ctx, kernels::path(pf));
     const uint32_t C = 10, p0 = 4 * 700 - 3, stride = 1024, nl = (p0 + C) / 4;
     const IdxSet s = idx_set(nl, C, 2, 450, H, D);
@@ -1838,8 +1838,7 @@ int bench_qsa_i4(Dev& d, bool deep) {
       bufs.push_back(d.zeros(size_t(C) * qk::kListRow * 4));        // 5 lists
       bufs.push_back(d.zeros(size_t(C) * 8));                       // 6 diag
       for (const bool bf16 : {true, false}) {
-        const qk::Q4Shapes plain = qk::without_mrope(qk::kFlashNext);
-        const std::string v = pf ? qk::pf_qsa_variant(qk::kPfC, bf16, plain) : qk::qsa_variant(1, bf16, plain);
+        const std::string v = pf ? qk::pf_qsa_variant(qk::kPfC, bf16) : qk::qsa_variant(1, bf16);
         if (!built(v)) {
           std::printf("bench-qsa-i4: %s not built\n", v.c_str());
           return 1;

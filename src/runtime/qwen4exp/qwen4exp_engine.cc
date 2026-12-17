@@ -619,7 +619,8 @@ void Qwen4ExpEngine::set_token(uint32_t id) {
 void Qwen4ExpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
   if (!m && !kernels::qwen4exp::shapes(model_.desc).mrope) return;
   if (!kernels::qwen4exp::shapes(model_.desc).mrope)
-    throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::set_media: " + model_.desc.name + " takes no images");
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::set_media: " + model_.desc.name +
+                           " was loaded without a vision tower (Qwen4ExpDesc::mrope): its binaries take no images");
   claim();
   if (m) check_media(*m, model_.desc.hidden);
   if (!settle())

@@ -243,7 +243,8 @@ class Engine {
 
   // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B),
   // held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
-  // and the snapshots keep them. The attention preps are the M-RoPE builds (kernels/mrope.h): a prefill starting at
+  // and the snapshots keep them. Only an engine built with the tower loaded (loader::LoadedModel::mrope) takes any;
+  // its attention preps are the M-RoPE builds (kernels/mrope.h), the others' the plain ones. A prefill starting at
   // `base` reads the rotary positions of tokens [base - base % 4, end) and the embedding rows over [base, end),
   // wherever a prefix cache restore left base; a step ropes its token at pos + the media's shift
   // (Control::rope_shift, the row table's shift in the row lists). The MTP head and the DFlash drafter keep index

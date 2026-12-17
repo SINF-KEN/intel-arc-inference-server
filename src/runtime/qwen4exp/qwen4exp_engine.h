@@ -139,12 +139,12 @@ class Qwen4ExpEngine {
   // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror) of the
   // selected request (each request has its own: two in flight hand off at once); null without.
   CpuExperts* cpu_experts() { return q().cpu.get(); }
-  // The selected (bound) request's images (runtime/prompt_media.h; the shape sets with M-RoPE take them -
-  // Flash-Next's and Qwen4-35B-A3B's - every other set throws), held for every later prefill, ingest and step of the
-  // request until the next set_media - reset(), reset_to_load() and load_state() keep them. A prefill starting at
-  // `base` reads the positions of tokens [base - base % 4, end) (the indexer's group start before the chunk) and the
-  // rows overlapping [base, end), wherever a prefix cache restore left base; a step ropes its token at p + the
-  // media's shift. null: positions are the index again. A prompt that ends inside an image's tokens (or whose last
+  // The selected (bound) request's images (runtime/prompt_media.h; a model loaded with its vision tower takes them -
+  // Flash-Next or Qwen4-35B-A3B with Qwen4ExpDesc::mrope - every other throws), held for every later prefill, ingest
+  // and step of the request until the next set_media - reset(), reset_to_load() and load_state() keep them. A prefill
+  // starting at `base` reads the positions of tokens [base - base % 4, end) (the indexer's group start before the
+  // chunk) and the rows overlapping [base, end), wherever a prefix cache restore left base; a step ropes its token at
+  // p + the media's shift. null: positions are the index again. A prompt that ends inside an image's tokens (or whose last
   // group does) is refused by prefill(), and ingest() refuses a token that is not text after the last image: only
   // prefill() reads rows and per-token positions.
   void set_media(std::shared_ptr<const PromptMedia> m);

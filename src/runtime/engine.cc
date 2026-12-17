@@ -871,6 +871,9 @@ void Engine::replay() {
 }
 
 void Engine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m && !model_.mrope)
+    throw std::logic_error("runtime::Engine::set_media: the engine was built without a vision tower "
+                           "(loader::LoadedModel::mrope): its attention writers take no image positions");
   if (m) qwen4exp::check_media(*m, model_.desc->hidden);
   seq().media = std::move(m);
   control_->rope_shift = seq().media ? seq().media->shift : 0;

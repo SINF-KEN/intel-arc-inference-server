@@ -13,8 +13,11 @@
 // the int8 walk - is the set's, the tp block's or the small-M block's, and every binary the tp block lists is bound.
 // After `--mr` (before the first `--set`): every `_MR` twin src/kernels/CMakeLists.txt builds at Flash-Next's heads
 // (one card and a tp card; decode, verify, the 8- and 16-row lists, the prompt pass at 2048..16384 rows, bf16 and int8
-// KV, the int8 walk) - each is bound by a list, and every `_MR` name a list binds is built.
+// KV, the int8 walk) - each is bound by a list loaded with the vision tower (Qwen4ExpDesc::mrope), and every `_MR`
+// name a list binds is built. Every list of every set, one card and tp: without the tower it binds no M-RoPE build;
+// with it, the same names with the target's KV writers swapped for their `_MR` twins.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -30,6 +33,47 @@
 
 namespace {
 namespace kq = kernels::qwen4exp;
+
+// d loaded with its vision tower: the set's kMropeSets form
+model::Qwen4ExpDesc with_tower(model::Qwen4ExpDesc d) {
+  d.mrope = true;
+  return d;
+}
+
+// Where n carries the M-RoPE tag (kq::mr_tag), or npos: "_MR" not followed by a digit (a row count).
+size_t mr_at(const std::string& n) {
+  for (size_t at = n.find("_MR"); at != std::string::npos; at = n.find("_MR", at + 1))
+    if (at + 3 == n.size() || !std::isdigit(static_cast<unsigned char>(n[at + 3]))) return at;
+  return std::string::npos;
+}
+
+// `off` (no vision tower) binds no M-RoPE build; `on` (the tower) binds the same names with `twins` of them swapped
+// for their _MR builds (none for a set without M-RoPE).
+int check_twins(const std::string& what, const std::set<std::string>& off, const std::set<std::string>& on,
+                bool twins) {
+  int bad = 0;
+  for (const std::string& n : off)
+    if (mr_at(n) != std::string::npos) {
+      std::fprintf(stderr, "%s without a vision tower binds %s, an M-RoPE build\n", what.c_str(), n.c_str());
+      ++bad;
+    }
+  std::set<std::string> plain;
+  size_t mr = 0;
+  for (const std::string& n : on) {
+    const size_t at = mr_at(n);
+    mr += at != std::string::npos;
+    plain.insert(at == std::string::npos ? n : n.substr(0, at) + n.substr(at + 3));
+  }
+  if (plain != off) {
+    std::fprintf(stderr, "%s with a vision tower binds other names than the plain ones' twins\n", what.c_str());
+    ++bad;
+  }
+  if ((mr != 0) != twins) {
+    std::fprintf(stderr, "%s with a vision tower binds %zu M-RoPE builds\n", what.c_str(), mr);
+    ++bad;
+  }
+  return bad;
+}
 
 // Every name the set's one-card lists bind: bf16 KV, and a MoE set's int8 KV (--kv-cache int8) as well; a MoE set's
 // rows list's MoE.
@@ -106,7 +150,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
   for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
     std::vector<unsigned> rows{kq::kWideRows};
-    if (&sh == &kq::kQwen4Moe)
+    if (kq::is_set(sh, kq::kQwen4Moe))
       for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) rows.push_back(M);
     for (unsigned rank : {0u, 1u})
       for (unsigned M : rows) {
@@ -117,7 +161,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       }
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
       for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
-    if (&sh == &kq::kQwen4Moe) {   // q4m's 32-row list over five to eight requests
+    if (kq::is_set(sh, kq::kQwen4Moe)) {   // q4m's 32-row list over five to eight requests
       for (unsigned rank : {0u, 1u})
         for (bool table : {false, true})
           add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kTpRows, sh), d.kv8));
@@ -133,8 +177,10 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
 int check_tp_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
                  const std::set<std::string>& set_listed, const std::set<std::string>& gemm_sm) {
   const model::Qwen4ExpDesc d = set_desc(sh);
-  const std::set<std::string> bound = tp_bound(d);
-  int bad = 0;
+  const std::set<std::string> off = tp_bound(d), on = tp_bound(with_tower(d));
+  int bad = check_twins(std::string(sh.name) + " tp", off, on, kq::shapes(with_tower(d)).mrope);
+  std::set<std::string> bound = off;
+  bound.insert(on.begin(), on.end());
   for (const std::string& v : bound)
     if (!listed.count(v) && !set_listed.count(v) && !gemm_sm.count(v)) {
       std::fprintf(stderr, "the %s tensor-parallel lists bind %s, which neither B70_Q4_SET_TP_%s nor B70_Q4_SET_%s lists\n",
@@ -159,8 +205,10 @@ int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const
               const std::set<std::string>& gemm_sm) {
   const model::Qwen4ExpDesc d = set_desc(sh);
   CHECK(kq::shapes_of(d) == &sh && d.dense() == (sh.dense != 0) && d.has_ple() == (sh.ple_heads != 0));
-  const std::set<std::string> bound = set_bound(d);
-  int bad = 0;
+  const std::set<std::string> off = set_bound(d), on = set_bound(with_tower(d));
+  int bad = check_twins(sh.name, off, on, kq::shapes(with_tower(d)).mrope);
+  std::set<std::string> bound = off;
+  bound.insert(on.begin(), on.end());
   for (const std::string& v : bound)
     if (!listed.count(v) && !gemm_sm.count(v)) {
       std::fprintf(stderr, "the %s lists bind %s, which B70_Q4_SET_%s does not list\n", sh.name, v.c_str(), sh.name);
@@ -179,11 +227,11 @@ int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const
   return bad;
 }
 
-// Flash-Next's `_MR` names every list binds: one card and a tp card, bf16 and int8 KV, and the prompt pass at every
-// chunk width the walk runs (set_bound / tp_bound stop at 8192 rows; the pool block's 16384 is built too).
+// Flash-Next's `_MR` names every list binds with the vision tower: one card and a tp card, bf16 and int8 KV, and the
+// prompt pass at every chunk width the walk runs.
 std::set<std::string> flash_next_mr_bound() {
   std::set<std::string> b;
-  const model::Qwen4ExpDesc& f = model::qwen4exp();
+  const model::Qwen4ExpDesc f = with_tower(model::qwen4exp());
   for (const std::set<std::string>& s : {set_bound(f), tp_bound(f)})
     for (const std::string& v : s)
       if (v.find("_MR") != std::string::npos) b.insert(v);
@@ -193,7 +241,7 @@ std::set<std::string> flash_next_mr_bound() {
         model::Qwen4ExpDesc d = f;
         d.kv8 = kv8;
         for (const std::string& n :
-             kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, false, M, kq::kFlashNext), kv8))
+             kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, false, M, kq::kFlashNextMr), kv8))
           if (n.find("_MR") != std::string::npos) b.insert(n);
       }
   for (bool kv8 : {false, true})
@@ -212,7 +260,7 @@ int check_flash_next_mr(const std::set<std::string>& mr_built) {
   const std::set<std::string> bound = flash_next_mr_bound();
   // the names q4m's set binds too: its indexer is Flash-Next's (4 x 128), so a q4_qsa _MR name is one binary for both
   std::set<std::string> q4m_bound;
-  for (const std::string& v : set_bound(set_desc(kq::kQwen4Moe)))
+  for (const std::string& v : set_bound(with_tower(set_desc(kq::kQwen4Moe))))
     if (v.find("_MR") != std::string::npos) q4m_bound.insert(v);
   int bad = 0;
   for (const std::string& v : bound)
@@ -273,10 +321,12 @@ int main(int argc, char** argv) {
   CHECK(d.ple_heads == kq::kPleHeads && d.ple_dim == kq::kPleDim && d.ple_kv_n() == kq::kPleKvN && d.ple_eos == kq::kPleEos);
   CHECK(d.vocab == kq::kVocab && d.vocab_used == kq::kVocabUsed && d.qkvz_n() == kq::kQkvzN);
   CHECK(d.linear(model::Q4LinearId::GdnQkvz).shape.S == 1 && d.qkvg_s == 2 && d.gdn_out_s == 8 && d.o_s == 8);
-  std::set<std::string> bound;
+  std::set<std::string> bound, bound_mr;
   for (bool int8 : {false, true})
-    for (bool ple_bf16 : {false, true})
+    for (bool ple_bf16 : {false, true}) {
       for (const std::string& v : kq::decode_variants(d, int8, ple_bf16)) bound.insert(v);
+      for (const std::string& v : kq::decode_variants(with_tower(d), int8, ple_bf16)) bound_mr.insert(v);
+    }
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next decode list binds %s, which no CMake line builds\n", v.c_str());
@@ -288,7 +338,7 @@ int main(int argc, char** argv) {
       return 1;
     }
   // The shape sets' binaries.
-  int bad = 0;
+  int bad = check_twins("the Qwen3.8-Flash-Next decode list", bound, bound_mr, true);
   for (const auto& [name, names] : listed) {
     const kq::Q4Shapes* sh = nullptr;
     for (const kq::Q4Shapes* s : kq::kShapeSets)
@@ -306,10 +356,10 @@ int main(int argc, char** argv) {
   CHECK(!mr_built.empty());
   bad += check_flash_next_mr(mr_built);
   if (bad) return 1;
-  CHECK(kq::shapes_of(d) == &kq::kFlashNext && kq::qsa_variant(1) == "q4_qsa_M1_T512_W1024_MR_I4H");
+  CHECK(kq::shapes_of(d) == &kq::kFlashNext && kq::qsa_variant(1) == "q4_qsa_M1_T512_W1024_I4H");
   // The shape sets' indexer names: the heads, and the dim off 128.
   CHECK(kq::qsa_variant(1, false, kq::kQwen4Dense) == "q4_qsa_M1_T512_W1024_H16D256_I4H" &&
-        kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_MR_I4H");
+        kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_I4H");
   // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8's.
   {
     kq::Q4Shapes silu = kq::kFlashNext;
@@ -333,26 +383,37 @@ int main(int argc, char** argv) {
   CHECK(kq::hc_up_mix_variant(1, true) == "q4_hc_up_mix_M1_I_Q8_B");
   CHECK(kq::hc_up_mix_variant(1, true, false) == "q4_hc_up_mix_M1_I_B");   // the kernels test's bf16 comparison
   CHECK(kq::attn_prep_q4_variant(1, 1) == "attn_prep_M1_Q24KV2_S1");
-  // Flash-Next's M-RoPE twins: the target's preps carry _MR, the MTP head's stay plain (index positions)
+  // Flash-Next's M-RoPE twins (loaded with the vision tower): the target's preps carry _MR, the MTP head's stay plain
+  // (index positions); without the tower every one is plain
   {
-    const kq::Q4Shapes& f = kq::kFlashNext;
-    CHECK(f.mrope && !kq::kQwen4Dense.mrope);
-    CHECK(kq::attn_prep_q4_variant(1, 2) == "attn_prep_M1_Q24KV2_MR" &&
-          kq::kv8_variant(kq::attn_prep_q4_variant(3, 2)) == "attn_prep_M3_Q24KV2_MR_KV8");
-    CHECK(kq::qsa_variant(1, true) == "q4_qsa_M1_T512_W1024" &&
-          kq::wide_qsa_variant() == "q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640");
-    CHECK(kq::tp_attn_prep_variant(2) == "attn_prep_M2_Q12KV1_MR" &&
-          kq::tp_pf_attn_prep_variant() == "pf_attn_prep_q16_Q12KV1_MR");
-    CHECK(kq::pf_attn_prep_q4_variant() == "pf_attn_prep_q16_Q24KV2_MR" &&
-          kq::kv8_variant(kq::pf_attn_prep_q4_variant()) == "pf_attn_prep_kv8_Q24KV2_MR");
+    const kq::Q4Shapes& f = kq::kFlashNextMr;
+    CHECK(kq::shapes_of(with_tower(d)) == &f && kq::is_set(f, kq::kFlashNext) && f.mrope);
+    CHECK(!kq::kFlashNext.mrope && !kq::kQwen4Moe.mrope && kq::shapes_of(with_tower(set_desc(kq::kQwen4Dense))) ==
+                                                                &kq::kQwen4Dense);
+    CHECK(kq::attn_prep_q4_variant(1, 2) == "attn_prep_M1_Q24KV2" &&
+          kq::attn_prep_q4_variant(1, 2, f) == "attn_prep_M1_Q24KV2_MR" &&
+          kq::kv8_variant(kq::attn_prep_q4_variant(3, 2, f)) == "attn_prep_M3_Q24KV2_MR_KV8");
+    CHECK(kq::qsa_variant(1, true, f) == "q4_qsa_M1_T512_W1024" &&
+          kq::qsa_variant(1, false, f) == "q4_qsa_M1_T512_W1024_MR_I4H" &&
+          kq::wide_qsa_variant() == "q4_qsa_M16_T512_W1024_PF_I4H_LD640" &&
+          kq::wide_qsa_variant(kq::kWideRows, f) == "q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640");
+    CHECK(kq::tp_attn_prep_variant(2) == "attn_prep_M2_Q12KV1" &&
+          kq::tp_attn_prep_variant(2, f) == "attn_prep_M2_Q12KV1_MR" &&
+          kq::tp_pf_attn_prep_variant(f) == "pf_attn_prep_q16_Q12KV1_MR");
+    CHECK(kq::pf_attn_prep_q4_variant() == "pf_attn_prep_q16_Q24KV2" &&
+          kq::pf_attn_prep_q4_variant(f) == "pf_attn_prep_q16_Q24KV2_MR" &&
+          kq::kv8_variant(kq::pf_attn_prep_q4_variant(f)) == "pf_attn_prep_kv8_Q24KV2_MR");
     CHECK(kq::pf_attn_prep_q4_variant(f, true) == "pf_attn_prep_q16_Q24KV2" &&
           kq::pf_qsa_variant(kq::kPfC, false, f, true) == "q4_qsa_M2048_T512_W256_PF_I4H");
-    CHECK(kq::pf_qsa_variant(kq::kPfCWide) == "q4_qsa_M4096_T512_W256_MR_PF_I4H");
+    CHECK(kq::pf_qsa_variant(kq::kPfCWide) == "q4_qsa_M4096_T512_W256_PF_I4H" &&
+          kq::pf_qsa_variant(kq::kPfCWide, false, f) == "q4_qsa_M4096_T512_W256_MR_PF_I4H");
     model::Qwen4ExpDesc k = model::qwen4exp();
     k.kv8 = true;
-    const std::vector<std::string> i8 = kq::pf_int8_variants(k, f);
-    CHECK(std::find(i8.begin(), i8.end(), "pf_attn_prep_kv8_Q24KV2_MR_I8S") != i8.end());
-    CHECK(kq::kv8_variant(kq::attn_prep_q4_variant(1, 1)) == "attn_prep_M1_Q24KV2_S1_KV8");   // the head's: no twin
+    const std::vector<std::string> i8 = kq::pf_int8_variants(k, kq::kFlashNext),
+                                   i8_mr = kq::pf_int8_variants(k, f);
+    CHECK(std::find(i8.begin(), i8.end(), "pf_attn_prep_kv8_Q24KV2_I8S") != i8.end() &&
+          std::find(i8_mr.begin(), i8_mr.end(), "pf_attn_prep_kv8_Q24KV2_MR_I8S") != i8_mr.end());
+    CHECK(kq::kv8_variant(kq::attn_prep_q4_variant(1, 1, f)) == "attn_prep_M1_Q24KV2_S1_KV8");   // the head's: no twin
   }
   // the sets' HC names carry the hidden width and the low rank off 320 (q4m's down rows: 256 + 4 padded to 272, q4d's
   // 640 + 4 padded to 656)

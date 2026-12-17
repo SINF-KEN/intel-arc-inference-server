@@ -771,6 +771,9 @@ void TpEngine::set_token(uint32_t id) {
 uint32_t TpEngine::pending() const { return sc(0).ctl->cur_token[0]; }
 
 void TpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m && !cd(0).model.mrope)
+    throw std::logic_error("runtime::TpEngine::set_media: the engine was built without a vision tower "
+                           "(loader::LoadedModel::mrope): its attention writers take no image positions");
   if (m) qwen4exp::check_media(*m, cd(0).model.desc->hidden);
   seq().media = std::move(m);
   for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->rope_shift = media() ? media()->shift : 0;

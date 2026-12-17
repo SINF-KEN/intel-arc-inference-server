@@ -60,7 +60,7 @@ void verify_names(const model::ModelDesc& d, unsigned M, std::set<std::string>& 
   }
   out.insert(kernels::gdn_step_slots_variant(M, d.gdn_layers, k, v, kSlots8));
   out.insert(kernels::prep_gated_head_variant(M, k, v));
-  out.insert(kernels::attn_prep_variant(M, q, kv, true));   // the target's writer: the M-RoPE build
+  out.insert(kernels::attn_prep_variant(M, q, kv));
   out.insert(kernels::attn_v2_variant(M, kT, q, kv));
   out.insert(kernels::gemv_i8w_variant(M, H, model::Qwen35::kVocab));
   out.insert(kernels::int8_linear_variant(kernels::LinearKind::SmallM, M, H, model::Qwen35::kVocab));

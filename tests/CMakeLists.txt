@@ -854,7 +854,7 @@ if(B70_VERIFY_M8 AND B70_MTP)
       kernel_gemv_bf16_M${MM}_K5120_N128_C16_S16 kernel_prep_res_fold_M${MM}_K5120_SP0_G20
       kernel_prep_res_fold_M${MM}_K5120_SP4_G20 kernel_prep_norm_finish_M${MM}_K5120_G20_W20
       kernel_prep_silu_mul_M${MM} kernel_prep_gated_head_M${MM} kernel_embed_gather_M${MM}
-      kernel_argmax_stage1_M${MM} kernel_attn_prep_M${MM}_MR kernel_attn_v2_M${MM}_T${ATTN_V2_TGT}
+      kernel_argmax_stage1_M${MM} kernel_attn_prep_M${MM} kernel_attn_v2_M${MM}_T${ATTN_V2_TGT}
       kernel_gdn_step_slots_M${MM}_N8 kernel_gemv_bf16_M${MM}_K10240_N5120
       kernel_gemv_bf16_M${MM}_K5120_N14336 kernel_prep_norm_finish_M${MM}_K5120_G20_W20_X10240_P2
       kernel_prep_res_fold_M${MM}_K5120_SP0_G20_P2 kernel_prep_res_fold_M${MM}_K5120_SP1_G20_Z kernel_attn_prep_M${MM}_S1)
@@ -3042,7 +3042,7 @@ if(B70_Q4EXP)
     kernel_gemv_M1_K2560_N16384_S1_L0 kernel_gemv_bf16_M1_K2560_N128_C16_S16
     kernel_gdn_step_M1 kernel_prep_gated_head_M1_SIG kernel_gemv_M1_K6144_N2560_S8_L0
     kernel_gemv_M1_K2560_N13312_S2_L0 kernel_gemv_bf16_M1_K2560_N640_C16_S16
-    kernel_attn_prep_M1_Q24KV2_MR kernel_q4_qsa_M1_T512_W1024_MR_I4H kernel_q4_qsa_attn_M1_T32
+    kernel_attn_prep_M1_Q24KV2 kernel_q4_qsa_M1_T512_W1024_I4H kernel_q4_qsa_attn_M1_T32
     kernel_gemv_bf16_M1_K2560_N528_C16_S16 kernel_q4_route_M1_E512_T10_N528_L256
     kernel_q4_moe_M1_E512_T10_D2560_I640_SH4
     kernel_q4_moe_M1_E512_T10_D2560_I640_SH4_TBL kernel_q4_expert_check
@@ -3147,8 +3147,7 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     kernel_q4_hc_down_i8_M1_N336_KS32 kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336    # prefill forms (test 8)
-    kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W256_PF   # test 9, --bench-qsa-i4: the bf16 reference forms
-    kernel_q4_qsa_M1_T512_W1024_I4H kernel_q4_qsa_M2048_T512_W256_PF_I4H)   # and the int4 forms without M-RoPE
+    kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W256_PF)   # test 9, --bench-qsa-i4: the bf16 reference forms
   foreach(MM 1 2 3 4)   # --bench-hc8: lead 4's pair (the down _A, the up-mix _A; _R<M>C16 at M >= 2)
     # the bf16 mixer form no list binds: test 8's and the bench's comparison for the int8 one, test 7 / 8 (e)'s twins
     add_dependencies(qwen4exp_kernels_test kernel_q4_hc_up_mix_M${MM}_I_B kernel_q4_hc_up_mix_M${MM}_B
@@ -3253,7 +3252,7 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     target_link_libraries(qwen4exp_tp_test PRIVATE b70_qwen4exp_prefill b70_l0)   # forcepf: prefills
     add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_DECODE_KERNELS} kernel_gemv_M1_K2560_N8192_S1_L0_KS4
       kernel_gemv_M1_K2560_N6656_S2_L0 kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160
-      kernel_prep_gated_head_M1_GK8V24_SIG kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1_MR
+      kernel_prep_gated_head_M1_GK8V24_SIG kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1
       kernel_q4_qsa_attn_M1_T32_Q12KV1 kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L
       kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
       kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
@@ -3316,7 +3315,7 @@ if(B70_Q4EXP)
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_SHX kernel_pf_moe_q4gemm_K640_N2560_TBL
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_AIX kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_AIX
     kernel_pf_gated_head_SIG_OB kernel_q4_pf_bf16_slab_K2560_N640
-    kernel_pf_attn_prep_q16_Q24KV2_MR kernel_q4_qsa_M2048_T512_W256_MR_PF_I4H kernel_pf_flash_attn_Q24KV2
+    kernel_pf_attn_prep_q16_Q24KV2 kernel_q4_qsa_M2048_T512_W256_PF_I4H kernel_pf_flash_attn_Q24KV2
     kernel_q4_pf_sparse_attn_Q24KV2 kernel_pf_attn_Q24KV2
     kernel_pf_moe_router_K2560_N528 kernel_q4_route_M1_E512_T10_N528_L256 kernel_q4_pf_moe_E512_T10_D2560_I640_L256
     kernel_q4_ple_gather_M2048_BF16_PF
@@ -3326,7 +3325,7 @@ if(B70_Q4EXP)
     kernel_q4_hc_combine_norm_M4096_E kernel_q4_hc_combine_norm_M4096_S1 kernel_q4_hc_combine_norm_M4096_Y
     kernel_q4_hc_combine_norm_M4096_Y_MOE
     kernel_q4_hc_combine_norm_M4096_X kernel_q4_hc_combine_norm_M4096_Y_NN kernel_q4_hc_up_gemm_M4096_D512
-    kernel_q4_qsa_M4096_T512_W256_MR_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
+    kernel_q4_qsa_M4096_T512_W256_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
     kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R kernel_pf_gemm_T0_HCFIN_R)
   # Host: the names the walk binds (kernels::qwen4exp::prefill_variants) are exactly this list.
@@ -3476,7 +3475,7 @@ set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
 if(B70_Q4EXP AND B70_TP)
   set(B70_Q4EXP_TP_KERNELS kernel_gemv_M1_K2560_N8192_S1_L0_KS4 kernel_gemv_M1_K2560_N6656_S2_L0
     kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160 kernel_prep_gated_head_M1_GK8V24_SIG
-    kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1_MR kernel_q4_qsa_attn_M1_T32_Q12KV1
+    kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1 kernel_q4_qsa_attn_M1_T32_Q12KV1
     kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
     kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
     kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
@@ -3484,7 +3483,7 @@ if(B70_Q4EXP AND B70_TP)
     kernel_pf_int4_slab_K3072_N2560 kernel_pf_gdn_front_GK8V24_PL kernel_pf_gdn_conv_GK8V24_AB256
     kernel_pf_gated_head_GK8V24_SIG_OB kernel_pf_gdn_conv_GK8V24 kernel_pf_gdn_intra_GK8V24 kernel_pf_gdn_scan_GK8V24_OB kernel_pf_gdn_scan_GK8V24_OB_V16
     kernel_pf_gdn_front_GK8V24_PL_PB kernel_pf_gated_head_GK8V24_SIG_OB_PB
-    kernel_pf_attn_prep_q16_Q12KV1_MR kernel_pf_attn_Q12KV1 kernel_pf_flash_attn_Q12KV1 kernel_q4_pf_sparse_attn_Q12KV1
+    kernel_pf_attn_prep_q16_Q12KV1 kernel_pf_attn_Q12KV1 kernel_pf_flash_attn_Q12KV1 kernel_q4_pf_sparse_attn_Q12KV1
     kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL_SHX kernel_pf_moe_q4gemm_K320_N2560
     kernel_pf_moe_q4gemm_K320_N2560_TBL kernel_q4_pf_moe_combine_tp_E512_T10_D2560
     kernel_q4_hc_combine_norm_M2048_S2 kernel_q4_hc_combine_norm_M2048_S2_NN kernel_q4_hc_combine_norm_M1_B2
@@ -3799,7 +3798,7 @@ if(B70_Q4EXP AND B70_MTP)
   set(_q4moe_per_row "")
   set(B70_Q4EXP_MTP_KERNELS kernel_q4_pf_ple_C4 kernel_q4_mtp_M2048_SINGLE_PF
     kernel_q4_mtp_M4096_SINGLE_PF kernel_q4_pf_bf16_slab_K2560_N2560
-    kernel_pf_attn_prep_q16_Q24KV2_KVO kernel_q4_qsa_M2048_T512_W256_PF_I4H kernel_q4_qsa_M4096_T512_W256_PF_I4H
+    kernel_pf_attn_prep_q16_Q24KV2_KVO
     # the head's bf16 layer: its q||gate||k||v slab (the prefill pass); the draft step's M = 1 binaries
     kernel_q4_pf_bf16_slab_K2560_N13312 kernel_q4_hc_combine_norm_M1_S1 kernel_gemv_bf16_M1_K6144_N2560
     kernel_gemv_bf16_M1_K2560_N13312 kernel_attn_prep_M1_Q24KV2_S1 kernel_q4_moe_M1_E512_T10_D2560_I640_SHB)
@@ -3823,12 +3822,12 @@ if(B70_Q4EXP AND B70_MTP)
         kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312
         kernel_gemv_bf16_M${MM}_K2560_N640_C16_S16 kernel_gemv_bf16_M${MM}_K2560_N528_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N12800 kernel_gemv_bf16_M${MM}_K2560_N248320 kernel_gemv_i8w_M${MM}_K2560_N248320
-        kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2_MR
+        kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2
         kernel_attn_prep_M${MM}_Q24KV2_S1 kernel_q4_hc_combine_norm_M${MM}_E
         kernel_q4_hc_combine_norm_M${MM}_S8 kernel_q4_hc_combine_norm_M${MM}_Y kernel_q4_hc_combine_norm_M${MM}_Y_NN
         kernel_q4_hc_combine_norm_M${MM}_X kernel_q4_hc_up_mix_M${MM}_I_Q8_B kernel_q4_hc_up_mix_M${MM}_Q8_B
         kernel_q4_ple_gather_M${MM}_BF16 kernel_q4_ple_gather_M${MM}_BF16_ST kernel_q4_ple_gather_M${MM}_F32
-        kernel_q4_qsa_M${MM}_T512_W1024_MR_I4H
+        kernel_q4_qsa_M${MM}_T512_W1024_I4H
         kernel_q4_qsa_attn_M${MM}_T32 kernel_q4_route_M${MM}_E512_T10_N528_L256
         kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SH4_U kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SH4_TBL_U)
       # the per-row MoE at M rows: the union's reference (qwen4exp_moe_union_test), no list binds it; the combine's S 1
@@ -3890,7 +3889,7 @@ if(B70_Q4EXP AND B70_MTP)
   endforeach()
   if(B70_VERIFY_M8)   # the 16-row verify list (src/kernels/CMakeLists.txt's 16-row block, kernels::qwen4exp::wide_variants)
     set(B70_Q4EXP_WIDE_KERNELS kernel_embed_gather_M16_D2560 kernel_gdn_step_defer_M16_G1 kernel_prep_gated_head_M16_SIG
-      kernel_attn_prep_M16_Q24KV2_MR kernel_attn_prep_M16_Q24KV2_S1 kernel_q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640
+      kernel_attn_prep_M16_Q24KV2 kernel_attn_prep_M16_Q24KV2_S1 kernel_q4_qsa_M16_T512_W1024_PF_I4H_LD640
       kernel_q4_qsa_attn_M16_T32 kernel_q4_route_M16_E512_T10_N528_L256 kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_U_PL
       kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL_CPU
       kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_U_PLR kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PLR
@@ -3904,7 +3903,7 @@ if(B70_Q4EXP AND B70_MTP)
       kernel_gemm_sm_M16_K2560_N16384_S1_L0_mg_g256 kernel_gemm_sm_M16_K2560_N13312_S2_L0_mg
       kernel_gemm_sm_M16_K6144_N2560_S8_L0_mg kernel_gemm_sm_i8w_M16_K2560_N248320_wg)
     if(B70_KV8)
-      list(APPEND B70_Q4EXP_WIDE_KERNELS kernel_attn_prep_M16_Q24KV2_MR_KV8 kernel_attn_prep_M16_Q24KV2_S1_KV8
+      list(APPEND B70_Q4EXP_WIDE_KERNELS kernel_attn_prep_M16_Q24KV2_KV8 kernel_attn_prep_M16_Q24KV2_S1_KV8
         kernel_q4_qsa_attn_M16_T32_KV8)
     endif()
     add_dependencies(qwen4exp_mtp_test ${B70_Q4EXP_WIDE_KERNELS})
@@ -4128,7 +4127,7 @@ if(B70_Q4EXP AND B70_MTP)
       if(NOT MM EQUAL 1)
         list(APPEND B70_Q4EXP_TP_MTP_KERNELS kernel_gemv_M${MM}_K2560_N8192_S1_L0_KS4 kernel_gemv_M${MM}_K2560_N6656_S2_L0
           kernel_gemv_M${MM}_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M${MM}_K2560_N124160 kernel_prep_gated_head_M${MM}_GK8V24_SIG
-          kernel_attn_prep_M${MM}_Q12KV1_MR kernel_q4_qsa_attn_M${MM}_T32_Q12KV1
+          kernel_attn_prep_M${MM}_Q12KV1 kernel_q4_qsa_attn_M${MM}_T32_Q12KV1
           kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_L kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L
           kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_L_U kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L_U
           kernel_tp_cross_M${MM}_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M${MM}_K2560_G20_S4_X_R1_sum_W64
@@ -4174,14 +4173,14 @@ if(B70_Q4EXP AND B70_MTP)
     if(B70_VERIFY_M8 AND DEFINED B70_Q4EXP_WIDE_KERNELS)
       set(_q4tpw kernel_gemm_sm_M16_K2560_N8192_S1_L0_mg_g256 kernel_gemm_sm_M16_K2560_N6656_S2_L0_mg_g256
         kernel_gemm_sm_M16_K3072_N2560_S1_L0_wg_mg_tp kernel_gemv_i8w_M16_K2560_N124160 kernel_gdn_step_defer_M16_GK8V24_G1
-        kernel_prep_gated_head_M16_GK8V24_SIG kernel_attn_prep_M16_Q12KV1_MR kernel_q4_qsa_attn_M16_T32_Q12KV1
+        kernel_prep_gated_head_M16_GK8V24_SIG kernel_attn_prep_M16_Q12KV1 kernel_q4_qsa_attn_M16_T32_Q12KV1
         kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL
         kernel_tp_argmax_M16_N124160_U124160_B0 kernel_tp_argmax_M16_N124160_U123917_B124160)
       foreach(R 0 1)
         list(APPEND _q4tpw kernel_tp_cross_M16_K2560_G20_S1_X_R${R}_sum_W32 kernel_tp_cross_M16_K5120_G40_S1_X_R${R}_sum)
       endforeach()
       if(B70_KV8)
-        list(APPEND _q4tpw kernel_attn_prep_M16_Q12KV1_MR_KV8 kernel_q4_qsa_attn_M16_T32_Q12KV1_KV8)
+        list(APPEND _q4tpw kernel_attn_prep_M16_Q12KV1_KV8 kernel_q4_qsa_attn_M16_T32_Q12KV1_KV8)
       endif()
       add_dependencies(qwen4exp_tp_mtp_test ${_q4tpw} ${B70_Q4EXP_WIDE_KERNELS})
       # the 8-row verify lists under tp (the head's engine captures them): W1-W5, bf16 and int8 KV

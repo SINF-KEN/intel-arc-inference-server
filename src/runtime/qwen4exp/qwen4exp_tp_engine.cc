@@ -177,7 +177,8 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     // (none for a dense model, whose MLP has no 16-row form). Not at Qwen4-35B-A3B's widths: a long prompt after a
     // request whose decode ran the 16-row list faulted card 0 at the start of its prompt pass (writes to unmapped
     // addresses, both cards lost; repeat request then a 31k prompt, 3 of 3), and passed 3 of 3 without the list.
-    wide_ = mtp && !model_.desc.dense() && &kernels::qwen4exp::shapes(d) != &kernels::qwen4exp::kQwen4Moe &&
+    wide_ = mtp && !model_.desc.dense() &&
+            !kernels::qwen4exp::is_set(kernels::qwen4exp::shapes(d), kernels::qwen4exp::kQwen4Moe) &&
             std::ifstream(kernels::path(kernels::qwen4exp::tp_wide_moe_cross_variant(0, kWideRows, kernels::qwen4exp::shapes(d)))).good();
     for (uint32_t r = 0; wide_ && r < 2; ++r) {
       Card& c = *q().cards[r];
@@ -623,7 +624,8 @@ l0::Context& Qwen4ExpTpEngine::context(uint32_t card) const { return q().cards.a
 void Qwen4ExpTpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
   if (!m && !kernels::qwen4exp::shapes(model_.desc).mrope) return;
   if (!kernels::qwen4exp::shapes(model_.desc).mrope)
-    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::set_media: " + model_.desc.name + " takes no images");
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::set_media: " + model_.desc.name +
+                           " was loaded without a vision tower (Qwen4ExpDesc::mrope): its binaries take no images");
   claim();
   if (m) check_media(*m, model_.desc.hidden);
   const std::lock_guard running(run_mu_);   // another request's lists are not on the cards

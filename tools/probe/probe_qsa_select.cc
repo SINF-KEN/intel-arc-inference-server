@@ -91,9 +91,7 @@ int run(uint32_t M, uint32_t pos, uint32_t max_len, double zeros, int rounds) {
     std::string tag;
     l0::Kernel* k;
   };
-  const std::string prod = kernels::qwen4exp::pf_qsa_variant(
-      M, false, kernels::qwen4exp::without_mrope(kernels::qwen4exp::kFlashNext));   // the plain build
-  std::vector<Built> arms = {{"prod", &kc(prod, "q4_qsa_select")}};
+  std::vector<Built> arms = {{"prod", &kc(kernels::qwen4exp::pf_qsa_variant(M), "q4_qsa_select")}};
   for (const char* t : kArms) {
     try {
       arms.push_back({t, &kc(std::string("psel_") + t + "_M" + std::to_string(M), "q4_qsa_select")});

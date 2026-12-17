@@ -87,6 +87,7 @@ struct TpPair {
           loader::load_tp(d0, a.snapshot_dir, loader::TpSlice{0, crossing}, load_len, a.lm_head, head),
           loader::load_tp(d1, a.snapshot_dir, loader::TpSlice{1, crossing}, load_len, a.lm_head, head)};
     }();
+    for (loader::LoadedModel& c : cards) c.mrope = !a.vision.dir.empty();   // --vision: the M-RoPE writers
     card = cards[0].desc;
     const std::array<size_t, 2> weights{cards[0].report.total() - cards[0].report.rope_bytes,
                                         cards[1].report.total() - cards[1].report.rope_bytes};

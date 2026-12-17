@@ -1265,6 +1265,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.hc_slab_bytes = s.hc_slab_bytes;
     model.desc.seqs = s.desc.seqs;
+    model.desc.mrope = !a.vision_dir.empty();   // --vision: the target binds the M-RoPE builds
     cq::Q4Drafter* drafter = nullptr;
     if (a.dflash.on) {
       loader::DFlashWeights w = [&] {
@@ -1452,6 +1453,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
+  model.desc.mrope = !a.vision_dir.empty();   // --vision: the target binds the M-RoPE builds
   // the DFlash 2 drafter (cli/qwen4exp_dflash.h): its weights on the last card (tp: card 0)
   std::optional<cq::Q4Drafter> drafter;
   if (a.dflash.on) {
@@ -1628,6 +1630,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.hc_slab_bytes = s.hc_slab_bytes;
     model1.desc.seqs = s.desc.seqs;
+    model1.desc.mrope = !a.vision_dir.empty();
     std::optional<cq::Q4Drafter> drafter1;   // card 1's own drafter (weights, ring, sessions), as card 0's
     if (a.dflash.on) {
       loader::DFlashWeights w = [&] {
@@ -2093,6 +2096,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
       return loader::load(c, a.snapshot_dir, cli::load_len(a.max_len_arg, a.trained),
                           /*mtp=*/a.mtp_k > 0, a.lm_head);
     }();
+    model.mrope = !a.vision.dir.empty();   // --vision (card 1's requests too): the M-RoPE writers
     // on each card, as on one card: the head's 2-bit copy the greedy verify lists scan (without it a
     // card's verify ranked the head otherwise, and replica's ids differed from one card's).
     cli::dflash::main_candidate_head(c, model, a.mtp_k > 0);
@@ -2836,6 +2840,7 @@ int run(int argc, char** argv) {
     return loader::load(context, snapshot_dir, cli::load_len(max_len_arg, trained),
                         /*mtp=*/mtp_k > 0, lm_head);
   }();
+  model.mrope = !vision_dir.empty();   // --vision: the M-RoPE writers
   cli::dflash::main_candidate_head(context, model, mtp_k > 0);   // before the plan
   // the drafter beside the target, before the plan (its weights and buffers, and the engine's verify
   // slots and prefill taps for it, come out of what auto can give the context).

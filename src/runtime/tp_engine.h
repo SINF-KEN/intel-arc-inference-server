@@ -155,9 +155,10 @@ class TpEngine {
   void reset();
   // With MTP each id runs verify(0) + commit(0) (pos 0: the plain list and the hidden copy) - Engine's rule.
   void ingest(const std::vector<uint32_t>& ids);
-  // Engine::set_media's contract on both cards, for the selected slot: both cards' attention preps are the M-RoPE
-  // builds (Control::rope_shift of both Controls, the row table's shift in the row lists, each card's staging of a
-  // prompt chunk's rotary positions and image rows); the MTP head keeps index positions.
+  // Engine::set_media's contract on both cards, for the selected slot: with the tower loaded (both cards'
+  // loader::LoadedModel::mrope) both cards' attention preps are the M-RoPE builds (Control::rope_shift of both
+  // Controls, the row table's shift in the row lists, each card's staging of a prompt chunk's rotary positions and
+  // image rows); the MTP head keeps index positions.
   void set_media(std::shared_ptr<const PromptMedia> m);
   const PromptMedia* media() const { return seq().media.get(); }
   // the prompt by prefill on both cards (the header's **Prefill**), from pos(): afterwards pos() is

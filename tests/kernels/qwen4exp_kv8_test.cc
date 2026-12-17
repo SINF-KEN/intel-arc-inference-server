@@ -240,7 +240,7 @@ void writers(Dev& dv) {
             k1 = dv.zeros(size_t(max_len) * KVN), v1 = dv.zeros(size_t(max_len) * KVN), ks = dv.zeros(size_t(max_len) * KVH * 2),
             vs = dv.zeros(size_t(max_len) * KVH * 2);
     ctl.at(pos, 1);
-    const std::string bv = qk::attn_prep_q4_variant(1, 2, qk::without_mrope(qk::kFlashNext));
+    const std::string bv = qk::attn_prep_q4_variant(1, 2);
     dv.go(bv, "attn_prep", 256, QH + KVH, 1, 1, {ctl.m, pb, sb, rb, q0, g0, k0, v0});
     dv.go(qk::kv8_variant(bv), "attn_prep_kv8", 256, QH + KVH, 1, 1, {ctl.m, pb, sb, rb, q1, g1, k1, v1, ks, vs});
     const std::vector<float> qa = dv.rd<float>(q0, QN), qb = dv.rd<float>(q1, QN);
@@ -273,7 +273,7 @@ void writers(Dev& dv) {
             vs = dv.zeros(size_t(max_len) * KVH * 2), k2 = dv.zeros(size_t(max_len) * KVN), v2 = dv.zeros(size_t(max_len) * KVN),
             ks2 = dv.zeros(size_t(max_len) * KVH * 2), vs2 = dv.zeros(size_t(max_len) * KVH * 2);
     ctl.at(pos, C);
-    const std::string bv = qk::pf_attn_prep_q4_variant(qk::without_mrope(qk::kFlashNext)), kv = qk::kv8_variant(bv);
+    const std::string bv = qk::pf_attn_prep_q4_variant(), kv = qk::kv8_variant(bv);
     dv.go(bv, "pf_attn_prep", kernels::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q0, nullptr, k0, v0});
     dv.go(kv, "attn_prep_kv8", kernels::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k1, v1, ks, vs});
     dv.go(qk::kv8_variant(kernels::kv_only(bv)), "attn_prep_kv8", kernels::kPfPrepWg, KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k2, v2, ks2, vs2});

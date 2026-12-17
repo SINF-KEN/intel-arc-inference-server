@@ -150,6 +150,10 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;
+  // Not the checkpoint's either: a vision tower is loaded (`--vision`), so the target's attention and indexer preps
+  // bind their M-RoPE twins (kernels::qwen4exp::shapes_of gives the set's kMropeSets form) and every prompt chunk
+  // stages its rotary positions; false binds the plain binaries at index positions.
+  bool mrope = false;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

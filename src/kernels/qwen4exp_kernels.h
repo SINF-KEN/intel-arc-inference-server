@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <array>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kernels/kernels.h"
@@ -91,10 +92,6 @@ struct Q4Shapes {
   unsigned experts, top_k, inter, ple_heads, ple_dim, vocab;
   unsigned dense = 0;   // a dense model's intermediate_size (experts, top_k, inter 0); 0 on a MoE set
   bool gate_silu = false;   // the GDN output gate: silu (prep_gated_head / pf_gated_head _OB), else sigmoid (_SIG)
-  // the target's attention and indexer preps take three rotary positions a token (M-RoPE: mrope.h, a request's images):
-  // their binaries are the _MR twins (mr_tag); Flash-Next's plain binaries stay built beside them for the kernel
-  // tests. The dense set (q4d) is built without them.
-  bool mrope = false;
   // q4_moe's / q4_moe_union's in-work-group K splits (UP_KS / DN_KS: src/kernels/CMakeLists.txt's add_q4_shape_set)
   unsigned moe_up_ks = kUpKs, moe_dn_ks = kDnKs;
   // The wide lists' row count whose MoE finish (tp: and tp_sum) runs the next normed combine in its own launch
@@ -102,6 +99,10 @@ struct Q4Shapes {
   // card, 35.03 -> 34.30 tp; slower at 5-8 rows on both models (q4m 3.83 -> 4.51 one card, 19.63 -> 20.01 tp) and on
   // Flash-Next at 16 (4.76 -> 5.56 one card, 41.99 -> 43.31 tp).
   unsigned hc_tail_rows = 0;
+  // the target's attention and indexer preps take three rotary positions a token (M-RoPE: mrope.h, a request's images):
+  // they bind the _MR twins (mr_tag). Only a set's kMropeSets form, what shapes_of gives a descriptor with a vision
+  // tower loaded (model::Qwen4ExpDesc::mrope); the sets below bind the plain binaries.
+  bool mrope = false;
   constexpr unsigned idx_n() const { return (idx_heads + 1) * idx_dim; }
   // The derived widths (model::Qwen4ExpDesc's, GDN heads x 128): 10240, 16384, 13312, 6144, 12800 at Flash-Next's.
   constexpr unsigned hc_n() const { return hc * hidden; }
@@ -113,8 +114,7 @@ struct Q4Shapes {
   constexpr unsigned slots() const { return top_k + 1; }
 };
 inline constexpr Q4Shapes kFlashNext{"qwen3.8-flash-next", kHidden, kHc, kHcLow, kQHeads, kKvHeads, kHd, 16, kGdnHeads,
-                                     kIdxHeads, kIdxDim, kExperts, kTopK, kInter, kPleHeads, kPleDim, kVocab, 0, false,
-                                     true};
+                                     kIdxHeads, kIdxDim, kExperts, kTopK, kInter, kPleHeads, kPleDim, kVocab};
 // q4d: the dense Qwen4 (model_type qwen4; the widths a guess at Qwen4-27B - Qwen3.8-27B's hidden 5120, attention
 // 24 / 4, GDN 16 / 48, intermediate 17408 - with the class's 16 x 256 indexer), no PLE, the silu output gate
 // (tools/quantize/qwen4exp/shapes/q4d.config.json). Its 4 / 640 hyper-connections are Qwen4-27B's own: an Intel
@@ -125,9 +125,18 @@ inline constexpr Q4Shapes kQwen4Dense{"q4d", 5120, 4, 640, 24, 4, 256, 16, 48, 1
 // (tools/quantize/qwen4exp/shapes/q4m.config.json).
 // Its MoE K splits 2 / 1 (kernels test --bench-moe, 40 one-row blocks over distinct experts: gate||up 30.0 -> 21.6 us,
 // down 16.3 -> 12.2, bitwise q4ref at each split).
-inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab, 0,
-                                    false, true, 2, 1, 16};
+inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab, 0, false, 2, 1, 16};
 inline constexpr const Q4Shapes* kShapeSets[] = {&kFlashNext, &kQwen4Dense, &kQwen4Moe};
+// The sets whose checkpoints ship a vision tower (Flash-Next, q4m) with their M-RoPE twins bound: kShapeSets' order,
+// null where a set builds none (q4d).
+inline constexpr Q4Shapes with_mrope(Q4Shapes s) {
+  s.mrope = true;
+  return s;
+}
+inline constexpr Q4Shapes kFlashNextMr = with_mrope(kFlashNext), kQwen4MoeMr = with_mrope(kQwen4Moe);
+inline constexpr const Q4Shapes* kMropeSets[] = {&kFlashNextMr, nullptr, &kQwen4MoeMr};
+// `sh` is set `s` in either form (kShapeSets' or kMropeSets'): a set's name is its identity.
+inline constexpr bool is_set(const Q4Shapes& sh, const Q4Shapes& s) { return std::string_view(sh.name) == s.name; }
 // The HC down||inject rows (the low rank + the 4 inject rows, padded to 16-column tiles): 336 at Flash-Next's, 272 at
 // q4m's 256, 656 at q4d's 640.
 inline constexpr unsigned hc_down_rows(const Q4Shapes& s) { return (s.hc_low + s.hc + 15) / 16 * 16; }
@@ -166,16 +175,19 @@ static_assert(kFlashNext.hc_n() == kHcN && kFlashNext.qkvz_n() == kQkvzN && kFla
 // out_variant names GDN out_proj and QSA o_proj by one K: equal in every set (6144; 4096 at q4m)
 static_assert(kQwen4Moe.z_n() == kQwen4Moe.q_heads * kQwen4Moe.head_dim &&
               kQwen4Dense.z_n() == kQwen4Dense.q_heads * kQwen4Dense.head_dim);
-// The set whose widths are d's, or nullptr (the config is no built set).
+// The set whose widths are d's, or nullptr (the config is no built set); with d.mrope (a vision tower loaded) its
+// kMropeSets form where it has one.
 inline const Q4Shapes* shapes_of(const model::Qwen4ExpDesc& d) {
-  for (const Q4Shapes* s : kShapeSets)
+  for (size_t i = 0; i < std::size(kShapeSets); ++i) {
+    const Q4Shapes* s = kShapeSets[i];
     if (d.hidden == s->hidden && d.hc == s->hc && d.hc_low == s->hc_low && d.q_heads == s->q_heads &&
         d.kv_heads == s->kv_heads && d.head_dim == s->head_dim && d.gdn_k_heads == s->gdn_k_heads &&
         d.gdn_v_heads == s->gdn_v_heads && d.idx_heads == s->idx_heads && d.idx_dim == s->idx_dim &&
         d.experts == s->experts && d.top_k == s->top_k && d.moe_inter == s->inter && d.shared_inter == s->inter &&
         d.ple_heads == s->ple_heads && d.ple_dim == s->ple_dim && d.vocab == s->vocab && d.dense_inter == s->dense &&
         d.gate_silu == s->gate_silu)
-      return s;
+      return d.mrope && kMropeSets[i] ? kMropeSets[i] : s;
+  }
   return nullptr;
 }
 // As shapes_of, throwing when d is no built set.
@@ -196,12 +208,6 @@ inline std::string qsa_tag(const Q4Shapes& s) {
 // pf_attn_prep.cl / q4_qsa.cl at -DMROPE; the prompt pass's also MROPE_ROWS). The MTP head's own writers (attn_prep _S1,
 // the _KVO prompt writer, the indexer's prompt-pass prep) stay at index positions and carry no tag.
 inline std::string mr_tag(const Q4Shapes& s) { return s.mrope ? "_MR" : ""; }
-// `s` without M-RoPE: the plain binaries Flash-Next's block builds beside its twins, for the kernel tests and probes
-// that run a prep without the rotary positions an _MR binary takes.
-inline constexpr Q4Shapes without_mrope(Q4Shapes s) {
-  s.mrope = false;
-  return s;
-}
 // The other sources' tags (src/kernels/CMakeLists.txt's add_q4_shape_set): q4_hc / q4_mtp / the HC fin "_D<hidden>"
 // (+ "L<low rank>" off 320), q4_ple / q4_pf_ple "_D<hidden>P<heads>x<dim>", the decode attention "_Q<q>KV<kv>" - each ""
 // at Flash-Next's shapes.
@@ -368,7 +374,7 @@ inline std::string route_variant(unsigned M, const Q4Shapes& sh = kFlashNext, bo
 // take gate||up on the DPAS (q4_moe_union.cl U_DPAS, not the scalar chain's sum order), so its one row does as well
 // and a row's bits do not depend on the list (q4m: the plain step's MoE parted a row from the 2..8-row lists' about
 // every 30 positions). Flash-Next runs on two cards, where every list's one row is the per-row q4_moe.cl.
-inline constexpr bool moe_union_one_row(const Q4Shapes& sh) { return sh.experts != 0 && &sh != &kFlashNext; }
+inline constexpr bool moe_union_one_row(const Q4Shapes& sh) { return sh.experts != 0 && !is_set(sh, kFlashNext); }
 inline std::string moe_variant(unsigned M, bool shared_bf16, bool table = false, bool union_read = false,
                                bool cpu = false, const Q4Shapes& sh = kFlashNext) {
   return "q4_moe" + m_(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
@@ -476,7 +482,7 @@ inline std::string tap_mean_variant(const Q4Shapes& sh = kFlashNext, unsigned st
 // l + 1's attention read, x after its gated residual mixes the four streams (sglang qwen4_exp.py _prepare_attn_stage
 // at target_layer_id + 1). Offline greedy acceptance of that drafter, expected tokens a K = 7 block against the mean:
 // code 3.82 / 2.54, prose 2.42 / 1.88, tool calls 5.55 / 2.79 and 4.52 / 2.87.
-inline bool taps_at_read(const Q4Shapes& sh) { return &sh == &kQwen4Moe; }
+inline bool taps_at_read(const Q4Shapes& sh) { return is_set(sh, kQwen4Moe); }
 inline constexpr unsigned kTapMeanWg = 256;
 inline std::string argmax1_variant(unsigned M) { return argmax_stage1_variant(M, kVocabUsed); }   // argmax_stage1_M1
 inline std::string argmax2_variant() { return argmax_stage2_variant(); }
@@ -1559,7 +1565,7 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
   const auto add = [&](const std::string& n) { v.push_back(kernels::kv_paged(n)); };
   std::vector<unsigned> rows{1};
   if (mtp) rows.insert(rows.end(), {2u, 3u, 4u});
-  if (mtp && m8 && (&sh == &kFlashNext || &sh == &kQwen4Moe)) rows.insert(rows.end(), {5u, 6u, 7u, 8u});
+  if (mtp && m8 && (is_set(sh, kFlashNext) || is_set(sh, kQwen4Moe))) rows.insert(rows.end(), {5u, 6u, 7u, 8u});
   if (mtp && m8) rows.push_back(kWideRows);
   for (const unsigned M : rows) {
     const std::vector<std::string> one = {attn_prep_q4_variant(M, 2, sh), attn_prep_q4_variant(M, 1, sh),
@@ -1570,7 +1576,7 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
     }
     add(M <= kMtpVerifyRows ? qsa_variant(M, false, sh) : wide_qsa_variant(M, sh));
     // a set's card lists: 1..4 and 16 rows, and Qwen4-35B-A3B's drafter lists 5..8 (two tp requests at K <= 7)
-    if (tp && (&sh == &kFlashNext || &sh == &kQwen4Moe || M <= kMtpVerifyRows || M == kWideRows))
+    if (tp && (is_set(sh, kFlashNext) || is_set(sh, kQwen4Moe) || M <= kMtpVerifyRows || M == kWideRows))
       for (const std::string& n : {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)}) {
         add(n);
         if (kv8) add(list_kv8_variant(n));
@@ -1579,10 +1585,10 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
     // beside its drafter: the K / V write, the indexer and selection and the attention over every run in one launch
     // (runs_variant), one card and Qwen4-35B-A3B's tp card (Flash-Next's tp runs no list over several requests); the
     // MTP head's K / V write over the 16 rows' runs too (its q||gate||k||v bf16, S 1)
-    if (!sh.dense && mtp && m8 && (M == kWideRows || (M == 8 && &sh == &kQwen4Moe))) {
+    if (!sh.dense && mtp && m8 && (M == kWideRows || (M == 8 && is_set(sh, kQwen4Moe)))) {
       std::vector<std::string> r{attn_prep_q4_variant(M, 2, sh), qsa_attn_variant(M, sh)};
       if (M == kWideRows) r.push_back(attn_prep_q4_variant(M, 1, sh));
-      if (tp && &sh == &kQwen4Moe) r.insert(r.end(), {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)});
+      if (tp && is_set(sh, kQwen4Moe)) r.insert(r.end(), {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)});
       for (const std::string& n : r) {
         add(runs_variant(n));
         if (kv8) add(runs_variant(list_kv8_variant(n)));
@@ -1590,7 +1596,7 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
       add(runs_variant(qsa_variant(M, false, sh)));
     }
   }
-  if (tp && mtp && m8 && &sh == &kQwen4Moe) {   // its tp card's kTpRows list over five to eight requests (8 runs)
+  if (tp && mtp && m8 && is_set(sh, kQwen4Moe)) {   // its tp card's kTpRows list over five to eight requests (8 runs)
     for (const std::string& n : {tp_attn_prep_variant(kTpRows, sh), tp_qsa_attn_variant(kTpRows, sh)}) {
       add(runs_variant(n, 8));
       if (kv8) add(runs_variant(list_kv8_variant(n), 8));

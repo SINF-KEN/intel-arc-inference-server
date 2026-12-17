@@ -152,6 +152,10 @@ struct LoadedModel {
   // beside the MTP head by the CLI (cli::dflash::main_candidate_head, in report.cand_head_bytes), or a DFlash drafter's
   // own (runtime::TapDrafter::candidate_head2, shared). Null: every verify runs the full head.
   std::shared_ptr<const DeviceWeight> cand_head;
+  // Not the checkpoint's: a vision tower is loaded (`--vision`), so an engine over this model binds the M-RoPE builds
+  // of the target's attention writers (kernels::attn_prep_variant's `mr`) and stages every prompt chunk's rotary
+  // positions; false binds the plain writers at index positions. Set by the caller before the engine is built.
+  bool mrope = false;
 };
 
 // The bf16 a||b weight prefill's pf_ab_proj reads for GDN layer `layer`: the int4

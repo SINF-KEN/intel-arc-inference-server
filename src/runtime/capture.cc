@@ -857,11 +857,13 @@ class Capture {
   }
 
   // attn_prep's (or attn_prep_kv8's) row build over one KV layer; `s1` the MTP head's QKV_S 1 build. `ad`: the
-  // descriptor whose heads the cache holds (the walk's, or the MTP head's own under TP). The walk's is the M-RoPE build
-  // (each row roped at its position + its row table's shift); the head's keeps index positions.
+  // descriptor whose heads the cache holds (the walk's, or the MTP head's own under TP). With a vision tower loaded
+  // (LoadedModel::mrope) the walk's is the M-RoPE build (each row roped at its position + its row table's shift); the
+  // head's keeps index positions.
   void attn_prep_rows(void* ctrl, const void* fa_small, const KvLayer& kv, bool s1, void* rows,
                       const model::ModelDesc& ad) {
-    l0::Kernel& k = kernel(pg(kernels::attn_prep_rows_variant(kCapM, s1, kv8_, ad.fa_q_heads, ad.fa_kv_heads, !s1)),
+    l0::Kernel& k = kernel(pg(kernels::attn_prep_rows_variant(kCapM, s1, kv8_, ad.fa_q_heads, ad.fa_kv_heads,
+                                                              !s1 && m_.mrope)),
                            kv8_ ? "attn_prep_kv8" : "attn_prep", kWgAttn);
     k.arg_ptr(0, ctrl);
     k.arg_ptr(1, b_.partials.ptr());
@@ -1015,7 +1017,7 @@ class Capture {
 
   l0::Kernel& kernel(const std::string& variant, const char* entry, uint32_t wg) {
     // A TP card's lists bind only the names runtime::tp_decode_names lists (qwen38_tp_names_test holds them built).
-    if (tp_ && !tp_decode_names().contains(variant))
+    if (tp_ && !tp_decode_names(m_.mrope).contains(variant))
       require(false, "the TP list binds " + variant + ", which runtime::tp_decode_names does not list");
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
@@ -1610,8 +1612,9 @@ class Capture {
     void* vv = kv.v;
     // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v)
     // - src/kernels/attn.cl, grid (24 q-heads + 4 kv-heads, M), WG 256.
-    // The _MR build (kernels/mrope.h) ropes the token at pos + Control::rope_shift: a request's images (0: no shift,
-    // the plain binary's arithmetic bit for bit); the row build reads each row's own shift from its row table.
+    // With a vision tower loaded (LoadedModel::mrope) the _MR build (kernels/mrope.h) ropes the token at pos +
+    // Control::rope_shift: a request's images (0: no shift, the plain binary's arithmetic bit for bit); the row build
+    // reads each row's own shift from its row table. Without one the plain build.
     // `fa_small` is the layer's FA block (q_norm ‖ k_norm, fp32 1+w) - the same
     // `SmallTensors::gdn` allocation the GDN layers use for their own block.
     if (rows())   // the row build over the main rows
@@ -1619,7 +1622,7 @@ class Capture {
     else if (kv8_) {
       // kv8.cl's attn_prep_kv8 - attn_prep's chain, then q rotated (attn_q stays
       // fp32) and K, V rotated and quantised into the int8 rows + scales. Two more args.
-      l0::Kernel& k = kernel(pg(kernels::attn_prep_kv8_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads, true)),
+      l0::Kernel& k = kernel(pg(kernels::attn_prep_kv8_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads, m_.mrope)),
                              "attn_prep_kv8", kWgAttn);
       k.arg_ptr(0, ctrl());
       k.arg_ptr(1, b_.partials.ptr());
@@ -1634,8 +1637,8 @@ class Capture {
       if (sb_.pages) k.arg_ptr(10, sb_.pages);
       launch(k, d_.fa_q_heads + d_.fa_kv_heads, kCapM);
     } else {
-      l0::Kernel& k = kernel(pg(kernels::attn_prep_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads, true)), "attn_prep",
-                             kWgAttn);
+      l0::Kernel& k = kernel(pg(kernels::attn_prep_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads, m_.mrope)),
+                             "attn_prep", kWgAttn);
       k.arg_ptr(0, ctrl());
       k.arg_ptr(1, b_.partials.ptr());
       k.arg_ptr(2, small_of(layer).gdn.ptr());

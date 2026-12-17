@@ -100,7 +100,6 @@ struct TpPfCard {
         ctl(c, l0::MemKind::Host, size_t(kPair) * kMaxPassRuns * sizeof(Control)),
         ids(c, l0::MemKind::Host, size_t(kPair) * cap * 4) {
     std::memset(ctl.ptr(), 0, ctl.size());
-    for (auto& m : media) m = std::make_unique<prefill::MediaStage>(c, cap, d.hidden);
     if (const std::vector<l0::CopyEngine> ce = c.copy_engines(); !ce.empty()) {
       ze_command_queue_desc_t qd{};
       qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
@@ -178,7 +177,8 @@ struct TpPfCard {
   // runs, and the walk's attention reads pos / n_active per chunk.
   l0::Mem ctl;       // Control [kPair][kMaxPassRuns]: each chunk's runs (prefill(): run 0)
   l0::Mem ids;       // u32 [kPair][cap]
-  // a request's images, staged for each chunk of a pair like its ids (host memory, written while nothing runs)
+  // with a vision tower (TpEngine::prepare_prefill), a request's images staged for each chunk of a pair like its ids
+  // (host memory, written while nothing runs)
   [[=gs::Outside("host memory: a chunk's rotary positions and image rows")]]
   std::array<std::unique_ptr<prefill::MediaStage>, kPair> media;
   ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
@@ -271,6 +271,8 @@ void TpEngine::prepare_prefill() {
       new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_, slots() > 1 ? seqs_[0].len : 0), &destroy_tp_prefill);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     TpPfCard& k = *pf_->c[r];
+    if (cd(0).model.mrope)   // a vision tower: every chunk's rotary positions (the _MR writers' last argument)
+      for (auto& m : k.media) m = std::make_unique<prefill::MediaStage>(k.ctx, pf_cap_, d.hidden);
     if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // widening scratch, at the card's 2 kv heads
     if (pf_backend_ == PrefillBackend::L0Int8) {
       k.int8 = std::make_unique<prefill::Int8State>(k.ctx, prefill_int8_max_k(d), pf_cap_);
@@ -444,8 +446,10 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         k.control(h)->pos = pp.pos[h];
         k.control(h)->n_active = pp.rows[h];
         std::memcpy(k.ids_of(h), ids.data() + (pp.pos[h] - base), size_t(pp.rows[h]) * 4);
-        k.media[h]->begin();
-        chunk_media[r][h] = k.media[h]->stage(media(), pp.pos[h], pp.rows[h]);
+        if (k.media[h]) {
+          k.media[h]->begin();
+          chunk_media[r][h] = k.media[h]->stage(media(), pp.pos[h], pp.rows[h]);
+        }
       }
     p.in_flight = true;
     for (uint32_t u = 0; u < U; ++u)
@@ -474,7 +478,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, k.control(h), pp.pos[h], C, u,
                                 card.persist.gdn_state, card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v,
                                 card.persist.kv_lay, io, pf_backend_, k.int8.get(), slots() > 1 ? &pslot[r] : nullptr,
-                                &chunk_media[r][h]);
+                                k.media[h] ? &chunk_media[r][h] : nullptr);
           // a mixer unit's fold left layer u / 2 - 1's output in resid - its taps of the window's rows.
           if (drafter_ && u % 2 == 0 && pp.pos[h] + C > df_from) {
             const uint32_t r0 = df_from > pp.pos[h] ? df_from - pp.pos[h] : 0;
@@ -715,16 +719,17 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     for (uint32_t h = 0; h < n_ch; ++h) {
       TpPfCard& k = *p.c[r];
       pmedia[r][h].resize(parts[h].size());
-      k.media[h]->begin();
+      if (k.media[h]) k.media[h]->begin();
       for (uint32_t j = 0; j < parts[h].size(); ++j) {
         const Part& t = parts[h][j];
         Control* c = k.control(h, j);
         c->pos = t.pos;
         c->n_active = t.rows;
         std::memcpy(k.ids_of(h) + t.row0, runs[t.k].ids + (t.pos - base[t.k]), size_t(t.rows) * 4);
-        pmedia[r][h][j] = k.media[h]->stage(seqs_[runs[t.k].slot].media.get(), t.pos, t.rows, t.row0);
+        if (k.media[h])
+          pmedia[r][h][j] = k.media[h]->stage(seqs_[runs[t.k].slot].media.get(), t.pos, t.rows, t.row0);
         pass[r][h].push_back(prefill::PassRun{t.row0, t.rows, t.pos, c, slots() > 1 ? &pslot[t.k][r] : nullptr,
-                                              nullptr, &pmedia[r][h][j]});
+                                              nullptr, k.media[h] ? &pmedia[r][h][j] : nullptr});
       }
     }
   // the last unit's halves cross for every row with the MTP head, else for each ending run's head row: one run's head
