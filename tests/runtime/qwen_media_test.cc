@@ -6,8 +6,11 @@
 // access are present; tp is Qwen3.8's) gets its engine in turn. `--mtp` loads the MTP head, so the decode lists are the
 // verify and commit lists. SKIP 77 without the checkpoint or a card (or without two for tp). What it checks, per mode
 // (a text prompt, then the prompt with 64 image pad ids at 200):
-//   1. text: set_media(null), and media with every position equal to the index, give the same logits row and ids bit
-//      for bit (the _MR kernels at identity positions are the plain kernels' bits)
+//   0. an engine loaded without the vision tower (loader::LoadedModel::mrope off: the plain builds, what b70-serve
+//      binds without --vision) refuses images; its text run is kept, and the engine is dropped before the next load
+//   1. text, on the engine loaded with the tower (the _MR builds): set_media(null), media with every position equal to
+//      the index, and step 0's run give the same logits row and ids bit for bit (the _MR kernels at identity positions
+//      are the plain kernels' bits)
 //   2. image: the media's rows over the pads and 3D positions (an 8 x 8 merged grid at 200, the text after it at
 //      208 + i): the prompt cut at a block end inside the image (232), before it (200) and after it (264), through two
 //      prefill calls (the second starts at the cut: a prefix-cache restore leaves base anywhere), against the one-call
@@ -26,11 +29,13 @@
 // Across modes the one-card image run's row is the bar for tp: kTol, or kNoise x the two modes' text runs apart.
 // kTol: Qwen4-35B-A3B's image cuts measured 0.0018 to 0.0033 in its own test (bf16, one card and tp).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -155,9 +160,23 @@ Row run(E& e, l0::CmdList& imm, const std::shared_ptr<const runtime::PromptMedia
   return r;
 }
 
+// 0. the text run of an engine loaded without the vision tower, which refuses images
+template <class E>
+Row text_off(const char* mode, E& e, l0::CmdList& imm, const Ids& text, uint32_t used, bool& ok) {
+  bool refused = false;
+  try {
+    e.set_media(std::make_shared<runtime::PromptMedia>());
+  } catch (const std::logic_error&) {
+    refused = true;
+  }
+  std::printf("  %-4s %-58s %s\n", mode, "vision off: set_media refuses images", refused ? "ok" : "FAIL");
+  ok = ok && refused;
+  return run(e, imm, nullptr, Ids(text.begin(), text.begin() + 400), {}, used);
+}
+
 template <class E>
 bool check_mode(const char* mode, E& e, l0::CmdList& imm, const Ids& text, uint32_t hidden, uint32_t used,
-                OneCard* one_card) {
+                const Row& off, OneCard* one_card) {
   bool ok = true;
   const auto say = [&](bool good, const std::string& what, double d, bool bits) {
     std::printf("  %-4s %-58s %s distance %.3g%s\n", mode, what.c_str(), good ? "ok  " : "FAIL", d,
@@ -180,6 +199,7 @@ bool check_mode(const char* mode, E& e, l0::CmdList& imm, const Ids& text, uint3
   auto identity = std::make_shared<runtime::PromptMedia>();
   for (uint32_t t = 0; t < tp.size(); ++t) identity->pos.push_back({t, t, t});
   same(plain, run(e, imm, identity, tp, {}, used), "text: identity media == no media");
+  same(off, plain, "text: vision off (plain builds) == vision on, no media");
   // 2. image, then the rows alone and the positions alone cut inside it; `flat`: the same ids read as text, the bar's
   const ImagePrompt ip = image_prompt(text, hidden);
   const Row img = run(e, imm, ip.media, ip.ids, {}, used);
@@ -304,21 +324,43 @@ int main(int argc, char** argv) {
     l0::CmdList imm = l0::CmdList::immediate(d0);
     if (mode == "tp") {
       if (mtp) std::printf("note: tp loads the head per card\n");
-      std::array<loader::LoadedModel, 2> cards{
-          loader::load_tp(d0, ckpt, {0, runtime::kTpDefaultCrossing}, kMaxLen, kHead, mtp),
-          loader::load_tp(*d1, ckpt, {1, runtime::kTpDefaultCrossing}, kMaxLen, kHead, mtp)};
+      const auto load = [&](bool tower) {
+        std::array<loader::LoadedModel, 2> cards{
+            loader::load_tp(d0, ckpt, {0, runtime::kTpDefaultCrossing}, kMaxLen, kHead, mtp),
+            loader::load_tp(*d1, ckpt, {1, runtime::kTpDefaultCrossing}, kMaxLen, kHead, mtp)};
+        for (loader::LoadedModel& c : cards) c.mrope = tower;
+        return cards;
+      };
+      Row off;
+      {
+        std::array<loader::LoadedModel, 2> cards = load(false);
+        const uint32_t used = cards[0].desc->vocab_used;
+        runtime::TpEngine e(d0, *d1, std::move(cards), kMaxLen, {}, runtime::default_kv_cache());
+        e.prepare_prefill();
+        off = text_off("tp", e, imm, src, used, ok);
+      }
+      std::array<loader::LoadedModel, 2> cards = load(true);
       const uint32_t hidden = cards[0].desc->hidden, used = cards[0].desc->vocab_used;
       std::printf("qwen media: tp, %s, max_len %u\n", cards[0].desc->name.c_str(), kMaxLen);
       runtime::TpEngine e(d0, *d1, std::move(cards), kMaxLen, {}, runtime::default_kv_cache());
       e.prepare_prefill();
-      ok = check_mode("tp", e, imm, src, hidden, used, &one_card) && ok;
+      ok = check_mode("tp", e, imm, src, hidden, used, off, &one_card) && ok;
     } else {
+      Row off;
+      {
+        loader::LoadedModel plain = loader::load(d0, ckpt, kMaxLen, mtp, kHead);
+        const uint32_t used = plain.desc->vocab_used;
+        runtime::Engine e(d0, std::move(plain), kMaxLen, /*debug_resid=*/false, runtime::default_kv_cache());
+        e.prepare_prefill();
+        off = text_off("one", e, imm, src, used, ok);
+      }
       loader::LoadedModel full = loader::load(d0, ckpt, kMaxLen, mtp, kHead);
+      full.mrope = true;
       const uint32_t hidden = full.desc->hidden, used = full.desc->vocab_used;
       std::printf("qwen media: one card, %s, max_len %u\n", full.desc->name.c_str(), kMaxLen);
       runtime::Engine e(d0, std::move(full), kMaxLen, /*debug_resid=*/false, runtime::default_kv_cache());
       e.prepare_prefill();
-      ok = check_mode("one", e, imm, src, hidden, used, &one_card) && ok;
+      ok = check_mode("one", e, imm, src, hidden, used, off, &one_card) && ok;
     }
   }
   std::printf("qwen_media_test %s\n", ok ? "OK" : "FAILED");

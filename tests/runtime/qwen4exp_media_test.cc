@@ -7,8 +7,11 @@
 // cache (the _KV8 twins), `l0-int8` the int8 prompt pass (the _I8S writers). Flash-Next's whole model does not fit one
 // card: its default mode is tp, and `one` needs --layers N. SKIP 77 without the checkpoint or a card. What it
 // checks, per mode (a text prompt, then the prompt with 64 image pad ids at 200):
-//   1. text: set_media(null), and media with every position equal to the index, give the same logits row and ids bit for
-//      bit (the _MR kernels at identity positions are the plain kernels' bits)
+//   0. an engine loaded without the vision tower (Qwen4ExpDesc::mrope off: the plain builds, what b70-serve binds
+//      without --vision) refuses images; its text run is kept, and the engine is dropped before the next load
+//   1. text, on the engine loaded with the tower (the _MR builds): set_media(null), media with every position equal to
+//      the index, and step 0's run give the same logits row and ids bit for bit (the _MR kernels at identity positions
+//      are the plain kernels' bits)
 //   2. image: the media's rows over the pads and 3D positions (an 8 x 8 merged grid at 200, the text after it at 208 + i):
 //      the prompt cut at a block end inside the image (232), before it (200) and after it (264), through two prefill
 //      calls (the second starts at the cut: a prefix-cache restore leaves base anywhere), against the one-call prefill:
@@ -34,6 +37,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -143,8 +147,23 @@ Row run(E& e, const std::shared_ptr<const runtime::PromptMedia>& media, const Id
   return r;
 }
 
+// 0. the text run of an engine loaded without the vision tower, which refuses images
 template <class E>
-bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32_t used, OneCard* one_card) {
+Row text_off(const char* mode, E& e, const Ids& text, uint32_t used, bool& ok) {
+  bool refused = false;
+  try {
+    e.set_media(std::make_shared<runtime::PromptMedia>());
+  } catch (const std::logic_error&) {
+    refused = true;
+  }
+  std::printf("  %-4s %-58s %s\n", mode, "vision off: set_media refuses images", refused ? "ok" : "FAIL");
+  ok = ok && refused;
+  return run(e, nullptr, Ids(text.begin(), text.begin() + 400), {}, used);
+}
+
+template <class E>
+bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32_t used, const Row& off,
+                OneCard* one_card) {
   bool ok = true;
   const auto say = [&](bool good, const std::string& what, double d, bool bits) {
     std::printf("  %-4s %-58s %s distance %.3g%s\n", mode, what.c_str(), good ? "ok  " : "FAIL", d,
@@ -167,6 +186,7 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
   auto identity = std::make_shared<runtime::PromptMedia>();
   for (uint32_t t = 0; t < tp.size(); ++t) identity->pos.push_back({t, t, t});
   same(plain, run(e, identity, tp, {}, used), "text: identity media == no media");
+  same(off, plain, "text: vision off (plain builds) == vision on, no media");
   // 2. image, then the rows alone and the positions alone cut inside it; `flat`: the same ids read as text, the bar's
   const ImagePrompt ip = image_prompt(text, hidden);
   const Row img = run(e, ip.media, ip.ids, {}, used);
@@ -324,21 +344,41 @@ int main(int argc, char** argv) {
     if (c1) ctx.push_back(c1.get());
     const std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
     const cq::Settled s = cq::settle(full, a, dev, snap, &ple);
-    loader::Q4LoadedModel model = loader::load_qwen4exp(
-        ctx, snap, s.max_len, s.placement, a.lm_head, s.desc.layers == full.layers ? 0 : s.desc.layers, false,
-        s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
-    model.desc.seqs = s.desc.seqs;
+    const auto load = [&](bool tower) {
+      loader::Q4LoadedModel m = loader::load_qwen4exp(
+          ctx, snap, s.max_len, s.placement, a.lm_head, s.desc.layers == full.layers ? 0 : s.desc.layers, false,
+          s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(),
+          a.weights_cache);
+      m.desc.seqs = s.desc.seqs;
+      m.desc.mrope = tower;
+      return m;
+    };
+    Row off;
+    {
+      loader::Q4LoadedModel plain = load(false);
+      const uint32_t used = plain.desc.vocab_used;
+      if (mode == "tp") {
+        rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(plain), s.max_len);
+        e.prepare_prefill();
+        off = text_off(mode.c_str(), e, src, used, ok);
+      } else {
+        rq::Qwen4ExpEngine e(*c0, std::move(plain), s.max_len);
+        e.prepare_prefill();
+        off = text_off(mode.c_str(), e, src, used, ok);
+      }
+    }
+    loader::Q4LoadedModel model = load(true);
     const uint32_t hidden = model.desc.hidden, used = model.desc.vocab_used;
     std::printf("qwen4exp media: %s %s, max_len %u, %u layers%s%s\n", name.c_str(), mode.c_str(), s.max_len,
                 s.desc.layers, kv8 ? ", kv int8" : "", pf_int8 ? ", l0-int8" : "");
     if (mode == "tp") {
       rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len);
       e.prepare_prefill();
-      ok = check_mode(mode.c_str(), e, src, hidden, used, &one_card) && ok;
+      ok = check_mode(mode.c_str(), e, src, hidden, used, off, &one_card) && ok;
     } else {
       rq::Qwen4ExpEngine e(*c0, std::move(model), s.max_len);
       e.prepare_prefill();
-      ok = check_mode(mode.c_str(), e, src, hidden, used, &one_card) && ok;
+      ok = check_mode(mode.c_str(), e, src, hidden, used, off, &one_card) && ok;
     }
   }
   std::printf("qwen4exp_media_test %s\n", ok ? "OK" : "FAILED");
