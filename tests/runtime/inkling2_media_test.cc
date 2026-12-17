@@ -22,7 +22,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -246,24 +245,33 @@ int main(int argc, char** argv) {
     }
   }
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  if (!std::ifstream(std::string(argv[1]) + "/config.json").good()) {
-    std::printf("SKIP: no checkpoint at %s\n", argv[1]);
+  // the checkpoint's files (and the drafter's) are read before any card is asked for: a box without them skips
+  std::unique_ptr<const loader::Inkling2Checkpoint> loaded;
+  try {
+    loaded = std::make_unique<const loader::Inkling2Checkpoint>(argv[1], dflash);
+  } catch (const std::exception& e) {
+    std::printf("SKIP: %s\n", e.what());
     return 77;
   }
-  if (l0::Context::gpu_count() < 1) {
+  const loader::Inkling2Checkpoint& checkpoint = *loaded;
+  uint32_t gpus = 0;
+  try {
+    gpus = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no Level Zero driver at all
+  }
+  if (gpus < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;
   }
   if (modes.empty())
-    modes = l0::Context::gpu_count() >= 2 ? std::vector<std::string>{"one", "tp"} : std::vector<std::string>{"one"};
-  const loader::Inkling2Checkpoint checkpoint(argv[1], dflash);
+    modes = gpus >= 2 ? std::vector<std::string>{"one", "tp"} : std::vector<std::string>{"one"};
   const loader::SafetensorsSet set(checkpoint.directory());
   const Prompts p = prompts();
   bool ok = true;
   Row one_card;
   l0::Context card0(0);
   for (const std::string& mode : modes) {
-    if (mode != "one" && l0::Context::gpu_count() < 2) {
+    if (mode != "one" && gpus < 2) {
       std::printf("SKIP %s: one GPU\n", mode.c_str());
       continue;
     }
