@@ -27,13 +27,14 @@ namespace runtime::qwen4exp {
 // One card: its descriptor (the buffers keep a reference to it, so it is declared first), buffers, queue, crossing.
 // With the MTP head (`mtp`): the verify rows (kWideRows: the 16-row list's too) and GDN pending rows, the MoE's slots at
 // kVerifyRows rows, the 16-row list's own crossings (`_w`); the head's card (`head`) sizes its decode scratch at one
-// card's widths (the head's layer runs whole there).
+// card's widths (the head's layer runs whole there). `rows`: the verify rows and the wide crossings' landing rows
+// (kTpRows: the row card of the list over five to eight requests).
 struct Qwen4ExpTpEngine::Card {
   Card(l0::Context& c, const model::Qwen4ExpDesc& one, uint32_t rank, uint32_t max_len, bool mtp = false,
-       bool head = false)
+       bool head = false, uint32_t rows = kWideRows)
       : ctx(c),
         desc(model::q4_tp_card(one, rank)),
-        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, kWideRows,
+        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, rows,
                 l0::MemKind::Device),
         queue(c),
         fence(queue),
@@ -60,7 +61,7 @@ struct Qwen4ExpTpEngine::Card {
     ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
     ctl_out.close();
     if (mtp) {
-      const TpCardSizes s = tp_card_sizes(one, mtp, false);
+      const TpCardSizes s = tp_card_sizes(one, mtp, false, rows);
       land_ow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_ow, 4096);
       land_mw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_mw, 4096);
       ctr_sow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_sow);

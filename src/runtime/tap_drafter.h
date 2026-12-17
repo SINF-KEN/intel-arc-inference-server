@@ -192,6 +192,12 @@ class TapDrafter : public TapSink {
     (void)runs, (void)at, (void)layers, (void)head;
     throw std::logic_error("runtime::TapDrafter: this drafter has no split batched draft");
   }
+  // whether the split draft takes these runs (of both session groups) in one pair of lists (draft_rows_with over all
+  // of them at once) rather than one pair a group
+  virtual bool draft_rows_one_pass(const std::vector<DraftRun>& runs) const {
+    (void)runs;
+    return false;
+  }
   virtual uint32_t draft_rows_max() const = 0;
   virtual const dflash::DFlashDraftOut& readback(uint32_t slot) = 0;
 };

@@ -147,6 +147,10 @@ int main() {
     CHECK(two_old[0].find("docs/guc-firmware.md") != std::string::npos);
     CHECK_EQ(cli::guc_warnings(cli::check_hardware({ok, old}, true)).size(), 1u);
     CHECK(cli::guc_warnings(cli::check_hardware({ok, ok}, true)).empty());
+    // compute-runtime older than 26.44.40734 warns; 26.44 and later, and an unread build, do not
+    CHECK(cli::driver_warning(39758).find("39758 is older than 26.44.40734") != std::string::npos);
+    CHECK(cli::driver_warning(40196).starts_with("warning: "));
+    CHECK(cli::driver_warning(40734).empty() && cli::driver_warning(41415).empty() && cli::driver_warning(0).empty());
     CHECK(cli::guc_warnings(cli::check_hardware({make_b70(), make_b70()}, true)).empty());
     CHECK(cli::guc_warnings(cli::check_hardware({old}, true)).empty());
     CHECK(cli::card_line(ok, 0).ends_with(", 32.5 GB, GuC interface 1.46.0"));

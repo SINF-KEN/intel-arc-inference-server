@@ -3,7 +3,8 @@
 // plus the df_select / df_candidate binaries Qwen3.8's drafter block builds (the same 248320-row head and selector) and
 // the hidden-2048 x 512 int8 row and 2-bit head at 7 rows; the target's taps kernel at hidden 2048. And the names carry
 // what their code bakes: df_prep at hidden 2048 / FF 6144 / 16 / 2 heads, the causal reduce, the fc at K 10240. The
-// batched draft's SEQS forms (kernels::dflash::qwen4_moe_seqs_variants) too. No device.
+// batched draft's SEQS forms (kernels::dflash::qwen4_moe_seqs_variants) too, at 8 rows and at four blocks with the
+// int4 rows at 32 and the 2-bit head at 31. No device.
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -44,8 +45,23 @@ int main() {
                                   "df_attn_M8_Q16KV2_D128_R2048_W2048_P64_dpas_g256_SEQS",
                                   "df_attn_M8_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS",
                                   "df_select_M8_K16_Q16_RK256_V248320_SEQS"}));
+  // the packed int4 drafter's batched pass at four blocks (kSeqsRows): the SEQS forms, the draft list's int4 rows at 32
+  // and the 2-bit head at 31
+  for (const std::string& x : kd::qwen4_moe_seqs_variants(kd::kSeqsRows)) built(x);
+  // and at eight blocks (kSeqsRowsWide): a tp card's eight requests in one pass, its linears at 64 and its head at 63
+  for (const std::string& x : kd::qwen4_moe_seqs_variants(kd::kSeqsRowsWide)) built(x);
+  for (const auto& [K, N] : {std::pair<unsigned, unsigned>{2048, 2560}, {2048, 2048}, {2048, 12288}, {6144, 2048},
+                             {2048, 256}, {2048, 512}})
+    built(kd::linear_variant(2, kd::kSeqsRowsWide, K, N));
+  CHECK(kd::linear_variant(2, kd::kSeqsRowsWide, 2048, 12288) == "gemm_sm_wide_M64_K2048_N12288_S1_L1_wg_mg_rc32_pf1_g256");
+  built(kernels::gemm_sm_variant(kd::kSeqsRowsWide - 1, *kernels::small_m_tuning(2048, 248320, 1, 3)));
+  for (const auto& [K, N] : {std::pair<unsigned, unsigned>{2048, 2560}, {2048, 2048}, {2048, 12288}, {6144, 2048},
+                             {2048, 256}, {2048, 512}})
+    built(kd::linear_variant(2, kd::kSeqsRows, K, N));
+  CHECK(kd::linear_variant(2, kd::kSeqsRows, 2048, 12288) == "gemm_sm_wide_M32_K2048_N12288_S1_L1_wg_mg_rc32_pf1_g256");
+  built(kernels::gemm_sm_variant(kd::kSeqsRows - 1, *kernels::small_m_tuning(2048, 248320, 1, 3)));
   for (const char* want : {"gemm_sm_i8w_M8_K10240_N2048_wg", "gemm_sm_i8w_M8_K2048_N12288_wg",
-                           "gemm_sm_i8w_M8_K2048_N512", "gemm_sm_M7_K2048_N248320_S1_L3_mg",
+                           "gemm_sm_i8w_M8_K2048_N512", "gemm_sm_M7_K2048_N248320_S1_L3_mg_xa",
                            "df_candidate_R7_N248320_U248077_K64", "df_rerank_R7_K2048_U248077_C64_Q4"}) {
     bool found = false;
     for (const std::string& s : v) found = found || s == want;

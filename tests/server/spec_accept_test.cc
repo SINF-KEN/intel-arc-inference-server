@@ -937,6 +937,71 @@ int main() {
   // 15. The candidate count: top-k <= C routes to the candidates; Kolibri's 128 at its default sampling.
   kolibri_candidate_rows_case();
   ++cases;
-  std::printf("spec_accept_test: %d/15 cases passed\n", cases);
-  return cases == 15 ? 0 : 1;
+  // 16. The tool-call exemption of the server's penalties (SeenIds::exempt_calls, presence_exempt / frequency_exempt):
+  // the ids inside a block, its two markers included, are not counted for them, and a row whose history (the counted
+  // ids, then the tail) ends inside a block gets none - the same rule for a plain step's row and a speculative row. A
+  // penalty the request sends (not exempt) counts every generated id and applies inside a block too.
+  {
+    constexpr uint32_t kOpen = 5, kClose = 6;
+    server::SeenIds seen;
+    seen.exempt_calls(kOpen, kClose);
+    seen.add(7);   // a prompt id
+    for (uint32_t id : {0u, kOpen, 0u, 1u, kClose, 1u}) seen.add_output(id);
+    CHECK_EQ(seen.output_count(0), 2u);   // every generated id, for a request's own penalty
+    CHECK_EQ(seen.output_count(kOpen), 1u);
+    CHECK(seen.outside_counts().at(0) == 1u && seen.outside_counts().at(1) == 1u);   // the 0 and 1 inside not counted
+    CHECK(!seen.outside_counts().contains(kOpen) && !seen.outside_counts().contains(kClose));
+    CHECK(!seen.in_call() && seen.contains(kOpen) && seen.contains(7));
+    const std::vector<float> row = {1.0f, 2.0f, 3.0f, 0.5f, 0.0f, 1.0f, 1.0f, 0.0f};
+    std::vector<float> got = row;
+    const uint32_t opened[] = {kOpen, 2};   // the row is inside a block: no server penalty at all
+    server::apply_additive_penalties(got.data(), 8, &seen, opened, 1.5f, 0.0f, true, false);
+    CHECK(got == row);
+    got = row;
+    const uint32_t closed[] = {kOpen, 2, kClose, 2};   // the 2 inside is not counted, the 2 after is
+    server::apply_additive_penalties(got.data(), 8, &seen, closed, 1.5f, 0.0f, true, false);
+    CHECK(got == (std::vector<float>{-0.5f, 0.5f, 1.5f, 0.5f, 0.0f, 1.0f, 1.0f, 0.0f}));
+    got = row;
+    const uint32_t frequency_tail[] = {2, kOpen, 2, kClose};
+    server::apply_additive_penalties(got.data(), 8, &seen, frequency_tail, 0.0f, 1.0f, false, true);
+    CHECK(got == (std::vector<float>{0.0f, 1.0f, 2.0f, 0.5f, 0.0f, 1.0f, 1.0f, 0.0f}));
+    got = row;   // the request's own presence penalty: every generated id, markers too, inside a block as well
+    server::apply_additive_penalties(got.data(), 8, &seen, opened, 1.5f, 0.0f);
+    CHECK(got == (std::vector<float>{-0.5f, 0.5f, 1.5f, 0.5f, 0.0f, -0.5f, -0.5f, 0.0f}));
+    got = row;   // the server's presence penalty beside the request's frequency penalty: only the latter inside a block
+    server::apply_additive_penalties(got.data(), 8, &seen, opened, 1.5f, 1.0f, true, false);
+    CHECK(got == (std::vector<float>{-1.0f, 0.0f, 2.0f, 0.5f, 0.0f, -1.0f, 0.0f, 0.0f}));
+    seen.add_output(kOpen);   // the counted ids end inside a block: the row is not penalised until the tail closes it
+    CHECK(seen.in_call());
+    got = row;
+    server::apply_additive_penalties(got.data(), 8, &seen, {}, 1.5f, 0.0f, true, false);
+    CHECK(got == row);
+    const uint32_t close_only[] = {kClose};
+    server::apply_additive_penalties(got.data(), 8, &seen, close_only, 1.5f, 0.0f, true, false);
+    CHECK(got == (std::vector<float>{-0.5f, 0.5f, 3.0f, 0.5f, 0.0f, 1.0f, 1.0f, 0.0f}));
+
+    // Through filter_probs: inside a block the filtered row is the unpenalised one; without the markers (no
+    // exempt_calls) the server's penalty applies everywhere.
+    Sampling s;
+    s.greedy = false;
+    s.top_k = 0;
+    s.top_p = 1.0f;
+    s.presence_penalty = 1.5f;
+    s.presence_exempt = true;
+    s.seen = &seen;
+    Sampling plain = s;
+    plain.presence_penalty = 0.0f;
+    plain.seen = nullptr;
+    const uint32_t more[] = {0};
+    const server::FilteredProbs inside = server::filter_probs(row.data(), 8, s, more);
+    const server::FilteredProbs unpenalised = server::filter_probs(row.data(), 8, plain);
+    CHECK(inside.ids == unpenalised.ids && inside.probs == unpenalised.probs);
+    server::SeenIds counted;
+    for (uint32_t id : {0u, kOpen}) counted.add_output(id);
+    s.seen = &counted;
+    CHECK(server::filter_probs(row.data(), 8, s, more).prob(0) < unpenalised.prob(0));
+    ++cases;
+  }
+  std::printf("spec_accept_test: %d/16 cases passed\n", cases);
+  return cases == 16 ? 0 : 1;
 }

@@ -88,18 +88,18 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if ROUTE_K < 1 || ROUTE_K > 15 || ROUTE_E != ROUTE_EPL * ROUTE_WG || ROUTE_LN < ROUTE_E + 1 || (ROUTE_EPL != 1 && ROUTE_EPL != 2)
 #error "q4_route: 1 <= TOP_K <= 15 (the route row's ids), one or two experts a lane, the row holds the shared gate"
 #endif
-// ROUTE_SG 1 (the prefill's q4_route_..._P768 binary only - moe.cl's ROUTE_SG at 512 experts / top 10;
+// ROUTE_SG 1 (the prefill's q4_route_..._P<pitch> binaries only - moe.cl's ROUTE_SG at 512 experts / top 10;
 // tests/kernels/qwen4exp_pf_glue_test.cc compares its every word with decode's binary, the form below): ONE SUB-GROUP
-// a token, lane l holding experts 16 j + l (j < 32) - no SLM, no barrier, no candidate set. The max is exact in any
-// order; the sum tree's strides 256 .. 16 are the register pairs j, j + stride / 16 and 8 .. 1 are shuffles - the
-// same additions in the same order; the 11 slots are taken one at a time, each the best untaken expert by (p
-// descending, id ascending), which is the RANK order below.
+// a token, lane l holding experts 16 j + l (j < ROUTE_E / 16) - no SLM, no barrier, no candidate set. The max is
+// exact in any order; the sum tree's strides ROUTE_E / 2 .. 16 are the register pairs j, j + stride / 16 and 8 .. 1
+// are shuffles - the same additions in the same order; the slots are taken one at a time, each the best untaken
+// expert by (p descending, id ascending), which is the RANK order below.
 #ifndef ROUTE_SG
 #define ROUTE_SG 0
 #endif
 #if ROUTE_SG
-#if ROUTE_E != 512 || ROUTE_K != 10
-#error "q4_route ROUTE_SG: built for 512 experts, top 10 (a lane's 32 experts in one u32 of taken bits, the row's words)"
+#if ROUTE_E % SG != 0 || ROUTE_E / SG > 32 || ROUTE_K > 10
+#error "q4_route ROUTE_SG: whole sub-groups of experts, 32 a lane at most (one u32 of taken bits), top 10 (the row's words)"
 #endif
 #define RPL (ROUTE_E / SG)
 #define RSLOTS (ROUTE_K + 1)

@@ -14,8 +14,8 @@
 // are reported up to where they part and the state is not compared. With seqs:N (N > 2, two cards up to 8: past 4 the drafter's
 // lists and the row lists two groups of requests) a step of all N requests, each its own prompt, at K 3 against each
 // alone the same way; then three of them with the middle one at the deepest K (8 rows, the other two 4) against each
-// alone at its K; on tp with two groups, two requests of each group in one step at the deepest K (8 rows each, a list a
-// group) against each alone at that K.
+// alone at its K; on tp with two groups, requests of both groups in one step (the 32-row list) at K 3 against each
+// alone, and a request idle through those steps alone against itself alone.
 // Request 0's rounds alone keep at least floor=PCT % of their drafts (greedy ids stay right whatever the drafter
 // drafts, so only its acceptance shows a broken one).
 //   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT]
@@ -409,34 +409,33 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
           bad += compare<E>(&rows3[1], &wide_alone, 1, kw);
           for (uint32_t r : {0u, 2u}) bad += compare<E>(&rows3[r], &alone_n[r], 1, 3);
         }
-        // tp past 4 requests: two row groups, each its own list - two requests of each group in one step, all at the
-        // deepest K two of a group take (8 rows each, the group's 8 / 8 list), each against itself alone at that K
+        // tp past 4 requests: a step over both row groups, the 32-row list (where built) with requests that do not
+        // step (no rows in it, their state untouched) - requests 1, 3 and the last at K 3 each against itself alone,
+        // then request 0, idle through those steps, alone against itself alone
         if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) {
-          const uint32_t g1 = rq::rows_group1(n);
-          if (g1 != 0 && e.rows_max_k(2, 1) > rq::kMaxDraft) {
-            const uint32_t kw = e.rows_max_k(2, 1);
-            const std::vector<uint32_t> who{0, 1, g1, g1 + 1};
-            std::vector<Run> alone_w(who.size()), rows_w(who.size());
-            for (size_t i = 0; i < who.size(); ++i) {
-              e.select(who[i]);
-              e.reset();
-              e.prefill(prompt(who[i]));
-              rounds(e, alone_w[i], kw);
-              e.reset();
+          if (rq::rows_group1(n) != 0) {
+            const std::vector<uint32_t> who{1, 3, n - 1};
+            std::vector<Run> rows_w(who.size()), alone_w;
+            Run idle;
+            for (uint32_t r : {0u, 1u, 3u, n - 1}) {
+              e.select(r);
+              e.prefill(prompt(r));
             }
             for (size_t i = 0; i < who.size(); ++i) {
               e.select(who[i]);
-              e.prefill(prompt(who[i]));
               rows_w[i].ids.push_back(e.pending());
+              alone_w.push_back(alone_n[who[i]]);
             }
-            for (uint32_t i = 0; i < kRounds; ++i)
-              rows_round(e, rows_w.data(), std::vector<uint32_t>(who.size(), kw), who);
-            for (uint32_t r : who) {
+            for (uint32_t i = 0; i < kRounds; ++i) rows_round(e, rows_w.data(), {3, 3, 3}, who);
+            e.select(0);
+            rounds(e, idle, 3);
+            for (uint32_t r : {0u, 1u, 3u, n - 1}) {
               e.select(r);
               e.reset();
             }
             e.select(0);
-            bad += compare<E>(rows_w.data(), alone_w.data(), uint32_t(who.size()), kw);
+            bad += compare<E>(rows_w.data(), alone_w.data(), uint32_t(who.size()), 3);
+            bad += compare<E>(&idle, &alone_n[0], 1, 3);
           }
         }
       }

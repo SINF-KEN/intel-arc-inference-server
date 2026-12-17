@@ -25,8 +25,10 @@
 // last prompt id goes through decode's kernels, not prefill's, so a near-tie first token
 // can differ from a cold run's, and on the synthetic C3 replay two such differences fail
 // the tie rule. Without it (the default) the
-// tail is one prefill and the prompt-end snapshot is at len; a restore at a block end then
-// reproduces a cold run bitwise.
+// tail is one prefill and the prompt-end snapshot is at len; a restore at a block end the
+// prompt pass wrote then reproduces a cold run bitwise. A restore of state decode wrote (the
+// blocks of an earlier reply, its request-end snapshot, a resident session) carries decode's
+// numerics, so the next turn can part from a cold run at a near tie.
 //
 // The disk tier (prefix_disk.h; PrefixCache::enable_disk, off by default) keeps every committed entry in a directory as
 // well: a writer thread copies it out after commit(), an entry evicted from RAM stays in the tree as a stub that only
@@ -44,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include "server/deps.h"
@@ -221,11 +224,22 @@ class PrefixSession {
     size_t disk_bytes = 0;               // (in plan_ms)
     double disk_ms = 0;
   };
+  // begin() stopped by its `cancelled` predicate at a snapshot point inside the prompt: `at` ids of the prompt are on
+  // the card and stored, a later plan() restores from them.
+  struct Cancelled : std::runtime_error {
+    Cancelled(uint32_t at, uint32_t restart);
+    uint32_t at, restart;
+  };
   // Leaves the engine at pos == prompt.size() with the first generated id pending.
   // Throws what the engine throws; the resident session is then unknown.
   // `defer_prompt_end` (without split_last): the prompt-end snapshot keeps its head image in the hook, its state and
   // KV wait for store_deferred() - which the caller makes before the first decode step, after the first id is out.
-  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false);
+  // `cancelled` (with the cache on): asked at every snapshot point the prompt pass reaches before its end, once the
+  // snapshot there is stored; true stops the pass there (the engine's hook throws, the chunks already submitted finish)
+  // and begin() throws Cancelled, the resident session unknown as after any throw. With the cache off the engine has
+  // no hook and the pass runs to its end.
+  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
+               const std::function<bool()>& cancelled = {});
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written
@@ -248,6 +262,9 @@ class PrefixSession {
   double store_ms_ = 0;
   bool defer_ = false;                  // begin()'s defer_prompt_end, during its prefill
   std::optional<PrefixCache::Slot> deferred_;   // the prompt-end snapshot awaiting store_deferred()
+  const std::function<bool()>* cancel_ = nullptr;   // begin()'s `cancelled`, during its prefill
+  size_t prefill_end_ = 0;              // the position the prefill ends at: no stop there
+  uint32_t cancelled_at_ = 0;           // the snapshot point the hook stopped the prefill at (0: it did not)
 };
 
 const char* plan_kind_name(PrefixCache::Plan::Kind k);

@@ -269,11 +269,12 @@ size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t l
 
 struct PrefillScratchDims {
   // the chunk's row count is a SESSION value, the chunk cap - kCDefault (2048
-  // by default) or kCMax (4096) - and every per-chunk buffer is sized by it. There is no
+  // by default), kCMax (4096), kCLong (8192) or kCHuge (16384) - and every per-chunk buffer is sized by it. There is no
   // single kC any more: a site that bounds a chunk asks the scratch it writes
   // (PrefillScratch::chunk_cap(), Int8State::chunk_cap()).
   static constexpr uint32_t kCDefault = 2048;        // (was 4096)
   static constexpr uint32_t kCMax = 4096;
+  static constexpr uint32_t kCLong = 8192, kCHuge = 16384;   // the wider caps (--prefill-chunk 8k, 16k)
   static constexpr uint32_t kGdnChunk = 64;          // the FLA intra-chunk size
   static constexpr uint32_t kNormGroups = DecodeScratchDims::kNormGroups;
   static_assert(kCDefault % kGdnChunk == 0 && kCMax % kGdnChunk == 0,
@@ -284,11 +285,11 @@ struct PrefillScratchDims {
 };
 
 // the chunk caps a model may run. Throws std::invalid_argument unless `chunk_cap`
-// is kCDefault or kCMax.
+// is kCDefault, kCMax, kCLong or kCHuge.
 void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap);
 // The cap a `--prefill-chunk C` width needs: 0 for C = 0 (nothing asked), kCDefault for
-// C <= 2048, kCMax for C <= 4096; above 4096, or a cap the model refuses, throws
-// std::invalid_argument with the reason.
+// C <= 2048, kCMax for C <= 4096, kCLong for C <= 8192, kCHuge for C <= 16384; above that, or a cap the model
+// refuses, throws std::invalid_argument with the reason.
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc);
 // The cap an engine uses when nobody set one (Engine::set_prefill_chunk_cap):
 // kCDefault. Only a test moves it, for its whole process (testing:: below, through the

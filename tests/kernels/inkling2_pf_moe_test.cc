@@ -406,7 +406,10 @@ int bench_i8(l0::Context& ctx) {
   {
     l0::Module fm(ctx, kernels::path(std::string(ink::kTpPrefillExpertI8)));
     auto fused = fm.kernel("pf_moe_i8_gu");
-    fused.group_size(16 * ink::kTpPrefillExpertI8WgN / 32);
+    ze_kernel_properties_t kp{};   // its own reqd_work_group_size (the row sub-groups an item: WGR)
+    kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    zeKernelGetProperties(fused.handle(), &kp);
+    fused.group_size(kp.requiredGroupSizeX);
     const uint32_t wg_n = ink::kTpPrefillExpertI8WgN, parts = 4;
     for (const uint32_t C : {512u, 1024u, 2048u, 4096u, 8192u}) {
       std::vector<uint16_t> x(size_t(C) * K);
@@ -535,6 +538,11 @@ int bench_i8(l0::Context& ctx) {
       std::printf("i8 1024-row chunk: h relative RMS against the NVFP4 product today's %.4f, fused %.4f; against "
                   "the s4 copy's product today's %.4f, fused %.4f\n", std::sqrt(ea[0] / ref[0]),
                   std::sqrt(eb[0] / ref[0]), std::sqrt(ea[1] / ref[1]), std::sqrt(eb[1] / ref[1]));
+      uint64_t hh = 1469598103934665603ull;   // the fused h's bytes, to hold two builds of it equal
+      for (uint32_t r = 0; r < S; ++r)
+        if (row_tok[r] != 0xFFFFFFFFu)
+          for (uint32_t i = 0; i < HN; ++i) hh = (hh ^ yb[size_t(r) * HN + i]) * 1099511628211ull;
+      std::printf("i8 1024-row chunk: fused h FNV-1a %016llx\n", (unsigned long long)hh);
     }
   }
   return 0;

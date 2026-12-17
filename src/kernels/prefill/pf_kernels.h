@@ -94,6 +94,8 @@ inline std::string pf_attn_prep_variant(unsigned q = kRefFaQHeads, unsigned kv =
 // Every prompt-pass writer (pf_attn_prep.cl, kv8.cl PF = 1) runs one sub-group a (head, row): its work-group size,
 // grid (q-heads + kv-heads, C) unchanged.
 constexpr unsigned kPfPrepWg = 16;
+// The kv8 gate (kv8.cl KV8_GATE) likewise: one sub-group a (head, row), grid (q-heads, C) unchanged.
+constexpr unsigned kPfGateWg = 16;
 // The bf16-`attn_q` build of the SAME source, bound by the composed
 // attention path. It writes no `attn_gate`: `pf_attn_gate` reads
 // the gate columns straight out of `qkv_partials`.

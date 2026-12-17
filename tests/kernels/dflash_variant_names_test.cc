@@ -116,7 +116,10 @@ int main(int argc, char** argv) {
     for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
   for (const auto& v : kd::qwen4_moe_draft_variants()) all.insert(v);
-  for (const auto& v : kd::qwen4_moe_seqs_variants()) all.insert(v);   // its batched draft (several requests)
+  // its batched draft (several requests): one block, four, or eight (kSeqsRowsWide, DFlashCapture::draft_seqs beside
+  // the split head)
+  for (unsigned M : {kd::kM, kd::kSeqsRows, kd::kSeqsRowsWide})
+    for (const auto& v : kd::qwen4_moe_seqs_variants(M)) all.insert(v);
   // the head split by the cards' vocabulary halves under tp (Flash-Next's and Qwen4-35B-A3B's drafters): each half's
   // rerank and the merge of the two halves' lists
   for (unsigned H : {kd::kFlashNext.H, kd::kQwen4Moe.H})

@@ -94,7 +94,7 @@ class Walk {
       layer_ = -1;
       if (last) head();
       if (rows() && spec_.runs.front().mtp)
-        each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) { head_kv_pass(at(sh.H, size_t(r0) * d_.hc_n() * 2)); });
+        head_kv_rows();
       else if (last && verifying() && mtp_ && (!tp_ || part_.mtp))
         head_kv_pass();
     }
@@ -216,10 +216,12 @@ class Walk {
             "(the drafter's, its 16-row crossings), no CPU experts, debug tap or injection");
     uint32_t rows = 0;
     for (const RowRun& r : spec_.runs) rows += r.rows;
-    require((M_ == kWideRows || (M_ == kDfRows && spec_.runs.size() == 2 && (spec_.df_taps || tp_))) && rows <= M_ &&
-                M_ <= b_->rows,
-            "a verify over several requests is a 16-row list of its runs' rows (the rows past them idle), or beside the "
-            "drafter an 8-row one of two requests' 4");
+    const bool all32 = tp_ && M_ == kq::kTpRows && spec_.runs.size() <= kq::kTpRows / kVerifyRows &&
+                       std::ranges::all_of(spec_.runs, [](const RowRun& r) { return r.rows == kVerifyRows; });
+    require((M_ == kWideRows || all32 || (M_ == kDfRows && spec_.runs.size() == 2 && (spec_.df_taps || tp_))) &&
+                rows <= M_ && M_ <= b_->rows,
+            "a verify over several requests is a 16-row list of its runs' rows (the rows past them idle), beside the "
+            "drafter an 8-row one of two requests' 4, or a tp card's 32-row one of up to 8 requests' 4");
     // beside the drafter (df_taps: every row's taps, row r at row r; under tp card 0's) no run has a head; its runs
     // kVerifyRows or kDfRows
     const bool df = spec_.df_taps || tp_;
@@ -340,6 +342,7 @@ class Walk {
     require(!d_.dense() || !wide(), "a dense model's tensor-parallel lists are the narrow ones (no 16- or 8-row list)");
     require(!injected_ && !tap_, "a tensor-parallel list runs with no injection or tap");
     const bool eight = wide() && M_ > kVerifyRows && M_ <= kDfRows;   // an 8-row list (the drafter's)
+    const bool all32 = wide() && rows() && M_ == kq::kTpRows;           // q4m's list over five to eight requests
     require(spec_.kind == ListKind::Verify ? M_ >= 1 && M_ <= b_->rows
             : wide()                       ? M_ == kWideRows || eight
                                            : M_ == 1,
@@ -350,7 +353,8 @@ class Walk {
               "the drafter's taps are a tensor-parallel verify list's, without the MTP head's binding");
     if (spec_.kind != ListKind::Decode) {
       // beside the drafter (no head) only the verify lists and the 8-row ones
-      require(b_->rows == kWideRows && b_->gdn_pend && (!b_->holds_ple() || (b_->ple_gated && b_->ple_gn)),
+      require((b_->rows == kWideRows || (all32 && b_->rows == kq::kTpRows)) && b_->gdn_pend &&
+                  (!b_->holds_ple() || (b_->ple_gated && b_->ple_gn)),
               "a tensor-parallel " + kind_name() + " list needs the verify rows and the GDN pending rows");
       require(mtp_ || spec_.kind == ListKind::Verify || eight,
               "a tensor-parallel " + kind_name() + " list without the MTP head's binding");
@@ -377,11 +381,13 @@ class Walk {
     std::vector<std::string> need = wide() ? kq::tp_wide_variants(c, rank, tbl, M_, sh())
                                            : kq::tp_decode_variants(d_, rank, tbl, M_, spec_.kind == ListKind::Verify,
                                                                     spec_.opt.force_per_row_moe);
-    if (wide())   // the one-card wide-form binaries of the replicated rows (16 or 5..8 rows)
+    if (all32)   // the replicated rows' one-card forms at 32 rows
+      for (const std::string& v : kq::tp_rows_variants(sh())) need.push_back(v);
+    else if (wide())   // the one-card wide-form binaries of the replicated rows (16 or 5..8 rows)
       for (const std::string& v : {kq::embed_variant(M_, sh()), kq::wide_qsa_variant(M_, sh()), kq::route_variant(M_, sh()),
                                    kq::hc_combine_norm_variant(M_, HcSrc::Slices, 1, true, sh())})
         need.push_back(v);
-    if (wide() && sh().ple_heads) need.push_back(kq::wide_ple_variant(M_, sh()));
+    if (wide() && !all32 && sh().ple_heads) need.push_back(kq::wide_ple_variant(M_, sh()));
     if (spec_.kind == ListKind::Draft) need.push_back(kernels::draft_prob_variant(c.vocab, c.vocab_used));
     if (df) need.push_back(kq::tap_mean_variant(sh(), kq::taps_at_read(sh()) ? 1 : 0));
     if (spec_.kind != ListKind::Decode && part_.mtp)
@@ -579,8 +585,8 @@ class Walk {
     k.arg_ptr(2, b_->down_f32.ptr());
     launch(k, o.down_n / 16, mr ? M_ / mr : 1);
   }
-  // gemv_bf16(w, x, out) over {K, N} tiles at `w`, M rows (`rows`: M_ unless given), grid N / cols - at 16 rows the
-  // ROWG build, grid (16 / G row groups, N / cols) (kernels::qwen4exp::bf16_m_variant).
+  // gemv_bf16(w, x, out) over {K, N} tiles at `w`, M rows (`rows`: M_ unless given), grid N / cols - at 16 rows (and a
+  // tp card's 32) the ROWG build, grid (M / G row groups, N / cols) (kernels::qwen4exp::bf16_m_variant).
   void bf16_linear(const void* w, uint32_t K, uint32_t N, const void* x, void* out, size_t out_bytes, uint32_t rows = 0) {
     const uint32_t R = rows ? rows : M_;
     require(out_bytes >= size_t(R) * N * 4, "a bf16 GEMV's output is smaller than [M][N]");
@@ -589,7 +595,7 @@ class Walk {
     k.arg_ptr(0, w);
     k.arg_ptr(1, x);
     k.arg_ptr(2, out);
-    if (R == kWideRows)
+    if (R == kWideRows || R == kq::kTpRows)
       launch(k, R / kq::bf16_rowg_rows(N), N / t.cols);
     else
       launch(k, N / t.cols);
@@ -642,7 +648,7 @@ class Walk {
                 "the send-folded linear is out_proj / o_proj's: N hidden, S 4, gemv or the 16-row list's gemm_sm "
                 "(kernels::qwen4exp::tp_out_gemv_variant, tp_wide_out_variant)");
       l0::Kernel& k = t ? kernel(send ? kq::tp_wide_out_variant(s.K, M_, sh()) : kernels::gemm_sm_variant(M_, *t),
-                                 kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(M_, *t))
+                                 kernels::gemm_sm_entry(M_, *t), kernels::gemm_sm_wg_size(M_, *t))
                         : kernel(send ? kq::tp_out_gemv_variant(M_, s.K, sh()) : kernels::gemv_variant(M_, s.K, s.N, s.S, s.layout),
                                  "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout, M_));
       k.arg_ptr(0, w.mem.ptr());
@@ -867,7 +873,7 @@ class Walk {
     const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(s.N);
     const uint32_t tiles = (2 * c_.gdn_v_heads + t.cols - 1) / t.cols;
     require(tiles * t.cols <= s.N, "a||b's a and b columns are past its padded row");
-    const bool rg = M_ == kWideRows || (!tp_ && s.N == kq::kAbN && kq::ab_rowg(M_));
+    const bool rg = M_ == kWideRows || M_ == kq::kTpRows || (!tp_ && s.N == kq::kAbN && kq::ab_rowg(M_));
     l0::Kernel& k = kernel(kq::bf16_m_variant(rg ? kWideRows : M_, s.K, s.N), "gemv_bf16", t.cols * t.ksplit);
     k.arg_ptr(0, w.mem.ptr());
     k.arg_ptr(1, b_->x.ptr());
@@ -901,22 +907,25 @@ class Walk {
   // request) - the segment table gives request i its first row in the list and its rows (byte i of the two words), its
   // rows of qkv||z, a||b and gdn_o are those of the list's, its Control, conv ring, state and pending rows its own
   // buffers'; the unused requests' arguments repeat request 0's (no work-group reads them). The build's rows are the
-  // widest run's (4, or beside the drafter 8), and it reads that many rows of qkv||z from each run's first.
+  // widest run's (4, or beside the drafter 8), and it reads that many rows of qkv||z from each run's first. Past 4
+  // requests (a tp card's 32-row list) the 8-run build: pointers for requests 1..7, the table's words 64-bit.
   void gdn_runs(uint32_t l, const loader::Q4Layer& L) {
     struct Own {
       void *ctrl, *ring, *state, *pend;
     };
     std::vector<Own> own;
-    uint32_t run_r0 = 0, run_n = 0, M = 0, end = 0;
+    uint64_t run_r0 = 0, run_n = 0;
+    uint32_t M = 0, end = 0;
     each_run([&](Qwen4ExpBuffers&, uint32_t r0) {
-      run_r0 |= r0 << (8 * own.size());
-      run_n |= M_ << (8 * own.size());
+      run_r0 |= uint64_t(r0) << (8 * own.size());
+      run_n |= uint64_t(M_) << (8 * own.size());
       M = std::max(M, M_);
       end = r0;
       own.push_back({ctrl_, b_->conv_ring_layer(l), b_->gdn_state_layer(l), b_->gdn_pend_layer(l)});
     });
-    require(own.size() >= 2 && own.size() <= 4 && (M == kVerifyRows || M == kDfRows),
-            "the GDN step over several requests takes 2..4, at 4 rows each or one at 8");
+    require(own.size() >= 2 && (own.size() <= 4 || (tp_ && own.size() <= 8 && M == kVerifyRows)) &&
+                (M == kVerifyRows || M == kDfRows),
+            "the GDN step over several requests takes 2..4, at 4 rows each or one at 8 (a tp card's: up to 8 at 4)");
     require(b_->partials.size() >= size_t(end + M) * c_.qkvz_n() * 4,
             "the GDN step over several requests reads its build's rows of qkv||z from the last run's first");
     const uint32_t n = uint32_t(own.size());
@@ -930,15 +939,21 @@ class Walk {
     k.arg_ptr(5, own[0].state);
     k.arg_ptr(6, b_->gdn_o.ptr());
     k.arg_ptr(7, own[0].pend);
-    for (uint32_t z = 1; z < 4; ++z) {
+    const uint32_t R = kq::runs_build(n);
+    for (uint32_t z = 1; z < R; ++z) {
       const Own& o = own[z < own.size() ? z : 0];
       k.arg_ptr(4 + 4 * z, o.ctrl);
       k.arg_ptr(5 + 4 * z, o.ring);
       k.arg_ptr(6 + 4 * z, o.state);
       k.arg_ptr(7 + 4 * z, o.pend);
     }
-    k.arg(20, run_r0);
-    k.arg(21, run_n);
+    if (R == 8) {
+      k.arg<uint64_t>(4 + 4 * R, run_r0);
+      k.arg<uint64_t>(5 + 4 * R, run_n);
+    } else {
+      k.arg(4 + 4 * R, uint32_t(run_r0));
+      k.arg(5 + 4 * R, uint32_t(run_n));
+    }
     launch(k, c_.gdn_v_heads, kq::kGdnHd / kq::gdn_runs_cols(M, n), n);
   }
 
@@ -1047,23 +1062,31 @@ class Walk {
   // The 16-row list's prep is q4_qsa.cl's prefill form at the GEMV's pitch: no tail write (wide_commit's ring).
   std::string qsa_bin() const { return wide() ? kq::wide_qsa_variant(M_, sh()) : kq::qsa_variant(M_, false, sh()); }
   // A list over several requests: one launch over every run's rows (the RUNS builds at the list's rows, kq::runs_variant)
-  // - run z's Control and page table its own (run 0's the plain arguments, 1..3 three more each after them, the unused
-  // ones repeating run 0's), then the segment table: byte z of `r0` its first row in the list, of `n` its rows.
+  // - run z's Control and page table its own (run 0's the plain arguments, 1.. three more each after them - seven past
+  // 4 runs -, the unused ones repeating run 0's), then the segment table: byte z of `r0` its first row in the list, of
+  // `n` its rows (64-bit words past 4 runs).
   struct Runs {
-    void* ctrl[4];
-    const uint32_t* pages[4];
-    void* tail[4];   // the indexer's tail rings (q4_qsa_prep)
-    uint32_t r0 = 0, n = 0, rows = 0;
+    void* ctrl[8];
+    const uint32_t* pages[8];
+    void* tail[8];   // the indexer's tail rings (q4_qsa_prep)
+    uint64_t r0 = 0, n = 0;
+    uint32_t rows = 0, count = 0;
   };
-  // the runs' arguments after argument i - 1: ctrl1..3, (`tails`) tail1..3, (`pages`) pages1..3, r0, n
+  // the runs' arguments after argument i - 1: ctrl1.., (`tails`) tail1.., (`pages`) pages1.., r0, n
   static void bind_runs(l0::Kernel& k, uint32_t i, const Runs& r, bool pages, bool tails = false) {
-    for (uint32_t z = 1; z < 4; ++z) k.arg_ptr(i++, r.ctrl[z]);
+    const uint32_t R = kq::runs_build(r.count);
+    for (uint32_t z = 1; z < R; ++z) k.arg_ptr(i++, r.ctrl[z]);
     if (tails)
-      for (uint32_t z = 1; z < 4; ++z) k.arg_ptr(i++, r.tail[z]);
+      for (uint32_t z = 1; z < R; ++z) k.arg_ptr(i++, r.tail[z]);
     if (pages)
-      for (uint32_t z = 1; z < 4; ++z) k.arg_ptr(i++, r.pages[z]);
-    k.arg(i++, r.r0);
-    k.arg(i, r.n);
+      for (uint32_t z = 1; z < R; ++z) k.arg_ptr(i++, r.pages[z]);
+    if (R == 8) {
+      k.arg<uint64_t>(i++, r.r0);
+      k.arg<uint64_t>(i, r.n);
+    } else {
+      k.arg(i++, uint32_t(r.r0));
+      k.arg(i, uint32_t(r.n));
+    }
   }
   void qsa_prep(const loader::Q4Layer& L, uint32_t S, const QsaTarget& t, const void* idx) {
     attn_prep(L, S, t);
@@ -1074,7 +1097,7 @@ class Walk {
   // rows of the list in one launch (each at its request's position, its K / V through its page table)
   void attn_prep(const loader::Q4Layer& L, uint32_t S, const QsaTarget& t, const Runs* r = nullptr) {
     const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh()) : kq::attn_prep_q4_variant(M_, S, sh());
-    const auto bin = [&](const std::string& v) { return pg(t, r ? kq::runs_variant(v) : v); };
+    const auto bin = [&](const std::string& v) { return pg(t, r ? kq::runs_variant(v, r->count) : v); };
     l0::Kernel& k = d_.kv8 ? kernel(bin(kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
                            : kernel(bin(pv), "attn_prep", kWgAttnPrep);
     k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
@@ -1097,7 +1120,7 @@ class Walk {
   // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys), grid (5, M); over several requests' runs of at most
   // 4 rows (`r`) the 4-row form's RUNS build at the list's rows
   void idx_prep(const loader::Q4Layer& L, const QsaTarget& t, const void* idx, const Runs* r = nullptr) {
-    l0::Kernel& k = kernel(pg(t, r ? kq::runs_variant(kq::qsa_variant(M_, false, sh())) : qsa_bin()), "q4_qsa_prep",
+    l0::Kernel& k = kernel(pg(t, r ? kq::runs_variant(kq::qsa_variant(M_, false, sh()), r->count) : qsa_bin()), "q4_qsa_prep",
                            d_.idx_dim);   // a lane a dim (kPrepWg at 128)
     k.arg_ptr(0, r ? r->ctrl[0] : ctrl_);
     k.arg_ptr(1, idx);
@@ -1116,7 +1139,7 @@ class Walk {
   void qsa_select(const QsaTarget& t, void* listp, void* diagp, const Runs* r = nullptr) {
     const uint32_t stride = b_->max_len / d_.idx_compress;
     // q4_qsa_select reads no KV: the paged binary's is the same kernel
-    const std::string qv = pg(t, r ? kq::runs_variant(kq::qsa_variant(M_, false, sh())) : qsa_bin());
+    const std::string qv = pg(t, r ? kq::runs_variant(kq::qsa_variant(M_, false, sh()), r->count) : qsa_bin());
     void* const ctl = r ? r->ctrl[0] : ctrl_;
     const uint32_t rows = r ? r->rows : M_;
     {
@@ -1165,7 +1188,7 @@ class Walk {
   void qsa_attend(const QsaTarget& t, const void* listp, const Runs* r = nullptr) {
     const std::string av0 = card() ? kq::tp_qsa_attn_variant(M_, sh()) : kq::qsa_attn_variant(M_, sh());
     const std::string av1 = d_.kv8 ? kq::list_kv8_variant(av0) : av0;
-    const std::string av = pg(t, r ? kq::runs_variant(av1) : av1);   // q4_qsa_reduce reads no KV
+    const std::string av = pg(t, r ? kq::runs_variant(av1, r->count) : av1);   // q4_qsa_reduce reads no KV
     const uint32_t rows = r ? r->rows : M_;
     {
       // q4_qsa_attn(ctrl, attn_q, kv_k, kv_v, list, part[, k_scale, v_scale]), grid (2 kv heads, TGT, M)
@@ -1224,17 +1247,19 @@ class Walk {
         r.ctrl[z] = ctrl_;
         r.pages[z] = b_->pages;
         r.tail[z] = ts.back().tail;
-        r.r0 |= r0 << (8 * z);
-        r.n |= M_ << (8 * z);
+        r.r0 |= uint64_t(r0) << (8 * z);
+        r.n |= uint64_t(M_) << (8 * z);
         r.rows = r0 + M_;
+        r.count = z + 1;
         narrow = narrow && !wide();
       });
-      require(ts.size() >= 2 && ts.size() <= 4, "the attention over several requests takes 2..4");
+      require(ts.size() >= 2 && (ts.size() <= 4 || (tp_ && ts.size() <= 8 && narrow)),
+              "the attention over several requests takes 2..4 (a tp card's: up to 8 at 4 rows each)");
       for (const QsaTarget& t : ts)
         require(t.pages && t.k == ts[0].k && t.v == ts[0].v && t.ks == ts[0].ks && t.vs == ts[0].vs &&
                     t.keys == ts[0].keys,
                 "the attention over several requests reads one KV page pool, each run through its page table");
-      for (size_t z = ts.size(); z < 4; ++z) r.ctrl[z] = r.ctrl[0], r.pages[z] = r.pages[0], r.tail[z] = r.tail[0];
+      for (size_t z = ts.size(); z < 8; ++z) r.ctrl[z] = r.ctrl[0], r.pages[z] = r.pages[0], r.tail[z] = r.tail[0];
       attn_prep(L, S, ts[0], &r);
       if (narrow) {
         idx_prep(L, ts[0], b_->idx_f32.ptr(), &r);
@@ -1373,21 +1398,25 @@ class Walk {
     require(b_->argmax_part.size() >= size_t(kq::wide_moe_plan_words(M_, d_.top_k)) * 4 &&
                 b_->logits.size() >= size_t(M_) * (d_.top_k + 1) * d_.hidden * 4,
             "the 16-row MoE's schedule / partial rows do not fit argmax_part / logits");
-    const std::string mv = tpm    ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh())
+    const bool rows32 = tpm && M_ == kq::kTpRows;   // a tp card's 32-row list: the rows form with the tp finish
+    const std::string mv = rows32 ? kq::tp_rows_moe_variant(M_, tbl, sh())
+                           : tpm  ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh())
                            : rows() ? kq::rows_moe_variant(M_, tbl, sh())
                                     : kq::wide_moe_variant(M_, tbl, cpu, sh());
-    const uint32_t ch_y = rows() && !tpm ? kq::kRowsMoeChunks : 1;   // the rows form's pairs in chunks: its grids' y
+    const uint32_t ch_y = rows() && (!tpm || rows32) ? kq::kRowsMoeChunks : 1;   // the rows form's pairs in chunks: its grids' y
     {
-      // q4_moe_plan(route, plan [, w_gu, mlo, msz, dec]), grid (1)
-      l0::Kernel& k = kernel(mv, "q4_moe_plan", kq::kWideMoePlanWg);
+      // q4_moe_plan(route, plan, cut [, w_gu, mlo, msz, dec]), grid (1); cut: the list's Control::cut_rows (the rows
+      // a verify over several requests does not verify; 0 in every other list)
+      l0::Kernel& k = kernel(mv, "q4_moe_plan", kq::wide_moe_plan_wg(M_, sh().top_k));
       if (tbl) k.indirect_host();
       k.arg_ptr(0, rt);
       k.arg_ptr(1, plan);
+      k.arg_ptr(2, static_cast<uint8_t*>(ctrl_) + offsetof(Control, cut_rows));
       if (cpu) {
-        k.arg_ptr(2, L.expert_row);
-        k.arg<uint64_t>(3, ch.mlo);
-        k.arg<uint64_t>(4, ch.msz);
-        k.arg_ptr(5, ch.dec);
+        k.arg_ptr(3, L.expert_row);
+        k.arg<uint64_t>(4, ch.mlo);
+        k.arg<uint64_t>(5, ch.msz);
+        k.arg_ptr(6, ch.dec);
       }
       launch(k, 1);
     }
@@ -1605,8 +1634,10 @@ class Walk {
 
   // --- the MTP head ------------------------------------------------------------------------------------
   // The fusion over M_ rows of R (`R`: [M][10240] bf16) and the head Control's tokens: q4_mtp_norm, fc_embedding at
-  // M, fc_hidden at M = 4 a row, q4_mtp_fuse -> b.H (the head layer's input, materialised).
-  void mtp_fuse(const void* R) {
+  // M, fc_hidden at M = 4 a row, q4_mtp_fuse -> b.H (the head layer's input, materialised). `rows` (the 16-row list
+  // over several requests: its runs' rows, a multiple of 4): fc_hidden at 16 rows a launch over 4 rows' streams (the
+  // ROWG build, every row bitwise the 4-row build's).
+  void mtp_fuse(const void* R, uint32_t rows = 0) {
     const Qwen4ExpMtpBuffers& mb = *mtp_->bufs;
     const loader::Q4MtpFcOffsets o = loader::q4_mtp_fc_offsets(d_);
     const l0::Mem& fc = *part_.mtp_fc;
@@ -1624,9 +1655,11 @@ class Walk {
       launch(k, 1 + d_.hc, M_);
     }
     bf16_linear(at(fc, o.fc_embedding), d_.hidden, d_.hidden, mb.xe.ptr(), mb.fe.ptr(), mb.fe.size());
-    for (uint32_t r = 0; r < M_; ++r)   // a row's 4 streams: one GEMV at M = 4
+    const uint32_t per = rows ? kWideRows / d_.hc : 1;   // the rows a fc_hidden launch takes
+    require(rows % per == 0 && rows <= M_, "the fusion's rows over several requests are whole groups of 4");
+    for (uint32_t r = 0; r < (rows ? rows : M_); r += per)   // a row's 4 streams: one GEMV at M = 4 (16 at `rows`)
       bf16_linear(at(fc, o.fc_hidden), d_.hidden, d_.hidden, at(mb.xh, size_t(r) * d_.hc_n() * 2),
-                  at(mb.fh, size_t(r) * d_.hc * d_.hidden * 4), size_t(d_.hc) * d_.hidden * 4, d_.hc);
+                  at(mb.fh, size_t(r) * d_.hc * d_.hidden * 4), size_t(per) * d_.hc * d_.hidden * 4, per * d_.hc);
     {
       // q4_mtp_fuse(ctrl, fe, fh, H), grid (10240 / 256, M)
       l0::Kernel& k = kernel(v, "q4_mtp_fuse", kq::kMtpWg);
@@ -1641,10 +1674,9 @@ class Walk {
 
   // The verify list's head pass (last device): the M rows' pre-mixer H into hh rows 1..M, then the head on (hh[r],
   // the head Control's cur_token[r]) at positions pos - 1 + r - the attn side up to its K / V and indexer keys only.
-  // `H`: the rows' pre-mixer H (null: the buffers' own).
-  void head_kv_pass(const void* H = nullptr) {
+  void head_kv_pass() {
     Qwen4ExpMtpBuffers& mb = *mtp_->bufs;
-    step_.list.copy(mb.hh_row(1), H ? H : b_->H.ptr(), size_t(M_) * d_.hc_n() * 2);   // R_{pos .. pos + M - 1}
+    step_.list.copy(mb.hh_row(1), b_->H.ptr(), size_t(M_) * d_.hc_n() * 2);   // R_{pos .. pos + M - 1}
     layer_ = -2;
     ctrl_ = mb.hctl.ptr();
     const loader::Q4Layer& L = *part_.mtp;
@@ -1655,6 +1687,55 @@ class Walk {
     qsa_prep(L, S, QsaTarget{mb.k(), mb.v(), mb.idx_tail.ptr(), mb.keys(), mb.k_scale(), mb.v_scale(), b_->pages},
              b_->idx_f32.ptr());
     ctrl_ = b_->control.ptr();
+    layer_ = -1;
+  }
+
+  // The head pass over several requests' runs (ListSpec::runs, kVerifyRows rows each): each run's pre-mixer H into its
+  // hh rows 1..n (its next step's R) and its R rows (hh 0..n - 1) into the list's H rows; then the fusion (the first
+  // request's head buffers its scratch rows), the hyper-connections and the projections once over the list's rows (its
+  // Control: each run's ids at its rows), and the K / V write and the indexer's keys one launch over every run (each at
+  // its head Control's position, through its page table, into its own tail ring). Every row bitwise its request's own
+  // pass (kernels test --bench-head-rows; qwen4exp_pool_test rows).
+  void head_kv_rows() {
+    const size_t hb = size_t(d_.hc_n()) * 2;
+    const MtpBinding* const head = mtp_;
+    each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) {
+      step_.list.copy(mtp_->bufs->hh_row(1), at(sh.H, r0 * hb), M_ * hb);   // R_{pos .. pos + n - 1}
+    });
+    uint32_t rows = 0;
+    each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) {
+      step_.list.copy(at(sh.H, r0 * hb), mtp_->bufs->hh_row(0), M_ * hb);
+      rows = r0 + M_;
+    });
+    layer_ = -2;
+    mtp_ = spec_.runs[0].mtp;
+    const loader::Q4Layer& L = *part_.mtp;
+    mtp_fuse(b_->H.ptr(), rows);
+    hc(*L.hc_attn, true);
+    const uint32_t S = qsa_proj(L, b_->idx_f32.ptr());
+    require(S == 1, "the head's q||gate||k||v is bf16 (S 1)");
+    Runs r{};
+    std::vector<QsaTarget> ts;
+    each_run([&](Qwen4ExpBuffers&, uint32_t r0) {
+      Qwen4ExpMtpBuffers& mb = *mtp_->bufs;
+      const uint32_t z = uint32_t(ts.size());
+      ts.push_back({mb.k(), mb.v(), mb.idx_tail.ptr(), mb.keys(), mb.k_scale(), mb.v_scale(), b_->pages});
+      r.ctrl[z] = mb.hctl.ptr();
+      r.pages[z] = b_->pages;
+      r.tail[z] = ts.back().tail;
+      r.r0 |= r0 << (8 * z);
+      r.n |= M_ << (8 * z);
+      r.rows = r0 + M_;
+      r.count = z + 1;
+    });
+    for (const QsaTarget& t : ts)
+      require(t.pages && t.k == ts[0].k && t.v == ts[0].v && t.ks == ts[0].ks && t.vs == ts[0].vs &&
+                  t.keys == ts[0].keys,
+              "the head's K / V over several requests is one page pool's, each run through its page table");
+    for (size_t z = ts.size(); z < 4; ++z) r.ctrl[z] = r.ctrl[0], r.pages[z] = r.pages[0], r.tail[z] = r.tail[0];
+    attn_prep(L, S, ts[0], &r);
+    idx_prep(L, ts[0], b_->idx_f32.ptr(), &r);
+    mtp_ = head;
     layer_ = -1;
   }
 

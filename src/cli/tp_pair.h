@@ -42,6 +42,7 @@ struct TpServe {
   cli::dflash::Args dflash;   // --spec dflash, the drafter split over both cards
   bool dflash_lookup = false;   // lookup inside DFlash (policy under TP)
   uint32_t max_num_seqs = 1;    // above 1: the requests on one KV page pool over both cards
+  uint32_t pp_asked = 0;        // --prefill-chunk's rows, 0 for auto
 };
 
 struct TpPair {
@@ -90,7 +91,9 @@ struct TpPair {
     // the prefill chunk a card: one request at 4096 rows - --max-len auto sizes the context for them, an explicit
     // --max-len takes them when both cards hold them beside it (b70-decode tp l0-int8 32k 3,286 -> 3,630 t/s); several
     // requests keep 2048, since a pair stalls every decoding request and a 4096-row pair stalls them twice as long.
-    if (a.max_num_seqs == 1)
+    if (a.pp_asked != 0)
+      path.chunk_cap = runtime::prefill_chunk_cap_for(a.pp_asked, *card);
+    else if (a.max_num_seqs == 1)
       path.chunk_cap = a.max_len_arg.is_auto ? runtime::PrefillScratchDims::kCMax
                                              : runtime::tp_chunk_cap_that_fits(*card, crossing, len, weights, dev,
                                                                                a.mem_reserve, a.kv_cache, path, head,

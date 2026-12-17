@@ -13,7 +13,10 @@
 //   - Options::sampling_defaults (from generation_config.json via server::generation_sampling: the
 //     vendored tests/tokenizer/kolibri copy, T 1.0, top-p 0.97, top-k 128, sampled) is what a request
 //     without temperature / top_p / top_k samples with; a request's own fields win; temperature 0 is
-//     greedy; and a Qwen-format server keeps Sampling{} (greedy, T 1.0, top-p 0.95, top-k 20).
+//     greedy; and a Qwen-format server keeps Sampling{} (greedy, T 1.0, top-p 0.95, top-k 20);
+//   - a sampled request that names no presence_penalty gets the built-in loop default (Kolibri-1's 0.5) with tool-call
+//     blocks exempt; an explicit presence_penalty 0 and a greedy request keep none; --override-generation-config's
+//     presence_penalty replaces the loop default (0: off).
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -80,7 +83,8 @@ std::string slurp(const std::string& path) {
 server::Sampling g_defaults;   // from the vendored generation_config.json, read in main()
 
 struct Fixture {
-  explicit Fixture(bool kolibri = true) : options(make_options(kolibri)), server({tok, tmpl, engine}, options) {
+  explicit Fixture(bool kolibri = true) : Fixture(make_options(kolibri)) {}
+  explicit Fixture(server::Options o) : options(std::move(o)), server({tok, tmpl, engine}, options) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -260,6 +264,29 @@ void case_sampling() {
     CHECK_EQ(s.top_p, 0.97f);
     CHECK_EQ(s.top_k, 128u);
     CHECK(!s.has_seed);
+    // no presence_penalty named: the built-in loop default (Kolibri-1's 0.5), tool-call blocks exempt
+    CHECK_EQ(s.presence_penalty, 0.5f);
+    CHECK(s.presence_exempt && !s.frequency_exempt && s.seen != nullptr);
+  }
+  {
+    Fixture f;
+    f.script("a", 127906);
+    json b = body();
+    b["presence_penalty"] = 0;   // an explicit 0 wins
+    post(f, b);
+    const server::Sampling& s = f.engine.seen.front();
+    CHECK(!s.greedy && s.presence_penalty == 0.0f && !s.presence_exempt && s.seen == nullptr);
+  }
+  for (const float over : {0.8f, 0.0f}) {   // the override's presence_penalty replaces the loop default; 0 turns it off
+    server::Options o = Fixture::make_options(true);
+    o.sampling_defaults->presence_penalty = over;
+    o.override_presence = true;
+    Fixture f(o);
+    f.script("a", 127906);
+    post(f, body());
+    const server::Sampling& s = f.engine.seen.front();
+    CHECK(s.presence_penalty == over && s.presence_exempt == (over != 0.0f));
+    CHECK((s.seen != nullptr) == (over != 0.0f));
   }
   {
     Fixture f;
@@ -283,6 +310,7 @@ void case_sampling() {
     b["temperature"] = 0;
     post(f, b);
     CHECK(f.engine.seen.front().greedy);
+    CHECK(f.engine.seen.front().presence_penalty == 0.0f && f.engine.seen.front().seen == nullptr);
   }
   {
     Fixture f(/*kolibri=*/false);   // a Qwen-format server: Sampling{} exactly as before
@@ -306,7 +334,8 @@ void case_sampling() {
     threw = true;
   }
   CHECK(threw);
-  std::printf("sampling: Kolibri's defaults 1.0 / 0.97 / 128 sampled; request fields win; Qwen keeps Sampling{}\n");
+  std::printf("sampling: Kolibri's defaults 1.0 / 0.97 / 128 sampled, presence 0.5 unless named or overridden; request fields win; "
+              "Qwen keeps Sampling{}\n");
 }
 
 // repetition_penalty reaches the engine: the request's prompt ids and every id sent so far are the penalty's seen ids, and

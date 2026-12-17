@@ -272,6 +272,61 @@ pub extern "C" fn b70_tok_encode_ends(
     }
 }
 
+// b70_tok_encode without special additions, with each id's character (Unicode scalar) offsets in `text`, start and
+// end, as transformers' return_offsets_mapping gives them (encode_char_offsets); a long text in pieces at cut_points.
+#[no_mangle]
+pub extern "C" fn b70_tok_encode_offsets(
+    tokenizer: *const b70_tok,
+    text: *const c_char,
+    len: usize,
+    out_ids: *mut *mut u32,
+    out_offsets: *mut *mut u32,
+    out_n: *mut usize,
+) -> i32 {
+    let bytes = unsafe { slice::from_raw_parts(text as *const u8, len) };
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => return set_err(error),
+    };
+    if len > u32::MAX as usize {
+        return set_err("text over 4 GiB");
+    }
+    let t = unsafe { &*tokenizer };
+    let cuts = if t.4 { cut_points(text) } else { Vec::new() };
+    let starts: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).collect();
+    let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
+    let parts: Vec<&str> = starts.iter().zip(ends).map(|(&a, b)| &text[a..b]).collect();
+    let encodings = if parts.len() == 1 {
+        t.0.encode_char_offsets(text, false).map(|e| vec![e])
+    } else {
+        t.0.encode_batch_char_offsets(parts, false)
+    };
+    match encodings {
+        Ok(encodings) => {
+            let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+            for (e, &s) in encodings.iter().zip(&starts) {
+                let shift = text[..s].chars().count();
+                ids.extend_from_slice(e.get_ids());
+                for &(a, b) in e.get_offsets() {
+                    offsets.push((a + shift) as u32);
+                    offsets.push((b + shift) as u32);
+                }
+            }
+            ids.shrink_to_fit();
+            offsets.shrink_to_fit();
+            unsafe {
+                *out_n = ids.len();
+                *out_ids = ids.as_mut_ptr();
+                *out_offsets = offsets.as_mut_ptr();
+            }
+            std::mem::forget(ids);
+            std::mem::forget(offsets);
+            0
+        }
+        Err(error) => set_err(error),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn b70_tok_serial(tokenizer: *mut b70_tok) {
     unsafe { &mut *tokenizer }.4 = false;

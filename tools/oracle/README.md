@@ -55,6 +55,7 @@ reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-
 | `kv_int8_probe.py` | Int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. |
 | `kv_int8_probe.py` | Int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. Takes the bf16 base checkpoint too (no `quantization_config`) and `--cont-ids` (teacher-forced ids from a file). |
 | `d1_ref.py` | The LiquidAI d1-Omni-2B reference, text model only: d1's own host code at the pinned revision (prompts, `set` packing, batches, readouts, pointer, calibration, imported from the Hugging Face cache) over our restated LFM3 forward (fused q‖k‖v‖gate and w1‖w3 as d1 serves them, the `set` mask on full layers, window 256 on sliding ones, `F.conv1d` short conv as d1 runs it off a GPU); `facts`, `run` (slot logits at the asked ids + fp32 logsumexp, state hiddens, calibrated answers), `hfcheck` (d1's own `system_one` on the checkpoint's class, bitwise). Needs transformers 5.19.0 (`d1_requirements.txt`). "d1-Omni-2B text reference" below. |
+| `d1_decide_fixture.py` | The fixture of `d1_decide_test` (the engine's decision routes on the host): d1's own `system_one` at the pinned revision over a synthetic backbone (no weights, no torch forward), every text question type, packed past the set size, null / string / JSON / special-token states and the `read_kwargs`, each sequence's ids, slots, rows and answers, and d1's number / date / unit readings on their own inputs. `python -m tools.oracle.d1_decide_fixture SNAPSHOT OUT.json` (the snapshot's small files and d1 code; transformers without torch works). |
 | `d1_make_tiny.py`, `test_d1_ref.py` | A tiny d1 checkpoint (the 24 real layer kinds, window 256, hidden 64, the real vocabulary) and the bitwise check of `d1_ref.py` against d1's runner over the vendored LFM3 classes, fp32 and bf16, 1 and 4 packed questions, past the window, padded and alone. |
 | `kv8_qwen38_repeat.sh` | On the Mac: the int8-KV probe on `Qwen/Qwen3.8-27B` (bf16) in a 28 GB container, golden rows, A4, long32k[:4096] + replay, resumable; how to run and what decides the tolerances. |
 
@@ -872,4 +873,12 @@ S=~/.cache/huggingface/hub/models--LiquidAI--d1-Omni-2B/snapshots/a0b7ef8eb06a45
 python -m tools.oracle.d1_ref facts $S
 python -m tools.oracle.d1_ref run $S --request REQ.json --out OUT/NAME.d1.safetensors --dtype bf16
 python -m tools.oracle.d1_ref hfcheck $S --request REQ.json --dtype bf16
+```
+
+The engine's own answers against d1's runner over the same server (b70-serve running the model; `run --asked` first
+writes OUT/<name>.d1.json):
+
+```sh
+python -m tools.oracle.d1_serve_check run http://localhost:8000 $S GOLDEN OUT --asked
+python -m tools.oracle.d1_serve_check decide http://localhost:8000 GOLDEN OUT
 ```

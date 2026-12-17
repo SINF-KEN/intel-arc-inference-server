@@ -51,7 +51,7 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
       if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
         for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) add(kq::wide_variants(d, int8, ple_bf16, M));
       add(kq::kv8_variants(kq::draft_variants(int8, sh), d.kv8));
-      for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u}) {
+      for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u, kq::kPfCMax}) {
         add(kq::kv8_variants(kq::prefill_variants(d, ple_bf16, C), d.kv8));
         add(kq::kv8_variants(kq::mtp_prefill_variants(C, sh), d.kv8));
         if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
@@ -79,8 +79,8 @@ model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
-// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the prompt pass at every chunk width and PLE scale form, the int8
-// walk.
+// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones and 32-row one,
+// the prompt pass at every chunk width and PLE scale form, the int8 walk.
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
   std::set<std::string> b = tp_bound_kv(d);
@@ -113,9 +113,15 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       }
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
       for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
+    if (&sh == &kq::kQwen4Moe) {   // q4m's 32-row list over five to eight requests
+      for (unsigned rank : {0u, 1u})
+        for (bool table : {false, true})
+          add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kTpRows, sh), d.kv8));
+      add(kq::tp_rows_variants(sh));
+    }
   }
   for (bool ple_bf16 : {false, true})
-    for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
+    for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u, kq::kPfCMax}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
   add(kq::pf_int8_variants(model::q4_tp_card(d, 0)));
   return b;
 }
@@ -265,9 +271,11 @@ int main(int argc, char** argv) {
   CHECK(kq::hc_up_mix_variant(1, true) == "q4_hc_up_mix_M1_I_Q8_B");
   CHECK(kq::hc_up_mix_variant(1, true, false) == "q4_hc_up_mix_M1_I_B");   // the kernels test's bf16 comparison
   CHECK(kq::attn_prep_q4_variant(1, 1) == "attn_prep_M1_Q24KV2_S1");
-  // the sets' HC names carry the hidden width and the low rank off 320 (q4m's down rows: 256 + 4 padded to 272)
+  // the sets' HC names carry the hidden width and the low rank off 320 (q4m's down rows: 256 + 4 padded to 272, q4d's
+  // 640 + 4 padded to 656)
   CHECK(kq::hc_down_variant(true, kq::kQwen4Moe) == "q4_hc_down_i8_M1_N272_KS32_D2048L256" &&
-        kq::hc_down_variant(false, kq::kQwen4Dense) == "q4_hc_down_i8_M1_N320_KS32_D5120");
+        kq::hc_down_variant(false, kq::kQwen4Dense) == "q4_hc_down_i8_M1_N640_KS32_D5120L640" &&
+        kq::hc_down_variant(true, kq::kQwen4Dense) == "q4_hc_down_i8_M1_N656_KS32_D5120L640");
   std::printf("qwen4exp_variant_names_test OK: %zu bound names, %zu binaries\n", bound.size(), built.size());
   return 0;
 }

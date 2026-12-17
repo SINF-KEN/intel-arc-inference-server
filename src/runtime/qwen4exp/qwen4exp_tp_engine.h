@@ -4,6 +4,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <numeric>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -170,6 +171,10 @@ class Qwen4ExpTpEngine {
   std::vector<uint16_t> read_H(uint32_t card);
   std::vector<float> read_logits();
   std::vector<uint32_t> read_routes(uint32_t card);
+  // card `card`'s selection of QSA layer `layer` in the last plain step: positions [0, count) then the count. Each card
+  // scores and selects on its own (the indexer is whole on both), and a card that picked other blocks would still
+  // leave both cards' H equal (each attends its own heads; only the o_proj halves cross), so the lists are compared too.
+  std::vector<uint32_t> read_selection(uint32_t card, uint32_t layer);
   // of the last plain step's routed experts, those card `card` read from host memory
   // (step_misses over its half) - a sample off the timed path.
   uint32_t read_step_misses(uint32_t card);
@@ -190,7 +195,8 @@ class Qwen4ExpTpEngine {
   bool share_page(uint32_t, uint32_t, uint32_t) { return false; }   // no prefix pages shared between requests
   l0::Context& context() const;   // card 0's
   // The row cards and a list a card for each set of 2..4 requests of a group (beside the drafter, without the CPU
-  // experts route, where the 16-row list's and the GDN step's RUNS binaries are built); a no-op otherwise.
+  // experts route, where the 16-row list's and the GDN step's RUNS binaries are built); past 4 requests (q4m) also the
+  // 32-row list's card and its list over every request (a step over both groups). A no-op otherwise.
   void build_rows();
   bool rows_built() const { return groups_[0].cards[0] != nullptr; }
   // the drafts a run of row group g's list over `n` of its requests takes at most: alone its own lists', two requests
@@ -200,13 +206,15 @@ class Qwen4ExpTpEngine {
     return group_max_k(n, !groups_[g].lists8[0].empty(), !groups_[g].lists84[0].empty(), eight_);
   }
   uint32_t run_max_k(const std::vector<uint32_t>& slots, uint32_t slot) const {
+    if (spans(slots)) return kMaxDraft;   // the 32-row list: 4 rows a request
     return rows_max_k(uint32_t(std::ranges::count_if(slots, [&](uint32_t s) { return group_of(s) == group_of(slot); })),
                       group_of(slot));
   }
   // what a step over these requests (`slots`) at these drafts (call order) costs: each row group's batched draft passes
-  // and list, one group after the other (rows_step_price, ms at kRowsPriceTp); infinity where a group's list does not
-  // take its runs
+  // and list, one group after the other (rows_step_price, ms at kRowsPriceTp; a step over both groups the 32-row list,
+  // rows_list32_price); infinity where a group's list does not take its runs
   double rows_price(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) const {
+    if (spans(slots)) return rows_list32_price(kRowsPriceTp, ks, drafter_->draft_rows_max());
     std::vector<uint32_t> group;
     for (uint32_t s : slots) group.push_back(group_of(s));
     return rows_step_price(kRowsPriceTp, group, ks, {!groups_[0].lists8[0].empty(), !groups_[1].lists8[0].empty()},
@@ -215,6 +223,10 @@ class Qwen4ExpTpEngine {
   }
   // the row group request `slot`'s steps verify in (rows_group1)
   uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
+  // whether a step over `slots` takes the 32-row list (built, and its requests in both groups)
+  bool spans(const std::vector<uint32_t>& slots) const {
+    return all_.cards[0] && std::ranges::any_of(slots, [&](uint32_t s) { return group_of(s) != group_of(slots[0]); });
+  }
   // Qwen4ExpEngine::verify_rows' contract: run i is request `slot` with its pending id and k drafts in its Controls;
   // afterwards each request is as after its own verify(k) (verify_ids(), read_logits_into(), commit() act on its rows),
   // rows_ids() holds every run's k + 1 argmaxes back to back. A lone run, or one without room for its rows, takes its
@@ -280,6 +292,8 @@ class Qwen4ExpTpEngine {
   // model().pf_rows - so a group of kTpPfChunks chunks still fills the pipeline and each host-expert copy serves up to
   // kTpPfChunks x pf_rows ids.
   uint32_t prefill_chunk(size_t n) const;
+  // An asked --prefill-chunk is every prompt's chunk rows.
+  void set_prefill_asked(uint32_t rows) { asked_ = rows; }
   // Allocates both cards' prefill scratch, fold slots, down rows and the crossing events, and checks every binary the
   // walk binds exists; prefill() calls it. A CLI calls it before timing the first prefill.
   void prepare_prefill();
@@ -409,6 +423,7 @@ class Qwen4ExpTpEngine {
   std::vector<SnapRun> kv_runs_of(uint32_t begin, uint32_t end) const;
 
   loader::Q4LoadedModel model_;
+  uint32_t asked_ = 0;   // --prefill-chunk's width (0: the planner's)
   uint32_t max_len_;
   Q4TpOptions opt_;
   std::array<std::string, 2> top_variant_;   // read_top_logits_into's binaries, a card's half each ("": none built)
@@ -446,7 +461,7 @@ class Qwen4ExpTpEngine {
     std::unique_ptr<l0::SyncEvent> draft_ev;
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
     uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' lists while its logits are read from there
-    uint32_t rows_g = 0;          // ... of its group's row cards
+    uint32_t rows_g = 0;          // ... of its group's row cards (kAllRows: the 32-row list's)
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     uint32_t wide_x0 = 0;     // its row 0 id (the commit list's PLE ring reads wide_cur[0])
     l0::CmdList* df_pending = nullptr;   // a deferred commit's projection list
@@ -466,11 +481,21 @@ class Qwen4ExpTpEngine {
     std::array<std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep>, 2> lists84;
   };
   std::array<RowGroup, 2> groups_;
+  // past 4 requests the 32-row list's card (kTpRows rows) and a list a card in `lists` under every request (request r's
+  // rows at r x 4, the requests that do not step idle in it): a step over both groups
+  RowGroup all_;
+  static constexpr uint32_t kAllRows = 2;   // verify_group's group of all_
+  RowGroup& row_group(uint32_t g) { return g == kAllRows ? all_ : groups_[g]; }
+  std::vector<uint32_t> every_slot() const {   // all_'s lists' key
+    std::vector<uint32_t> v(seqs_.size());
+    std::iota(v.begin(), v.end(), 0u);
+    return v;
+  }
   bool two_short(const std::vector<uint32_t>& ks) const {   // Qwen4ExpEngine::two_short
     return ks.size() == 2 && ks[0] <= kMaxDraft && ks[1] <= kMaxDraft && !groups_[0].lists2[0].empty();
   }
   uint32_t group1_ = 0;   // the second group's first request (0: one group)
-  void verify_group(uint32_t g, const std::vector<Run>& runs);   // verify_rows' runs of one group
+  void verify_group(uint32_t g, const std::vector<Run>& runs);   // verify_rows' runs of one group (kAllRows: all_)
   CapturedStep group_list(uint32_t g, uint32_t r, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide,
                           uint32_t M, ProfileEvents* prof);
   std::vector<Run> rows_runs_;          // the last verify_rows' runs, its argmaxes back to back

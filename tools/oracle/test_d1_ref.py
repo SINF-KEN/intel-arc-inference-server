@@ -1,4 +1,5 @@
-"""CPU parity of d1_ref's forward and d1's runner over the vendored LFM3 classes, bitwise, on a tiny LFM3."""
+"""CPU parity of d1_ref's forward and d1's runner over the vendored LFM3 classes, bitwise, on a tiny LFM3 served by
+each d1 checkpoint's code (d1-Omni-2B's and d1-2B's: their tokenizers, templates and calibrations differ)."""
 
 import json
 
@@ -7,7 +8,7 @@ import torch
 from safetensors.torch import load_file
 
 from tools.oracle.d1_make_tiny import make_tiny
-from tools.oracle.d1_ref import ROOT, d1_package, reader
+from tools.oracle.d1_ref import ROOT, d1_package, model_of, reader
 
 FILLER = ("The parcel left the Leipzig depot on Monday and was scanned twice in Dresden. The customer wrote again on "
           "Wednesday because the tracking page still showed the old address. Support offered a voucher of 15 euros. ")
@@ -25,15 +26,15 @@ REQUESTS = [  # 1 question inside the window; 4 and 1 questions past it
 ]
 
 
-@pytest.fixture(scope="module")
-def tiny(tmp_path_factory):
+@pytest.fixture(scope="module", params=["lfm3_omni", "lfm3_vl"])
+def tiny(tmp_path_factory, request):
     torch.set_num_threads(8)
+    path = tmp_path_factory.mktemp("d1")
+    make_tiny(path, model_type=request.param)
     try:
-        package = d1_package()
+        package = d1_package(model_of(path))
     except (SystemExit, OSError) as e:
         pytest.skip(f"the pinned d1 package is not available: {e}")
-    path = tmp_path_factory.mktemp("d1")
-    make_tiny(path)
     return path, package
 
 

@@ -71,9 +71,10 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if SHARED_BF16
 #error "q4_moe_union: the shared expert is int4 layout-1 blocks (SHARED_BF16 0); the bf16 one is q4_moe.cl's at M = 1"
 #endif
-#if MOE_K < 1 || MOE_K > 15 || M < 1 || M > 16
-#error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16"
+#if MOE_K < 1 || MOE_K > 15 || M < 1 || M > (PL_ROWS && PL_DPAS ? 32 : 16)
+#error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16 (1..32 the rows list's PL_DPAS form)"
 #endif
+#define M16 (M < 16 ? M : 16)       /* the rows one DPAS pass holds (the rows list's past 16 rows: 8-row chunks) */
 #define SLOTS (MOE_K + 1)
 #define SHARED_SLOT MOE_K
 #define NPAIR (M * MOE_K)           /* the routed (row, slot) pairs of one verify */
@@ -387,7 +388,7 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
   vstore8(c0, 0, cv);
   vstore8(c1, 1, cv);
   #pragma unroll
-  for (uint r = 0; r < M; ++r) acc[r] = cv[r];
+  for (uint r = 0; r < M16; ++r) acc[r] = cv[r];
 }
 #endif
 
@@ -619,9 +620,14 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 // gate||up 1.17 and down 1.02 ms a layer for 80 experts against 0.32 / 0.17 for the 4-row list's 29). So one launch
 // writes the schedule once a layer and the down is spread over its sets: the same products in the same order per pair,
 // bitwise the form above (the gate||up's matrix-engine dots are not).
-//   q4_moe_plan(route, plan [, w_gu, mlo, msz, dec])   grid (1), WG 256: plan u32 - [0] the distinct count nd; set d
-//     (0 the shared expert, d >= 1 the expert of rank d - 1) at 1 + 4 d: {expert, its first pair, its pairs, on the
-//     CPU}; the pairs' [row][slot] places from PL_PAIRS in set order (each set's in row order).
+//   q4_moe_plan(route, plan, cut [, w_gu, mlo, msz, dec])   grid (1), WG 256: plan u32 - [0] the distinct count nd;
+//     set d (0 the shared expert, d >= 1 the expert of rank d - 1) at 1 + 4 d: {expert, its first pair, its pairs, on
+//     the CPU}; the pairs' [row][slot] places from PL_PAIRS in set order (each set's in row order). cut[0]
+//     (Control::cut_rows): bit r set - row r is no request's pending id or kept draft (a verify over several requests,
+//     its run's rows past its drafts), so none of its pairs is planned: its experts are not read, its h / part rows
+//     not written (its y the finish's of stale partials, read by no kept row). Every planned pair's products and order
+//     are the same, so a kept row is bitwise whatever rows are cut. A _CPU build plans every row (the host's own copy
+//     of the plan does not see the bits).
 //   q4_moe_gate_up(plan, x, w, w_sh, h)                grid (11 x NT_UP / 4, M), WG 64 x UP_KS - as above, each
 //     dot on the bf16 DPAS (tile_dot_dpas, below: not bitwise the form above); PL_ROWS (`_PLR`, the list over several
 //     requests' 4-row verifies) each pair's scalar tile_dot_rows chain instead, so every row's h, part and y are the
@@ -663,9 +669,9 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 #define PL_ND 0
 #define PL_SET(d) (1u + 4u * (d))
 #define PL_PAIRS (1u + 4u * (NPAIR + 1u))
-#define WG_PLAN 256
+#define WG_PLAN (NPAIR < 256 ? 256 : 512)   /* kernels::qwen4exp::wide_moe_plan_wg */
 #if NPAIR >= WG_PLAN
-#error "q4_moe_union UNION_PLAN: q4_moe_plan holds a pair a work-item and set 0 .. nd a work-item (NPAIR < 256)"
+#error "q4_moe_union UNION_PLAN: q4_moe_plan holds a pair a work-item and set 0 .. nd a work-item (NPAIR < 512)"
 #endif
 // The work-group's exclusive prefix sum of v in work-item order (sub-group scans, then the sub-groups' totals in SLM);
 // *total the sum. Every work-item calls it.
@@ -693,21 +699,25 @@ inline uint plan_scan(uint v, __local uint* s_sg, uint* total) {
 // instructions, its block 346 -> 380 us).
 __attribute__((reqd_work_group_size(WG_PLAN, 1, 1)))
 Q4_SG16
-__kernel void q4_moe_plan(__global const uint* restrict route, __global uint* restrict plan
+__kernel void q4_moe_plan(__global const uint* restrict route, __global uint* restrict plan,
+                          __global const uint* restrict cut
 #if CPU_ROUTE
                           , __global const uint* restrict w_gu, ulong mlo, ulong msz, __global const uint* restrict dec
 #endif
                           ) {
   __local uint s_id[NPAIR], s_rk[NPAIR + 1], s_e[NPAIR + 1], s_cnt[NPAIR + 1], s_cpu[NPAIR + 1], s_sg[WG_PLAN / SG];
   const uint p = get_local_id(0);
-  const bool live = p < NPAIR;
+#if CPU_ROUTE
+  const uint skip = 0;
+#else
+  const uint skip = cut[0] & (M < 32 ? (1u << M) - 1u : ~0u);
+#endif
+  const bool live = p < NPAIR && ((skip >> (p / MOE_K)) & 1u) == 0;
   uint id = 0;
-  if (live) {
-    id = min(route[(size_t)(p / MOE_K) * RW + R_IDS + p % MOE_K], (uint)(MOE_E - 1));
-    s_id[p] = id;
-  }
-  if (p == 0) {   // set 0, the shared expert: every row
-    s_cnt[0] = M;
+  if (live) id = min(route[(size_t)(p / MOE_K) * RW + R_IDS + p % MOE_K], (uint)(MOE_E - 1));
+  if (p < NPAIR) s_id[p] = live ? id : 0xFFFFFFFFu;   // a cut pair matches no expert
+  if (p == 0) {   // set 0, the shared expert: every row not cut
+    s_cnt[0] = M - popcount(skip);
     s_e[0] = 0;
     s_cpu[0] = 0;
   }
@@ -751,7 +761,8 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
     plan[PL_SET(p) + 3] = s_cpu[p];
   }
   if (p == 0) plan[PL_ND] = nd;
-  if (p < M) plan[PL_PAIRS + p] = p * SLOTS + SHARED_SLOT;   // set 0, the shared expert: every row
+  if (p < M && ((skip >> p) & 1u) == 0)   // set 0, the shared expert: every row not cut, in row order
+    plan[PL_PAIRS + p - popcount(skip & ((1u << p) - 1u))] = p * SLOTS + SHARED_SLOT;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (live) plan[PL_PAIRS + s_rk[d] + k] = (p / MOE_K) * SLOTS + p % MOE_K;
 }
@@ -783,13 +794,13 @@ __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const 
   // past one chunk only on a row that repeats an id
   for (uint base = PL_FIRST(PL_CH_UP); base < n_all; base += PL_STEP(PL_CH_UP)) {
     const uint n = min((uint)PL_N(PL_CH_UP), n_all - base);
-    uint xo[M], rs[M];
+    uint xo[M16], rs[M16];
     #pragma unroll
-    for (uint r = 0; r < M; ++r) {
+    for (uint r = 0; r < M16; ++r) {
       rs[r] = plan[PL_PAIRS + off + base + min(r, n - 1)];
       xo[r] = (rs[r] / SLOTS) * HIDDEN;
     }
-    float acc[M];
+    float acc[M16];
 #if PL_ROWS && !PL_DPAS
     tile_dot_rows(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
                   lane, acc);

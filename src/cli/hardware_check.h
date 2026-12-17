@@ -54,6 +54,7 @@ struct Hardware {
   std::vector<l0::GpuInfo> gpus;
   std::vector<CardPair> pairs;      // {} for 1 card; {{a,b}} for 2 or 3 cards; {{a,b},{c,d}} for 4 cards
   std::vector<double> pair_bw_gbps; // measured min bidirectional bandwidth per selected pair (3 or 4 cards)
+  uint32_t driver_build = 0;        // compute-runtime's build number (l0::Context::driver_build), 0 unknown
 };
 
 inline std::string hex4(uint32_t v) {
@@ -243,6 +244,19 @@ inline std::vector<std::string> guc_warnings(const Hardware& hw) {
           i, v >> 16, (v >> 8) & 0xff, v & 0xff));
     }
   return out;
+}
+
+// The oldest compute-runtime supported: 26.44.40734 (with its IGC 2.43). Older ones are not supported (26.35
+// miscompiles intel_sub_group_block_write_us8, which the prompt pass's K/V writers use).
+inline constexpr uint32_t kDriverMinBuild = 40734;
+
+// A warning when compute-runtime is older than 26.44; none when it is new enough or its build could not be read.
+inline std::string driver_warning(uint32_t build) {
+  if (build == 0 || build >= kDriverMinBuild) return {};
+  return std::format("warning: Intel compute-runtime build {} is older than 26.44.40734 (libze-intel-gpu1); older drivers "
+                     "are not supported and can compute wrong results - update it: "
+                     "https://github.com/intel/compute-runtime/releases",
+                     build);
 }
 
 // Convenience overload for single-bool 2-card/uniform tests: off-diagonal P2P entries share `peer`, 0 bandwidth.

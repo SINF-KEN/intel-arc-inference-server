@@ -47,17 +47,20 @@ RUN mkdir build && cd build \
 # Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
 FROM ${UBUNTU} AS toolchain
 ARG RUST_VERSION
-# Intel's compute stack from the graphics PPA, pinned to what the development box runs: compute runtime
-# 26.40.40196.15 (ocloc and the Level Zero driver, which pull in the matching IGC) and Level Zero loader 1.34.0.
+# Intel's compute stack: compute-runtime 26.44.40734.8 from GitHub (ocloc, the Level Zero driver and the IGC it was
+# built with), the release the engine is tested on; ocloc 26.40.40196.15 miscompiles the int8 KV cache's sign flips,
+# so the engine needs 26.44.40734 or newer. INTEL_COMPUTE_TAG= (empty) takes the newest release instead. The Level
+# Zero loader 1.34.0 from the graphics PPA.
+ARG INTEL_COMPUTE_TAG=26.44.40734.8
+COPY tools/install_intel_compute.sh /usr/local/bin/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         software-properties-common ca-certificates curl git cmake ninja-build pkg-config python3 build-essential ccache \
         libssl-dev \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        intel-ocloc=26.40.40196.15-1~26.04~ppa1 \
-        libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 \
         libze1=1.34.0-1~26.04~ppa1 \
         libze-dev=1.34.0-1~26.04~ppa1 \
+    && install_intel_compute.sh all ${INTEL_COMPUTE_TAG} \
     && apt-get clean && find /var/lib/apt/lists -type f -delete
 COPY --from=gcc /gcc-root/usr/local /usr/local
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
@@ -80,13 +83,17 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
 FROM ${UBUNTU} AS runtime
 # libssl3t64 (libssl.so.3) and ca-certificates: b70-serve's new-version check (HTTPS to api.github.com, verified
 # against the system CA store). ca-certificates already pulls libssl3t64 in through openssl; named so it stays.
+# The Level Zero driver: the same compute-runtime release as the build stage (INTEL_COMPUTE_TAG).
+ARG INTEL_COMPUTE_TAG=26.44.40734.8
+COPY tools/install_intel_compute.sh /usr/local/bin/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        software-properties-common ca-certificates libssl3t64 \
+        software-properties-common ca-certificates curl libssl3t64 \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 \
         libze1=1.34.0-1~26.04~ppa1 \
-    && apt-get purge -y software-properties-common && apt-get autoremove -y \
+    && install_intel_compute.sh runtime ${INTEL_COMPUTE_TAG} \
+    && rm /usr/local/bin/install_intel_compute.sh \
+    && apt-get purge -y software-properties-common curl && apt-get autoremove -y \
     && apt-get clean && find /var/lib/apt/lists -type f -delete
 # GCC 16.2's libstdc++ and libgcc_s are newer than the system's; the binaries find them through the rpath the build
 # links in (/usr/local/lib64).

@@ -458,6 +458,7 @@ uint32_t Qwen4ExpTpEngine::prefill_chunk(size_t n) const {
   // 628.0); a shorter second chunk runs whole beside the first and loses (4608 ids 397.1 -> 429.3, one 4096-row chunk
   // alone 333.4 -> 420.7). Experts in host memory: up to kTpPfChunks x kPfC ids in kPfC rows, whose walk leaves the
   // lent tails in place (Qwen3.8-Flash-Next l0-int8 tp, 6000 ids 1,154.8 -> 1,241.7 ms in 4096 rows)
+  if (asked_) return asked_;
   const bool resident = model_.tier.all() && model_.tier1.all();
   const size_t narrow = resident ? size_t(kPfCWide) + prefill::kPfSmallMaxRows : size_t(kTpPfChunks) * kPfC;
   if (n <= narrow || model_.pf_rows <= kPfC) return kPfC;

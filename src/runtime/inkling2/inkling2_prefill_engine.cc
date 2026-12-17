@@ -765,7 +765,8 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       };
       if (profile_pool_) profile_stage_ = std::string(fmt == desc_.expert_format[0] ? "fp4" : "fp8") + " w13";
       if (s4)
-        launch(list, std::string(k::kTpPrefillExpertI8), "pf_moe_i8_gu", 16 * k::kTpPrefillExpertI8WgN / 32,
+        launch(list, std::string(k::kTpPrefillExpertI8), "pf_moe_i8_gu",
+               16 * k::kTpPrefillExpertI8WgN / 32 * k::kTpPrefillExpertI8Wgr,
                2 * tp_.inter() / k::kTpPrefillExpertI8WgN, 4 * items, work, s.int8_rows->ptr(), s.int8_scales->ptr(), s4,
                nullptr, s.expert_hidden->ptr(), nullptr, nullptr, row_tok, 2u);
       else

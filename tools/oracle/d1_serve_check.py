@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""d1-Omni-2B through b70-serve: d1's own runner over the engine's POST /v1/d1/slots, and the golden slot gate.
+"""d1-Omni-2B or d1-2B through b70-serve: d1's own runner over the engine's POST /v1/d1/slots, the golden slot gate,
+and the engine's own answers (POST /v1/decisions) against d1's runner over the same engine.
 
     python -m tools.oracle.d1_serve_check run URL SNAPSHOT GOLDEN OUT [--asked]
     python -m tools.oracle.d1_serve_check gate GOLDEN OUT
+    python -m tools.oracle.d1_serve_check decide URL GOLDEN OUT
 
 `run` answers every request of the golden set (GOLDEN/requests.json, d1_golden.py) with d1's runner (`system_one`:
 prompts, `set` packing, readouts, pointer reads, calibration - d1_ref's runner) whose backbone and head are the
@@ -17,6 +19,11 @@ bf16 reference's (d1_ref's runner on the CPU, bitwise transformers' d1) or, wher
 fp32's; the engine's log-probabilities at the asked ids (logit - logsumexp) and slot hiddens no
 further from the fp32 reference than the bf16 reference's are, over the set (mean |dlogp| and the slot hiddens' mean
 cosine). Exit 0 when both hold.
+
+`decide` posts every golden request to the engine's POST /v1/decisions (the engine's own prompts, packing, readouts
+and value reading) and holds its answers (OUT/<name>.decide.json) to `run --asked`'s against the same server
+(OUT/<name>.d1.json: d1's runner over the same passes): every decision, text, span and path equal, every
+probability within 1e-4 (d1 reads its softmax and pointer in fp32, the engine in double) and the same input tokens. Exit 0 when all hold.
 """
 
 import argparse
@@ -30,7 +37,7 @@ import urllib.request
 import torch
 from safetensors import safe_open
 
-from tools.oracle.d1_ref import d1_package, load_request, reader, write_run
+from tools.oracle.d1_ref import d1_package, load_request, model_of, reader, write_run
 
 
 def bf16(text, *shape):
@@ -146,6 +153,43 @@ def gate(golden, out):
     return 0 if not wrong and closer else 1
 
 
+def close(a, b, at, out):
+    """`a` against `b` (one answer): floats within 1e-4, the rest equal; each value apart is appended to `out`."""
+    if isinstance(b, dict) and isinstance(a, dict) and a.keys() == b.keys():
+        for k in b:
+            close(a[k], b[k], f"{at}.{k}", out)
+    elif isinstance(b, float) and isinstance(a, (int, float)):
+        if abs(a - b) > 1e-4:
+            out.append(f"{at}: engine {a}, d1 {b}")
+    elif a != b:
+        out.append(f"{at}: engine {a!r}, d1 {b!r}")
+
+
+def decide(url, golden, out):
+    index = json.loads((golden / "requests.json").read_text())["requests"]
+    apart = []
+    for n, r in enumerate(index):
+        body = (golden / "requests" / f"{r['name']}.json").read_bytes()
+        req = urllib.request.Request(url + "/v1/decisions", body, {"Content-Type": "application/json"})
+        t0 = time.time()
+        with urllib.request.urlopen(req) as resp:
+            got = json.loads(resp.read())
+        (out / f"{r['name']}.decide.json").write_text(json.dumps(got, indent=1, ensure_ascii=False) + "\n")
+        want = json.loads((out / f"{r['name']}.d1.json").read_text())
+        mine = []
+        for q, a in want["answers"].items():
+            close(got["answers"].get(q, {}), a, q, mine)
+        if "usage" in want and got["usage"]["input_tokens"] != want["usage"]["input_tokens"]:
+            mine.append(f"input tokens: engine {got['usage']['input_tokens']}, d1 {want['usage']['input_tokens']}")
+        apart += [f"{r['name']} {m}" for m in mine]
+        print(f"[{n + 1}/{len(index)}] {r['name']} {got['usage']['input_tokens']} tokens {time.time() - t0:.2f} s"
+              f"{'' if not mine else f'  {len(mine)} apart'}", flush=True)
+    for m in apart:
+        print(f"  {m}")
+    print(f"{len(index)} requests: {'every answer equal to d1' if not apart else f'{len(apart)} values apart'}")
+    return 0 if not apart else 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -158,13 +202,20 @@ def main():
     q = sub.add_parser("gate")
     q.add_argument("golden", type=Path)
     q.add_argument("out", type=Path)
+    q = sub.add_parser("decide")
+    q.add_argument("url")
+    q.add_argument("golden", type=Path)
+    q.add_argument("out", type=Path)
     args = p.parse_args()
     if args.command == "gate":
         sys.exit(gate(args.golden, args.out))
+    if args.command == "decide":
+        sys.exit(decide(args.url.rstrip("/"), args.golden, args.out))
     torch.set_num_threads(8)
     with torch.inference_mode():
-        run(engine_reader(d1_package(), args.url.rstrip("/"), args.asked)(args.snapshot, torch.bfloat16), args.golden,
-            args.out)
+        run(engine_reader(d1_package(model_of(args.snapshot)), args.url.rstrip("/"), args.asked)(args.snapshot,
+                                                                                              torch.bfloat16),
+            args.golden, args.out)
 
 
 if __name__ == "__main__":

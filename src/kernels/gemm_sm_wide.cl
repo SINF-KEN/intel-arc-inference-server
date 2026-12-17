@@ -25,6 +25,9 @@
 //   SCB          1: layout 0's scale row by a sub-group block read (not a per-lane gather)
 //   AHALF        1: the row-chunk shape holds half its A operands at a time (k16 steps 0, 1 for every row block,
 //                then 2, 3) - the 32-row chunk fits 128 GRF, eight threads a vector engine instead of four
+//   GEMV_TP_SEND gemm_sm.cl's (a tp card's out_proj / o_proj in its 32-row list): under the in-work-group split each
+//                work-group's 32 columns are one chunk of the crossing a row, written to `out` and to the peer's
+//                landing (TP_MROWS rows), then one stamp line and one flag for all its rows
 //
 // **Property R (held by tests/kernels/gemm_sm_test.cc):** a DPAS output element is one chain of bf16 x bf16
 // products added in k order; which 8-row block or sub-group a row sits in does not enter it. What does - the k
@@ -110,6 +113,29 @@
 #if BLK2D && LAYOUT != 0
 #error "gemm_sm_wide: BLK2D is layout 0 only"
 #endif
+#ifndef GEMV_TP_SEND
+#define GEMV_TP_SEND 0
+#endif
+#if GEMV_TP_SEND
+#if SPLITK != 1 || !defined(TP_MROWS) || M > TP_MROWS
+#error "gemm_sm_wide GEMV_TP_SEND: the in-work-group split's one slice, M <= TP_MROWS (the landing's rows)"
+#endif
+#define DATA_WORDS (S * TP_MROWS * N)
+#define J_CHUNKS ((N / (SG * NSGN)) * S * TP_MROWS)
+#include "tp_wire.h"
+// gemm_sm.cl's tp_send_stamps: chunk c's stamp line, then (lane 0) its flag, at row 0's j for all the chunk's rows
+inline void tp_send_stamps(__global uint* land, __local const uint* s_n, uint c) {
+  const uint lid = get_local_id(0);
+  const uint t = s_n[0];
+  if (lid < TP_TRAILER_STRIDE) land[TRAILER(t & 1u, c * TP_MROWS) + lid] = t;
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+  barrier(CLK_GLOBAL_MEM_FENCE);
+  if (lid == 0) {
+    *(volatile __global uint*)(land + FLAG(t & 1u, c * TP_MROWS)) = t;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+  }
+}
+#endif
 
 // Component r of a float8 (r is a compile-time constant once the loops unroll).
 inline float f8(float8 v, int r) {
@@ -179,7 +205,11 @@ __attribute__((reqd_work_group_size(WG * RCN, 1, 1)))
 __kernel void gemm_sm_wide(__global const uint* restrict w,
                          __global const half* restrict scales,
                          __global const ushort* restrict x,
-                         __global float* restrict out) {
+                         __global float* restrict out
+#if GEMV_TP_SEND
+                         , __global uint* land, __global uint* ctr
+#endif
+                         ) {
   const uint lane = get_sub_group_local_id();
   const uint sg = get_sub_group_id();
   const uint col_sg = sg % NSGN;
@@ -282,6 +312,12 @@ __kernel void gemm_sm_wide(__global const uint* restrict w,
   // ---- the end of the K walk: acc[rb].s(r) = row r0 + rb*8 + r, column n ---------------------------
 #if SPLITK == 1
   __local float red[KSL][NSGN][M][SG];
+#if GEMV_TP_SEND
+  const uint c = get_group_id(0);   // the chunk (S 1)
+  __local uint s_n[M];
+  if (get_local_id(0) == 0)
+    for (uint m = 0; m < M; ++m) s_n[m] = tp_next(ctr, c, m);
+#endif
   for (int rb = 0; rb < RBC; ++rb)
     for (int r = 0; r < 8; ++r) red[ks][col_sg][r0 + rb * 8 + r][lane] = f8(acc[rb], r);
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -290,7 +326,13 @@ __kernel void gemm_sm_wide(__global const uint* restrict w,
     float v = red[0][col_sg][e][lane];
     for (uint j = 1; j < KSL; ++j) v += red[j][col_sg][e][lane];
     out[(size_t)e * N + n] = v;
+#if GEMV_TP_SEND
+    land[(s_n[e] & 1u) * DATA_WORDS + (size_t)e * N + n] = as_uint(v);
+#endif
   }
+#if GEMV_TP_SEND
+  tp_send_stamps(land, s_n, c);
+#endif
 #else
   for (int rb = 0; rb < RBC; ++rb)
     for (int r = 0; r < 8; ++r) out[((size_t)s * M + r0 + rb * 8 + r) * N + n] = f8(acc[rb], r);

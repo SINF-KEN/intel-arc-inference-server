@@ -308,6 +308,8 @@ struct StateMockEngine : server::EngineIface {
     void* host;
   };
   std::vector<LateCopy> late;
+  // called inside prefill() after each id is written, before its hook (a test's slow or paused prompt pass)
+  std::function<void(uint32_t pos)> on_prefill_id;
 
   static uint64_t mix(uint64_t h, uint64_t v) {
     h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
@@ -339,6 +341,7 @@ struct StateMockEngine : server::EngineIface {
         if (ids[i] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
         consume(ids[i]);
         ++prefilled;
+        if (on_prefill_id) on_prefill_id(p);
         const bool last = i + 1 == ids.size();
         if (last) cur = next();
         if (hook && (last || p % blk == 0)) hook(p, p % blk == 0);

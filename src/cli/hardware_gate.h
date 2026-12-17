@@ -32,6 +32,7 @@ inline Hardware hardware_gate() {
     }
   }
   Hardware hw = check_hardware(gpus, peer, bw);
+  hw.driver_build = l0::Context::driver_build();
   if (!hw.pairs.empty()) active_pair = hw.pairs[0];
   for (uint32_t i = 0; i < hw.visible; ++i) std::println(stderr, "{}", card_line(hw.gpus[i], i));
   if (hw.visible == 3 && !hw.pairs.empty())
@@ -43,6 +44,7 @@ inline Hardware hardware_gate() {
                  hw.pairs[0][0], hw.pairs[0][1], hw.pair_bw_gbps[0],
                  hw.pairs[1][0], hw.pairs[1][1], hw.pair_bw_gbps[1]);
   for (const std::string& line : guc_warnings(hw)) std::println(stderr, "{}", line);
+  if (const std::string line = driver_warning(hw.driver_build); !line.empty()) std::println(stderr, "{}", line);
   if (hw.experimental)
     std::println(stderr, "warning: Intel Arc Pro B60 support is experimental (ALLOW_B60_EXPERIMENT=1): not yet properly "
                          "tested; it runs the same kernels as the B65. No guarantees - at your own risk");

@@ -375,8 +375,9 @@ void several_requests() {
               "reset; restart keys and bad values refused\n");
 }
 
-// A server of one request: the prompt-chunk width and --spec-fixed-k are several requests' (refused, and
-// --prefill-chunk at startup); the prefix cache's size switches within what it started with.
+// A server of one request: switching the prompt-chunk width in place and --spec-fixed-k are several requests' (refused);
+// --prefill-chunk at startup is the engine's plan, which the server accepts; the prefix cache's size switches within what
+// it started with.
 void one_request_own_keys() {
   MockTok tok;
   MockTemplate tmpl;
@@ -399,15 +400,9 @@ void one_request_own_keys() {
   s.stop();
   server::Options chunked = base();
   chunked.prefill_chunk = 256;
-  bool threw = false;
-  try {
-    server::Server c({tok, tmpl, engine}, chunked);
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  CHECK(threw);
-  std::printf("one request: prefill-chunk and spec-fixed-k refused (and --prefill-chunk at startup), a prefix cache "
-              "larger than the started one refused\n");
+  server::Server c({tok, tmpl, engine}, chunked);   // the width was planned into the engine: no refusal here
+  std::printf("one request: prefill-chunk and spec-fixed-k refused in place, --prefill-chunk accepted at startup, a "
+              "prefix cache larger than the started one refused\n");
 }
 
 // The disk tier's cap switches in place (the cache is rebuilt over the same directory, as for prefix-cache-gb); a

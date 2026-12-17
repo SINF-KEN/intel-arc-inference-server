@@ -306,14 +306,16 @@ double time_list(Env& e, l0::Kernel& k, unsigned x, unsigned y, unsigned L, Bind
 }
 
 void bench(Env& e, const std::string& adir) {
-  constexpr unsigned R = 7, L = 40, ROUNDS = 7;
+  constexpr unsigned L = 40, ROUNDS = 7;
   const auto median = [](std::vector<double> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
   };
   std::mt19937 g(93);
+  for (const unsigned R : {7u, 8u, 31u})
   for (const auto& [N, used, C] : {std::tuple{248320u, 248077u, 64u}, std::tuple{124160u, 123917u, 64u},
-                                   std::tuple{248320u, 248077u, 80u}, std::tuple{124160u, 123917u, 80u}}) {
+                                   std::tuple{248320u, 248077u, 80u}, std::tuple{124160u, 123917u, 80u},
+                                   std::tuple{200064u, 200058u, 64u}}) {
     const std::string v =
         "df_candidate_R7_N" + std::to_string(N) + "_U" + std::to_string(used) + "_K" + std::to_string(C);
     const std::string a = adir + "/" + v + ".bin";
@@ -341,7 +343,7 @@ void bench(Env& e, const std::string& adir) {
       const auto got = e.read<float>(part, part.size() / 4);
       if (k == &ka) pa = got;
       else
-        std::printf("bench %s select1: A and B outputs %s\n", v.c_str(),
+        std::printf("bench %s R%u select1: A and B outputs %s\n", v.c_str(), R,
                     std::memcmp(got.data(), pa.data(), part.size()) == 0 ? "identical" : "DIFFER");
     }
     const auto nop = [](l0::Kernel&, unsigned) {};
@@ -349,7 +351,7 @@ void bench(Env& e, const std::string& adir) {
       ta.push_back(time_list(e, ka, chunks, R, L, nop));
       tb.push_back(time_list(e, kb, chunks, R, L, nop));
     }
-    std::printf("bench %s select1: A %.2f us, B %.2f us a launch\n", v.c_str(), median(ta), median(tb));
+    std::printf("bench %s R%u select1: A %.2f us, B %.2f us a launch\n", v.c_str(), R, median(ta), median(tb));
     // stage 2 on B's pairs: A's cand and B's compared byte for byte first
     l0::Kernel sa(ma, "df_candidate_select2"), sb(mb, "df_candidate_select2");
     for (l0::Kernel* k : {&sa, &sb}) {
@@ -363,7 +365,7 @@ void bench(Env& e, const std::string& adir) {
       e.run(*k, R);
       const auto got = e.read<uint32_t>(cand, size_t(R) * C);
       if (k == &sa) ca = got;
-      else std::printf("bench %s select2: A and B outputs %s\n", v.c_str(), got == ca ? "identical" : "DIFFER");
+      else std::printf("bench %s R%u select2: A and B outputs %s\n", v.c_str(), R, got == ca ? "identical" : "DIFFER");
     }
     ta.clear();
     tb.clear();
@@ -371,13 +373,13 @@ void bench(Env& e, const std::string& adir) {
       ta.push_back(time_list(e, sa, R, 1, L, nop));
       tb.push_back(time_list(e, sb, R, 1, L, nop));
     }
-    std::printf("bench %s select2: A %.2f us, B %.2f us a launch\n", v.c_str(), median(ta), median(tb));
+    std::printf("bench %s R%u select2: A %.2f us, B %.2f us a launch\n", v.c_str(), R, median(ta), median(tb));
   }
   {
     const std::string v = kd::select_variant(true);
     const std::string a = adir + "/" + v + ".bin";
     if (!std::filesystem::exists(a)) return;
-    constexpr unsigned V = 248320, RK = 256;
+    constexpr unsigned R = 7, V = 248320, RK = 256;
     std::vector<uint16_t> book(size_t(V) * RK);
     for (auto& h : book) h = dfref::rne(float(int(g() % 2001) - 1000) / 2000.0f);
     auto pred = e.up(book), succ = e.up(book);

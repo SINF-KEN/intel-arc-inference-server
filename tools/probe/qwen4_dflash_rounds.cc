@@ -20,11 +20,14 @@
 // With `rows` (one card: four requests' room; tp: eight) requests whose prompts are cuts of the prompt step together as
 // b70-serve's several requests do: one batched draft of their blocks, one verify over their rows, each request's
 // accepted prefix and deferred commit - two requests at K 7 (8 rows each), two at K 3, three at K 3 and at K 7 / 3 / 3
-// (one at 8 rows), then four (tp: up to eight, two groups past four) at K 3, each 16
+// (one at 8 rows), then four (tp: up to eight, the 32-row list past four) at K 3, then the uneven counts a confidence cut
+// leaves (two at K 3 / 1, four at K 1 / 3 / 1 / 2, on tp eight at K 1 / 3 / 1 / 2 twice: each run's rows past its
+// drafts are verified by no one), each 16
 // warm-up steps and `rounds` timed: each part's median ms, ids a step and ids / s of all, the ids hash; the two
 // requests' K 7 list and the four requests' K 3 list are profiled by kernel (both cards on tp), and on tp at six and
-// eight requests each group's list, each under a "== rows profile" line. On tp the one request's verify prices at
-// 1-8 rows and its draft pass come first (b70-serve's load-time measure).
+// eight requests the 32-row list, each under a "== rows profile" line; one card with --launches also the batched
+// draft's list by kernel at two requests (8 rows) and four (32). On tp the one request's verify prices at 1-8
+// rows and its draft pass come first (b70-serve's load-time measure).
 // `prompt.ids` may name several files, comma-separated: each runs in turn on the one load (the drafter's acceptance on
 // several texts without a load each).
 // With `list` (tools/probe/dflash_list.h) the third argument names a list of prompts ("<category> <ids file> <max ids>" a line, the files beside
@@ -359,15 +362,12 @@ uint32_t rows_pool_pages(const std::vector<std::pair<std::string, Ids>>& prompts
   return most;
 }
 
-// a row list's launches profiled (8 replays) under a marker line naming the requests and their K (and with `of`, the
-// requests stepping, the group's first slot)
+// a row list's launches profiled (8 replays) under a marker line naming the requests and their K
 template <class E>
-void profile_set(E& e, const std::vector<typename E::Run>& runs, uint32_t of = 0) {
+void profile_set(E& e, const std::vector<typename E::Run>& runs) {
   std::string label;
   for (const auto& r : runs) label += (label.empty() ? "" : "/") + std::to_string(r.k);
-  std::printf("== rows profile: %zu requests at K %s", runs.size(), label.c_str());
-  if (of) std::printf(", the group from slot %u of %u requests", runs[0].slot, of);
-  std::printf("\n");
+  std::printf("== rows profile: %zu requests at K %s\n", runs.size(), label.c_str());
   uint32_t rows = 0;
   for (const auto& r : runs) rows += r.k + 1;
   by_kernel(e.profile_rows(runs, 8), rows);
@@ -394,22 +394,25 @@ void run_rows(E& e, const Ids& prompt, uint32_t rounds, uint32_t seqs) {
   for (uint32_t n = 3; n <= seqs; ++n) {
     fill(n);
     rows_steps(e, std::vector<uint32_t>(n, rq::kMaxDraft), rounds);
-    if (n == 4) {   // a 16-row list of four requests at 4 rows each (on tp each group's)
+    if (n == 4 || n == 6 || n == 8) {   // n requests' list at 4 rows each (on tp past four the 32-row list)
       fill(n);
-      profile_set(e, {{0, rq::kMaxDraft}, {1, rq::kMaxDraft}, {2, rq::kMaxDraft}, {3, rq::kMaxDraft}});
-    }
-    if (n == 6 || n == 8) {   // tp: each group's list (the second group's from slot 4)
-      for (uint32_t g0 : {0u, 4u}) {
-        fill(n);
-        std::vector<typename E::Run> runs;
-        for (uint32_t r = g0; r < std::min(n, g0 + 4); ++r) runs.push_back({r, rq::kMaxDraft});
-        profile_set(e, runs, n);
-      }
+      std::vector<typename E::Run> runs;
+      for (uint32_t r = 0; r < n; ++r) runs.push_back({r, rq::kMaxDraft});
+      profile_set(e, runs);
     }
     if (n == 3 && e.rows_max_k(3) > rq::kMaxDraft) {   // the request on the whole prompt at 8 rows
       fill(n);
       rows_steps(e, {e.rows_max_k(3), rq::kMaxDraft, rq::kMaxDraft}, rounds);
     }
+  }
+  // the uneven counts a confidence cut leaves
+  fill(2);
+  rows_steps(e, {rq::kMaxDraft, 1}, rounds);
+  for (uint32_t n = 4; n <= seqs; n += 4) {
+    fill(n);
+    std::vector<uint32_t> ks;
+    for (uint32_t r = 0; r < n; ++r) ks.push_back(std::array<uint32_t, 4>{1, rq::kMaxDraft, 1, 2}[r % 4]);
+    rows_steps(e, ks, rounds);
   }
 }
 
@@ -507,6 +510,44 @@ void profile_draft(rq::Qwen4ExpEngine& e, cq::Q4Drafter& dr, l0::Context& c, uin
     for (DraftPart& p : parts) p.add();
   }
   for (const DraftPart& p : parts) p.print(replays);
+  std::fflush(stdout);
+}
+
+// one card beside four requests: the batched draft's list over two requests at K 3 (their blocks packed in 8 rows) and
+// over four (a block each of the 32-row list), built again with a timestamp event a launch, replayed `replays` times
+// through the drafter's batched draft (the requests where run_rows left them)
+void profile_draft_rows(rq::Qwen4ExpEngine& e, cq::Q4Drafter& dr, l0::Context& c, uint32_t replays) {
+  namespace rd = runtime::dflash;
+  namespace kd = kernels::dflash;
+  rd::DFlashDrafter& d = dr.d;
+  std::vector<const void*> ctrls;
+  for (uint32_t r = 0; r < e.seqs(); ++r) {
+    e.select(r);
+    ctrls.push_back(e.control_block().ptr());
+  }
+  const auto at = [&](uint32_t slot) {
+    e.select(slot);
+    return runtime::TapDrafter::SlotAt{e.pos(), e.max_len(), e.pending()};
+  };
+  l0::Queue q(c);
+  for (const uint32_t n : {2u, 4u}) {
+    const uint32_t rows = n * 4 > kd::kM ? kd::kSeqsRows : kd::kM;
+    runtime::ProfileEvents pd(c);
+    runtime::CaptureOptions od;
+    od.profile = &pd;
+    runtime::CapturedStep draft = rd::build_dflash_draft_seqs(c, d.weights(), dr.target(e.model()), d.buffers(),
+                                                              ctrls, od, rows);
+    std::vector<runtime::TapDrafter::DraftRun> runs;
+    for (uint32_t r = 0; r < n; ++r) runs.push_back({r, 3, 0.0f, 0});
+    const std::string name = std::to_string(n) + " requests at K 3 (" + std::to_string(rows) + "-row list)";
+    DraftPart p{name.c_str(), &draft, &pd};
+    for (uint32_t i = 0; i < replays; ++i) {
+      d.draft_rows_with(runs, at, [&](l0::CmdList&) { p.timed(q); });
+      p.add();
+    }
+    p.print(replays);
+  }
+  e.select(0);
   std::fflush(stdout);
 }
 
@@ -632,6 +673,7 @@ int main(int argc_in, char** argv_in) {
     each([&](const Ids& prompt) {
       if (rows) {
         run_rows(e, prompt, rounds, 4);
+        if (g_launches) profile_draft_rows(e, drafter, *ctx.back(), 16);
       } else {
         run(e, prompt, rounds, stop, seed);
         if (!stop && g_launches) profile_draft(e, drafter, *ctx.back(), 16);

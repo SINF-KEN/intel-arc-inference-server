@@ -71,8 +71,9 @@ class Qwen4ExpEngine {
  public:
   // `ctx` is the card's context; `model` was loaded onto it (Q4Placement::one) at `max_len`. debug_tap: the
   // per-layer H copy the partial-forward gate reads.
-  // `cap`: the verify lists' capture override - tests and probes only (CaptureOptions::force_linear Gemv
-  // binds the earlier gemv / gemv_i8w at M >= 2; the default binds gemm_sm there, runtime::gemv_kind).
+  // `cap`: the plain step's and the verify lists' capture override - tests and probes only
+  // (CaptureOptions::force_linear Gemv binds the earlier gemv / gemv_i8w at every M; the default binds gemm_sm at
+  // M >= 2 and at one row where the shape is built there, runtime::gemv_kind, kernels::pool_plain_tuning).
   // cpu_experts (b70-decode / b70-serve --host-experts auto|gpu|cpu): Adaptive (auto) computes the host-memory
   // experts on the CPU where the startup measurement says it is faster; All (cpu) on the CPU always; Off (gpu) reads them
   // over PCIe.
@@ -250,7 +251,11 @@ class Qwen4ExpEngine {
   // The chunk rows a prompt of n ids takes: kPfC up to kPfC ids (one chunk either way; its walk leaves a wider scratch's
   // tails lent); else pf_long_chunk - at most kPfCWide under kPfLongFrom ids, whose walk leaves a wider scratch's far
   // tails lent.
-  uint32_t prefill_chunk(size_t n) const { return n <= kPfC ? kPfC : pf_long_chunk(n, model_.pf_rows); }
+  // An asked --prefill-chunk (set_prefill_asked) is every prompt's chunk rows.
+  uint32_t prefill_chunk(size_t n) const {
+    return asked_ ? asked_ : n <= kPfC ? kPfC : pf_long_chunk(n, model_.pf_rows);
+  }
+  void set_prefill_asked(uint32_t rows) { asked_ = rows; }
   // Allocates the prefill scratch and Context, and checks every binary the walk binds exists; prefill() calls it. A CLI calls it before timing the first prefill.
   void prepare_prefill();
   // Every layer's host-memory experts read once on the read-ahead copy list, waited for, then the lend refilled (the read went through the buffers it lends); the ms it took. Without it the first
@@ -537,6 +542,7 @@ class Qwen4ExpEngine {
   void read_positions(const void* base, size_t bytes, uint32_t unit, uint32_t first, uint32_t count, void* out);
 
   loader::Q4LoadedModel model_;
+  uint32_t asked_ = 0;   // --prefill-chunk's width (0: the planner's)
   uint32_t max_len_;
   PipelineOptions opt_;
   CaptureOptions cap_;   // the verify lists' override (tests only)

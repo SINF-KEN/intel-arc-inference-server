@@ -193,6 +193,18 @@ int main(int argc, char** argv) {
       for (const uint32_t at : {65536u, fits})
         for (const auto& c : ink::tp_sizes(d, one, at, draft, ink::kPrefillRows, kv8, int8_pass))
           CHECK(c.memory().total() <= capacity - reserve);
+      // --prefill-chunk widths: both cards' plans hold at the default and the largest context, one wider chunk at most
+      // as long a context
+      for (const uint32_t wide : {8192u, ink::kPrefillRowsMax}) {
+        const uint32_t wide_fits = ink::tp_max_len_that_fits(d, one, capacity, reserve, draft, wide, kv8, int8_pass);
+        std::printf("tp, %s, %s cache, drafter %s, %u-row chunks: %u positions (%u at the default)\n",
+                    int8_pass ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", draft ? "on" : "off", wide, wide_fits, fits);
+        CHECK(wide_fits <= fits);
+        if (wide_fits < 65536) continue;
+        for (const uint32_t at : {65536u, wide_fits})
+          for (const auto& c : ink::tp_sizes(d, one, at, draft, wide, kv8, int8_pass))
+            CHECK(c.memory().total() <= capacity - reserve);
+      }
     }
   // Four cards, --parallel replica-tp: N in {1, 2, 4, 8, 16} requests as two pairs, each pair the tp plan above for
   // ceil(N / 2) (N = 1 keeps the second pair idle): at --max-len auto every pass, KV form and drafter state starts -

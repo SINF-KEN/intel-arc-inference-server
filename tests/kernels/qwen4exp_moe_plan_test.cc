@@ -10,6 +10,11 @@
 //              48 blocks (a verify's layers), 3 warm-up replays, then 3 rounds of 20 replays A / B interleaved; the
 //              median round in us a block, then the same for a list of 48 downs alone (the block's down) and of 48
 //              plans alone
+//   cut rows   (always) each 16-row binary with rows cut (Control::cut_rows: four 4-row runs at K 1 / 3 / 0 / 2, and
+//              two 8-row runs at K 4 / 2): every kept row's h and y / sums bitwise the uncut block's; with --time the
+//              cut block against the uncut one (no --ref needed), random routes and every row's same experts
+//   32 rows    (always, q4m) the tp card's 32-row list (the rows form): each row's sums bitwise the 16-row list's on the
+//              same rows; with --time one 32-row block against two 16-row blocks
 // --set q4m (default) | flash-next. Needs a B70, no checkpoint; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
@@ -131,21 +136,23 @@ struct Form {
 struct Block {
   std::unique_ptr<l0::Module> mod;
   std::vector<l0::Kernel> k;   // plan, gate||up, down, finish (_part)
-  l0::Mem plan, h, part, y;
+  l0::Mem plan, h, part, y, cut;
   Block(Dev& d, const std::string& dir, const Form& f, const qk::Q4Shapes& sh, const Weights& W, const l0::Mem& rb,
-        const l0::Mem& xb)
+        const l0::Mem& xb, uint32_t cut_rows = 0)
       : mod(std::make_unique<l0::Module>(d.ctx, dir + "/" + f.name + ".bin")),
         plan(d.zeros(size_t(qk::wide_moe_plan_words(f.M, sh.top_k)) * 4)),
         h(d.zeros(size_t(f.M) * sh.slots() * (f.tp ? qk::tp_inter(sh) : sh.inter) * 2)),
         part(d.zeros(size_t(f.M) * (sh.top_k + 1 + (f.tp ? 2 : 0)) * sh.hidden * 4)),
-        y(d.zeros(size_t(f.M) * sh.hidden * 2)) {
+        y(d.zeros(size_t(f.M) * sh.hidden * 2)),
+        cut(d.up(std::vector<uint32_t>{cut_rows})) {
     for (const char* e : {"q4_moe_plan", "q4_moe_gate_up", "q4_moe_down", f.tp ? "q4_moe_finish_part" : "q4_moe_finish"})
       k.emplace_back(*mod, e);
     for (l0::Kernel& x : k)
       if (f.tbl) x.indirect_host();
-    k[0].group_size(qk::kWideMoePlanWg);
+    k[0].group_size(qk::wide_moe_plan_wg(f.M, sh.top_k));
     k[0].arg_ptr(0, rb.ptr());
     k[0].arg_ptr(1, plan.ptr());
+    k[0].arg_ptr(2, cut.ptr());
     k[1].group_size(f.tp ? qk::tp_moe_gate_up_wg() : qk::moe_gate_up_wg(sh));
     const auto* tb = static_cast<const uint8_t*>(W.table.ptr());
     const void* ga[5] = {plan.ptr(), xb.ptr(), f.tbl ? tb : W.gu.ptr(), W.sh_gu.ptr(), h.ptr()};
@@ -181,8 +188,8 @@ struct Out {
   std::vector<uint32_t> sums, plan;
 };
 Out run(Dev& d, const std::string& dir, const Form& f, const qk::Q4Shapes& sh, const Weights& W, const l0::Mem& rb,
-        const l0::Mem& xb) {
-  Block b(d, dir, f, sh, W, rb, xb);
+        const l0::Mem& xb, uint32_t cut_rows = 0) {
+  Block b(d, dir, f, sh, W, rb, xb, cut_rows);
   l0::CmdList list = l0::CmdList::regular(d.ctx);
   b.append(list, f, sh);
   list.close();
@@ -230,7 +237,7 @@ int main(int argc, char** argv) {
     } else if (a == "--time") {
       timing = true;
     } else {
-      std::fprintf(stderr, "usage: qwen4exp_moe_plan_test [--set q4m|flash-next] [--ref DIR [--time]]\n");
+      std::fprintf(stderr, "usage: qwen4exp_moe_plan_test [--set q4m|flash-next] [--ref DIR] [--time]\n");
       return 2;
     }
   }
@@ -303,14 +310,15 @@ int main(int argc, char** argv) {
             l0::Module mod(d.ctx, (side ? dir : ref) + "/" + name + ".bin");
             l0::Kernel k(mod, "q4_moe_plan");
             k.indirect_host();
-            k.group_size(qk::kWideMoePlanWg);
-            l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, sh.top_k)) * 4);
+            k.group_size(qk::wide_moe_plan_wg(M, sh.top_k));
+            l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, sh.top_k)) * 4), cut = d.zeros(4);
             k.arg_ptr(0, rb.ptr());
             k.arg_ptr(1, plan.ptr());
-            k.arg_ptr(2, W.table.ptr());
-            k.arg<uint64_t>(3, reinterpret_cast<uint64_t>(W.gu.ptr()));
-            k.arg<uint64_t>(4, uint64_t(W.gub) * 4 * (sh.experts / 2));
-            k.arg_ptr(5, dec.ptr());
+            k.arg_ptr(2, cut.ptr());
+            k.arg_ptr(3, W.table.ptr());
+            k.arg<uint64_t>(4, reinterpret_cast<uint64_t>(W.gu.ptr()));
+            k.arg<uint64_t>(5, uint64_t(W.gub) * 4 * (sh.experts / 2));
+            k.arg_ptr(6, dec.ptr());
             l0::CmdList list = l0::CmdList::regular(d.ctx);
             list.launch(k, 1);
             list.close();
@@ -375,6 +383,120 @@ int main(int argc, char** argv) {
                     "plan %.2f -> %.2f us (x%.3f)\n",
                     f.name.c_str(), same ? "same experts" : "random routes", a, b, b / a, a_dn, b_dn, b_dn / a_dn, a_pl,
                     b_pl, b_pl / a_pl);
+      }
+    }
+  }
+  // the cut rows: each 16-row binary's kept rows bitwise its uncut block's, the cut block timed against the uncut one
+  struct Cut {
+    const char* name;
+    uint32_t bits;
+  };
+  const Cut cuts[] = {{"4 runs at K 1/3/0/2", (3u << 2) | (7u << 9) | (1u << 15)},
+                      {"2 runs at K 4/2", (7u << 5) | (31u << 11)}};
+  // row r of a [M][..] vector, a and b equal there
+  const auto row_eq = [](const auto& a, const auto& b, uint32_t M, uint32_t r) {
+    const size_t n = a.size() / M;
+    return std::equal(a.begin() + r * n, a.begin() + (r + 1) * n, b.begin() + r * n);
+  };
+  const auto kept_match = [&](const Out& a, const Out& b, const Form& f, uint32_t bits) {
+    for (uint32_t r = 0; r < f.M; ++r)
+      if (!(bits >> r & 1) &&
+          !(row_eq(a.h, b.h, f.M, r) && row_eq(a.y, b.y, f.M, r) && row_eq(a.sums, b.sums, f.M, r)))
+        return false;
+    return true;
+  };
+  for (bool same : {false, true}) {
+    const l0::Mem rb = d.up(routes(sh, 16, same, same ? 7 : 3));
+    for (const Form& f : forms) {
+      if (f.M != 16) continue;
+      const Weights& W = f.tp ? half : one;
+      const Out full = run(d, dir, f, sh, W, rb, xb);
+      for (const Cut& c : cuts) {
+        const Out o = run(d, dir, f, sh, W, rb, xb, c.bits);
+        report(f.name + ", " + (same ? "same experts" : "random routes") + ", " + c.name +
+                   " cut: the kept rows bitwise",
+               written(o) && kept_match(o, full, f, c.bits));
+        if (!timing) continue;
+        Block ba(d, dir, f, sh, W, rb, xb), bb(d, dir, f, sh, W, rb, xb, c.bits);
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        for (uint32_t i = 0; i < kBlocks; ++i) {
+          ba.append(la, f, sh);
+          bb.append(lb, f, sh);
+        }
+        la.close();
+        lb.close();
+        for (int w = 0; w < 3; ++w) time_list(d, la), time_list(d, lb);
+        std::vector<double> ra, rc;
+        for (int r = 0; r < 3; ++r) {
+          std::vector<double> ta, tb;
+          for (int i = 0; i < 20; ++i) ta.push_back(time_list(d, la)), tb.push_back(time_list(d, lb));
+          std::sort(ta.begin(), ta.end());
+          std::sort(tb.begin(), tb.end());
+          ra.push_back(ta[10]);
+          rc.push_back(tb[10]);
+        }
+        std::sort(ra.begin(), ra.end());
+        std::sort(rc.begin(), rc.end());
+        std::printf("  time %s, %s, %s cut: %.2f -> %.2f us a MoE block (x%.3f)\n", f.name.c_str(),
+                    same ? "same experts" : "random routes", c.name, ra[1], rc[1], rc[1] / ra[1]);
+      }
+    }
+  }
+  // the tp card's 32-row list (the rows form, _U_PLR): each row's sums bitwise the 16-row list's over the same rows,
+  // its two halves one 16-row list each; with --time one 32-row block against the two 16-row blocks. Qwen4-35B-A3B's:
+  // Flash-Next's tp card verifies no list over several requests
+  if (set == "q4m") {
+    std::mt19937 rng(1100);
+    std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+    std::vector<uint16_t> x32(size_t(32) * sh.hidden);
+    for (uint16_t& e : x32) e = common::f32_to_bf16(u(rng));
+    const size_t xh = size_t(16) * sh.hidden;
+    const l0::Mem x32b = d.up(x32), x_lo = d.up(std::vector<uint16_t>(x32.begin(), x32.begin() + xh)),
+                  x_hi = d.up(std::vector<uint16_t>(x32.begin() + xh, x32.end()));
+    for (bool same : {false, true}) {
+      const std::vector<uint32_t> r32 = routes(sh, 32, same, same ? 17 : 13);
+      const size_t rh = r32.size() / 2;
+      const l0::Mem rb32 = d.up(r32), rb_lo = d.up(std::vector<uint32_t>(r32.begin(), r32.begin() + rh)),
+                    rb_hi = d.up(std::vector<uint32_t>(r32.begin() + rh, r32.end()));
+      const char* rname = same ? "same experts" : "random routes";
+      for (bool tbl : {false, true}) {
+        const Form w16{qk::tp_wide_moe_variant(16, tbl, false, sh), 16, true, tbl, false};
+        const Form r32f{qk::tp_rows_moe_variant(32, tbl, sh), 32, true, tbl, true};
+        const Out lo = run(d, dir, w16, sh, half, rb_lo, x_lo), hi = run(d, dir, w16, sh, half, rb_hi, x_hi);
+        const Out o = run(d, dir, r32f, sh, half, rb32, x32b);
+        std::vector<uint32_t> both = lo.sums;
+        both.insert(both.end(), hi.sums.begin(), hi.sums.end());
+        bool ok = written(o) && written(lo) && o.sums == both;
+        if (tbl) {   // the 16-row rows form on the tp card: the wide form's bitwise
+          const Out r16 = run(d, dir, {qk::tp_rows_moe_variant(16, true, sh), 16, true, true, true}, sh, half, rb_lo, x_lo);
+          ok = ok && r16.sums == lo.sums;
+        }
+        report(r32f.name + ", " + rname + ": each row's sums bitwise the 16-row list's", ok);
+        if (!timing) continue;
+        Block a_lo(d, dir, w16, sh, half, rb_lo, x_lo), a_hi(d, dir, w16, sh, half, rb_hi, x_hi),
+            b(d, dir, r32f, sh, half, rb32, x32b);
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        for (uint32_t i = 0; i < kBlocks; ++i) {
+          a_lo.append(la, w16, sh);
+          a_hi.append(la, w16, sh);
+          b.append(lb, r32f, sh);
+        }
+        la.close();
+        lb.close();
+        for (int w = 0; w < 3; ++w) time_list(d, la), time_list(d, lb);
+        std::vector<double> ra, rc;
+        for (int r = 0; r < 3; ++r) {
+          std::vector<double> ta, tb;
+          for (int i = 0; i < 20; ++i) ta.push_back(time_list(d, la)), tb.push_back(time_list(d, lb));
+          std::sort(ta.begin(), ta.end());
+          std::sort(tb.begin(), tb.end());
+          ra.push_back(ta[10]);
+          rc.push_back(tb[10]);
+        }
+        std::sort(ra.begin(), ra.end());
+        std::sort(rc.begin(), rc.end());
+        std::printf("  time %s, %s: two 16-row blocks %.2f us, one 32-row block %.2f us (x%.3f)\n", r32f.name.c_str(),
+                    rname, ra[1], rc[1], rc[1] / ra[1]);
       }
     }
   }

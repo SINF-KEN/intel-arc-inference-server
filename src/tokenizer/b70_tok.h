@@ -31,6 +31,10 @@ int b70_tok_encode_plain(const b70_tok* t, const char* text, size_t len, uint32_
 // other rule, so the ids after it are the encode of the text after it); 0 for every other id.
 int b70_tok_encode_ends(const b70_tok* t, const char* text, size_t len,
                         uint32_t** out_ids, uint32_t** out_ends, size_t* out_n);
+// b70_tok_encode without special additions, with each id's character (Unicode scalar) offsets in `text`: out_offsets
+// holds 2 x out_n values, each id's start and end (free it with is_ids=1 and 2 x out_n).
+int b70_tok_encode_offsets(const b70_tok* t, const char* text, size_t len,
+                           uint32_t** out_ids, uint32_t** out_offsets, size_t* out_n);
 // The longest added token's bytes.
 uint32_t b70_tok_longest_added(const b70_tok* t);
 // Encode every text on one thread from here on (a long text is otherwise encoded in pieces on several, to the same ids).
