@@ -272,9 +272,10 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   Qwen3.8-27B's prompt pass keeps its linears' slabs for the session, is counted after the tower on card 0: with
   `--vision on` it may keep fewer of them there and make the rest again each chunk, with the same bytes out.
 - **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
-  without image input. The attention preps of the three Qwen models (and the indexer preps of Qwen4-35B-A3B and
-  Qwen3.8-Flash-Next) are the M-RoPE builds either way: a text request's three positions are its index, so they read
-  the rotary table rows the single-position builds read, bit for bit on the CPU (`tools/probe/mrope_pocl.py`).
+  without image input, and the three Qwen models bind release 1.9.2's text kernels: the plain attention preps (and
+  the indexer preps of Qwen4-35B-A3B and Qwen3.8-Flash-Next), built with 1.9.2's command lines from the same
+  preprocessed source. Only a start with the tower binds their M-RoPE builds (`_MR`), where a text request's three
+  positions are its index and the `_MR` builds give the plain builds' bits.
   [12-kernels.md](12-kernels.md#m-rope-the-_mr-twins) lists the binaries and what was compared.
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's

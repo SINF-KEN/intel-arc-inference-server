@@ -1032,10 +1032,10 @@ second time under `-DMROPE`, named with an `_MR` after the shape suffix and befo
 `attn_prep_M1_Q24KV2_MR` and a tensor-parallel card's `attn_prep_M1_Q12KV1_MR`). On `runtime::Engine`, `add_mr_twin` (in
 `src/kernels/CMakeLists.txt` and `src/kernels/prefill/CMakeLists.txt`) makes each from the plain binary's own command
 line plus the M-RoPE defines, at every M, KV form (bf16, int8, int8 with int8 q, a tensor-parallel card's own rows),
-row build and page of the 24 / 4 (Qwen3.8) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
-kernel tables (`tp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
-have none: the head keeps index positions. Flash-Next's indexer is the 4 x 128 one Qwen4-35B-A3B's is, so the `q4_qsa`
-twins are one set of binaries for both.
+row build and page of the 24 / 4 (Qwen3.8) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; a twin of a kernel
+table's row (`tp`) is a row of its own beside it. The Qwen4 shape sets build both forms (`add_q4_shape_set` and its
+pool block with MR). The MTP head's writers (`_S1`, `_KVO`) have none: the head keeps index positions. Flash-Next's
+indexer is the 4 x 128 one Qwen4-35B-A3B's is, so the `q4_qsa` twins are one set of binaries for both.
 `src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
 stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Three forms:
 
@@ -1046,30 +1046,37 @@ stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Three forms:
   row's own request's shift (`runtime::BatchRow::shift`), the table word at index 7.
 - the prompt-pass forms (`-DMROPE_ROWS`): a last argument `rpos`, `u32 [pos % 4 + C][3]`, holds the (t, h, w) of the
   tokens from the group start (a multiple of 4) before the chunk to the chunk's last, written by the host beside the
-  chunk's ids. A chunk that starts inside an image, or a restore that cuts one, therefore ropes from the right tokens.
+  chunk's ids and copied to device memory once a chunk (once a pass of several runs) on the walk's own list before its
+  first launch. A chunk that starts inside an image, or a restore that cuts one, therefore ropes from the right tokens.
+  A row whose three positions are equal (every text token, at any shift) is one table row, which the attention preps
+  block-read as the plain build does; an image token's frequencies are read from their axes' rows.
 
 Each stream's cos/sin is a row of the table the single-position kernels read, so an all-equal triple reads the row
 it always read. `tools/probe/mrope_pocl.py` runs the twins on the CPU through PoCL: identity positions are bit-equal
 to the plain kernels, and shifted and 3D positions are bit-equal to a numpy model of transformers'
 `apply_rotary_pos_emb` with the recomposed cos/sin (the int8-KV writers: to the plain binary at the shifted position).
-It covers the decode, paged, row-table and prompt-pass builds at the three shapes and the int8-KV forms; the binaries
-it names are the ones the engines bind (`variant_names_test`, `qwen38_tp_names_test`). On a card, step 1 of
-`qwen_media_test` and `qwen4exp_media_test` runs a prompt with identity media (every position equal to the index)
-and with no media, both through the `_MR` builds, and requires the same logits row and ids bit for bit.
+It covers the decode, paged, row-table and prompt-pass builds at the three shapes and the int8-KV forms. On a card,
+`qwen4exp_kv8_test` (section 4) runs every `_MR` KV writer built at every head form against its plain twin on the same
+inputs, every output byte: the plain binary's bytes at identity positions, and at shifted and 3D positions the plain
+binary's bytes over a rope table whose rows hold each frequency's axis row. Step 0 and 1 of `qwen_media_test` and
+`qwen4exp_media_test` load the model without the tower (the plain builds) and then with it (the `_MR` builds) and
+require one text prompt's logits row and ids bit for bit across the two, and against identity media.
 
-**What a start without `--vision` runs.** The engines of Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B bind the
-`_MR` builds for the target's attention and indexer preps whether `--vision` is on or not, and a text request stages
-index positions: its three positions are the token's index and its shift is 0, so the `_MR` build reads the rotary table
-row the plain build reads. `runtime::Control` grew from 772 to 832 bytes for the shift word (`rope_shift`, word 192; the
-cut rows' word follows it). A start without `--vision` therefore plans the same memory and context as before, loads no
-tower, and its attention preps read the same table rows; it does not run release 1.9.2's binaries unchanged. Compared
-with 1.9.2 (both trees configured, their `build.ninja` read): 7,505 kernel binaries before, 7,749 after. 381 are added:
-345 `_MR` builds of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, the 21 work-group twins
-(`_SG0`) of `_MR` prompt-pass writers that `pf_attn_prep_sg_test` builds, and 15 `vis_*`. 137 plain builds are no longer
-built, because their `_MR` build takes their place in the kernel tables (105 `attn_prep` forms, 76 of them paged; 11 of
-`pf_attn_prep_kv8`, 4 of `pf_attn_prep_q16`, 12 of `q4_qsa`) or in that test (5 `_SG0` twins). Every binary built under
-an unchanged name has the same command line, and the same preprocessed source token for token except one redundant pair
-of parentheses, `(size_t)(pm)`, in 86 `_ROWS` builds.
+**What a start without `--vision` runs.** The plain builds. Whether a tower is loaded is a start-time flag of the
+loaded model (`loader::LoadedModel::mrope` for Qwen3.8-27B, `model::Qwen4ExpDesc::mrope` for Qwen3.8-Flash-Next and
+Qwen4-35B-A3B, both set by `b70-serve --vision`). Without it every list binds the plain attention and indexer preps
+(`kernels::qwen4exp::shapes_of` gives the set's plain form, `runtime::tp_decode_names(false)`), no chunk stages
+positions, and `set_media` refuses images. With it the target's attention and indexer preps are their `_MR` twins and
+every chunk stages positions (a text request's are its index, its shift 0). The names tests list every list builder
+both ways (one card, tp, the pool, both prompt passes, both KV forms, MTP and the DFlash rows): without the tower no
+name carries `_MR`; with it the names are the same with only target KV writers swapped for their twins. Qwen3.8-27B's
+one-card lists form their three writer names in `runtime/capture.cc` from the same flag; no host function lists them.
+`runtime::Control` is 832 bytes: the shift word (`rope_shift`, word 192), then the cut rows' word. Against release
+1.9.2 (both trees configured, their `build.ninja` read): 7,505 kernel binaries there, 7,886 here; none removed and no
+command line changed; 381 added: 345 `_MR` builds of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and
+`qwen4exp/q4_qsa.cl`, the 21 work-group twins (`_SG0`) of `_MR` prompt-pass writers that `pf_attn_prep_sg_test`
+builds, and 15 `vis_*`. Every one of the 702 binaries both trees build from a source the M-RoPE builds share has the
+same preprocessed source byte for byte.
 
 ### What the tests assert
 
@@ -1757,11 +1764,15 @@ The same attention on the matrix engine, in the form of `pf_flash_attn`: the sam
 
 ### How these were checked
 
-- `tools/oracle/qwen4_vision_ref.py` runs transformers' `Qwen4MoeVisionModel` on four cases (a synthetic screenshot
-  of 1,440 x 900 pixels through the checkpoint's image processor, 5,040 patches; grids 8 x 12, 12 x 60, 44 x 10) in bf16
-  and in fp32, and writes the patches, the block-0 input, blocks 0 and 26 and the merged features.
-  The bf16 run is 0.987-0.998 mean row cosine from the fp32 run (minimum rows 0.34-0.95): its own rounding noise, and
-  the yardstick for the card's.
+- `tools/oracle/qwen4_vision_ref.py` builds each checkpoint's own vision model as the model's code builds its
+  `visual` (`AutoModel.from_config(config.vision_config)`: `Qwen3_5VisionModel` for Qwen3.8-27B, `Qwen4ExpVisionModel`
+  for Qwen3.8-Flash-Next, `Qwen4MoeVisionModel` for Qwen4-35B-A3B; the same code under three names) and runs it in
+  bf16, as `from_pretrained` builds it, and in fp32 on synthetic pictures (a 1,440 x 900 screenshot of 56 x 90 = 5,040
+  patches; grids 8 x 12, 12 x 60, 44 x 10) and image files through the checkpoint's image processor. It writes the
+  patches, the block-0 input, blocks 0 and 26 and the merged features. The bf16 run's merged features against the fp32
+  run's, mean row cosine on 8 x 12 / the screenshot / a 68 x 120 page of digits: Qwen4-35B-A3B 0.997798 / 0.997326 /
+  0.996639, Qwen3.8-27B 0.999962 / 0.999753 / 0.999435, Qwen3.8-Flash-Next 0.999841 / 0.997764 / 0.995820 - the
+  reference's own rounding noise, and the yardstick for the card's.
 - `tools/probe/vision_pocl.py` (a throwaway container with PoCL; the file says how) builds each source with the
   `-D` defines of `src/kernels/vision/CMakeLists.txt` and runs it on the oracle's real activations (block 0's and the
   merger's weights) against transformers' own step. Elements that are not bit-equal are one bf16 ulp apart, almost
@@ -1802,10 +1813,13 @@ The same attention on the matrix engine, in the form of `pf_flash_attn`: the sam
   memory may be): 0.99842 on 8 x 12 (`vis_attn` in the same walk: 0.99958) and 0.99904 on 44 x 10, minimum row cosines
   0.972 and 0.963 (the bf16 oracle's: 0.934 and 0.948): as close to the fp32 run as the bf16 oracle's own run or closer.
 - `tests/runtime/qwen4_vision_plan_test.cc` (host only) pins the allocation sizes; `tests/runtime/qwen4_vision_test.cc`
-  runs the tower on the card against the oracle's cases with the bars in its header. On a B70 the features' mean cosine
-  against the fp32 run is 0.99961 on 8 x 12 (the bf16 oracle's: 0.99367), 0.99736 on a 56 x 90 screenshot (0.98747) and
-  0.99673 and 0.99754 on two 68 x 120 pages of large digits (0.99622 and 0.99717); a second encode is bitwise the first
-  and takes 6.4 ms at 96 patches, 140 ms at 5,040 and 309 ms at 8,160.
+  runs the tower on the card against the oracle's cases with the bars in its header. On a B70, Qwen4-35B-A3B's
+  features' mean cosine against the fp32 run is 0.99961 on 8 x 12, 0.99736 on a 56 x 90 screenshot and 0.99673 and
+  0.99754 on two 68 x 120 pages of large digits; a second encode is bitwise the first and takes 6.4 ms at 96 patches,
+  140 ms at 5,040 and 309 ms at 8,160. Those card runs were held to an earlier form of the reference, which built the
+  model in fp32 and cast it to bf16 (rounding the rotary table's inverse frequencies to bf16; its bf16 run's cosines
+  were 0.99367, 0.98747, 0.99622 and 0.99717 on the same cases); they have not been repeated against the reference
+  above.
 
 ---
 

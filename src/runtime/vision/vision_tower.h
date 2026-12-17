@@ -11,8 +11,8 @@
 // features the prompt's <|image_pad|> positions are filled with. Qwen3.8-27B, Qwen3.8-Flash-Next
 // and Qwen4-35B-A3B ship the same tower; only the merger's output width differs (their text hidden size: 5120,
 // 2560, 2048). Layouts and rounding: docs/12-kernels.md ("Vision
-// tower kernels") and docs/13-loader.md ("The vision tower's weights"); the reference is transformers'
-// Qwen4MoeVisionModel (tools/oracle/qwen4_vision_ref.py).
+// tower kernels") and docs/13-loader.md ("The vision tower's weights"); the reference is the transformers class each
+// checkpoint builds (Qwen3_5VisionModel, Qwen4ExpVisionModel, Qwen4MoeVisionModel: tools/oracle/qwen4_vision_ref.py).
 namespace runtime::vision {
 
 // config.json's vision_config, held to what the kernels are built for (out_hidden: the model's own; heads and merge:
