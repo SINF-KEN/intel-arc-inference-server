@@ -332,6 +332,12 @@ struct Flags {
                "picture is 96 image tokens at 65,536 and 540 at 524,288. At most --vision-max-pixels.\n"
                "Inkling 2 Mini's processor never rescales, so it takes none.")]]
   Arg<uint32_t> vision_min_pixels;
+  [[=Help("JSON", "vLLM's flag: the most images one request may hold, '{\"image\": N}' (images are the only\n"
+                  "kind taken); a request of more is refused before any of them is read. 64: about the 60\n"
+                  "1,920 x 1,080 screenshots whose features the server keeps (an agent sends every earlier one\n"
+                  "each turn) and the 71 a one-card Qwen3.8-27B context holds; 64 fresh images at the decoder's\n"
+                  "worst (a 100 MP progressive JPEG, ~6.5 s each) are ~7 minutes of decode for that request.")]]
+  Arg<std::string> limit_mm_per_prompt{R"({"image": 64})"};
   [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
                           "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
                           "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
@@ -2268,6 +2274,24 @@ int run(int argc, char** argv) {
         std::stoll(v) < -1)
       throw std::runtime_error("--reasoning-budget expects -1 or a non-negative integer, got '" + v + "'");
     options.reasoning_budget = std::stoll(v);
+  }
+  {   // --limit-mm-per-prompt (vLLM's flag): '{"image": N}', the most images one request may hold
+    const std::string& v = f.limit_mm_per_prompt.value;
+    if (f.limit_mm_per_prompt.given && f.vision == "off")
+      throw std::runtime_error("--limit-mm-per-prompt caps a request's images, and the vision tower is off: add "
+                               "--vision on");
+    const nlohmann::json o = nlohmann::json::parse(v, nullptr, false);
+    if (!o.is_object() || !o.contains("image"))
+      throw std::runtime_error("--limit-mm-per-prompt expects a JSON object such as '{\"image\": 16}', got '" + v +
+                               "'");
+    for (const auto& [kind, n] : o.items())
+      if (kind != "image")
+        throw std::runtime_error("--limit-mm-per-prompt: this server reads images only, not " + kind +
+                                 "; give '{\"image\": N}'");
+    const nlohmann::json& n = o.at("image");
+    if (!n.is_number_unsigned() || n.get<uint64_t>() > UINT32_MAX)
+      throw std::runtime_error("--limit-mm-per-prompt: \"image\" expects a whole number of images, got " + n.dump());
+    options.image_limit = n.get<uint32_t>();
   }
   {   // the override's presence_penalty replaces the built-in loop default (generation_defaults checks the JSON)
     const nlohmann::json o = nlohmann::json::parse(f.override_generation_config, nullptr, false);
