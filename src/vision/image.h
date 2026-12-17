@@ -63,10 +63,31 @@ Image decode_image(std::span<const uint8_t> bytes);
 // processor that fills the key's pixels with something else (Inkling2ImageProcessor's checkerboard). The same refusals.
 Picture decode_picture(std::span<const uint8_t> bytes);
 
+// What an image's header says, read without decoding a pixel: the format and the size decode_image returns (after the
+// EXIF orientation, whose values 5 to 8 swap width and height). With patch_grid or inkling_grid it counts an image's
+// tokens, so a request can be refused before any of its images is decoded.
+struct ImageInfo {
+  const char* format = "";   // "PNG", "JPEG", "GIF", "BMP" or "WebP"
+  uint32_t width = 0, height = 0;
+};
+// Throws decode_image's refusals that need no decode: the format, a truncated or corrupt header, max_decoded_pixels,
+// more pixels than the file's bytes can code, an animated WebP, and a JPEG of more than max_jpeg_scans scans or cut
+// before its end-of-image marker (one pass over the bytes). decode_image runs it first.
+ImageInfo probe_image(std::span<const uint8_t> bytes);
+
 // transformers' smart_resize (factor = patch * merge): {height, width}. Throws std::invalid_argument on an aspect ratio
 // over 200, as it does.
 std::pair<uint32_t, uint32_t> smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint32_t min_pixels,
                                            uint32_t max_pixels);
+
+// The patch grid preprocess cuts a height x width picture into: smart_resize at factor patch * merge, in patches.
+// Throws as smart_resize does.
+struct PatchGrid {
+  uint32_t t = 1, h = 0, w = 0;
+  uint32_t tokens(uint32_t merge) const { return t * h * w / (merge * merge); }   // the image's tokens in the prompt
+  bool operator==(const PatchGrid&) const = default;
+};
+PatchGrid patch_grid(uint32_t height, uint32_t width, const ProcessorConfig& cfg);
 
 // The processor's output for one image: patches bf16 [grid_t * grid_h * grid_w][3 * temporal_patch * patch * patch] in
 // the processor's flatten order (merge-block row, merge-block column, row in block, column in block; inside a patch
@@ -83,8 +104,9 @@ struct Patches {
 };
 // The digest above, from a grid and the bf16 patches: the key a processor's own patches are hashed to.
 std::array<uint8_t, 32> patches_digest(uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, std::span<const uint16_t> bf16);
-// Resizes with torch's uint8 antialiased bicubic (PIL's separable fixed-point resample), normalises as the processor does
-// (rescale folded into mean and std in float32) and cuts patches. Throws std::invalid_argument on an aspect ratio over 200.
+// Resizes with torch's uint8 antialiased bicubic (PIL's separable fixed-point resample) to patch_grid's size,
+// normalises as the processor does (rescale folded into mean and std in float32) and cuts patches. Throws
+// std::invalid_argument on an aspect ratio over 200.
 Patches preprocess(const Image& image, const ProcessorConfig& cfg);
 
 }  // namespace vision

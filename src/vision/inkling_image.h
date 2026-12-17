@@ -37,12 +37,13 @@ struct InklingProcessorConfig {
 // missing, names another image processor or turns off a step the preprocess always runs.
 InklingProcessorConfig inkling_processor_config(const std::string& snapshot_dir);
 
-// The tile grid of a height x width picture. Throws std::invalid_argument for an empty picture.
+// The tile grid of a height x width picture (ImageInfo's size: from the header, before anything is decoded). Throws
+// std::invalid_argument for an empty picture, and for one of more than `max_tokens` tiles, naming its size and tokens.
 struct InklingGrid {
   uint32_t rows = 0, cols = 0;
   uint64_t tokens() const { return uint64_t(rows) * cols; }
 };
-InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessorConfig& cfg);
+InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessorConfig& cfg, uint32_t max_tokens);
 
 // The processor's pixel_values for one picture, in Patches: grid_t = 1, grid_h = rows, grid_w = cols (the grid is in
 // image tokens, so `tokens(1)` = rows * cols and the server's merge is 1), bf16 [rows * cols][3 * tile * tile] - the
@@ -50,8 +51,7 @@ InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessor
 // feeds the tower - with the cut into patches the model's embeddings make of each token's [40][40][3] tile: a token's
 // values are [2][2][20][20][3], the tile's four patches in row-major order and, in a patch, row, column, channel (HWC).
 // `patch` is the tower's patch side (20: vision_config.native_patch_size). The digest is Patches' (the grid, then the
-// sha256 of each 1 MiB chunk of the values). Throws std::invalid_argument, before it allocates, when rows * cols
-// exceeds `max_tokens`.
+// sha256 of each 1 MiB chunk of the values). Throws inkling_grid's refusals before it allocates.
 Patches preprocess_inkling(const Picture& picture, const InklingProcessorConfig& cfg, uint32_t patch,
                            uint32_t max_tokens);
 

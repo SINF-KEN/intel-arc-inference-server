@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <random>
 #include <string>
 
 #include "check.h"
@@ -118,14 +119,33 @@ void processor_config_cases() {
 
 void grid_cases() {
   const auto cfg = vision::inkling_processor_config(g_dir);
-  auto grid = [&](uint32_t h, uint32_t w) { return vision::inkling_grid(h, w, cfg); };
+  auto grid = [&](uint32_t h, uint32_t w) { return vision::inkling_grid(h, w, cfg, kMaxTokens); };
   CHECK(grid(1080, 1920).rows == 27 && grid(1080, 1920).cols == 48 && grid(1080, 1920).tokens() == 1296);
   CHECK(grid(1, 1).tokens() == 1);
   CHECK(grid(40, 40).tokens() == 1 && grid(41, 40).rows == 2 && grid(40, 41).cols == 2);
   CHECK(grid(2160, 3840).tokens() == 54 * 96);
   expect_refusal([&] { grid(0, 5); }, "no pixels");
   expect_refusal([&] { grid(5, 0); }, "no pixels");
+  CHECK(vision::inkling_grid(79, 120, cfg, 6).tokens() == 6);
+  expect_refusal([&] { vision::inkling_grid(79, 120, cfg, 5); }, "6 image tokens");
   std::printf("tile grid: 1,920 x 1,080 is 27 x 48 = 1,296 tokens\n");
+
+  // A 12 KB PNG whose header claims 10,000 x 10,000 pixels (100 MP, within the decoder's limits): the probe reads its
+  // size and the grid refuses its 62,500 tokens over --vision-max-pixels 4,194,304's 2,621 from the header alone. Its
+  // pixel data is no deflate stream, so a decode would allocate the 300 MB picture and then fail on it.
+  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                              0, 0, 0x27, 0x10, 0, 0, 0x27, 0x10, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+                              0, 0, 0x2f, 0xd0, 'I', 'D', 'A', 'T'};   // 12,240 bytes of zeros follow
+  png.resize(png.size() + 12240 + 4);
+  for (uint8_t v : std::initializer_list<uint8_t>{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82})
+    png.push_back(v);
+  CHECK(png.size() > 12000 && png.size() < 12400);
+  const vision::ImageInfo info = vision::probe_image(png);
+  CHECK(info.width == 10000 && info.height == 10000);
+  expect_refusal([&] { vision::inkling_grid(info.height, info.width, cfg, 4194304 / (40 * 40)); },
+                 "10000 x 10000 pixels: 250 x 250 = 62500 image tokens (40 x 40 pixels each), over the limit of 2621");
+  expect_refusal([&] { vision::decode_picture(png); }, "PNG image cannot be decoded");
+  std::printf("a 12 KB PNG claiming 10,000 x 10,000: refused from its header (62,500 tokens over 2,621)\n");
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -171,6 +191,12 @@ void fixture_cases(Tally& t) {
     const vision::Image& im = pic.image;
     CHECK(im.width == entry.at("width").num() && im.height == entry.at("height").num());
     CHECK(im.rgb.size() == size_t(im.width) * im.height * 3);
+    // the header alone gives the decoded size and, through inkling_grid, transformers' grid
+    const vision::ImageInfo info = vision::probe_image(bytes);
+    CHECK(info.width == im.width && info.height == im.height);
+    const vision::InklingGrid g = vision::inkling_grid(info.height, info.width, cfg, kMaxTokens);
+    const auto& grid = entry.at("grid_thw").arr();
+    CHECK(grid[0].num() == 1 && g.rows == grid[1].num() && g.cols == grid[2].num());
     // the transparency key: PIL's info["transparency"] after convert("RGB"), as the low byte of each channel
     const common::json::Value& key = entry.at("key");
     if (key.is_array()) {
@@ -275,6 +301,25 @@ void picture_cases() {
   }
   CHECK(at(1, 0, 0, 0, 0, 0) == norm(40.0f));      // the second token's first pixel is column 40
   std::printf("layout, digest and token limit: pass\n");
+
+  // random sizes and limits: inkling_grid from the size alone is preprocess_inkling's grid, or both refuse
+  std::mt19937 rng(2026);
+  int refused = 0;
+  for (int i = 0; i < 200; ++i) {
+    const uint32_t w = 1 + rng() % 600, h = 1 + rng() % 600, max_tokens = 1 + rng() % 200;
+    const vision::Picture pic = flat(w, h, uint8_t(rng()));
+    if (uint64_t((h + 39) / 40) * ((w + 39) / 40) > max_tokens) {
+      expect_refusal([&] { vision::inkling_grid(h, w, cfg, max_tokens); }, "over the limit");
+      expect_refusal([&] { vision::preprocess_inkling(pic, cfg, kPatch, max_tokens); }, "over the limit");
+      ++refused;
+      continue;
+    }
+    const vision::InklingGrid g = vision::inkling_grid(h, w, cfg, max_tokens);
+    const vision::Patches p = vision::preprocess_inkling(pic, cfg, kPatch, max_tokens);
+    CHECK(p.grid_t == 1 && p.grid_h == g.rows && p.grid_w == g.cols && p.tokens(1) == g.tokens());
+  }
+  CHECK(refused > 0 && refused < 200);
+  std::printf("grid: 200 random sizes, the size's grid is preprocess_inkling's (%d refused over the limit)\n", refused);
 }
 
 }  // namespace

@@ -5,6 +5,7 @@
 // decoder's refusals. Host only.
 //   image_test <tests/vision/fixtures>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -280,6 +281,12 @@ void fixture_cases(Tally& t) {
     const vision::Image im = vision::decode_image(bytes);
     CHECK(im.width == entry.at("width").num() && im.height == entry.at("height").num());
     CHECK(im.rgb.size() == size_t(im.width) * im.height * 3);
+    // the header alone gives the decoded size (EXIF orientation applied) and, through patch_grid, transformers' grid
+    const vision::ImageInfo info = vision::probe_image(bytes);
+    CHECK(info.width == im.width && info.height == im.height);
+    std::string format = info.format;
+    std::ranges::transform(format, format.begin(), [](char c) { return char(std::tolower(c)); });
+    CHECK(format == entry.at("format").str());
 
     if (!is_jpeg) {
       // PNG, WebP, GIF and BMP decode to PIL's bytes exactly
@@ -291,9 +298,14 @@ void fixture_cases(Tally& t) {
     }
     if (entry.find("error")) {
       expect_refusal([&] { vision::preprocess(im, cfg); }, "aspect ratio");
+      expect_refusal([&] { vision::patch_grid(info.height, info.width, cfg); }, "aspect ratio");
       ++t.refused;
       continue;
     }
+    const auto& grid = entry.at("grid_thw").arr();
+    const vision::PatchGrid g = vision::patch_grid(info.height, info.width, cfg);
+    CHECK(g.t == grid[0].num() && g.h == grid[1].num() && g.w == grid[2].num());
+    CHECK(g.tokens(cfg.merge) == entry.at("tokens").num());
     if (!is_jpeg) {
       check_patches(name, vision::preprocess(im, cfg), entry);
       continue;
@@ -364,26 +376,31 @@ std::vector<uint8_t> png_header_claiming(uint32_t w, uint32_t h) {
 }
 
 void refusal_cases() {
+  // the refusals that need no decode: the probe makes them from the header, and the decode makes them first
+  const auto header_refusal = [](const std::vector<uint8_t>& bytes, const char* mentions) {
+    expect_refusal([&] { vision::probe_image(bytes); }, mentions);
+    expect_refusal([&] { vision::decode_image(bytes); }, mentions);
+  };
   // a header claiming more than the megapixel limit is refused before anything is allocated
-  expect_refusal([] { vision::decode_image(png_header_claiming(20000, 20000)); }, "megapixels");
-  expect_refusal([] { vision::decode_image(png_header_claiming(100000, 1001)); }, "megapixels");
+  header_refusal(png_header_claiming(20000, 20000), "megapixels");
+  header_refusal(png_header_claiming(100000, 1001), "megapixels");
   // under the limit, but more pixels than a file this size can hold
-  expect_refusal([] { vision::decode_image(png_header_claiming(9000, 9000)); }, "truncated or corrupt");
+  header_refusal(png_header_claiming(9000, 9000), "truncated or corrupt");
   std::vector<uint8_t> jpeg = {0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0xff, 0xff, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xd9};
-  expect_refusal([&] { vision::decode_image(jpeg); }, "megapixels");
+  header_refusal(jpeg, "megapixels");
 
   // an animated WebP, and one whose header is cut short
-  expect_refusal([] { vision::decode_image(read_file("webp_animated.webp")); }, "animated");
+  header_refusal(read_file("webp_animated.webp"), "animated");
   const auto webp = std::vector<uint8_t>{'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '};
-  expect_refusal([&] { vision::decode_image(webp); }, "WebP image cannot be decoded");
+  header_refusal(webp, "WebP image cannot be decoded");
 
   // formats named in the refusal
-  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}); }, "TIFF");
+  header_refusal(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}, "TIFF");
   expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}); }, "PNG or JPEG");
-  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{0, 0, 0, 0x20, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f'}); }, "AVIF");
-  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'h', 'e', 'l', 'l', 'o'}); }, "unrecognised");
-  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{}); }, "unrecognised");
-  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}); }, "PNG");
+  header_refusal(std::vector<uint8_t>{0, 0, 0, 0x20, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f'}, "AVIF");
+  header_refusal(std::vector<uint8_t>{'h', 'e', 'l', 'l', 'o'}, "unrecognised");
+  header_refusal(std::vector<uint8_t>{}, "unrecognised");
+  header_refusal(std::vector<uint8_t>{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, "PNG");
 
   // a PNG, JPEG or WebP cut off anywhere is refused (PIL refuses it too); stb would decode the JPEG with gray where
   // data is missing
@@ -413,7 +430,9 @@ void refusal_cases() {
     };
     const vision::Image want = vision::decode_image(full), got = vision::decode_image(with_pairs(99));
     CHECK(got.width == want.width && got.height == want.height && got.rgb == want.rgb);
-    expect_refusal([&] { vision::decode_image(with_pairs(100)); }, "JPEG image has 101 scans, over the limit of 100");
+    header_refusal(with_pairs(100), "JPEG image has 101 scans, over the limit of 100");
+    // and one cut before its end-of-image marker
+    header_refusal(std::vector<uint8_t>(full.begin(), full.end() - 2), "JPEG image is truncated");
   }
 
   // truncated and garbled versions of every fixture format never crash: the decoder throws invalid_argument or decodes
@@ -449,6 +468,58 @@ void refusal_cases() {
   std::printf("decoder: refusals as stated; %zu truncated or garbled inputs, %zu refused, none crashed\n", tried, refused);
 }
 
+// ---------------------------------------------------------------- the header probe at random sizes
+
+// A 24-bit BMP of w x h random pixels (rows bottom-up, each padded to 4 bytes).
+std::vector<uint8_t> bmp(uint32_t w, uint32_t h, std::mt19937& rng) {
+  const uint32_t stride = (3 * w + 3) & ~3u, size = 54 + stride * h;
+  std::vector<uint8_t> b(size);
+  const auto put = [&](size_t at, uint32_t v, int bytes) {
+    for (int i = 0; i < bytes; ++i) b[at + i] = uint8_t(v >> (8 * i));
+  };
+  b[0] = 'B';
+  b[1] = 'M';
+  put(2, size, 4);
+  put(10, 54, 4);
+  put(14, 40, 4);
+  put(18, w, 4);
+  put(22, h, 4);
+  put(26, 1, 2);
+  put(28, 24, 2);
+  for (size_t i = 54; i < b.size(); ++i) b[i] = uint8_t(rng());
+  return b;
+}
+
+// At random sizes and limits, the probe's size is the decoded picture's and patch_grid's grid is preprocess's (or
+// both refuse the aspect ratio).
+void probe_sizes() {
+  std::mt19937 rng(2026);
+  const vision::ProcessorConfig base = vision::processor_config(g_dir);
+  int cases = 0, refused = 0;
+  for (int i = 0; i < 60; ++i) {
+    const uint32_t w = 1 + rng() % 700, h = 1 + rng() % (i % 7 == 0 ? 3 : 700);
+    const auto bytes = bmp(w, h, rng);
+    const vision::ImageInfo info = vision::probe_image(bytes);
+    const vision::Image im = vision::decode_image(bytes);
+    CHECK(info.width == w && info.height == h && im.width == w && im.height == h);
+    vision::ProcessorConfig cfg = base;
+    cfg.max_pixels = std::array<uint32_t, 4>{16384, 262144, 1003520, 16777216}[rng() % 4];
+    cfg.min_pixels = std::min(cfg.max_pixels, std::array<uint32_t, 3>{1024, 65536, 524288}[rng() % 3]);
+    ++cases;
+    if (std::max(w, h) > 200 * std::min(w, h)) {
+      expect_refusal([&] { vision::patch_grid(info.height, info.width, cfg); }, "aspect ratio");
+      expect_refusal([&] { vision::preprocess(im, cfg); }, "aspect ratio");
+      ++refused;
+      continue;
+    }
+    const vision::PatchGrid g = vision::patch_grid(info.height, info.width, cfg);
+    const vision::Patches p = vision::preprocess(im, cfg);
+    CHECK(g.t == p.grid_t && g.h == p.grid_h && g.w == p.grid_w && g.tokens(cfg.merge) == p.tokens(cfg.merge));
+  }
+  CHECK(refused > 0 && refused < cases);
+  std::printf("probe: %d random sizes, the header's grid is preprocess's (%d aspect-ratio refusals)\n", cases, refused);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -466,6 +537,7 @@ int main(int argc, char** argv) {
               t.images, t.exact, t.refused, t.jpeg, t.jpeg_decode_max, double(t.jpeg_patch_max));
   digest_cases();
   refusal_cases();
+  probe_sizes();
   std::printf("image_test: ok\n");
   return 0;
 }
