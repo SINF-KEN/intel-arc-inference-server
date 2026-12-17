@@ -66,17 +66,26 @@ struct RealTok : server::TokIface {
 // every image a 4 x 6 patch grid: 6 tokens after the 2 x 2 merge
 struct FakeVision : server::VisionIface {
   static constexpr uint32_t kTokens = 6;
-  Image encode(const std::string& url) override {
-    if (url != "data:image/png;base64,iVBORw0KGgo=") throw std::invalid_argument("not the cases' image: " + url);
-    Image im;
-    im.grid_t = 1;
-    im.grid_h = 4;
-    im.grid_w = 6;
-    im.features = std::make_shared<const std::vector<uint16_t>>(kTokens * 8, uint16_t(0));
-    return im;
-  }
   uint32_t pad_id() const override { return 248056; }
   uint32_t merge() const override { return 2; }
+
+ protected:
+  static void check(const std::string& url) {
+    if (url != "data:image/png;base64,iVBORw0KGgo=") throw std::invalid_argument("not the cases' image: " + url);
+  }
+  Header header(const std::string& url) override {
+    check(url);
+    return {kTokens, 24};
+  }
+  Decoded decode(const std::string& url) override {
+    check(url);
+    Decoded d;
+    d.image.grid_t = 1;
+    d.image.grid_h = 4;
+    d.image.grid_w = 6;
+    return d;
+  }
+  std::vector<uint16_t> run(const Decoded&) override { return std::vector<uint16_t>(kTokens * 8, uint16_t(0)); }
 };
 
 struct NoTemplate : server::TemplateIface {
