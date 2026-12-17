@@ -391,8 +391,11 @@ class Engine {
   // too short to split: whole 8-row groups (ink_prefill_controller's), at least 64 rows.
   static uint32_t tp_split_rows(uint32_t rows) { return rows >= 64 ? rows / 2 / 8 * 8 : 0; }
   // The rows of `run`'s images over the chunk's embedding rows at `x` (fp32 [rows][hidden]): each block of image
-  // tokens staged as fp32 in host memory (media_stage_) and copied on `list`, after the embedding's launch.
+  // tokens staged as fp32 in media_stage_, after the rows the pass staged before it, and copied on `list` after the
+  // embedding's launch.
   void inject_media(l0::CmdList& list, void* x, const PassRun& run);
+  // A prompt pass starts: media_stage_ holds `rows` image rows (media_rows of its runs), staged from its start.
+  void begin_media_stage(uint64_t rows);
   PrefillWalk prefill_walk(const PrefillChunk& chunk, const uint32_t* ids, bool head, PrefillBuffers& s);
   // The walk up to its next all-reduce (returned; the next part starts after its sum is in place) or to its end.
   std::optional<Crossing> record_prefill_part(l0::CmdList& list, PrefillWalk& walk);
@@ -467,8 +470,10 @@ class Engine {
   uint32_t written_ = UINT32_MAX;
   BlockHook block_hook_;
   std::shared_ptr<const PromptMedia> media_;   // the selected request's images (set_media), or null
-  // the prompt pass's staged image rows, alive until its lists are waited for: dropped at the start and end of a pass
-  std::vector<std::unique_ptr<l0::Mem>> media_stage_;
+  // The prompt pass's image rows, fp32 back to back in host memory: a pass records all its chunks before it waits, so
+  // each chunk's rows stay until the pass ends. One allocation, grown to the largest pass's image rows and kept.
+  std::unique_ptr<l0::Mem> media_stage_;
+  uint64_t media_staged_ = 0;   // the rows the pass has staged
   // inside a mid-prompt hook save_kv appends its copies here (the copy engine) and returns; they run beside
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;

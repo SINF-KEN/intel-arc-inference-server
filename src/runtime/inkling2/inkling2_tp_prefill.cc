@@ -26,6 +26,7 @@
 #include <string>
 
 #include "kernels/inkling2_kernels.h"
+#include "runtime/inkling2/inkling2_media.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "runtime/prefill_chunks.h"
 
@@ -57,7 +58,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     e.ctrl_->n_active = 1;
   }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
-  for (auto& e : cards_) e->media_stage_.clear();
+  for (auto& e : cards_) e->begin_media_stage(media_rows(e->media_.get(), base, end, D::hidden));
   // B70_PREFILL_PROFILE=2: every launch timed on each card, by its stage; a card's device span against the time inside
   // its kernels is what it waited (for the other card's rows, its copy engine, the chunk ahead).
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
@@ -268,10 +269,8 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     if (cards_[r]->profile_pool_)
       cards_[r]->report_profile(
           "tp card " + std::to_string(r) + " prompt profile: " + std::to_string(ids.size()) + " ids", wall);
-  for (uint32_t r = 0; r < 2; ++r) {
+  for (uint32_t r = 0; r < 2; ++r)
     while (cards_[r]->kernels_.size() > first[r]) cards_[r]->kernels_.pop_back();
-    cards_[r]->media_stage_.clear();
-  }
   set_position(end, 0);
   prefill_logits_ = true;
   if (lead().ctrl_->out_token[0] != cards_[1]->ctrl_->out_token[0])
@@ -347,7 +346,13 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       }
     }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
-  for (auto& e : cards_) e->media_stage_.clear();
+  for (uint32_t r = 0; r < 2; ++r) {
+    uint64_t image_rows = 0;
+    for (const std::vector<Engine::PassRun>& chunk : pass[r])
+      for (const Engine::PassRun& p : chunk)
+        image_rows += media_rows(p.media, p.position, p.position + p.rows, D::hidden);
+    cards_[r]->begin_media_stage(image_rows);
+  }
   const uint32_t events = 4 * kCrossings * n;
   Engine& e0 = lead();
   if (!chunk_events_ || chunk_events_->size() < events)
@@ -456,10 +461,8 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       drain();
       fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000) + " ms");
     }
-  for (uint32_t r = 0; r < 2; ++r) {
+  for (uint32_t r = 0; r < 2; ++r)
     while (cards_[r]->kernels_.size() > first[r]) cards_[r]->kernels_.pop_back();
-    cards_[r]->media_stage_.clear();
-  }
   // each request at its end; an ending request's head row (its last part's chunk and row)
   for (size_t k = 0; k < runs.size(); ++k) {
     select(runs[k].slot);
