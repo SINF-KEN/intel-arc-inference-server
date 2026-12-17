@@ -419,20 +419,29 @@ function(b70_prep_sg_test TEST Q KV)
   endif()
 endfunction()
 set(_pg _PG${KV_PAGE})
-# Qwen3.8-27B (and Qwen4-27B's 24 / 4) one card, Qwen3.8's tp card
+# Qwen3.8-27B (and Qwen4-27B's 24 / 4) one card, Qwen3.8's tp card. In every list the _MR builds are the three Qwen
+# models' target writers (their M-RoPE rows); the plain ones the MTP head's and the other models'.
 b70_prep_sg_test(pf_attn_prep_sg_qwen_test 24 4 pf_attn_prep pf_attn_prep_q16 pf_attn_prep_q16_KVO pf_attn_prep_q16${_pg}
-                 pf_attn_prep_kv8 pf_attn_prep_kv8_I8S pf_attn_prep_kv8${_pg} pf_attn_prep_kv8_I8S${_pg})
+                 pf_attn_prep_kv8 pf_attn_prep_kv8_I8S pf_attn_prep_kv8${_pg} pf_attn_prep_kv8_I8S${_pg}
+                 pf_attn_prep_q16_MR pf_attn_prep_q16_MR${_pg} pf_attn_prep_kv8_MR pf_attn_prep_kv8_I8S_MR
+                 pf_attn_prep_kv8_MR${_pg} pf_attn_prep_kv8_I8S_MR${_pg})
 b70_prep_sg_test(pf_attn_prep_sg_q12kv2_test 12 2 pf_attn_prep_q16_Q12KV2 pf_attn_prep_kv8_Q12KV2
-                 pf_attn_prep_kv8_own_Q12KV2)
+                 pf_attn_prep_kv8_own_Q12KV2 pf_attn_prep_q16_Q12KV2_MR pf_attn_prep_kv8_Q12KV2_MR
+                 pf_attn_prep_kv8_own_Q12KV2_MR)
 # Qwen4-35B-A3B one card (every writer it binds) and its tp card
 b70_prep_sg_test(pf_attn_prep_sg_q16kv2_test 16 2 pf_attn_prep_q16_Q16KV2 pf_attn_prep_q16_Q16KV2_KVO
                  pf_attn_prep_q16_Q16KV2${_pg} pf_attn_prep_q16_Q16KV2_KVO${_pg} pf_attn_prep_kv8_Q16KV2
                  pf_attn_prep_kv8_Q16KV2_I8S pf_attn_prep_kv8_Q16KV2_KVO pf_attn_prep_kv8_Q16KV2${_pg}
-                 pf_attn_prep_kv8_Q16KV2_I8S${_pg} pf_attn_prep_kv8_Q16KV2_KVO${_pg})
-b70_prep_sg_test(pf_attn_prep_sg_q8kv1_test 8 1 pf_attn_prep_q16_Q8KV1 pf_attn_prep_kv8_Q8KV1)
+                 pf_attn_prep_kv8_Q16KV2_I8S${_pg} pf_attn_prep_kv8_Q16KV2_KVO${_pg} pf_attn_prep_q16_Q16KV2_MR
+                 pf_attn_prep_q16_Q16KV2_MR${_pg} pf_attn_prep_kv8_Q16KV2_MR pf_attn_prep_kv8_Q16KV2_MR_I8S
+                 pf_attn_prep_kv8_Q16KV2_MR${_pg} pf_attn_prep_kv8_Q16KV2_MR_I8S${_pg})
+b70_prep_sg_test(pf_attn_prep_sg_q8kv1_test 8 1 pf_attn_prep_q16_Q8KV1 pf_attn_prep_kv8_Q8KV1 pf_attn_prep_q16_Q8KV1_MR
+                 pf_attn_prep_kv8_Q8KV1_MR)
 # Qwen3.8-Flash-Next two cards and its tp card
-b70_prep_sg_test(pf_attn_prep_sg_q24kv2_test 24 2 pf_attn_prep_q16_Q24KV2 pf_attn_prep_kv8_Q24KV2)
-b70_prep_sg_test(pf_attn_prep_sg_q12kv1_test 12 1 pf_attn_prep_q16_Q12KV1 pf_attn_prep_kv8_Q12KV1)
+b70_prep_sg_test(pf_attn_prep_sg_q24kv2_test 24 2 pf_attn_prep_q16_Q24KV2 pf_attn_prep_kv8_Q24KV2
+                 pf_attn_prep_q16_Q24KV2_MR pf_attn_prep_kv8_Q24KV2_MR)
+b70_prep_sg_test(pf_attn_prep_sg_q12kv1_test 12 1 pf_attn_prep_q16_Q12KV1 pf_attn_prep_kv8_Q12KV1
+                 pf_attn_prep_q16_Q12KV1_MR pf_attn_prep_kv8_Q12KV1_MR)
 
 # gdn_chunk's kernels. These drive the prefill execution
 # context. No checkpoint - one synthetic GDN layer.

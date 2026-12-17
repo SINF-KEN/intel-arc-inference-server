@@ -5,11 +5,14 @@
 // rotation and quantiser of src/common/kv8.h): attn_q (and its int8 scales), the K / V rows and their scales, the
 // split chunk's bf16 rows (`_own`), on random qkv partials at the heads given on the command line. The chunks start at
 // 65,280 (straddling 65,536), 65,536, 70,000 and 131,000 (to 131,072), wide and narrow; rows outside [pos, pos + C) keep
-// their canary, and a paged build's untouched pages too (its logical pages mapped backwards into a small pool).
+// their canary, and a paged build's untouched pages too (its logical pages mapped backwards into a small pool). An
+// M-RoPE build (_MR, kernels/mrope.h) takes the rows' (t, h, w) as its last argument: three different positions a
+// row, each frequency's cos / sin read from its axis' row in the reference.
 //
 // usage: pf_attn_prep_sg_test <q-heads> <kv-heads> <variant>...
 //   a variant's name says its form: pf_attn_prep_kv8* the int8 cache (_I8S int8 q, _own the bf16 rows), else
-//   pf_attn_prep_q16* (bf16 q) or pf_attn_prep (fp32 q and gate); _KVO the kv heads alone; _PG<page> paged.
+//   pf_attn_prep_q16* (bf16 q) or pf_attn_prep (fp32 q and gate); _KVO the kv heads alone; _PG<page> paged; _MR the
+//   M-RoPE rows.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +40,8 @@ namespace kv8 = common::kv8;
 
 constexpr uint32_t kHD = 256, kCtrlWords = 32, kRotHalf = 32, kQNormOff = 0, kKNormOff = 256;
 constexpr uint32_t kWgOld = 256;   // WG_PREP / KV8_WG: the work-group form's one head
+// the M-RoPE builds' MROPE_BLK and section ends (src/kernels/CMakeLists.txt's MROPE_ROWS_DEFINES)
+constexpr uint32_t kMropeBlk = 4, kMropeHEnd = 33, kMropeWEnd = 30;
 constexpr uint8_t kCanary = 0xA5;
 uint32_t kQ = 24, kKv = 4;
 
@@ -45,7 +50,7 @@ uint16_t rne(float f) { return common::f32_to_bf16(f); }
 
 struct Form {
   std::string name;
-  bool int8 = false, i8s = false, own = false, kvo = false, paged = false, q_fp32 = false;
+  bool int8 = false, i8s = false, own = false, kvo = false, paged = false, q_fp32 = false, mr = false;
   explicit Form(const std::string& v) : name(v) {
     const auto has = [&](const char* s) { return v.find(s) != std::string::npos; };
     int8 = has("pf_attn_prep_kv8");
@@ -54,8 +59,12 @@ struct Form {
     kvo = has("_KVO");
     paged = has("_PG");
     q_fp32 = !int8 && !has("_q16");
+    mr = has("_MR");
   }
 };
+
+// the axis (0 t, 1 h, 2 w) frequency i reads (kernels/mrope.h)
+uint32_t mrope_axis(uint32_t i) { return i % 3 == 1 && i < kMropeHEnd ? 1 : i % 3 == 2 && i < kMropeWEnd ? 2 : 0; }
 
 // The chunk's inputs and the cache's geometry. Unpaged: cache rows [0, pos + C) by position; paged: the logical pages
 // [pos / page, (pos + C - 1) / page] at physical 1, 2, .. in reverse order, physical page 0 and every other table
@@ -64,6 +73,12 @@ struct Case {
   uint32_t pos, C, qkv_n, cache_rows;
   std::vector<float> part, small, rope;
   std::vector<uint32_t> pages;
+  // the M-RoPE rows: (t, h, w) of the tokens pos - pos % kMropeBlk .. pos + C - 1, t the position, h and w below it
+  std::vector<uint32_t> pos3;
+  // the RoPE table row frequency i of row m reads
+  uint32_t rope_row(uint32_t m, uint32_t i, bool mr) const {
+    return mr ? pos3[size_t(pos % kMropeBlk + m) * 3 + mrope_axis(i)] : pos + m;
+  }
   uint32_t row(uint32_t p) const {   // the cache row of position p
     if (pages.empty()) return p;
     return pages[p / kernels::kKvPage] * kernels::kKvPage + p % kernels::kKvPage;
@@ -91,6 +106,8 @@ Case make_case(uint32_t pos, uint32_t C, bool paged, const std::vector<float>& r
   c.part = random_f32(size_t(C) * c.qkv_n, 31 + pos + C, 0.f, 1.f);
   c.small = random_f32(kKNormOff + kHD, 37, 1.0f, 0.03f);
   c.rope = rope;
+  for (uint32_t p = pos - pos % kMropeBlk; p < pos + C; ++p)
+    c.pos3.insert(c.pos3.end(), {p, p - 1 - p % 5, p - 3 - p % 2});
   if (paged) {
     const uint32_t P = kernels::kKvPage, first = pos / P, last = (pos + C - 1) / P;
     c.pages.assign(last + 1, 0u);
@@ -149,8 +166,9 @@ Out run(Dev& d, const Form& f, bool sg, const Case& c) {
   const void* qsb = dev(o.qs);
   const void* krb = dev(o.kr);
   const void* vrb = dev(o.vr);
-  std::unique_ptr<l0::Mem> pgb;
+  std::unique_ptr<l0::Mem> pgb, rpb;
   if (f.paged) pgb = std::make_unique<l0::Mem>(upload(d.ctx, d.imm, c.pages));
+  if (f.mr) rpb = std::make_unique<l0::Mem>(upload(d.ctx, d.imm, c.pos3));
 
   l0::Module m(d.ctx, kernels::path(sg ? f.name : f.name + "_SG0"));
   l0::Kernel k = m.kernel(f.int8 ? "attn_prep_kv8" : "pf_attn_prep");
@@ -169,6 +187,7 @@ Out run(Dev& d, const Form& f, bool sg, const Case& c) {
     }
   }
   if (f.paged) k.arg_ptr(a++, pgb->ptr());
+  if (f.mr) k.arg_ptr(a++, rpb->ptr());
   d.run(k, f.kvo ? kKv : kQ + kKv, c.C);
 
   size_t i = 0;
@@ -193,7 +212,7 @@ Out reference(const Form& f, const Case& c, const Out& shape) {
   float x[kHD], red[kHD], nrm[kHD], out[kHD], y[kHD];
   for (uint32_t m = 0; m < c.C; ++m) {
     const float* row = c.part.data() + size_t(m) * c.qkv_n;
-    const float* cs = c.rope.data() + size_t(c.pos + m) * 2 * kRotHalf;
+    const auto cs = [&](uint32_t i) { return c.rope.data() + size_t(c.rope_row(m, i, f.mr)) * 2 * kRotHalf; };
     for (uint32_t wg = f.kvo ? kQ : 0; wg < kQ + kKv; ++wg) {
       const bool is_q = wg < kQ;
       const uint32_t h = is_q ? wg : wg - kQ;
@@ -209,12 +228,12 @@ Out reference(const Form& f, const Case& c, const Out& shape) {
       for (uint32_t i = 0; i < kHD; ++i) nrm[i] = f32(rne(x[i] * rstd * nw[i]));
       for (uint32_t i = 0; i < kHD; ++i) {
         if (i < kRotHalf) {
-          const float t = nrm[i + kRotHalf] * cs[kRotHalf + i];
-          out[i] = std::fma(nrm[i], cs[i], -t);
+          const float t = nrm[i + kRotHalf] * cs(i)[kRotHalf + i];
+          out[i] = std::fma(nrm[i], cs(i)[i], -t);
         } else if (i < 2 * kRotHalf) {
           const uint32_t ii = i - kRotHalf;
-          const float t = nrm[ii] * cs[kRotHalf + ii];
-          out[i] = std::fma(nrm[i], cs[ii], t);
+          const float t = nrm[ii] * cs(ii)[kRotHalf + ii];
+          out[i] = std::fma(nrm[i], cs(ii)[ii], t);
         } else {
           out[i] = nrm[i];
         }
