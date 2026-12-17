@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <stdexcept>
@@ -168,6 +169,32 @@ VisionDesc vision_desc(const std::string& snapshot_dir) {
   if (d.rope_theta != built.rope_theta)
     throw std::runtime_error(path + ": vision_config rope_theta is " + std::to_string(d.rope_theta) + ", the vision kernels are built for " +
                              std::to_string(built.rope_theta));
+  // The text model's M-RoPE: the _MR kernels bake its sections (an image's h and w positions reach the frequencies the
+  // config names only if they agree), so a checkpoint that names others is refused here, where the tower is loaded.
+  const common::json::Value* text = cfg.find("text_config");
+  const common::json::Value& tc = text != nullptr && text->is_object() ? *text : cfg;
+  for (const char* key : {"rope_parameters", "rope_scaling"}) {
+    const common::json::Value* rp = tc.find(key);
+    if (rp == nullptr || !rp->is_object()) continue;
+    const std::string field = std::string(text != nullptr ? "text_config." : "") + key + ".";
+    if (const common::json::Value* s = rp->find("mrope_section"); s != nullptr) {
+      std::string got = "not three numbers";
+      if (s->is_array() && s->arr().size() == 3 && std::ranges::all_of(s->arr(), &common::json::Value::is_number)) {
+        got.clear();
+        for (const common::json::Value& v : s->arr()) got += (got.empty() ? "[" : ", ") + std::format("{}", v.num());
+        got += "]";
+      }
+      const auto& want = kernels::vision::kMropeSection;
+      const std::string built_for = std::format("[{}, {}, {}]", want[0], want[1], want[2]);
+      if (got != built_for)
+        throw std::runtime_error(std::format("{}: {}mrope_section is {}, the M-RoPE kernels are built for {} "
+                                             "(MROPE_H_END {}, MROPE_W_END {})", path, field, got, built_for,
+                                             kernels::vision::kMropeHEnd, kernels::vision::kMropeWEnd));
+    }
+    if (const common::json::Value* i = rp->find("mrope_interleaved"); i != nullptr && !(i->is_bool() && i->boolean()))
+      throw std::runtime_error(path + ": " + field + "mrope_interleaved is " + (i->is_bool() ? "false" : "not a bool") +
+                               ", the M-RoPE kernels are built for true (h and w on every third frequency)");
+  }
   return d;
 }
 

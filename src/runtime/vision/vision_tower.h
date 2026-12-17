@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "kernels/vision/vision_kernels.h"
 #include "l0/context.h"
 
 // The Qwen family's vision tower on one card: the 27-block ViT and its patch merger (model.visual.*), the image
@@ -14,17 +15,19 @@
 // Qwen4MoeVisionModel (tools/oracle/qwen4_vision_ref.py).
 namespace runtime::vision {
 
-// config.json's vision_config, held to what the kernels are built for (out_hidden: the model's own).
+// config.json's vision_config, held to what the kernels are built for (out_hidden: the model's own; heads and merge:
+// kernels::vision's).
 struct VisionDesc {
-  uint32_t depth = 27, hidden = 1152, heads = 16, head_dim = 72, mlp = 4304, patch = 16, temporal = 2, merge = 2,
-           in_channels = 3, out_hidden = 2048, pos_side = 48;
+  uint32_t depth = 27, hidden = 1152, heads = kernels::vision::kHeads, head_dim = 72, mlp = 4304, patch = 16,
+           temporal = 2, merge = kernels::vision::kMerge, in_channels = 3, out_hidden = 2048, pos_side = 48;
   float rope_theta = 10000.f, eps = 1e-6f;
   uint32_t patch_dim() const { return in_channels * temporal * patch * patch; }
   bool operator==(const VisionDesc&) const = default;
 };
 
 // `snapshot_dir`'s vision_config; throws naming the field (and the value it holds) that is not the one the
-// kernels are built for, or when the config has no vision_config.
+// kernels are built for, or when the config has no vision_config. Its text_config.rope_parameters (or the top level's)
+// mrope_section and mrope_interleaved, when given, must be the M-RoPE builds' (kernels::vision::kMropeSection).
 VisionDesc vision_desc(const std::string& snapshot_dir);
 // vision_config is present and the checkpoint's index (or its one file) holds model.visual.* tensors.
 bool has_vision(const std::string& snapshot_dir);
