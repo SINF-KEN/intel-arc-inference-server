@@ -51,7 +51,8 @@ InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessor
 // feeds the tower - with the cut into patches the model's embeddings make of each token's [40][40][3] tile: a token's
 // values are [2][2][20][20][3], the tile's four patches in row-major order and, in a patch, row, column, channel (HWC).
 // `patch` is the tower's patch side (20: vision_config.native_patch_size). The digest is Patches' (the grid, then the
-// sha256 of each 1 MiB chunk of the values). Throws inkling_grid's refusals before it allocates.
+// sha256 of each 1 MiB chunk of the values). Throws inkling_grid's refusals before it allocates, and
+// std::invalid_argument when the host memory the patches need cannot be allocated.
 Patches preprocess_inkling(const Picture& picture, const InklingProcessorConfig& cfg, uint32_t patch,
                            uint32_t max_tokens);
 

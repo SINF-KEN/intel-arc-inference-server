@@ -33,6 +33,12 @@ namespace {
 
 [[noreturn]] void refuse(const std::string& what) { throw std::invalid_argument(what); }
 
+// A buffer an image needs that cannot be allocated is the image's size at fault, refused as its other faults are.
+[[noreturn]] void refuse_memory(const char* step) {
+  refuse(std::string("image needs more host memory to ") + step +
+         " than the server can allocate: send a smaller image");
+}
+
 // ---------------------------------------------------------------- preprocessor_config.json
 
 const common::json::Value& field(const common::json::Value& obj, const char* key, const std::string& path) {
@@ -392,7 +398,7 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
   return out;
 }
 
-Picture decode_picture(std::span<const uint8_t> bytes) {
+Picture decode_picture(std::span<const uint8_t> bytes) try {
   const Header header = read_header(bytes);
   const Format format = header.format;
   const std::string name = format_names[int(format)];
@@ -425,6 +431,8 @@ Picture decode_picture(std::span<const uint8_t> bytes) {
   }
   apply_orientation(im, header.orientation);
   return {std::move(im), key};
+} catch (const std::bad_alloc&) {
+  refuse_memory("decode");
 }
 
 ImageInfo probe_image(std::span<const uint8_t> bytes) {
@@ -584,7 +592,7 @@ std::vector<uint8_t> resize_bicubic_u8(const Image& im, uint32_t out_h, uint32_t
 
 }  // namespace
 
-Patches preprocess(const Image& image, const ProcessorConfig& cfg) {
+Patches preprocess(const Image& image, const ProcessorConfig& cfg) try {
   const uint32_t p = cfg.patch, m = cfg.merge, t = cfg.temporal_patch;
   const PatchGrid grid = patch_grid(image.height, image.width, cfg);
   const uint32_t rh = grid.h * p, rw = grid.w * p;
@@ -625,6 +633,8 @@ Patches preprocess(const Image& image, const ProcessorConfig& cfg) {
 
   out.digest = patches_digest(out.grid_t, out.grid_h, out.grid_w, out.bf16);
   return out;
+} catch (const std::bad_alloc&) {
+  refuse_memory("preprocess");
 }
 
 // The patches are hashed in chunks of a fixed size, so the digest does not depend on how many threads hash them.

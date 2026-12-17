@@ -1,8 +1,8 @@
 // Host-side image input (src/vision/image.h) against transformers 5.26's Qwen2VLImageProcessor, from the fixtures
 // tools/oracle/qwen4_image_fixtures.py wrote: smart_resize on a sweep of sizes, every fixture decoded and preprocessed
 // (bit-exact for everything but JPEG pixels, which stb_image decodes within a few levels of libjpeg-turbo; a 16-bit
-// gray PNG's picture is the engine's high-byte one, not PIL's clipped one), the digest, the data URL parser and the
-// decoder's refusals. Host only.
+// gray PNG's picture is the engine's high-byte one, not PIL's clipped one), the digest, the data URL parser, the
+// decoder's refusals, the header probe and the refusal of a buffer that cannot be allocated. Host only.
 //   image_test <tests/vision/fixtures>
 #include <algorithm>
 #include <cctype>
@@ -18,11 +18,15 @@
 #include <string>
 #include <utility>
 
+#include <sys/resource.h>
+#include <unistd.h>
+
 #include "check.h"
 #include "common/bf16.h"
 #include "common/json.h"
 #include "server/sha256.h"
 #include "vision/image.h"
+#include "vision/inkling_image.h"
 
 namespace {
 
@@ -520,6 +524,41 @@ void probe_sizes() {
   std::printf("probe: %d random sizes, the header's grid is preprocess's (%d aspect-ratio refusals)\n", cases, refused);
 }
 
+// ---------------------------------------------------------------- memory
+
+// A buffer an image needs that cannot be allocated is refused as the image's fault (std::invalid_argument, which the
+// server answers with 400), not left to escape as std::bad_alloc: each case runs with the address space capped 100 MB
+// above what the process maps.
+void memory_cases() {
+  const auto capped = [](const std::function<void()>& fn) {
+    rlimit old{};
+    CHECK(getrlimit(RLIMIT_AS, &old) == 0);
+    size_t pages = 0;
+    std::ifstream("/proc/self/statm") >> pages;
+    rlimit cap = old;
+    cap.rlim_cur = pages * size_t(sysconf(_SC_PAGESIZE)) + (size_t(100) << 20);
+    CHECK(setrlimit(RLIMIT_AS, &cap) == 0);
+    fn();
+    CHECK(setrlimit(RLIMIT_AS, &old) == 0);
+  };
+  // a 12 KB PNG claiming 10,000 x 10,000, within every header limit: its 300 MB picture is the decode's first buffer
+  std::vector<uint8_t> png = png_header_claiming(10000, 10000);
+  png.resize(12300);
+  capped([&] { expect_refusal([&] { vision::decode_image(png); }, "host memory to decode"); });
+  // 4,096 x 4,096 at 16,777,216 pixels is not resized, and its 201 MB of patches are the first large buffer
+  const vision::Image big{4096, 4096, std::vector<uint8_t>(size_t(4096) * 4096 * 3, 7)};
+  vision::ProcessorConfig cfg = vision::processor_config(g_dir);
+  cfg.min_pixels = cfg.max_pixels = 4096 * 4096;
+  capped([&] { expect_refusal([&] { vision::preprocess(big, cfg); }, "host memory to preprocess"); });
+  // Inkling: 8,000 x 4,000 is 20,000 tokens of 9,600 bytes, 192 MB of patches
+  const vision::Picture wide{vision::Image{8000, 4000, std::vector<uint8_t>(size_t(8000) * 4000 * 3, 7)}, {}};
+  const vision::InklingProcessorConfig ink{40, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, "<|unused_200054|>"};
+  capped([&] {
+    expect_refusal([&] { vision::preprocess_inkling(wide, ink, 20, 1u << 20); }, "host memory to preprocess");
+  });
+  std::printf("memory: a decode or preprocess buffer that cannot be allocated is refused as the image's fault\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -538,6 +577,7 @@ int main(int argc, char** argv) {
   digest_cases();
   refusal_cases();
   probe_sizes();
+  memory_cases();
   std::printf("image_test: ok\n");
   return 0;
 }

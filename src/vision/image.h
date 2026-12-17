@@ -51,8 +51,8 @@ struct Picture {
 // here it keeps its high byte like every other 16-bit PNG. JPEG differs from libjpeg-turbo's decode by at most 3 levels
 // on the test fixtures (IDCT and chroma upsampling rounding; tests/vision/image_test.cc).
 // Throws std::invalid_argument naming the format when it is not supported (animated WebP, TIFF, AVIF/HEIC, ...), when
-// the data is corrupt or truncated, when the decoded picture would exceed max_decoded_pixels, or when a JPEG holds more
-// than max_jpeg_scans start-of-scan markers.
+// the data is corrupt or truncated, when the decoded picture would exceed max_decoded_pixels, when a JPEG holds more
+// than max_jpeg_scans start-of-scan markers, or when the host memory the picture needs cannot be allocated.
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;
 // stb_image puts no limit on a progressive JPEG's scans and each scan walks every block: a 485 KB file of 10,000 x
 // 10,000 gray pixels with 2,000 refinement scans decoded for 112 s (56 ms a scan, 100 scans 6.5 s; Pillow with
@@ -106,7 +106,8 @@ struct Patches {
 std::array<uint8_t, 32> patches_digest(uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, std::span<const uint16_t> bf16);
 // Resizes with torch's uint8 antialiased bicubic (PIL's separable fixed-point resample) to patch_grid's size,
 // normalises as the processor does (rescale folded into mean and std in float32) and cuts patches. Throws
-// std::invalid_argument on an aspect ratio over 200.
+// std::invalid_argument on an aspect ratio over 200, and when the host memory the resize or the patches need cannot
+// be allocated.
 Patches preprocess(const Image& image, const ProcessorConfig& cfg);
 
 }  // namespace vision
