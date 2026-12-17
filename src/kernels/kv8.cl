@@ -310,8 +310,8 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 // -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
 // BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
 // frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
-// the source below is token for token what it was, but for the pair of parentheses ROPE_P leaves around pm in the
-// BATCH_ROWS builds.
+// the source below is byte for byte what it was (the one-row form's call site holds ROPE_P in parentheses of its own,
+// so its shifted form needs none).
 #ifdef MROPE
 #include "mrope.h"
 #if defined(MROPE_ROWS) != PF
@@ -323,10 +323,10 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #endif
 #define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
 #else
-#define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#define ROPE_P(p) (p) + ctrl[CTRL_SHIFT]
 #endif
 #else
-#define ROPE_P(p) (p)
+#define ROPE_P(p) p
 #endif
 #ifdef MROPE_ROWS
 #define RCS(ii) (rope + (size_t)rpos[(pos % MROPE_BLK + m) * 3 + mrope_axis(ii)] * 2 * ROT_HALF)
@@ -637,7 +637,7 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 
 #if defined(MROPE_ROWS)
 #elif !defined(BATCH_ROWS)
-  __global const float* restrict cs = rope + (size_t)ROPE_P(pos + mr) * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)(ROPE_P(pos + mr)) * 2 * ROT_HALF;
 #else
   __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif

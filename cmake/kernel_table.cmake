@@ -53,24 +53,6 @@ function(b70_variant TABLE)
   set_property(GLOBAL APPEND_STRING PROPERTY B70_VARIANT_ROWS_${TABLE} "    {\"${role}\", {${key}}, \"${V_NAME}\"},\n")
 endfunction()
 
-# b70_variant_rebind(<table> <from> <to>): the row of <from> becomes <to>'s (same role and numbers, same place), for a
-# model whose engine binds another build of the kernel (the M-RoPE twin of a writer, add_mr_twin): the table holds what
-# the engine binds, and <from> stays built where something else uses it. <to> must be built.
-function(b70_variant_rebind TABLE FROM TO)
-  if(NOT TARGET kernel_${TO})
-    message(FATAL_ERROR "b70_variant_rebind(${TABLE}): ${TO} is not built")
-  endif()
-  foreach(prop NAMES BUILDS)
-    get_property(list GLOBAL PROPERTY B70_VARIANT_${prop}_${TABLE})
-    list(TRANSFORM list REPLACE "^${FROM}$" "${TO}")
-    set_property(GLOBAL PROPERTY B70_VARIANT_${prop}_${TABLE} "${list}")
-  endforeach()
-  get_property(rows GLOBAL PROPERTY B70_VARIANT_ROWS_${TABLE})
-  string(REGEX REPLACE "(\\{\"[^\"]*\", \\{[^}]*\\}, \")${FROM}(\"\\})" "\\1${TO}\\2" rows "${rows}")
-  set_property(GLOBAL PROPERTY B70_VARIANT_ROWS_${TABLE} "${rows}")
-  set_property(GLOBAL PROPERTY B70_VARIANT_TABLE_OF_${TO} ${TABLE})
-endfunction()
-
 # b70_write_variant_table(<table> <namespace> <array> <list variable>): the header, and the table's names in the list
 # variable (CACHE INTERNAL: the tests' target dependencies). The header is rewritten only when a row changes.
 function(b70_write_variant_table TABLE NAMESPACE ARRAY LIST)

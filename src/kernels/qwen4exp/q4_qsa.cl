@@ -158,8 +158,8 @@ inline uint key_slot(__global const uint* restrict pages, uint b) {
 #include "bf16.h"
 // -DMROPE (Qwen4's M-RoPE, mrope.h): the decode, verify and wide forms rope row p at p + Control::rope_shift; the
 // prompt pass's (MROPE_ROWS) reads each frequency's position from the last argument `rpos`, u32 [pos % BLK + C][3]
-// from the group start before the chunk. Unset, ROPE_ARG is the table row of position p and the source below is token
-// for token what it was.
+// from the group start before the chunk. Unset, ROPE_ARG is the table row of position p and the source below is byte
+// for byte what it was.
 #ifdef MROPE
 #include "mrope.h"
 #if MROPE_BLK != BLK
@@ -198,11 +198,10 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 // table row cs ([2][32] cos then sin, fp32): returns lane i's output (bf16 value).
 inline float norm_rope(__local float* v, __local float* red, float x, __global const float* restrict w,
 #ifdef MROPE_ROWS
-                       __global const float* restrict rope, __global const uint* restrict p3,
+                       __global const float* restrict rope, __global const uint* restrict p3, uint i) {
 #else
-                       __global const float* restrict cs,
+                       __global const float* restrict cs, uint i) {
 #endif
-                       uint i) {
   red[i] = x * x;
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = WG_PREP / 2; stride > 0; stride >>= 1) {
