@@ -5679,13 +5679,15 @@ target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
 add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
 set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
-# the tower's VRAM in Qwen3.8's plans - one card, its slots, replica, tp - host only
+# the tower's VRAM in Qwen3.8's plans - one card, its slots, replica, tp, replica-tp - through b70-serve's planners,
+# host only
 add_executable(qwen_vision_plan_test runtime/qwen_vision_plan_test.cc)
 target_include_directories(qwen_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision_tower b70_l0 b70_dflash_plan b70_dflash_loader
-  b70_model)
-add_test(NAME qwen_vision_plan_test COMMAND qwen_vision_plan_test
-  ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
+target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision b70_vision_tower b70_server b70_l0
+  b70_dflash_plan b70_dflash_loader b70_model)
+add_test(NAME qwen_vision_plan_test COMMAND qwen_vision_plan_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json)
 set_tests_properties(qwen_vision_plan_test PROPERTIES LABELS vision)
 # ==== Qwen4-35B-A3B's vision tower ==== (end) ====
 

@@ -1980,7 +1980,7 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
   for (uint32_t i = 0; i < ctx.size(); ++i) {
     TpServe each = a;
     each.max_num_seqs = cli::per_pair_requests(a.max_num_seqs, uint32_t(ctx.size()));
-    if (i != 0) each.vision.bytes = 0;   // the tower is pair 0's first card's: the other pairs plan the text alone
+    each.vision.bytes = cli::tower_bytes_on(i, a.vision.bytes);   // pair 0's first card's: the others plan the text
     std::print(stderr, "pair {:d} (cards {:d} and {:d}): ", i, pairs[i][0], pairs[i][1]);
     built.push_back(std::make_unique<cli::TpPair>(*ctx[i][0], *ctx[i][1], each, tokenizer.vocab_used(), hooked,
                                                   "pair " + std::to_string(i) + ": "));
@@ -2109,24 +2109,24 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     const uint32_t seqs = (a.max_num_seqs + 1 - i) / 2;   // card 0 the odd one
     // card 0 also runs the vision tower (card 1's requests take its features through host memory): its plan keeps
     // the tower's bytes beside the reserve; card 1's plan is the text plan
-    const size_t reserve = a.mem_reserve + (i == 0 ? a.vision.bytes : 0);
+    const size_t vision = cli::tower_bytes_on(i, a.vision.bytes);
     std::vector<uint32_t> slot_lens;
     uint32_t max_len = 0;
     // a card's requests share its KV page pool, as on one card (beside a drafter too).
     runtime::PoolShape pool;
     std::print(stderr, "card {:d}: ", i);
     if (seqs > 1) {
-      pool = cli::settle_pool(c, model, a.max_len_arg, seqs, reserve, pf, a.kv_cache, drafter_plan);
+      pool = cli::settle_pool(c, model, a.max_len_arg, seqs, a.mem_reserve, pf, a.kv_cache, drafter_plan, vision);
       max_len = uint32_t(pool.positions());
       slot_lens.assign(seqs, pool.cap);
     } else {
-      max_len = cli::settle(c, model, a.max_len_arg, reserve, pf, a.kv_cache, drafter_plan);
+      max_len = cli::settle(c, model, a.max_len_arg, a.mem_reserve, pf, a.kv_cache, drafter_plan, vision);
       slot_lens = {max_len};
     }
     size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
-    const runtime::PrefillPath settled = cli::settle_chunk_cap(c, model, max_len, reserve, pf, a.kv_cache,
+    const runtime::PrefillPath settled = cli::settle_chunk_cap(c, model, max_len, a.mem_reserve, pf, a.kv_cache,
                                                                drafter_plan, asked_cap, i, 2, pool.pages != 0 ? &pool : nullptr,
-                                                               &spare);
+                                                               &spare, vision);
     const uint32_t chunk_cap = settled.chunk_cap;
     const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                      " KV pages, one up to " + std::to_string(pool.cap)
@@ -2846,8 +2846,7 @@ int run(int argc, char** argv) {
   const uint32_t asked_cap = pp_asked ? runtime::prefill_chunk_cap_for(pp_asked, *model.desc) : 0;
   pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg);
   const runtime::DrafterPlan drafter_plan = drafter_load ? drafter_load->plan : runtime::DrafterPlan{};
-  // the tower also sits on this card: the plans keep its bytes beside the reserve
-  const size_t card_reserve = mem_reserve + qwen_vision.bytes;
+  // the tower also sits on this card: the plans keep its bytes beside the reserve (qwen_vision.bytes)
   // --max-num-seqs (slots): N > 1 sequences on this card, several requests at once (not beside a draft
   // vocabulary: refused above). 1: settle()'s one slot.
   // the N requests share a KV page pool (settle_pool: what N sequences' state leaves, in pages; a
@@ -2857,17 +2856,18 @@ int run(int argc, char** argv) {
   uint32_t max_len = 0;
   runtime::PoolShape pool;
   if (max_num_seqs > 1) {
-    pool = cli::settle_pool(context, model, max_len_arg, max_num_seqs, card_reserve, pp_path, kv_cache, drafter_plan);
+    pool = cli::settle_pool(context, model, max_len_arg, max_num_seqs, mem_reserve, pp_path, kv_cache, drafter_plan,
+                            qwen_vision.bytes);
     max_len = uint32_t(pool.positions());
     slot_lens.assign(max_num_seqs, pool.cap);
   } else {
-    max_len = cli::settle(context, model, max_len_arg, card_reserve, pp_path, kv_cache, drafter_plan);
+    max_len = cli::settle(context, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan, qwen_vision.bytes);
     slot_lens = {max_len};
   }
   size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
   const runtime::PrefillPath settled =
-      cli::settle_chunk_cap(context, model, max_len, card_reserve, pp_path, kv_cache, drafter_plan, asked_cap, 0, 1,
-                            pool.pages != 0 ? &pool : nullptr, &spare);
+      cli::settle_chunk_cap(context, model, max_len, mem_reserve, pp_path, kv_cache, drafter_plan, asked_cap, 0, 1,
+                            pool.pages != 0 ? &pool : nullptr, &spare, qwen_vision.bytes);
   const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                    " KV pages, one up to " + std::to_string(pool.cap)
                                              : std::to_string(max_len);
