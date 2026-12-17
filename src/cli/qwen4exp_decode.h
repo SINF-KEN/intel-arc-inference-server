@@ -284,10 +284,12 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // B70_Q4_RESIDENT (a test placement, runtime::qwen4exp::fill_tier) forces the residents at any layer count.
 // Host memory: the PLE table, the experts' host mirrors and an explicit prefix cache are pinned
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
-// the whole model's --max-len auto stops at the first length whose mirrors would not.
+// the whole model's --max-len auto stops at the first length whose mirrors would not. `avail`: MemAvailable (a test
+// gives its own).
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
                       const std::array<size_t, model::kQ4TpCards>& card_bytes, const std::string& snapshot,
-                      const loader::Q4PleHost* ple_host) {   // nullptr: a model without a PLE layer
+                      const loader::Q4PleHost* ple_host,   // nullptr: a model without a PLE layer
+                      size_t avail = loader::q4_mem_available()) {
   namespace rq = runtime::qwen4exp;
   // the vision tower sits on device 0 (the embedding's): everything below plans against what it leaves
   const std::array<size_t, model::kQ4TpCards> dev = runtime::less_vision(card_bytes, a.vision_bytes);
@@ -306,7 +308,6 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                ple_ssd = ple_host ? loader::q4_ple_pinned_bytes(*ple_host, true) : 0;
   // the --max-len search counts the table as `ram` pins it (auto keeps ram's plan; ssd its own); host_line decides auto
   size_t ple = a.ple_table == DecodeArgs::PleTable::Ssd ? ple_ssd : ple_ram;
-  const size_t avail = loader::q4_mem_available();
   Settled s;
   // `note`: what the experts' figure leaves out (the --layers path: a B70_Q4_RESIDENT tier is the loader's); `embed`:
   // the embedding table's bytes (host RAM in every placement).

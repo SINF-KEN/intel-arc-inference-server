@@ -1,6 +1,7 @@
 // b70-serve -- the OpenAI-compatible server over the replayed runtime::Engine (Qwen3.8) and the other families'
 // engines, picked by config.json's model_type; with --parallel tp over runtime::TpEngine, Qwen3.8 with every layer
 // split over two B70s.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -50,8 +51,10 @@
 #include "cli/serve_adapters.h"
 #include "cli/inkling_vision_side.h"   // --vision: Inkling 2 Mini's image input
 #include "cli/vision_side.h"           // --vision: the Qwen family's image input
+#include "common/json.h"
 #include "kernels/dflash_kernels.h"   // the Flash-Next drafter's candidate count
 #include "kernels/kernels.h"
+#include "kernels/vision/vision_kernels.h"   // the M-RoPE sections the _MR builds bake
 #include "l0/context.h"
 #include "loader/flash_next_dflash.h"
 #include "loader/lm_head_int8.h"
@@ -1164,12 +1167,54 @@ struct Qwen4ExpFiles {
 
 using cli::QwenVision;
 
+// The token an image's rows replace in the prompt: config.json's image_token_id - the served model's (`snapshot_dir`),
+// or, in a text-only export whose config names none, that of the checkpoint whose tower runs (`vision_dir`: the same
+// model's release, check_width holds it to the served model's width). `flag`: "--vision P". run() calls it before the
+// load, so a config that names none is refused there.
+uint32_t image_token_id(const std::string& flag, const std::string& snapshot_dir, const std::string& vision_dir) {
+  for (const std::string& dir : {snapshot_dir, vision_dir})
+    if (const common::json::Value cfg = loader::read_json(dir + "config.json"); cfg.is_object())
+      if (const common::json::Value* id = cfg.find("image_token_id"); id != nullptr && id->is_number())
+        return uint32_t(id->num());
+  throw std::runtime_error(flag + ": neither " + snapshot_dir + "config.json nor " + vision_dir + "config.json gives " +
+                           "image_token_id, the token an image's rows replace in the prompt; add the served model's " +
+                           "to its config.json");
+}
+
+// The served model's M-RoPE, before the load: the _MR kernels bake the sections an image's h and w positions take
+// (kernels::vision::kMropeSection), so the mrope_section and mrope_interleaved the served model's config.json names
+// (text_config's, or the top level's in a text-only export) must be theirs. The rope is the language model's: the
+// tower's checkpoint (--vision P) does not decide it.
+void check_mrope(const std::string& flag, const std::string& snapshot_dir) {
+  const std::string path = snapshot_dir + "config.json";
+  const common::json::Value cfg = loader::read_json(path);
+  const common::json::Value* text = cfg.find("text_config");
+  const common::json::Value& tc = text != nullptr && text->is_object() ? *text : cfg;
+  const auto& want = kernels::vision::kMropeSection;
+  for (const char* key : {"rope_parameters", "rope_scaling"}) {
+    const common::json::Value* rp = tc.find(key);
+    if (rp == nullptr || !rp->is_object()) continue;
+    const std::string field = std::string(text != nullptr ? "text_config." : "") + key + ".";
+    if (const common::json::Value* s = rp->find("mrope_section");
+        s != nullptr && !(s->is_array() && s->arr().size() == 3 &&
+                          std::ranges::equal(s->arr(), want, [](const common::json::Value& v, unsigned w) {
+                            return v.is_number() && v.num() == w;
+                          })))
+      throw std::runtime_error(std::format("{}: {}: {}mrope_section is not [{}, {}, {}], the M-RoPE sections the "
+                                           "kernels are built for; the served model's images would take other "
+                                           "positions", flag, path, field, want[0], want[1], want[2]));
+    if (const common::json::Value* i = rp->find("mrope_interleaved"); i != nullptr && !(i->is_bool() && i->boolean()))
+      throw std::runtime_error(flag + ": " + path + ": " + field + "mrope_interleaved is not true, the M-RoPE the " +
+                               "kernels are built for (h and w on every third frequency)");
+  }
+}
+
 // The tower on card 0 (the embedding's), in the VRAM the plan kept for it, into options.vision: every request's images
 // reach the engine through it (replica: card 1's requests too - the features cross in host memory).
 void attach_vision(server::Options& options, l0::Context& card0, const std::string& snapshot_dir, const QwenVision& v) {
   if (v.dir.empty()) return;
   const auto t0 = std::chrono::steady_clock::now();
-  const uint32_t pad = uint32_t(loader::read_json(snapshot_dir + "config.json").at("image_token_id").num());
+  const uint32_t pad = image_token_id("--vision " + v.dir, snapshot_dir, v.dir);
   auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
   const uint32_t tokens = cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge());
   std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
@@ -1983,7 +2028,7 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
   for (uint32_t i = 0; i < ctx.size(); ++i) {
     TpServe each = a;
     each.max_num_seqs = cli::per_pair_requests(a.max_num_seqs, uint32_t(ctx.size()));
-    if (i != 0) each.vision.bytes = 0;   // the tower is pair 0's first card's: the other pairs plan the text alone
+    each.vision.bytes = cli::tower_bytes_on(i, a.vision.bytes);   // pair 0's first card's: the others plan the text
     std::print(stderr, "pair {:d} (cards {:d} and {:d}): ", i, pairs[i][0], pairs[i][1]);
     built.push_back(std::make_unique<cli::TpPair>(*ctx[i][0], *ctx[i][1], each, tokenizer.vocab_used(), hooked,
                                                   "pair " + std::to_string(i) + ": "));
@@ -2113,24 +2158,24 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     const uint32_t seqs = (a.max_num_seqs + 1 - i) / 2;   // card 0 the odd one
     // card 0 also runs the vision tower (card 1's requests take its features through host memory): its plan keeps
     // the tower's bytes beside the reserve; card 1's plan is the text plan
-    const size_t reserve = a.mem_reserve + (i == 0 ? a.vision.bytes : 0);
+    const size_t vision = cli::tower_bytes_on(i, a.vision.bytes);
     std::vector<uint32_t> slot_lens;
     uint32_t max_len = 0;
     // a card's requests share its KV page pool, as on one card (beside a drafter too).
     runtime::PoolShape pool;
     std::print(stderr, "card {:d}: ", i);
     if (seqs > 1) {
-      pool = cli::settle_pool(c, model, a.max_len_arg, seqs, reserve, pf, a.kv_cache, drafter_plan);
+      pool = cli::settle_pool(c, model, a.max_len_arg, seqs, a.mem_reserve, pf, a.kv_cache, drafter_plan, vision);
       max_len = uint32_t(pool.positions());
       slot_lens.assign(seqs, pool.cap);
     } else {
-      max_len = cli::settle(c, model, a.max_len_arg, reserve, pf, a.kv_cache, drafter_plan);
+      max_len = cli::settle(c, model, a.max_len_arg, a.mem_reserve, pf, a.kv_cache, drafter_plan, vision);
       slot_lens = {max_len};
     }
     size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
-    const runtime::PrefillPath settled = cli::settle_chunk_cap(c, model, max_len, reserve, pf, a.kv_cache,
+    const runtime::PrefillPath settled = cli::settle_chunk_cap(c, model, max_len, a.mem_reserve, pf, a.kv_cache,
                                                                drafter_plan, asked_cap, i, 2, pool.pages != 0 ? &pool : nullptr,
-                                                               &spare);
+                                                               &spare, vision);
     const uint32_t chunk_cap = settled.chunk_cap;
     const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                      " KV pages, one up to " + std::to_string(pool.cap)
@@ -2437,8 +2482,12 @@ int run(int argc, char** argv) {
     if (!has)
       throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); give " +
                                "--vision the served model's own release (its Hugging Face repo id), which does");
-    // the tower's rows are the served model's embedding rows: its width, before the device
-    cli::VisionSide::check_width("--vision " + f.vision, dir, f.vision == "on" ? dir : loader::resolve_snapshot(path));
+    // the tower's rows are the served model's embedding rows: its width, its image token and its M-RoPE, before the
+    // device
+    const std::string model_dir = f.vision == "on" ? dir : loader::resolve_snapshot(path);
+    cli::VisionSide::check_width("--vision " + f.vision, dir, model_dir);
+    (void)image_token_id("--vision " + f.vision, model_dir, dir);
+    check_mrope("--vision " + f.vision, model_dir);
     vision_dir = dir;
     if (!options.prefix_disk.dir.empty())
       options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
@@ -2851,8 +2900,7 @@ int run(int argc, char** argv) {
   const uint32_t asked_cap = pp_asked ? runtime::prefill_chunk_cap_for(pp_asked, *model.desc) : 0;
   pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg);
   const runtime::DrafterPlan drafter_plan = drafter_load ? drafter_load->plan : runtime::DrafterPlan{};
-  // the tower also sits on this card: the plans keep its bytes beside the reserve
-  const size_t card_reserve = mem_reserve + qwen_vision.bytes;
+  // the tower also sits on this card: the plans keep its bytes beside the reserve (qwen_vision.bytes)
   // --max-num-seqs (slots): N > 1 sequences on this card, several requests at once (not beside a draft
   // vocabulary: refused above). 1: settle()'s one slot.
   // the N requests share a KV page pool (settle_pool: what N sequences' state leaves, in pages; a
@@ -2862,17 +2910,18 @@ int run(int argc, char** argv) {
   uint32_t max_len = 0;
   runtime::PoolShape pool;
   if (max_num_seqs > 1) {
-    pool = cli::settle_pool(context, model, max_len_arg, max_num_seqs, card_reserve, pp_path, kv_cache, drafter_plan);
+    pool = cli::settle_pool(context, model, max_len_arg, max_num_seqs, mem_reserve, pp_path, kv_cache, drafter_plan,
+                            qwen_vision.bytes);
     max_len = uint32_t(pool.positions());
     slot_lens.assign(max_num_seqs, pool.cap);
   } else {
-    max_len = cli::settle(context, model, max_len_arg, card_reserve, pp_path, kv_cache, drafter_plan);
+    max_len = cli::settle(context, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan, qwen_vision.bytes);
     slot_lens = {max_len};
   }
   size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
   const runtime::PrefillPath settled =
-      cli::settle_chunk_cap(context, model, max_len, card_reserve, pp_path, kv_cache, drafter_plan, asked_cap, 0, 1,
-                            pool.pages != 0 ? &pool : nullptr, &spare);
+      cli::settle_chunk_cap(context, model, max_len, mem_reserve, pp_path, kv_cache, drafter_plan, asked_cap, 0, 1,
+                            pool.pages != 0 ? &pool : nullptr, &spare, qwen_vision.bytes);
   const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                    " KV pages, one up to " + std::to_string(pool.cap)
                                              : std::to_string(max_len);

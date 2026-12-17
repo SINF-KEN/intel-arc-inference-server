@@ -16,12 +16,7 @@ inline bool is_inkling2(const std::string& path) {
   }
 }
 
-// What a refusal adds when the vision tower takes `vision_bytes` of card 0: where some of the context went.
-inline std::string tower_note(size_t vision_bytes) {
-  if (vision_bytes == 0) return "";
-  return " The vision tower holds " + std::format("{:.2f}", double(vision_bytes) / 1e9) +
-         " GB of card 0; --vision off gives it back.";
-}
+using cli::tower_note;   // (cli/max_len.h: the Qwen family's refusals say it too)
 
 // The refusal for a --max-len one card cannot hold: what fits, and with the bf16 cache whether the int8 one would.
 inline std::string no_fit(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& w, size_t capacity,
