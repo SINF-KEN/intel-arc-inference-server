@@ -248,12 +248,19 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   `--mm-processor-kwargs '{"min_pixels": N}'` does (524288 for a 512 x 208 picture of digits: 540 image tokens, 96 at
   the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
   `--vision-max-pixels` when the two are close; that picture is refused (400).
-- **Limits.** A request's images count against the context as they are encoded: the request is refused (400) at the
-  image that takes the prompt past the context, before the rest are encoded. A JPEG of more than 100 scans is refused:
-  stb_image and libjpeg-turbo put no limit on a progressive file's scans and each one walks every block (a 485 KB file
-  of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's progressive file has about 10.
-- **Other requests.** An image is decoded and encoded on its request's own thread, one image at a time across the
-  server: a large image delays other requests' images, not their text.
+- **Limits.** A request is refused (400) before any of its images is decoded when it holds more than
+  `--limit-mm-per-prompt` images (64 by default), when an image's header is refused (its format, size, a JPEG of more
+  than 100 scans, more tiles than Inkling's limit), or when the images' tokens, counted from their headers, take the
+  prompt past the context; `/tokenize` counts them from the headers alone, with nothing decoded and no tower run. A JPEG
+  of more than 100 scans is refused because stb_image and libjpeg-turbo put no limit on a progressive file's scans and
+  each one walks every block (a 485 KB file of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's
+  progressive file has about 10. An image's own fault, including a host allocation its size asks for, is a 400 that
+  names the image; a tower failure is a 500.
+- **Other requests.** A request's images are decoded and preprocessed on its own thread once the server has admitted
+  it (a full queue answers 503 before any image is decoded), and only the tower run itself is one at a time across the
+  server: a large image delays other requests' tower runs by its own run, not by its decode. The decodes in flight
+  hold at most 400 MP of decoded pixels (~2.4 GB of host memory: four of the largest, 100 MP, at once), and a request
+  whose client has gone stops before its next image and before each tower run.
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
   pixels: 1.248 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
   (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
@@ -1142,9 +1149,10 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   image rows, and a chat prompt ends in text.
 - **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's, the 8 keys before it included),
   so a turn restores past an unchanged image and no further than 8 tokens before another.
-- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images count against the
-  context as they are encoded, a JPEG of more than 100 scans is refused, and images are decoded and encoded on their
-  requests' threads one at a time across the server.
+- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images are counted against
+  the context and `--limit-mm-per-prompt` from their headers before any is decoded (an image of more tiles than the
+  limit is refused from its header too), a JPEG of more than 100 scans is refused, and images are decoded on their
+  requests' threads after admission, with only the tower run one at a time across the server.
 - **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
   for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on
   the CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33
