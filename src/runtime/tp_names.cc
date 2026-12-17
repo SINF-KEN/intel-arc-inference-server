@@ -1,6 +1,7 @@
 #include "runtime/tp_names.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 #include "kernels/batch_kernels.h"
@@ -73,9 +74,9 @@ void attention(Names& out, uint32_t M, bool kv8, uint32_t q, uint32_t kv, bool p
 // (a verify list, whose rows stay pending: no state slot a row) gdn_step_defer. `paged`: a sequence slot's list over the
 // KV pages; `rows`: the row lists' walk (Mode::TpRows: gdn_step's row build, the KV writer and attention row builds,
 // paged). `wide_taps`: the 16-row tap list of a block of 16 (bf16 KV, the deferred step, the attention in the one form
-// at the pool's blocks).
-void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool folded, uint32_t rank, bool defer,
-          bool paged = false, bool rows = false, bool wide_taps = false) {
+// at the pool's blocks). `mrope`: the KV writer's M-RoPE build (a vision tower loaded).
+void walk(Names& out, const model::ModelDesc& d, bool mrope, uint32_t M, bool kv8, bool folded, uint32_t rank,
+          bool defer, bool paged = false, bool rows = false, bool wide_taps = false) {
   const uint32_t H = d.hidden, k = d.gdn_k_heads, v = d.gdn_v_heads, q = d.fa_q_heads, kv = d.fa_kv_heads;
   out.insert(kernels::embed_gather_variant(M, H));
   out.insert(kernels::prep_res_fold_variant(M, H, 0, kG));   // layer 0's input norm; every later fold is the crossing's
@@ -111,9 +112,11 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
              : defer ? kernels::gdn_step_defer_variant(M, d.gdn_layers, k, v)
                      : kernels::gdn_step_variant(M, k, v));
   out.insert(kernels::prep_gated_head_variant(M, k, v));
-  out.insert(rows  ? kernels::kv_paged(kernels::attn_prep_rows_variant(M, false, kv8, q, kv))
-             : kv8 ? pg(kernels::attn_prep_kv8_variant(M, q, kv), paged)
-                   : pg(kernels::attn_prep_variant(M, q, kv), paged));
+  // with a vision tower the target's attention writer is the M-RoPE build (a request's images); the head's below keeps
+  // index positions
+  out.insert(rows  ? kernels::kv_paged(kernels::attn_prep_rows_variant(M, false, kv8, q, kv, mrope))
+             : kv8 ? pg(kernels::attn_prep_kv8_variant(M, q, kv, mrope), paged)
+                   : pg(kernels::attn_prep_variant(M, q, kv, mrope), paged));
   if (wide_taps) {
     out.insert(kernels::attn_verify_dpas_variant(M, kPoolAttnBlocks, false, q, kv));
     out.insert(kernels::attn_v2_variant(M, kPoolAttnBlocks, q, kv));
@@ -167,124 +170,130 @@ void draft(Names& out, const model::ModelDesc& d, const model::ModelDesc& h, boo
   if (!rows) out.insert(kernels::draft_prob_variant(half_rows(d), half_used(d, rank)));
 }
 
-}  // namespace
-
-const std::set<std::string>& tp_decode_names() {
-  static const Names names = [] {
-    Names out;
-    const model::ModelDesc& h = model::qwen38();
-    const model::ModelDesc& slices = model::tp_card_desc(h, model::TpCrossing::Slices);
-    const model::ModelDesc& folded = model::tp_card_desc(h, model::TpCrossing::Folded);
-    for (bool kv8 : {false, true})
-      for (uint32_t rank = 0; rank < model::kTpSize; ++rank) {
-        walk(out, slices, 1, kv8, false, rank, false);
-        walk(out, folded, 1, kv8, true, rank, false);
-        for (uint32_t M = 1; M <= MtpDims::kSlots; ++M) {
-          walk(out, folded, M, kv8, true, rank, true);
-          head_front(out, h, M, kv8);
-        }
-        draft(out, folded, h, kv8, rank);
-        for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M) walk(out, folded, M, kv8, true, rank, true);
-        if (!kv8)   // a block of 16's tap list (TpEngine::verify at k 8..15)
-          walk(out, folded, DecodeScratchDims::kWideM, kv8, true, rank, false, false, false, true);
-        // a TpEngine with sequence slots (its KV page pool): every slot's own lists above over its pages, the row
-        // lists across slots with the head's KV fill (its gather is head_front's embed_gather), the row draft lists.
-        walk(out, folded, 1, kv8, true, rank, false, true);
-        for (uint32_t M = 1; M <= MtpDims::kSlots; ++M) {
-          walk(out, folded, M, kv8, true, rank, true, true);
-          head_front(out, h, M, kv8, true);
-        }
-        draft(out, folded, h, kv8, rank, 1, true);
-        for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M)
-          walk(out, folded, M, kv8, true, rank, true, true);
-        for (uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, DecodeScratchDims::kWideRowsM}) {
-          walk(out, folded, M, kv8, true, rank, false, true, true);
-          head_front(out, h, M, kv8, true, true);
-          // beside the MTP head the 2..8-row lists defer their delta-net rows too (the wide lists' pending rows)
-          if (M <= DecodeScratchDims::kM)
-            out.insert(kernels::gdn_step_rows_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
-        }
-        // a sequence's own verify lists keep its committed delta-net rows pending (the tap verify lists' M = 1..8, the
-        // MTP lists' 1..4 among them); M = 1 also flushes a sequence's pending rows into its state
-        for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M)
-          out.insert(kernels::gdn_step_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
-        for (uint32_t M = 2; M <= kTpDraftRows; ++M) draft(out, folded, h, kv8, rank, M, true, true);
+Names decode_names(bool mrope) {
+  Names out;
+  const model::ModelDesc& h = model::qwen38();
+  const model::ModelDesc& slices = model::tp_card_desc(h, model::TpCrossing::Slices);
+  const model::ModelDesc& folded = model::tp_card_desc(h, model::TpCrossing::Folded);
+  for (bool kv8 : {false, true})
+    for (uint32_t rank = 0; rank < model::kTpSize; ++rank) {
+      walk(out, slices, mrope, 1, kv8, false, rank, false);
+      walk(out, folded, mrope, 1, kv8, true, rank, false);
+      for (uint32_t M = 1; M <= MtpDims::kSlots; ++M) {
+        walk(out, folded, mrope, M, kv8, true, rank, true);
+        head_front(out, h, M, kv8);
       }
-    return out;
-  }();
-  return names;
+      draft(out, folded, h, kv8, rank);
+      for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M) walk(out, folded, mrope, M, kv8, true, rank, true);
+      if (!kv8)   // a block of 16's tap list (TpEngine::verify at k 8..15)
+        walk(out, folded, mrope, DecodeScratchDims::kWideM, kv8, true, rank, false, false, false, true);
+      // a TpEngine with sequence slots (its KV page pool): every slot's own lists above over its pages, the row
+      // lists across slots with the head's KV fill (its gather is head_front's embed_gather), the row draft lists.
+      walk(out, folded, mrope, 1, kv8, true, rank, false, true);
+      for (uint32_t M = 1; M <= MtpDims::kSlots; ++M) {
+        walk(out, folded, mrope, M, kv8, true, rank, true, true);
+        head_front(out, h, M, kv8, true);
+      }
+      draft(out, folded, h, kv8, rank, 1, true);
+      for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M)
+        walk(out, folded, mrope, M, kv8, true, rank, true, true);
+      for (uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, DecodeScratchDims::kWideRowsM}) {
+        walk(out, folded, mrope, M, kv8, true, rank, false, true, true);
+        head_front(out, h, M, kv8, true, true);
+        // beside the MTP head the 2..8-row lists defer their delta-net rows too (the wide lists' pending rows)
+        if (M <= DecodeScratchDims::kM)
+          out.insert(
+              kernels::gdn_step_rows_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
+      }
+      // a sequence's own verify lists keep its committed delta-net rows pending (the tap verify lists' M = 1..8, the
+      // MTP lists' 1..4 among them); M = 1 also flushes a sequence's pending rows into its state
+      for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M)
+        out.insert(kernels::gdn_step_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
+      for (uint32_t M = 2; M <= kTpDraftRows; ++M) draft(out, folded, h, kv8, rank, M, true, true);
+    }
+  return out;
 }
 
-const std::set<std::string>& tp_prefill_names() {
-  static const Names names = [] {
-    Names out;
-    const model::ModelDesc& h = model::qwen38();
-    const model::ModelDesc& d = model::tp_card_desc(h, model::TpCrossing::Folded);
-    const uint32_t H = d.hidden, G = PrefillScratchDims::kNormGroups, k = d.gdn_k_heads, v = d.gdn_v_heads,
-                   q = d.fa_q_heads, kv = d.fa_kv_heads;
-    // The unit's norm: layer 0's after the embedding, every later one the fold of both cards' halves.
-    out.insert(kernels::pf_embed_gather_variant(H));
-    out.insert(kernels::pf_res_fold_variant(H, 0, G));
-    out.insert(kernels::pf_norm_finish_variant(H, G, G));
-    out.insert(kernels::pf_tp_res_fold_variant(H, G));
-    out.insert(kernels::pf_norm_finish_quant_variant(H, G));   // the int8 walk's MLP norm
-    // The linears: the bf16 walk's dequantised slabs (both stores), the int8 walk's quantiser and requantiser.
-    for (LinearId id : {LinearId::QkvZ, LinearId::OutProj, LinearId::Qkv, LinearId::OProj, LinearId::GateUp,
-                        LinearId::Down}) {
-      const model::GemvShape& s = d.shape(id);
-      out.insert(kernels::pf_dequant_slab_variant(s.K, s.N, s.layout));
-      out.insert(kernels::pf_dequant_slab_variant(s.K, s.N, s.layout, true));
-      out.insert(kernels::pf_quant_had_variant(s.K));
-      out.insert(kernels::pf_requant_rot_variant(s.layout, s.K != int8_padded_k(s.K)));
-    }
-    // The GDN chunk at the card's 8 / 24 heads: the separate conv and l2norm, the four-launch chunk, the 16-column scan
-    // on bf16 o and its sub-group head (the one-card bundle's other forms are 16 / 48's).
-    out.insert(kernels::pf_ab_proj_variant(H));
-    out.insert(kernels::pf_gdn_conv_variant(k, v));
-    out.insert(kernels::pf_gdn_wy_variant(k, v));
-    out.insert(kernels::pf_gdn_scan_variant(k, v) + "_OB_V16");
-    out.insert(kernels::pf_gated_head_variant(k, v) + "_OB");
-    // The attention at 12 / 2: bf16 KV (the flash, or the split and its merge, then the gate) and int8 KV (the writer
-    // plain, with int8 q or with the chunk's own rows; the int8-score pair, the raw flash, the split in place or over
-    // the widened rows, the latter also reading its own rows; the gate).
-    out.insert(kernels::pf_attn_prep_q16_variant(q, kv));
-    out.insert(kernels::pf_flash_attn_variant(q, kv));
-    out.insert(kernels::pf_flash_attn_split_variant(q, kv));
-    out.insert(kernels::pf_flash_merge_variant(q, kv));
-    out.insert(kernels::pf_attn_variant(q, kv));
-    out.insert(kernels::pf_flash_attn_kv8_split_variant(q, kv));
-    for (bool own : {false, true}) {
-      out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, own));
-      out.insert(kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, own));
-    }
-    out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv));
-    out.insert(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv));
-    out.insert(kernels::pf_flash_attn_kv8_raw_variant(q, kv));
-    out.insert(kernels::pf_attn_gate_kv8_variant(q, kv));
-    // The MTP head's KV at its own shapes (step_tp_mtp_kv; its fc and q||k||v on the pf_gemm slabs).
-    out.insert(kernels::pf_norm_finish_strided_variant(h.hidden, G, G, 2 * h.hidden));
-    out.insert(kernels::pf_res_fold_zero_variant(h.hidden, G));
-    out.insert(kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads));
-    out.insert(kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads));
-    // a TpEngine with sequence slots: the writers and flash forms over a slot's KV pages (attn.h's paged twins), the
-    // head's writers too.
-    for (const std::string& n : {kernels::pf_attn_prep_q16_variant(q, kv), kernels::pf_flash_attn_variant(q, kv),
-                                 kernels::pf_flash_attn_split_variant(q, kv), kernels::pf_attn_prep_kv8_variant(q, kv),
-                                 kernels::pf_flash_attn_kv8_raw_variant(q, kv),
-                                 kernels::pf_flash_attn_kv8_split_variant(q, kv),
-                                 kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, false),
-                                 kernels::pf_attn_prep_kv8_i8s_variant(q, kv),
-                                 kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv),
-                                 kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads),
-                                 kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads)})
-      out.insert(kernels::kv_paged(n));
-    // The prompt's head (step_tp_head): the card's int8 half and tp.cl's argmax over it.
-    out.insert(kernels::gemv_i8w_variant(1, d.lm_int8.shape.K, d.lm_int8.shape.N));
-    for (uint32_t rank = 0; rank < model::kTpSize; ++rank)
-      out.insert(kernels::tp_argmax_variant(1, half_rows(d), half_used(d, rank), rank * half_rows(d)));
-    return out;
-  }();
-  return names;
+Names prefill_names(bool mrope) {
+  Names out;
+  const model::ModelDesc& h = model::qwen38();
+  const model::ModelDesc& d = model::tp_card_desc(h, model::TpCrossing::Folded);
+  const uint32_t H = d.hidden, G = PrefillScratchDims::kNormGroups, k = d.gdn_k_heads, v = d.gdn_v_heads,
+                 q = d.fa_q_heads, kv = d.fa_kv_heads;
+  // The unit's norm: layer 0's after the embedding, every later one the fold of both cards' halves.
+  out.insert(kernels::pf_embed_gather_variant(H));
+  out.insert(kernels::pf_res_fold_variant(H, 0, G));
+  out.insert(kernels::pf_norm_finish_variant(H, G, G));
+  out.insert(kernels::pf_tp_res_fold_variant(H, G));
+  out.insert(kernels::pf_norm_finish_quant_variant(H, G));   // the int8 walk's MLP norm
+  // The linears: the bf16 walk's dequantised slabs (both stores), the int8 walk's quantiser and requantiser.
+  for (LinearId id : {LinearId::QkvZ, LinearId::OutProj, LinearId::Qkv, LinearId::OProj, LinearId::GateUp,
+                      LinearId::Down}) {
+    const model::GemvShape& s = d.shape(id);
+    out.insert(kernels::pf_dequant_slab_variant(s.K, s.N, s.layout));
+    out.insert(kernels::pf_dequant_slab_variant(s.K, s.N, s.layout, true));
+    out.insert(kernels::pf_quant_had_variant(s.K));
+    out.insert(kernels::pf_requant_rot_variant(s.layout, s.K != int8_padded_k(s.K)));
+  }
+  // The GDN chunk at the card's 8 / 24 heads: the separate conv and l2norm, the four-launch chunk, the 16-column scan
+  // on bf16 o and its sub-group head (the one-card bundle's other forms are 16 / 48's).
+  out.insert(kernels::pf_ab_proj_variant(H));
+  out.insert(kernels::pf_gdn_conv_variant(k, v));
+  out.insert(kernels::pf_gdn_wy_variant(k, v));
+  out.insert(kernels::pf_gdn_scan_variant(k, v) + "_OB_V16");
+  out.insert(kernels::pf_gated_head_variant(k, v) + "_OB");
+  // The attention at 12 / 2: bf16 KV (the flash, or the split and its merge, then the gate) and int8 KV (the writer
+  // plain, with int8 q or with the chunk's own rows; the int8-score pair, the raw flash, the split in place or over
+  // the widened rows, the latter also reading its own rows; the gate).
+  out.insert(kernels::pf_attn_prep_q16_variant(q, kv, mrope));
+  out.insert(kernels::pf_flash_attn_variant(q, kv));
+  out.insert(kernels::pf_flash_attn_split_variant(q, kv));
+  out.insert(kernels::pf_flash_merge_variant(q, kv));
+  out.insert(kernels::pf_attn_variant(q, kv));
+  out.insert(kernels::pf_flash_attn_kv8_split_variant(q, kv));
+  for (bool own : {false, true}) {
+    out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, own, mrope));
+    out.insert(kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, own));
+  }
+  out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv, mrope));
+  out.insert(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv));
+  out.insert(kernels::pf_flash_attn_kv8_raw_variant(q, kv));
+  out.insert(kernels::pf_attn_gate_kv8_variant(q, kv));
+  // The MTP head's KV at its own shapes (step_tp_mtp_kv; its fc and q||k||v on the pf_gemm slabs).
+  out.insert(kernels::pf_norm_finish_strided_variant(h.hidden, G, G, 2 * h.hidden));
+  out.insert(kernels::pf_res_fold_zero_variant(h.hidden, G));
+  out.insert(kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads));
+  out.insert(kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads));
+  // a TpEngine with sequence slots: the writers and flash forms over a slot's KV pages (attn.h's paged twins), the
+  // head's writers too.
+  for (const std::string& n : {kernels::pf_attn_prep_q16_variant(q, kv, mrope), kernels::pf_flash_attn_variant(q, kv),
+                               kernels::pf_flash_attn_split_variant(q, kv),
+                               kernels::pf_attn_prep_kv8_variant(q, kv, false, mrope),
+                               kernels::pf_flash_attn_kv8_raw_variant(q, kv),
+                               kernels::pf_flash_attn_kv8_split_variant(q, kv),
+                               kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, false),
+                               kernels::pf_attn_prep_kv8_i8s_variant(q, kv, mrope),
+                               kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv),
+                               kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads),
+                               kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads)})
+    out.insert(kernels::kv_paged(n));
+  // The prompt's head (step_tp_head): the card's int8 half and tp.cl's argmax over it.
+  out.insert(kernels::gemv_i8w_variant(1, d.lm_int8.shape.K, d.lm_int8.shape.N));
+  for (uint32_t rank = 0; rank < model::kTpSize; ++rank)
+    out.insert(kernels::tp_argmax_variant(1, half_rows(d), half_used(d, rank), rank * half_rows(d)));
+  return out;
+}
+
+}  // namespace
+
+const std::set<std::string>& tp_decode_names(bool mrope) {
+  static const std::array<Names, 2> names = {decode_names(false), decode_names(true)};
+  return names[mrope];
+}
+
+const std::set<std::string>& tp_prefill_names(bool mrope) {
+  static const std::array<Names, 2> names = {prefill_names(false), prefill_names(true)};
+  return names[mrope];
 }
 
 }  // namespace runtime

@@ -21,6 +21,8 @@
 //   slot     the slot (its conv ring; rows of one slot are contiguous - a run)
 //   pend     the DEFERRED row build: the slot's Control::gdn_pend before the step (its committed rows the
 //            run replays first, and their parity); dst is then unused - no per-row state is written
+//   shift    the M-RoPE builds' (the _MR binaries) rotary position offset: the row is roped at pos + shift - the slot's
+//            request's runtime::PromptMedia::shift, the same for every row of a run (0: every other build ignores it)
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +42,8 @@ namespace runtime {
 struct BatchRow {
   uint32_t pos = 0, kv_base = 0, src = 0, dst = 0, slot = 0;
   uint32_t pend = 0;   // the slot's pending delta-net rows, count | parity << 8 (the deferred row build)
-  uint32_t pad[2] = {0, 0};
+  uint32_t pad[1] = {0};
+  int32_t shift = 0;   // the row's rotary position is pos + shift on every axis (BROW_SHIFT; 0 for text)
 };
 inline constexpr uint32_t kBatchRowWords = 8;
 static_assert(sizeof(BatchRow) == kBatchRowWords * 4, "a row is eight words");
@@ -86,6 +89,7 @@ struct RowRun {
   uint32_t slot = 0, pos = 0, rows = 1, src = 0;
   std::inplace_vector<uint32_t, DecodeScratchDims::kM> dst;
   uint32_t pend = 0;   // the slot's pending rows word (BatchRow::pend), the deferred row build
+  int32_t shift = 0;   // its request's rotary shift (BatchRow::shift)
 };
 using RowRuns = std::inplace_vector<RowRun, DecodeScratchDims::kWideRowsM>;   // a step's runs: one row each at least
 
@@ -153,6 +157,7 @@ inline RowTable make_rows(const BatchLayout& lay, const RowRuns& runs, bool defe
       r.dst = run.dst[j];
       r.slot = run.slot;
       r.pend = run.pend;
+      r.shift = run.shift;
       t.push_back(r);
     }
   }

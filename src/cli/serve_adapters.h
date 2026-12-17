@@ -193,6 +193,8 @@ struct EngineAdapter : server::EngineIface {
     first_host_ = false;
     eng.reset();
   }
+  // A request's images (runtime::Engine::set_media; reset() keeps them).
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { eng.set_media(std::move(m)); }
 
   // measurement hook. `src/server` is protected (it has no
   // "generation finished" callback in Deps), so the only place left to time

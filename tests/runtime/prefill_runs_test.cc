@@ -19,8 +19,12 @@
 //       bitwise its alone prefill at the same cuts.
 //   B5  a run ending at a block end (2,048) beside a run of 1,536: its slot's snapshot (state and KV) restored into
 //       another slot continues (a 500-id run and its head) bitwise as the alone prefill of the same cuts.
+// One engine of 4 sequences built with the vision tower (LoadedModel::mrope), 2,048-row chunks:
+//   B6  a call whose second run ends inside an image's last 4-token group is refused before any run takes pages: the
+//       pool's free pages and slot 0's position are what they were.
 // Without a proposer every pass's launches are step_pass_launches' (and the ending runs' head norms).
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +47,7 @@
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_drafter.h"
 #include "runtime/engine.h"
+#include "runtime/prompt_media.h"
 #include "runtime/prefill/step.h"
 #include "spec_judge.h"
 
@@ -71,11 +76,12 @@ struct Rig {
   l0::CmdList imm;
   l0::Mem host;
   uint32_t VU = 0;
-  Rig(l0::Context& c, const Options& o, uint32_t chunk_cap)
+  Rig(l0::Context& c, const Options& o, uint32_t chunk_cap, bool tower = false)
       : ctx(c), imm(l0::CmdList::immediate(c)), host(c, l0::MemKind::Host, size_t(160) << 20) {
     const uint32_t max_len = kPoolPages * runtime::kKvPage;
     const bool df = !o.dsnap.empty();
     loader::LoadedModel model = loader::load(ctx, o.snap, max_len, o.mtp && !df, loader::LmHeadForm::Int8);
+    model.mrope = tower;
     if (df) {
       const bool packed = loader::DFlashCheckpoint(o.dsnap).packed();
       loader::DFlashWeights w = loader::load_drafter(
@@ -367,6 +373,41 @@ bool b5(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
   }
   return same;
 }
+
+bool b6(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
+  Engine& e = *r.e;
+  for (uint32_t q = 0; q < 2; ++q) {
+    e.select(q);
+    e.set_media(nullptr);
+    e.reset();
+  }
+  // slot 1's image over tokens 100..161: it ends inside the group 160..163, so a prompt ending at 162 is refused
+  auto m = std::make_shared<runtime::PromptMedia>();
+  for (uint32_t t = 0; t < 162; ++t)
+    m->pos.push_back(t < 100 ? std::array<uint32_t, 3>{t, t, t}
+                             : std::array<uint32_t, 3>{100, 100 + (t - 100) / 8, 100 + (t - 100) % 8});
+  m->shift = 108 - 162;
+  e.select(1);
+  e.set_media(m);
+  const uint32_t free_before = e.pages_free();
+  const std::vector<uint32_t> a = cut(prompts[0], 0, 300), b = cut(prompts[1], 0, 162);
+  std::string why;
+  try {
+    pass(r, {{0, &a}, {1, &b}}, {true, true});
+  } catch (const std::exception& ex) {
+    why = ex.what();
+  }
+  e.select(0);
+  const uint32_t pos0 = e.pos(), held0 = e.pages_held(0), free_after = e.pages_free();
+  const bool ok = why.find("ends inside an image") != std::string::npos && free_after == free_before && held0 == 0 &&
+                  pos0 == 0;
+  std::printf("B6 slot 1's run ends inside an image: %s; free pages %u -> %u, slot 0 holds %u at pos %u - %s\n",
+              why.empty() ? "not refused" : why.c_str(), free_before, free_after, held0, pos0, ok ? "PASS" : "FAIL");
+  e.select(1);
+  e.set_media(nullptr);
+  e.reset();
+  return ok;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -416,6 +457,10 @@ int main(int argc, char** argv) {
     ok &= b2(r, prompts, 2, 1536);
     ok &= b2(r, prompts, 3, 1280);
     ok &= b5(r, prompts);
+  }
+  {
+    Rig r(ctx, o, 2048, /*tower=*/true);
+    ok &= b6(r, prompts);
   }
   std::printf("prefill_runs_test: %s\n", ok ? "PASS" : "FAIL");
   return spec_judge::exit_code(ok, "prefill_runs_test");

@@ -71,6 +71,7 @@ std::string rstrip(const std::string& s) {
 
 struct Pieces {
   std::vector<PromptPiece> out;
+  std::vector<std::string> images;   // the image parts' URLs, in the order of their pads
   void sp(const std::string& text) {
     if (!text.empty()) out.push_back({text, true});
   }
@@ -79,14 +80,21 @@ struct Pieces {
   }
 };
 
-// _render_content: text parts as data (the request path refused every media part before this).
+// _render_content: text parts as data, an image part as its markers around one pad (the request path brought every
+// image part to the image_url form and refused video and audio before this).
 void content(Pieces& p, const ojson& c) {
   if (c.is_null()) return;
   if (c.is_string()) return p.dt(c.get<std::string>());
   if (c.is_array()) {
     for (const ojson& part : c) {
-      if (part.is_string()) p.dt(part.get<std::string>());
-      else p.dt(part.value("text", std::string()));
+      if (part.is_string()) {
+        p.dt(part.get<std::string>());
+      } else if (part.contains("type") && part.at("type") == "image_url") {
+        p.sp("<|vision_start|><|image_pad|><|vision_end|>");
+        p.images.push_back(part.at("image_url").at("url").get<std::string>());
+      } else {
+        p.dt(part.value("text", std::string()));
+      }
     }
     return;
   }
@@ -216,16 +224,18 @@ void assistant(Pieces& p, const ojson& m) {
   p.sp("<|im_start|>assistant\n");
   Pieces block;
   content(block, m.value("content", ojson()));
-  // the content's outer whitespace (Python's str.strip), so a past turn re-encodes to the same ids
+  // the content's outer whitespace (Python's str.strip), so a past turn re-encodes to the same ids - each end up to
+  // the first image's markers
   for (PromptPiece& piece : block.out)
-    if (!(piece.text = lstrip(piece.text)).empty()) break;
+    if (piece.special || !(piece.text = lstrip(piece.text)).empty()) break;
   for (auto it = block.out.rbegin(); it != block.out.rend(); ++it)
-    if (!(it->text = rstrip(it->text)).empty()) break;
+    if (it->special || !(it->text = rstrip(it->text)).empty()) break;
   const ojson reasoning = m.contains("reasoning_content") ? m.at("reasoning_content") : m.value("reasoning", ojson());
   p.sp("<think>");
   p.dt(rstrip(lstrip(reasoning_text(reasoning))));
   p.sp("</think>");
-  for (PromptPiece& piece : block.out) p.dt(piece.text);
+  for (PromptPiece& piece : block.out) piece.special ? p.sp(piece.text) : p.dt(piece.text);
+  p.images.insert(p.images.end(), block.images.begin(), block.images.end());
   if (m.contains("tool_calls") && m.at("tool_calls").is_array())
     for (const ojson& tc : m.at("tool_calls")) tool_call(p, tc);
   p.sp("<|im_end|>");
@@ -270,7 +280,8 @@ Qwen4Controls qwen4_controls(const json& kwargs, const json& reasoning_effort) {
   return c;
 }
 
-std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools, const Qwen4Controls& controls) {
+std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools, const Qwen4Controls& controls,
+                                      std::vector<std::string>* images) {
   ojson msgs = ojson::array();
   for (ojson m : messages) {
     if (m.value("role", std::string()) == "developer") m["role"] = "system";
@@ -316,6 +327,7 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
   p.sp("<|im_start|>assistant\n");
   p.sp("<think>");
   if (controls.effort == "off") p.sp("</think>");
+  if (images) *images = std::move(p.images);
   return p.out;
 }
 

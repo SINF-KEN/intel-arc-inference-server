@@ -26,6 +26,7 @@
 #include <string>
 
 #include "kernels/inkling2_kernels.h"
+#include "runtime/inkling2/inkling2_media.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "runtime/prefill_chunks.h"
 
@@ -57,6 +58,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     e.ctrl_->n_active = 1;
   }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
+  for (auto& e : cards_) e->begin_media_stage(media_rows(e->media_.get(), base, end, D::hidden));
   // B70_PREFILL_PROFILE=2: every launch timed on each card, by its stage; a card's device span against the time inside
   // its kernels is what it waited (for the other card's rows, its copy engine, the chunk ahead).
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
@@ -299,7 +301,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
   std::array<std::vector<Part>, 2> parts;
   std::vector<uint32_t> base(runs.size());
   uint32_t fill[2] = {0, 0};
-  for (size_t k = 0; k < runs.size(); ++k) {
+  for (size_t k = 0; k < runs.size(); ++k) {   // every run checked and placed before any takes pages
     const Engine::PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
     for (size_t j = 0; j < k; ++j)
@@ -308,8 +310,6 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
     if (pending() != 0 || size_t(r.n) > max_len() - position()) bad("slot " + std::to_string(r.slot) + " has no room");
     for (uint32_t i = 0; i < r.n; ++i) contract_assert(r.ids[i] < D::vocab);
     base[k] = position();
-    prepare(base[k] + r.n, "prefill");
-    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + r.n);
     uint32_t pos = base[k], left = r.n;
     uint32_t a = std::min(left, lane_cap - fill[0]);
     if (a < left) a = a / 64 * 64;
@@ -325,6 +325,11 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       fill[1] += left;
     }
   }
+  for (size_t k = 0; k < runs.size(); ++k) {
+    select(runs[k].slot);
+    prepare(base[k] + runs[k].n, "prefill");
+    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + runs[k].n);
+  }
   const uint32_t n = parts[1].empty() ? 1 : 2;
   std::array<uint32_t*, 2> staging{};
   std::array<std::vector<std::vector<Engine::PassRun>>, 2> pass;   // [card][chunk]
@@ -339,10 +344,18 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       for (uint32_t r = 0; r < 2; ++r) {
         std::copy(runs[t.k].ids + (t.pos - base[t.k]), runs[t.k].ids + (t.pos - base[t.k]) + t.rows,
                   staging[r] + j * fill[0] + t.row0);
-        pass[r][j].push_back({t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_});
+        pass[r][j].push_back(
+            {t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_, cards_[r]->media_.get()});
       }
     }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
+  for (uint32_t r = 0; r < 2; ++r) {
+    uint64_t image_rows = 0;
+    for (const std::vector<Engine::PassRun>& chunk : pass[r])
+      for (const Engine::PassRun& p : chunk)
+        image_rows += media_rows(p.media, p.position, p.position + p.rows, D::hidden);
+    cards_[r]->begin_media_stage(image_rows);
+  }
   const uint32_t events = 4 * kCrossings * n;
   Engine& e0 = lead();
   if (!chunk_events_ || chunk_events_->size() < events)

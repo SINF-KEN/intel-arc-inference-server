@@ -105,6 +105,8 @@ void Engine::prepare_prefill() {
   uint32_t longest = 0;
   for (uint32_t q = 0; q < slots(); ++q) longest = std::max(longest, slot_len(q));
   if (!pf_) pf_.reset(new PrefillScratch(ctx_, buffers_.max_len, *model_.desc, cap, longest));
+  if (model_.mrope && !pf_media_)   // a vision tower: every chunk's rotary positions (the _MR writers' last argument)
+    pf_media_ = std::make_unique<prefill::MediaStage>(ctx_, pf_->chunk_cap(), model_.desc->hidden);
   if (kv_cache() == KvCache::Int8) pf_->kv8_raw_buffer();
   // without the MTP head, a prompt pass's ending runs keep their normed rows here (prefill_runs; the plan counts it)
   if (!mtp_ && !pf_own_.head_rows)
@@ -190,6 +192,14 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         std::to_string(max_len()) +
         " -- the KV cache and the RoPE table stop there. Start a new session with reset(), or"
         " load the model and the engine with a larger max_len.");
+  // a prompt that ends its media: the steps after it rope their token at p + shift, so the prompt's last tokens must be
+  // text after the last image (the chat template's assistant turn)
+  const PromptMedia* const pm = media();
+  if (const uint32_t end = base + uint32_t(ids.size());
+      pm && end >= pm->pos.size() && !qwen4exp::media_decodable(pm, end, end, model_.desc->hidden))
+    throw std::runtime_error(
+        "runtime::Engine::prefill: the prompt ends inside an image's tokens: end it with text (the chat template's "
+        "assistant turn)");
   need_pages(cur_, kv_write_from(cur_), base + uint32_t(ids.size()), "prefill");   // before a chunk writes
 
   prepare_prefill();
@@ -268,7 +278,15 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     control_->pos = base + uint32_t(off);
     control_->n_active = C;
     note_kv(base + uint32_t(off) + C);   // before the chunk writes, so a throw leaves it counted
+    prefill::ChunkMedia chunk_media;   // with a vision tower, the chunk's positions (a text request's: the index)
+    if (pf_media_) {
+      pf_media_->begin();
+      chunk_media = pf_media_->stage(pm, base + uint32_t(off), C);
+      pf_media_->upload(pfx_->cx);
+    }
     if (mtp_) {
+      // the head keeps index positions (its writers are the plain binaries, whatever the request's images shift): it
+      // only proposes drafts the target verifies
       const uint32_t pos = base + uint32_t(off);
       hctl_->pos = pos == 0 ? 0 : pos - 1;
       hctl_->n_active = prefill::mtp_kv_rows(pos, C);
@@ -286,7 +304,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     prefill::step_chunk(pfx_->cx, pfx_->kc, *pf_, model_, buffers_.max_len, control_,
                       base + uint32_t(off), C, persist_.gdn_state, persist_.conv_ring,
                       persist_.kv_k, persist_.kv_v, persist_.kv_lay, backend, q,
-                      drafter_ ? &df_taps : nullptr, slot);
+                      drafter_ ? &df_taps : nullptr, slot, pf_media_ ? &chunk_media : nullptr);
     if (mtp_)
       prefill::step_mtp_kv(pfx_->cx, pfx_->kc, *pf_, model_, hctl_, base + uint32_t(off), C, hid,
                            mtp_->kv_lay.at_base(mtp_->kv_lay.layer(mtp_->kv_k.ptr(), mtp_->kv_v.ptr(), 0),
@@ -336,7 +354,8 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     fail(std::to_string(runs.size()) + " runs (1 to " + std::to_string(kMaxPassRuns) + ")");
   if (block_hook_) fail("a block hook is set (each run ends at its snapshot point; the caller stores after the call)");
   const uint32_t cap = prefill_chunk_cap();
-  // Per run, what prefill() does before its first chunk, on the run's slot.
+  // Per run, what prefill() checks before its first chunk, on the run's slot: every run before any takes pages, so a
+  // refused call holds none.
   std::vector<uint32_t> base(runs.size()), row0(runs.size());
   uint32_t rows = 0;
   for (size_t k = 0; k < runs.size(); ++k) {
@@ -353,11 +372,17 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     if (size_t(base[k]) + r.n > size_t(max_len()))
       fail("slot " + std::to_string(r.slot) + ": pos " + std::to_string(base[k]) + " + " + std::to_string(r.n) +
            " ids exceeds its " + std::to_string(max_len()) + " positions");
-    need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the pass writes
+    if (const uint32_t end = base[k] + r.n; media() && end >= media()->pos.size() &&
+                                            !qwen4exp::media_decodable(media(), end, end, model_.desc->hidden))
+      fail("slot " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
     row0[k] = rows;
     rows += r.n;
   }
   if (rows > cap) fail(std::to_string(rows) + " rows exceed the chunk cap " + std::to_string(cap));
+  for (size_t k = 0; k < runs.size(); ++k) {   // each run's pages before the pass writes
+    select(runs[k].slot);
+    need_pages(cur_, kv_write_from(cur_), base[k] + runs[k].n, "prefill");
+  }
 
   prepare_prefill();
   const PrefillBackend backend = prefill_backend();
@@ -396,11 +421,14 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   std::vector<prefill::PrefillSlot> pslot(runs.size());
   std::vector<prefill::PrefillTaps> ptaps(runs.size());
   std::vector<prefill::PassRun> pass(runs.size());
+  std::vector<prefill::ChunkMedia> pmedia(runs.size());   // with a vision tower each run's, staged back to back
   std::vector<uint32_t> df_r0(runs.size(), 0);
+  if (pf_media_) pf_media_->begin();
   for (size_t k = 0; k < runs.size(); ++k) {
     const PrefillRunIn& r = runs[k];
     select(r.slot);
     std::memcpy(pf_->ids.as<uint32_t>() + row0[k], r.ids, size_t(r.n) * 4);
+    if (pf_media_) pmedia[k] = pf_media_->stage(media(), base[k], r.n, row0[k]);
     control_->pos = base[k];
     control_->n_active = r.n;
     note_kv(base[k] + r.n);   // before the pass writes, so a throw leaves it counted
@@ -426,8 +454,9 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
       ptaps[k].r0 = df_r0[k];
     }
     pass[k] = prefill::PassRun{row0[k], r.n, base[k], control_, slots() > 1 ? &pslot[k] : nullptr,
-                               drafter_ ? &ptaps[k] : nullptr};
+                               drafter_ ? &ptaps[k] : nullptr, pf_media_ ? &pmedia[k] : nullptr};
   }
+  if (pf_media_) pf_media_->upload(pfx_->cx);
   prefill::step_pass(pfx_->cx, pfx_->kc, *pf_, model_, buffers_.max_len, pass, persist_.gdn_state,
                      persist_.conv_ring, persist_.kv_k, persist_.kv_v, persist_.kv_lay, backend, q);
   // The ending runs' last rows normed before any run's head pass or projection writes the scratch: the MTP head's

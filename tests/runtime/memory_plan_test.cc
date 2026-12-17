@@ -46,13 +46,13 @@ void check_sizes_qwen38() {
   const model::ModelDesc& q = model::qwen38();
   // buffers_test's tables at max_len 16384, every field.
   const runtime::PersistentSizes p = runtime::PersistentDims::sizes(16384, q);
-  // the conv ring 32 deep, the scratch 16 rows (twice every row term below). Control 772 B.
-  CHECK_EQ(p.control, size_t{772});
+  // the conv ring 32 deep, the scratch 16 rows (twice every row term below). Control 832 B.
+  CHECK_EQ(p.control, size_t{832});
   CHECK_EQ(p.gdn_state, size_t{150994944});
   CHECK_EQ(p.conv_ring, size_t{31457280});
   CHECK_EQ(p.kv_k, size_t{536870912});
   CHECK_EQ(p.kv_v, size_t{536870912});
-  CHECK_EQ(p.total(), size_t{1240465536 + 644 + 15728640});
+  CHECK_EQ(p.total(), size_t{1240465600 + 640 + 15728640});
   // Decode attention v2's attn_part: [24][32][16][258] fp32 whatever max_len is, 12,681,216 B (16 rows;
   // 64 only on an engine that builds the deep verify lists, DecodeScratchDims::rows)
   // (the removed v1 strided every 64-position block: 50,724,864 B at 16384, at 8 rows).
@@ -82,9 +82,9 @@ void check_sizes_qwen38() {
   const runtime::MtpSizes m = runtime::MtpDims::sizes(16384, q);
   CHECK_EQ(m.gdn_spec, size_t{3} * 150994944);
   CHECK_EQ(m.kv_k, size_t{33554432});
-  // hh at 64 + 1 rows, hctl 772 B; the deferred GDN rows and the deep lists' chain scratch are Engine's own
+  // hh at 64 + 1 rows, hctl 832 B; the deferred GDN rows and the deep lists' chain scratch are Engine's own
   // (EngineSizes, no longer a `deep` term of MtpSizes without an MtpBuffers member)
-  CHECK_EQ(m.total(), size_t{523176064 + 81920 + 491520 + 644});
+  CHECK_EQ(m.total(), size_t{523176128 + 81920 + 491520 + 640});
   const runtime::EngineSizes e = runtime::EngineDims::sizes(q, runtime::KvCache::Bf16, 1, true, false);
   CHECK_EQ(e.gdn_pend + e.gdn_x + e.conv_x, size_t{103022592 + 150994944 + 47185920});
   // Qwen3.8's lists keep the rows pending: the engine's head buffers hold no GDN slot, and a snapshot stages in
@@ -137,14 +137,14 @@ void check_spec6_line() {
   const runtime::PrefillPath i8{true, PrefillBackend::L0Int8};   // measured on l0-int8, then the default
   const runtime::MemoryPlan p = runtime::plan(model::qwen38(), 131072, false, kQwenBf16Weights, i8);
   CHECK_EQ(runtime::plan(model::qwen38(), 131072, false, kQwenBf16Weights).decode_state,
-           size_t{590450624} - 405798912 + 6340608 + 39997376 + 516);   // + the ring and 16-row scratch (
-                                                                        // 28), Control 772 B
+           size_t{590450624} - 405798912 + 6340608 + 39997376 + 576);   // + the ring and 16-row scratch (
+                                                                        // 28), Control 832 B
   CHECK_EQ(p.rope, size_t{131072} * 256);
   CHECK_EQ(p.model, size_t{18116331520ull});   // the 16384 load re-tabled to 131072
   CHECK_EQ(p.kv, size_t{8589934592ull});
   // gdn_state + conv_ring + control + DecodeScratch with v2's attn_part.
-  CHECK_EQ(p.decode_state, size_t{150994944 + 31457280 + 772} + 2 * (68652864 - 50724864 + 6340608));
-  CHECK_EQ(p.decode_state, size_t{230990212});
+  CHECK_EQ(p.decode_state, size_t{150994944 + 31457280 + 832} + 2 * (68652864 - 50724864 + 6340608));
+  CHECK_EQ(p.decode_state, size_t{230990272});
   // l0-int8's short chunks walk the slab (lazy) - prefill scratch 0.700 -> 0.735 GB against the measured
   // line; int8 0.085 GB as measured (every prompt linear's column scales).
   CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120 + 8 * 5120 * 2);   // + a pass's 8 head rows

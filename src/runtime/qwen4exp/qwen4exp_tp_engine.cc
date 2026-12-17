@@ -24,6 +24,7 @@
 #include "model/qwen4exp.h"
 #include "runtime/prefill/profile.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_card.h"
 
@@ -176,7 +177,8 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     // (none for a dense model, whose MLP has no 16-row form). Not at Qwen4-35B-A3B's widths: a long prompt after a
     // request whose decode ran the 16-row list faulted card 0 at the start of its prompt pass (writes to unmapped
     // addresses, both cards lost; repeat request then a 31k prompt, 3 of 3), and passed 3 of 3 without the list.
-    wide_ = mtp && !model_.desc.dense() && &kernels::qwen4exp::shapes(d) != &kernels::qwen4exp::kQwen4Moe &&
+    wide_ = mtp && !model_.desc.dense() &&
+            !kernels::qwen4exp::is_set(kernels::qwen4exp::shapes(d), kernels::qwen4exp::kQwen4Moe) &&
             std::ifstream(kernels::path(kernels::qwen4exp::tp_wide_moe_cross_variant(0, kWideRows, kernels::qwen4exp::shapes(d)))).good();
     for (uint32_t r = 0; wide_ && r < 2; ++r) {
       Card& c = *q().cards[r];
@@ -469,6 +471,7 @@ void Qwen4ExpTpEngine::reset() {
   for (auto& c : q().cards) {
     c->buffers.zero(c->imm, q().kv_end);
     c->zero_own();   // the crossings' landings and counters, the state words, the draft Control
+    c->ctl->rope_shift = q().media ? q().media->shift : 0;   // the request's images outlive a reset
   }
   if (q().cpu) q().cpu->reset();
   if (pool_) {   // its pages back, each zeroed below the positions it wrote (before another request can take it)
@@ -616,8 +619,32 @@ void Qwen4ExpTpEngine::step_plain() {
     submit(&*q().cards[0]->step, &*q().cards[1]->step);
 }
 
+l0::Context& Qwen4ExpTpEngine::context(uint32_t card) const { return q().cards.at(card)->ctx; }
+
+void Qwen4ExpTpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (!m && !kernels::qwen4exp::shapes(model_.desc).mrope) return;
+  if (!kernels::qwen4exp::shapes(model_.desc).mrope)
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::set_media: " + model_.desc.name +
+                           " was loaded without a vision tower (Qwen4ExpDesc::mrope): its binaries take no images");
+  claim();
+  if (m) check_media(*m, model_.desc.hidden);
+  const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
+  for (uint32_t r = 0; r < 2; ++r) {
+    Card& c = *q().cards[r];
+    if (c.pending && !c.fence.wait_for(uint64_t(opt_.timeout_ms) * 1000000ull))
+      throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::set_media: card " + std::to_string(r) +
+                               "'s last step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
+    c.pending = false;
+  }
+  q().media = std::move(m);
+  for (auto& c : q().cards) c->ctl->rope_shift = q().media ? q().media->shift : 0;
+}
+
 void Qwen4ExpTpEngine::ingest(const std::vector<uint32_t>& ids) {
   claim();
+  // a step ropes its token at pos + shift and takes the table's row: a request's image tokens go through prefill()
+  if (!media_decodable(q().media.get(), pos(), pos() + uint32_t(ids.size()), model_.desc.hidden))
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::ingest: this request's image tokens go through prefill()");
   for (uint32_t id : ids) {
     for (auto& c : q().cards) c->ctl->n_active = 1;
     set_token(id);
@@ -1493,8 +1520,6 @@ struct Rebind {
   }
 };
 }  // namespace
-
-l0::Context& Qwen4ExpTpEngine::context() const { return q().cards[0]->ctx; }
 
 // group g's list on card r over the runs of `order` at `rows` rows each, `wide` (when in the set) at kDfRows (card 0's
 // taps the drafter's layers of every row, the group's 16 rows of the row taps; kAllRows all 32); `prof` a timestamp

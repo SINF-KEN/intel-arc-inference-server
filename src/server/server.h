@@ -11,6 +11,7 @@
 #include "server/adaptive_k.h"
 #include "server/chat_format.h"
 #include "server/deps.h"
+#include "server/images.h"
 #include "server/loop_guard.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
@@ -128,6 +129,17 @@ struct Options {
   // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
   // engine's own.
   uint32_t prefill_chunk = 0;
+  // the vision side (server/images.h) where b70-serve loads the model's vision tower (unless
+  // --vision off): a chat request's image parts are encoded and the engine given their rows and positions
+  // (EngineIface::set_media). Null: image parts are refused.
+  std::shared_ptr<VisionIface> vision;
+  // --limit-mm-per-prompt '{"image": N}' (vLLM's flag): the most images a request may hold; a request of more is
+  // refused (400) before any of them is read. 64: about the 60 screenshots of 1,920 x 1,080 the vision side keeps
+  // features for (an agent re-sends every earlier one each turn, and past that it encodes them all again every turn),
+  // the 71 such screenshots a one-card Qwen3.8-27B context holds with the tower (145,152 positions); a request of 64
+  // fresh images at the decoder's worst (a 100 MP progressive JPEG of 99 scans, ~6.5 s) is ~7 minutes of one thread's
+  // decode, outside the tower's lock and stopped when its client goes.
+  uint32_t image_limit = 64;
   // --metrics: GET /metrics, Prometheus text under vLLM's metric names (server/metrics.h). false: no route, nothing
   // recorded.
   bool metrics = false;
@@ -204,20 +216,34 @@ class Server {
   struct Impl;
   struct TextRouter;
 
-  // `gone` is the request's cancel signal - its client has hung up, or the server is stopping: checked before the
-  // prefill (ClientGone), at every snapshot point of the prompt pass (PrefixSession::begin's `cancelled`) and before
-  // every id (the request then stops as the scheduler's cancel does, its state kept for the prefix cache).
+  // `gone` is the request's cancel signal - its client has hung up, or the server is stopping: checked before each of
+  // its images and their tower runs and before the prefill (ClientGone), at every snapshot point of the prompt pass
+  // (PrefixSession::begin's `cancelled`) and before every id (the request then stops as the scheduler's cancel does,
+  // its state kept for the prefix cache).
   Outcome generate(const Request& r, const std::shared_ptr<SessionStore>& store,
                    const std::function<void(const Delta&)>& emit,
                    const std::function<bool()>& gone);
   // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
-  // text is encoded whole).
-  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces);
-  // the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
-  // request's deltas; `emit` returns false, or `gone` (polled while nothing arrives) true, when the client is gone (the
-  // request is then cancelled).
+  // text is encoded whole), and its image parts' URLs in `images` in the order of their pads. Image parts are refused
+  // (BadRequest) without a vision side.
+  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images);
+  // The encoded prompt's images read as far as their headers (VisionIface::probe, into `probes`), nothing decoded, and
+  // the prompt with each image's pad expanded to its tokens (/tokenize's ids). Refused (BadRequest) before any header
+  // is read for more images than --limit-mm-per-prompt, then for an image whose URL or header the vision side refuses
+  // (naming it), for images whose tokens leave the prompt no room in `max_len` for a generated token, and for a prompt
+  // whose pads are not one an image (its text holds the image token).
+  std::vector<uint32_t> probe_images(const std::vector<uint32_t>& ids, const std::vector<std::string>& images,
+                                     uint32_t max_len, std::vector<VisionIface::Probe>& probes);
+  // The encoded prompt with its images encoded and expanded (server/images.h) - after the request's admission: without
+  // images, `ids` as they are, no keys and no media. An image the vision side refuses is the request's 400, naming it;
+  // `gone` is asked before each image and before each tower run (ClientGone: the images after it are not encoded).
+  ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
+                          const std::vector<VisionIface::Probe>& probes, const std::function<bool()>& gone);
+  // the scheduler path - submit (throws BadRequest, or Busy when the queue is full: an image request before its images
+  // are decoded), then wait for the request's deltas; `emit` returns false, or `gone` (asked during its images, and
+  // polled while nothing arrives) true, when the client is gone (the request is then cancelled).
   struct BatchedRun;
-  std::shared_ptr<BatchedRun> submit_batched(const Request& r);
+  std::shared_ptr<BatchedRun> submit_batched(const Request& r, const std::function<bool()>& gone);
   Outcome wait_batched(BatchedRun& run, const std::function<bool(const Delta&)>& emit,
                        const std::function<bool()>& gone);
   void cancel_batched(BatchedRun& run);

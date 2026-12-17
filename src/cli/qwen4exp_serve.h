@@ -118,6 +118,9 @@ struct ServeArgs {
   bool spec_lookup = false;
   bool prefix_auto = true;
   uint32_t prefix_cache_gb = 0;
+  std::string vision_dir;                // --vision: the checkpoint whose tower and image processor run (empty: none)
+  uint32_t vision_max_pixels = 0;        // --vision-max-pixels
+  uint32_t vision_min_pixels = 0;        // --vision-min-pixels (0: the checkpoint's own)
   bool loads_head() const { return mtp_k > 0 || spec_lookup; }
 };
 

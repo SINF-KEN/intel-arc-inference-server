@@ -53,7 +53,7 @@ struct DiskMeta {
   uint64_t state_bytes = 0;      // the payload's state region (with the head image); 0 for a block
   uint64_t kv_bytes = 0;         // its KV region
   bool head = false;             // the state region ends with a head image
-  std::vector<uint32_t> ids;     // ids [begin, end), exact (full u32)
+  std::vector<uint32_t> ids;     // ids [begin, end), exact (full u32: an image position's key may be >= 2^31)
 };
 
 // A fast 64-bit checksum (several independent lanes; about the memory's speed). Not cryptographic: it catches a

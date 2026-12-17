@@ -15,6 +15,9 @@
 //   preserve_thinking  chat_template_kwargs.preserve_thinking (default true, the release's): false drops the
 //                      reasoning of every assistant turn before the last user turn.
 //   the generation     "<|im_start|>assistant\n<think>" (no newline after it; "<think></think>" with effort off).
+//   images             an image part (server::parse_request's form, {"type": "image_url", "image_url": {"url": ...}})
+//                      is the special piece "<|vision_start|><|image_pad|><|vision_end|>" in any role's content; one
+//                      pad an image, expanded to the image's tokens after the encode (server/images.h).
 
 #include <cstdint>
 #include <string>
@@ -37,9 +40,10 @@ struct Qwen4Controls {
 Qwen4Controls qwen4_controls(const nlohmann::json& kwargs, const nlohmann::json& reasoning_effort);
 
 // The prompt's pieces for `messages` and `tools` (the request's, in their own key order), ending with the generation
-// prompt. Throws std::invalid_argument where the release's encoder raises.
+// prompt. Throws std::invalid_argument where the release's encoder raises. `images`: the URLs of the image parts in
+// the order their pads appear in the prompt (the tool results reordered, as the release's processor harvests them).
 std::vector<PromptPiece> qwen4_prompt(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
-                                      const Qwen4Controls& controls);
+                                      const Qwen4Controls& controls, std::vector<std::string>* images = nullptr);
 
 // The ids of a prompt in pieces: each special piece through tok.encode(text, false) (the added tokens matched), each
 // other through tok.encode_plain(text), joined. With `memo` (the serial server's prompts, one at a time), the ids of the

@@ -90,14 +90,42 @@ int main() {
   CHECK_EQ(r.sampling.top_k, 40U);
   CHECK_NEAR(r.sampling.top_p, 0.95, 1e-6);
 
-  // a text-bearing part of another type (input_text) is still a text part; only media parts are refused.
+  // a text-bearing part of another type (input_text) is still a text part; video and audio parts are refused.
   {
     nlohmann::json parts = chat_request();
     parts["messages"][0]["content"] = nlohmann::json::array({{{"type", "input_text"}, {"text", "hi"}}, {{"text", "x"}}});
     CHECK(!rejects(parts.dump(), true));
-    for (const char* media : {"image_url", "image", "input_image", "video", "video_url", "input_audio", "audio"}) {
+    for (const char* media : {"video", "video_url", "input_audio", "audio"}) {
       parts["messages"][0]["content"] = nlohmann::json::array({{{"type", media}, {media, {{"url", "x"}}}}});
       CHECK(rejects(parts.dump(), true));
+    }
+  }
+  // an image part in each of its clients' forms comes out as {"type": "image_url", "image_url": {"url": ...}}, between
+  // the text parts as sent; one without a string URL is refused
+  {
+    const nlohmann::json forms = nlohmann::json::array(
+        {{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}, {"detail", "auto"}}}},
+         {{"type", "image_url"}, {"image_url", "data:image/png;base64,AA=="}},
+         {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}},
+         {{"type", "image"}, {"image", "data:image/png;base64,AA=="}},
+         {{"type", "image"}, {"url", "data:image/png;base64,AA=="}},
+         {{"type", "image"}, {"base64", "data:image/png;base64,AA=="}}});
+    for (const nlohmann::json& form : forms) {
+      nlohmann::json body = chat_request();
+      body["messages"][0]["content"] = nlohmann::json::array({{{"type", "text"}, {"text", "a"}}, form,
+                                                              {{"type", "text"}, {"text", "b"}}});
+      const server::Request r = server::parse_request(body.dump(), true);
+      const nlohmann::ordered_json& c = r.messages[0].at("content");
+      CHECK_EQ(c.size(), size_t(3));
+      CHECK_EQ(c[1].dump(), std::string(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}})"));
+      CHECK_EQ(c[2].at("text").get<std::string>(), std::string("b"));
+    }
+    for (const nlohmann::json& bad : {nlohmann::json{{"type", "image_url"}}, nlohmann::json{{"type", "image"}},
+                                      nlohmann::json{{"type", "image_url"}, {"image_url", {{"url", 5}}}},
+                                      nlohmann::json{{"type", "input_image"}, {"image_url", {{"detail", "low"}}}}}) {
+      nlohmann::json body = chat_request();
+      body["messages"][0]["content"] = nlohmann::json::array({bad});
+      CHECK(rejects(body.dump(), true));
     }
   }
 
@@ -222,6 +250,10 @@ int main() {
   CHECK_EQ(error.at("error").at("type"), std::string("invalid_request_error"));
   CHECK(error.at("error").at("param").is_null());
   CHECK(error.at("error").at("code").is_null());
+  // a message that is not valid UTF-8 (a quote that ends inside a character) still makes a body, the bad byte replaced
+  const nlohmann::json bad_utf8 =
+      nlohmann::json::parse(server::error_body("got \"data:\xc3\"", "invalid_request_error"));
+  CHECK_EQ(bad_utf8.at("error").at("message"), std::string("got \"data:\xef\xbf\xbd\""));
 
   // Every refusal's text, odd values that are accepted, and every body's bytes - pinned before the request, the response
   // and the stream chunks moved to structs mapped by reflection (server/json_struct.h).
@@ -241,10 +273,13 @@ int main() {
            {R"({"messages":[{"content":"x"}]})", true, "message role must be a string"},
            {R"({"messages":[{"role":"user"}]})", true, "content must be a string"},
            {R"({"messages":[{"role":"user","content":5}]})", true, "content must be a string"},
-           {R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})", true, "content parts must be text parts"},
+           {R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})", true,
+            "content parts must be text or image parts"},
            {R"({"messages":[{"role":"user","content":[{"type":"image_url","text":"x"}]}]})", true,
-            "content part of type 'image_url' is refused: this server serves text only - the vision encoder (images, "
-            "video) and any audio encoder are not loaded"},
+            "content part of type 'image_url' holds no image_url"},
+           {R"({"messages":[{"role":"user","content":[{"type":"video_url","text":"x"}]}]})", true,
+            "content part of type 'video_url' is refused: this server takes text and images - no video or audio "
+            "encoder is loaded"},
            {R"({"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"[1]"}}]}]})",
             true, "tool call arguments must be a JSON object (or a JSON string holding one): the call 'f' (id 'c1')"},
            {R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":[]})", true,
@@ -598,16 +633,17 @@ int main() {
              std::string(R"({"enable_thinking":false,"reasoning_effort":"none"})"));
     CHECK_EQ(server::request_template_kwargs(ink, {{"enable_thinking", false}}, "high").dump(),
              std::string(R"({"enable_thinking":false,"reasoning_effort":"high"})"));
-    // Its image and audio parts are refused before the template (no encoder is loaded), by the shared media rule.
-    for (const char* type : {"image_url", "input_audio"}) {
+    // Its audio parts are refused before the template (no encoder is loaded), by the shared media rule; its image
+    // parts reach the server, which encodes them with its vision tower or refuses them without one
+    // (images_server_test).
+    {
       bool refused = false;
       try {
-        (void)server::parse_request(std::string(R"({"messages":[{"role":"user","content":[{"type":")") + type +
-                                        R"(","text":"x"}]}],"reasoning_effort":"low"})",
-                                    true);
+        (void)server::parse_request(
+            R"({"messages":[{"role":"user","content":[{"type":"input_audio","text":"x"}]}],"reasoning_effort":"low"})",
+            true);
       } catch (const server::BadRequest& e) {
-        refused = std::string(e.what()).find(std::string("content part of type '") + type + "' is refused") !=
-                  std::string::npos;
+        refused = std::string(e.what()).find("content part of type 'input_audio' is refused") != std::string::npos;
       }
       CHECK(refused);
     }

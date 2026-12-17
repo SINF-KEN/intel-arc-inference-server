@@ -45,6 +45,10 @@ not part of the text model (the MTP head is qwen4exp_mtp.py).
                         (the int8 KV cache's flips against bf16 KV beside an fp32-attention control, cmd_kv8)
     qwen4exp_ref.py trace <snapshot> --source NAME:IDS [...] [--opencode DIR] --out <dir> [--layers N]
     qwen4exp_ref.py hfcheck <snapshot> --layers N [--prompt <ids>] [--n 2100] [--gen 4]
+    qwen4exp_ref.py image <snapshot> --image <file> [...] --question TEXT --out <p>.json [--gen 8] [--dtype bf16|fp32]
+                        (one chat request, thinking off: the images then the question, the pads expanded to the
+                        features of the vision tower in --dtype, M-RoPE positions as transformers computes them;
+                        greedy, each token's top 5 logits and the first-second margin)
     qwen4exp_ref.py facts <snapshot> [--qwen38-tokenizer FILE]
 
 `run`'s golden layout (bf16 activations are the rows from `act_row0`, metadata, to the end; logits from
@@ -1144,11 +1148,13 @@ def read_ids(path: str) -> list[int]:
 @torch.no_grad()
 def forward_chunks(model, ids: list[int], chunk: int, cache=None, rec: "Recorder | None" = None,
                    on_logits=None, logits_to_keep: int = 0, route_replay=None, pos0: int | None = None,
-                   after_chunk=None):
+                   after_chunk=None, embeds: "torch.Tensor | None" = None, positions: "torch.Tensor | None" = None):
     """model(input_ids=chunk, cache=cache) over `ids` in chunks (whole when chunk <= 0): the
     reference's prefill. on_logits(row0, logits bf16 [c][V]) sees every chunk's logits. Returns the cache.
     pos0: the absolute position of ids[0] when it is not the cache's length (a run resumed from a checkpoint);
-    after_chunk(cache, next position) runs after each chunk."""
+    after_chunk(cache, next position) runs after each chunk.
+    embeds [1][len(ids)][H] / positions [3][1][len(ids)]: an image prompt's input rows (the image features in place
+    of the pads' embeddings) and its M-RoPE positions; `ids` are then the n-gram ids, the pads included."""
     pos = pos0 if pos0 is not None else 0 if cache is None else cache.get_seq_length()
     if not ids:   # a run resumed from a checkpoint taken after the prompt's last id
         return cache
@@ -1159,8 +1165,11 @@ def forward_chunks(model, ids: list[int], chunk: int, cache=None, rec: "Recorder
             rec.base[rec.key] = pos + a
         if route_replay is not None:
             route_replay.row0 = pos + a
-        out = model(input_ids=torch.tensor([part], device=model.model.embed_tokens.weight.device), cache=cache,
-                    use_cache=True, logits_to_keep=logits_to_keep)
+        dev = model.model.embed_tokens.weight.device
+        feed = ({"input_ids": torch.tensor([part], device=dev)} if embeds is None else
+                {"inputs_embeds": embeds[:, a:a + c], "position_ids": positions[:, :, a:a + c],
+                 "ple_input_ids": torch.tensor([part], device=dev)})
+        out = model(**feed, cache=cache, use_cache=True, logits_to_keep=logits_to_keep)
         cache = out.cache
         if on_logits is not None:
             on_logits(pos + a + len(part) - out.logits.shape[1], out.logits[0])
@@ -1564,6 +1573,125 @@ def ple_source(snapshot: str, spec: str) -> str:
     if spec.startswith("int8:"):
         return spec
     die(f"--ple {spec}: bf16, bf16:<snapshot> or int8:<dir>")
+
+
+# ------------------------------------------------------------------------------------------------
+# image prompts
+
+def image_pixels(snapshot: str, raw: dict, images, min_pixels: int, max_pixels: int):
+    """PIL images -> (pixel_values [patches][1536], image_grid_thw [n][3]): the Qwen2VL processor with the
+    checkpoint's patch / merge / mean / std and the size limits the server runs (b70-serve --vision-max-pixels)."""
+    from transformers import Qwen2VLImageProcessor
+    v = raw["vision_config"]
+    path = os.path.join(snapshot, "preprocessor_config.json")
+    pre = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    proc = Qwen2VLImageProcessor(patch_size=v["patch_size"], temporal_patch_size=v["temporal_patch_size"],
+                                 merge_size=v["spatial_merge_size"], image_mean=pre.get("image_mean", [0.5] * 3),
+                                 image_std=pre.get("image_std", [0.5] * 3),
+                                 size={"shortest_edge": min_pixels, "longest_edge": max_pixels})
+    out = proc(images, return_tensors="pt")
+    return out["pixel_values"], out["image_grid_thw"]
+
+
+@torch.no_grad()
+def image_features(snapshot: str, raw: dict, pixel_values: torch.Tensor, grid_thw: torch.Tensor, dtype: torch.dtype):
+    """The family's vision tower (sdpa attention) over the snapshot's model.visual.* weights, weights and
+    activations in `dtype` (bf16 as the served model runs it): the merged features [sum(grid) / 4][out_hidden]."""
+    cfg_mod = importlib.import_module(f"transformers.models.{FAMILY}.configuration_{FAMILY}")
+    vcfg = getattr(cfg_mod, FAMILIES[FAMILY] + "VisionConfig")(**raw["vision_config"])
+    vcfg._attn_implementation = "sdpa"
+    tower = getattr(mq(), FAMILIES[FAMILY] + "VisionModel")(vcfg).eval()
+    state = _load("qwen4_vision_ref").load_visual_state(snapshot)
+    tower.load_state_dict({k: v.float() for k, v in state.items()}, strict=True)
+    for p in tower.parameters():   # not tower.to(dtype): from_pretrained keeps the rotary frequencies fp32
+        p.data = p.data.to(dtype)
+    return tower(pixel_values.to(dtype), grid_thw=grid_thw).pooler_output
+
+
+@torch.no_grad()
+def image_prompt_inputs(model, raw: dict, ids: list[int], feats: torch.Tensor, grids: torch.Tensor):
+    """What the conditional model's forward feeds its text model for a prompt whose image pads are expanded: the
+    embeddings with the image features in the pads' rows [1][T][H], and the 3-axis position ids [3][1][T] that
+    compute_3d_position_ids gives; also the rope delta (the next token's position is its index plus this)."""
+    cfg_mod = importlib.import_module(f"transformers.models.{FAMILY}.configuration_{FAMILY}")
+    cfg = getattr(cfg_mod, FAMILIES[FAMILY] + "Config")(**{k: v for k, v in raw.items() if k != "quantization_config"})
+    with torch.device("meta"):
+        shell = Q("Model")(cfg)
+    x = torch.tensor([ids])
+    pads = x == cfg.image_token_id
+    embeds = model.model.embed_tokens(x)
+    embeds = embeds.masked_scatter(pads.unsqueeze(-1), feats.to(embeds.dtype))
+    positions = shell.compute_3d_position_ids(input_ids=x, inputs_embeds=embeds, image_grid_thw=grids,
+                                              mm_token_type_ids=pads.int())
+    return embeds, positions, int(shell.rope_deltas[0, 0])
+
+
+@torch.no_grad()
+def greedy_image(model, ids: list[int], embeds: torch.Tensor, positions: torch.Tensor, delta: int, gen: int,
+                 chunk: int = 0, stop=(), force: list[int] | None = None):
+    """The prompt's prefill, then up to `gen` tokens (greedy, or `force`'s), ending after one of `stop`. Returns
+    (tokens, logits): the f32 logits [len(tokens)][V] each token was chosen from."""
+    last = []
+    cache = forward_chunks(model, ids, chunk, embeds=embeds, positions=positions, logits_to_keep=1,
+                           on_logits=lambda _r0, lg: last.append(lg[-1].float()))
+    rows, tokens = [last[-1]], []
+    for step in range(gen):
+        nxt = force[step] if force is not None else int(rows[-1].argmax())
+        tokens.append(nxt)
+        if nxt in stop or step + 1 == gen:
+            break
+        pos = torch.full((3, 1, 1), cache.get_seq_length() + delta)
+        out = model(input_ids=torch.tensor([[nxt]]), position_ids=pos, cache=cache, use_cache=True)
+        cache = out.cache
+        rows.append(out.logits[0, -1].float())
+    return tokens, torch.stack(rows)
+
+
+def cmd_image(a) -> None:
+    from PIL import Image
+    from transformers import PreTrainedTokenizerFast
+    t0 = time.time()
+    torch.manual_seed(0)
+    dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype]
+    tc = text_config(a.snapshot, a.layers, a.experts, dtype=dtype)
+    require_cacheable(tc)
+    raw = read_config(a.snapshot)
+    tok = PreTrainedTokenizerFast(tokenizer_file=a.tokenizer or os.path.join(a.snapshot, "tokenizer.json"))
+    template = open(os.path.join(a.snapshot, "chat_template.jinja"), encoding="utf-8").read()
+    content = [{"type": "image"} for _ in a.image] + [{"type": "text", "text": a.question}]
+    text = tok.apply_chat_template([{"role": "user", "content": content}], chat_template=template, tokenize=False,
+                                   add_generation_prompt=True, enable_thinking=False)
+    pixels, grids = image_pixels(a.snapshot, raw, [Image.open(p).convert("RGB") for p in a.image], a.min_pixels,
+                                 a.max_pixels)
+    merged = (grids.prod(-1) // raw["vision_config"]["spatial_merge_size"] ** 2).tolist()
+    pad, ids = raw["image_token_id"], []
+    for t in tok(text, add_special_tokens=False)["input_ids"]:
+        ids += [pad] * merged.pop(0) if t == pad else [t]
+    if merged:
+        die(f"the chat template rendered fewer image pads than the {len(a.image)} images")
+    feats = image_features(a.snapshot, raw, pixels, grids, dtype)
+    print(f"{len(ids)} prompt ids, images {[tuple(g) for g in grids.tolist()]} -> {len(feats)} features; "
+          f"vision {time.time() - t0:.1f}s", flush=True)
+    ple = ple_table(ple_source(a.snapshot, a.ple), tc)
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple)
+    embeds, positions, delta = image_prompt_inputs(model, raw, ids, feats, grids)
+    eos = tc.eos_token_id if isinstance(tc.eos_token_id, list) else [tc.eos_token_id]
+    t1 = time.time()
+    tokens, logits = greedy_image(model, ids, embeds, positions, delta, a.gen, auto_chunk(len(ids), a.chunk),
+                                  stop=[tok.convert_tokens_to_ids("<|im_end|>")] + eos)
+    print(f"prompt and {len(tokens)} tokens {time.time() - t1:.1f}s ({lazy.filled} expert dequants)", flush=True)
+    steps = []
+    for tk, row in zip(tokens, logits):
+        top = row.topk(5)
+        steps.append({"token": tk, "text": tok.decode([tk]), "margin": float(top.values[0] - top.values[1]),
+                      "top5": [{"id": i, "text": tok.decode([i]), "logit": float(v)}
+                               for v, i in zip(top.values.tolist(), top.indices.tolist())]})
+        print(f"  {tok.decode([tk])!r:>10} margin {steps[-1]['margin']:.3f}  "
+              + "  ".join(f"{tok.decode([i])!r} {v:.2f}" for v, i in zip(top.values.tolist(), top.indices.tolist())))
+    print(f"answer: {tok.decode(tokens)!r}")
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump({"images": a.image, "question": a.question, "dtype": a.dtype, "grids": grids.tolist(),
+                   "prompt_ids": len(ids), "answer": tok.decode(tokens), "steps": steps}, f, indent=1)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -2030,6 +2158,16 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--bf16", action="append", default=[], metavar="GROUP[:A-B]",
                     help="an int4 export's group (shared, routed, qsa, gdn, all) in layers A..B read bf16 from --bf16-from")
     fo.add_argument("--bf16-from", help="the bf16 original snapshot for --bf16")
+    im = sub.add_parser("image")
+    common(im)
+    im.add_argument("--image", action="append", required=True, help="an image file; every one is in the one request")
+    im.add_argument("--question", required=True)
+    im.add_argument("--out", required=True, help="the answer's per-token top 5 as json")
+    im.add_argument("--gen", type=int, default=8)
+    im.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
+    im.add_argument("--tokenizer", help="tokenizer.json (default: the snapshot's)")
+    im.add_argument("--min-pixels", type=int, default=65536, help="the processor's limits as b70-serve runs them")
+    im.add_argument("--max-pixels", type=int, default=4194304)
     f = sub.add_parser("facts")
     f.add_argument("snapshot")
     f.add_argument("--qwen38-tokenizer")
@@ -2047,7 +2185,8 @@ def main() -> None:
     if getattr(a, "device", "cpu") == "cpu":
         _cl_mod.hold()   # one CPU reference job at a time: refuse beside another
     cpu_bf16.install(a.exact_bf16_gemm)
-    {"forced": cmd_forced, "run": cmd_run, "ppl": cmd_ppl, "kv8": cmd_kv8, "hfcheck": cmd_hfcheck, "trace": cmd_trace, "facts": cmd_facts}[a.cmd](a)
+    {"forced": cmd_forced, "run": cmd_run, "ppl": cmd_ppl, "kv8": cmd_kv8, "hfcheck": cmd_hfcheck, "image": cmd_image,
+     "trace": cmd_trace, "facts": cmd_facts}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,10 @@ struct BatchEngineIface {
   virtual uint32_t slot_max_len(uint32_t /*slot*/) { return max_len(); }
   virtual uint32_t pos(uint32_t slot) = 0;   // ids the slot's session holds
   virtual void reset(uint32_t slot) = 0;     // empty the slot (pos 0, nothing pending)
+  // the slot's request's images: EngineIface::set_media per slot (reset(slot) keeps them)
+  virtual void set_media(uint32_t /*slot*/, std::shared_ptr<const runtime::PromptMedia>) {
+    throw std::logic_error("BatchEngineIface: this engine takes no images");
+  }
   // POST /v1/control/reset and /v1/control/reconfigure, with no request running and the scheduler stopped: every slot
   // back to the state the load left (the default: each slot emptied, EngineIface::reset_to_load's twin). An engine
   // that reads its cards' settings once (cli::ReplicaEngine) reads them again: a reconfigure may have switched their

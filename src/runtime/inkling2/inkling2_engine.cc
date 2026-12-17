@@ -17,6 +17,7 @@
 #include "loader/lm_head_int8.h"
 #include "runtime/dflash/dflash_control.h"
 #include "runtime/dflash/dflash_sizes.h"
+#include "runtime/inkling2/inkling2_media.h"
 
 namespace runtime::inkling2 {
 namespace {
@@ -127,6 +128,12 @@ void Engine::swap_seq(Seq& q) {
   std::swap(prefill_logits_, q.prefill_logits);
   std::swap(row_run_, q.row_run);
   std::swap(block_hook_, q.block_hook);
+  std::swap(media_, q.media);
+}
+
+void Engine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m) check_media(*m, D::hidden);
+  media_ = std::move(m);
 }
 
 void Engine::select(uint32_t slot) {

@@ -156,6 +156,24 @@ inline uint key_slot(__global const uint* restrict pages, uint b) {
 #endif
 
 #include "bf16.h"
+// -DMROPE (Qwen4's M-RoPE, mrope.h): the decode, verify and wide forms rope row p at p + Control::rope_shift; the
+// prompt pass's (MROPE_ROWS) reads each frequency's position from the last argument `rpos`, u32 [pos % BLK + C][3]
+// from the group start before the chunk. Unset, ROPE_ARG is the table row of position p and the source below is byte
+// for byte what it was.
+#ifdef MROPE
+#include "mrope.h"
+#if MROPE_BLK != BLK
+#error "q4_qsa: MROPE_BLK is the indexer's block"
+#endif
+#define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#else
+#define ROPE_P(p) p
+#endif
+#ifdef MROPE_ROWS
+#define ROPE_ARG(rope, p, row) rope, rpos + (size_t)(row) * 3
+#else
+#define ROPE_ARG(rope, p, row) rope + (size_t)ROPE_P(p) * 2 * ROT_HALF
+#endif
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
 inline uint n_rows(__global const uint* restrict ctrl) {
   const uint n = ctrl[CTRL_NACT];
@@ -179,7 +197,11 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 // The 128-lane head norm and torch's bf16 RoPE of one head held in v (lane i: v[i] = x_i, bf16 values) at the
 // table row cs ([2][32] cos then sin, fp32): returns lane i's output (bf16 value).
 inline float norm_rope(__local float* v, __local float* red, float x, __global const float* restrict w,
+#ifdef MROPE_ROWS
+                       __global const float* restrict rope, __global const uint* restrict p3, uint i) {
+#else
                        __global const float* restrict cs, uint i) {
+#endif
   red[i] = x * x;
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = WG_PREP / 2; stride > 0; stride >>= 1) {
@@ -192,6 +214,9 @@ inline float norm_rope(__local float* v, __local float* red, float x, __global c
   float o = v[i];
   if (i < 2 * ROT_HALF) {
     const uint ii = i % ROT_HALF;
+#ifdef MROPE_ROWS
+    __global const float* restrict cs = rope + (size_t)p3[mrope_axis(ii)] * 2 * ROT_HALF;
+#endif
     const float c = rf(cs[ii]), s = rf(cs[ROT_HALF + ii]);
     const float rot = i < ROT_HALF ? -v[i + ROT_HALF] : v[i - ROT_HALF];
     o = rf(rf(v[i] * c) + rf(rot * s));
@@ -254,6 +279,9 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #ifdef RUNS
                           RUNS_CTRL_ARGS RUNS_PTRS(__global ushort* restrict, tail) RUNS_PAGES_ARGS RUNS_TABLE_ARGS
 #endif
+#ifdef MROPE_ROWS
+                          , __global const uint* restrict rpos
+#endif
                           ) {
   const uint h = get_group_id(0);
   const uint i = get_local_id(0);
@@ -275,7 +303,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
   if (h < IDX_HEADS) {
     const float x = rf(idx_f32[(size_t)m * IDX_LD + h * IDX_DIM + i]);
 #ifdef QSA_I4H
-    const float o = norm_rope(v, red, x, small + IDX_QNORM_OFF, rope + (size_t)p * 2 * ROT_HALF, i);
+    const float o = norm_rope(v, red, x, small + IDX_QNORM_OFF, ROPE_ARG(rope, p, (pos % BLK) + m), i);
     __global uchar* restrict row = (__global uchar*)idx_q + (size_t)m * I4_ROW_BYTES;
 #if IDX_DIM == 128
     i4_pack(v, red, o, i, row + h * I4_NIB, (__global float*)(row + IDX_HEADS * I4_NIB) + h * 2);
@@ -284,7 +312,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #endif
 #else
     idx_q[((size_t)m * IDX_HEADS + h) * IDX_DIM + i] =
-        norm_rope(v, red, x, small + IDX_QNORM_OFF, rope + (size_t)p * 2 * ROT_HALF, i);
+        norm_rope(v, red, x, small + IDX_QNORM_OFF, ROPE_ARG(rope, p, (pos % BLK) + m), i);
 #endif
     return;
   }
@@ -298,7 +326,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
                        : bf16f(tail[(size_t)(q % TAIL) * IDX_DIM + i]);
     }
     const float mean = rf((((k4[0] + k4[1]) + k4[2]) + k4[3]) / 4.0f);
-    const float o = norm_rope(v, red, mean, small + IDX_KNORM_OFF, rope + (size_t)(b * BLK) * 2 * ROT_HALF, i);
+    const float o = norm_rope(v, red, mean, small + IDX_KNORM_OFF, ROPE_ARG(rope, (b * BLK), b * BLK - pos + pos % BLK), i);
 #if defined(QSA_I4H) && defined(KV_PAGED)
     __global uchar* restrict slot = (__global uchar*)idx_keys + (size_t)key_slot(pages, b) * I4_KEY_BYTES;
     i4_pack(v, red, o, i, slot, (__global float*)(slot + I4_NIB));

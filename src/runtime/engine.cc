@@ -11,6 +11,7 @@
 
 #include "kernels/kernels.h"
 #include "model/qwen35.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 
 namespace runtime {
 namespace {
@@ -371,6 +372,7 @@ void Engine::zero_slot() {
   const uint32_t written = s.control->pos + kKvAhead;
   const size_t state = persist_.gdn_state.size();
   imm_.fill(s.control, 0u, sizeof(Control));
+  s.control->rope_shift = s.media ? s.media->shift : 0;   // the request's images outlive a reset
   imm_.fill(s.state0, 0u, state);
   imm_.fill(s.ring, 0u, persist_.conv_ring.size());
   if (mtp_) {
@@ -544,6 +546,7 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
     const uint32_t live = s.control->gdn_live;
     x.src = gdn_index(r.slot, live);
     x.pend = defer ? s.control->gdn_pend : 0;
+    x.shift = s.media ? s.media->shift : 0;   // the rows rope at pos + the request's shift (the _MR row builds)
     for (uint32_t j = 0; j <= r.k; ++j)   // verify()'s; unused by the deferred build
       x.dst.push_back(defer ? x.src : gdn_index(r.slot, (live + j) % s.states));
     rr.push_back(x);
@@ -843,6 +846,7 @@ void Engine::reset() {
   // the KV at the positions written since the last zero only.
   note_kv(control_->pos + kKvAhead);
   persist_.zero(imm_, kv_end_);
+  control_->rope_shift = seq().media ? seq().media->shift : 0;   // the request's images outlive a reset
   if (mtp_) mtp_->zero(imm_, kv_end_);
   kv_end_ = 0;
   // the drafter's slots (as MtpBuffers::zero does the head's) and a cold drafter.
@@ -866,7 +870,19 @@ void Engine::replay() {
   fence_.wait();
 }
 
+void Engine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m && !model_.mrope)
+    throw std::logic_error("runtime::Engine::set_media: the engine was built without a vision tower "
+                           "(loader::LoadedModel::mrope): its attention writers take no image positions");
+  if (m) qwen4exp::check_media(*m, model_.desc->hidden);
+  seq().media = std::move(m);
+  control_->rope_shift = seq().media ? seq().media->shift : 0;
+}
+
 void Engine::ingest(const std::vector<uint32_t>& ids) {
+  // a step ropes its token at pos + shift and takes the table's row: a request's image tokens go through prefill()
+  if (!qwen4exp::media_decodable(media(), pos(), pos() + uint32_t(ids.size()), model_.desc->hidden))
+    throw std::logic_error("runtime::Engine::ingest: this request's image tokens go through prefill()");
   control_->n_active = 1;
   for (uint32_t id : ids) {
     control_->cur_token[0] = id;

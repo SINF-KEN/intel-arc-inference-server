@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -127,6 +128,8 @@ struct MockEngine : server::EngineIface {
     last_prompt = ids;
     ring = ids;   // mock drafter: the prompt's positions projected at prefill
   }
+  std::shared_ptr<const runtime::PromptMedia> media;   // set_media's, kept to be read
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { media = std::move(m); }
 
   uint32_t step(const server::Sampling& s) override {
     sample_first(s);
@@ -288,6 +291,21 @@ struct MockEngine : server::EngineIface {
 // protocol: prefill leaves the first generated id pending, step() returns the pending id
 // and consumes it (its KV is written, pos advances), the block hook fires at every block
 // end inside a prefill and at its end.
+// What a mock engine writes for `id` at position p of a request with images (set_media): an image token its feature
+// row's first value, a token off the plain positions (p, p, p) its positions mixed in - so a wrong row, position or
+// shift changes what it writes, and so what it generates. Without images: the id.
+constexpr uint32_t kMockHidden = 8;   // the feature rows' width
+inline uint32_t media_value(const runtime::PromptMedia* m, uint32_t p, uint32_t id) {
+  if (!m) return id;
+  uint32_t v = id;
+  for (const runtime::PromptMedia::Rows& r : m->rows)
+    if (p >= r.at && p < r.at + r.bf16.size() / kMockHidden) v = 0x40000000u | r.bf16[size_t(p - r.at) * kMockHidden];
+  const uint32_t q = uint32_t(int64_t(p) + m->shift);
+  const std::array<uint32_t, 3> at = p < m->pos.size() ? m->pos[p] : std::array<uint32_t, 3>{q, q, q};
+  if (at != std::array<uint32_t, 3>{p, p, p}) v ^= (at[0] * 0x9E3779B1u) ^ (at[1] * 0x85EBCA77u) ^ (at[2] * 0xC2B2AE3Du);
+  return v;
+}
+
 struct StateMockEngine : server::EngineIface {
   uint32_t blk = 4;
   uint32_t maxlen = 1024;
@@ -299,6 +317,8 @@ struct StateMockEngine : server::EngineIface {
   BlockHook hook;
   uint64_t rng = 0;
   size_t prefilled = 0, ingested = 0, resets = 0, state_loads = 0, kv_loaded = 0;
+  std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset() keeps it)
+  size_t media_sets = 0;
   // save_kv inside a block hook lands its copy only as prefill() returns, as Qwen4ExpEngine's do (on the prefill's own
   // lists, which it waits for before returning); until then the host bytes are 0xA5
   bool late_kv = false;
@@ -322,8 +342,9 @@ struct StateMockEngine : server::EngineIface {
   }
   void consume(uint32_t id) {
     if (p >= maxlen) throw std::runtime_error("mock: past max_len");
-    kv[p++] = id;
-    state = mix(state, id);
+    const uint32_t v = media_value(media.get(), p, id);
+    kv[p++] = v;
+    state = mix(state, v);
   }
 
   void reset() override {
@@ -394,6 +415,10 @@ struct StateMockEngine : server::EngineIface {
     kv_loaded += e - b;
   }
   void set_block_hook(BlockHook h) override { hook = std::move(h); }
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override {
+    media = std::move(m);
+    ++media_sets;
+  }
   void ingest(const std::vector<uint32_t>& ids) override {
     for (uint32_t id : ids) {
       if (id == bad_id) throw std::runtime_error("mock: id out of vocabulary");
@@ -506,6 +531,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     uint32_t p = 0, cur = 0, prompt_end = 0;
     bool pending = false;
     std::vector<uint64_t> ring;
+    std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset keeps it)
   };
   explicit MockBatchEngine(uint32_t n_slots = 4, uint32_t len = 1024) : maxlen(len) {
     slot.resize(n_slots);
@@ -583,8 +609,9 @@ struct MockBatchEngine : server::BatchEngineIface {
       if (s.p >= t.size() * blk) throw std::logic_error("mock: a position on no page");
       if (refs[t[s.p / blk]] > 1) throw std::logic_error("mock: a write into a shared page");
     }
-    s.kv[s.p++] = id;
-    s.state = StateMockEngine::mix(s.state, id);
+    const uint32_t v = media_value(s.media.get(), s.p, id);
+    s.kv[s.p++] = v;
+    s.state = StateMockEngine::mix(s.state, v);
   }
   static std::string ev(const std::string& what, uint32_t i, uint32_t at) {
     return what + " " + std::to_string(i) + " @" + std::to_string(at);
@@ -727,6 +754,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     return m;
   }
   uint32_t pos(uint32_t i) override { return slot.at(i).p; }
+  void set_media(uint32_t i, std::shared_ptr<const runtime::PromptMedia> m) override { slot.at(i).media = std::move(m); }
   void reset(uint32_t i) override {
     Slot& s = slot.at(i);
     std::fill(s.kv.begin(), s.kv.end(), 0);

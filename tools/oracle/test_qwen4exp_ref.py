@@ -18,8 +18,10 @@ import glob
 import json
 import io
 import os
+import shutil
 import sys
 import tempfile
+import types
 from contextlib import redirect_stderr
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -906,10 +908,168 @@ def test_cli_kv8():
     print(f"  kv8: {md.splitlines()[-1]}")
 
 
+IMG_PAD, IMG_START, IMG_END = 248056, 248053, 248054
+
+
+def image_snapshot() -> str:
+    """A Qwen4-MoE conditional model written by transformers' own classes: the PLE layer, a two-block random vision
+    tower, and an indexer budget of 48 tokens, so the block selection is live from 51 positions on."""
+    d = os.path.join(TMP, "image-model")
+    if os.path.exists(os.path.join(d, "config.json")):
+        return d
+    ref.require_version()
+    import transformers
+    text = dict(vocab_size=248320, hidden_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+                head_dim=256, linear_num_key_heads=4, linear_num_value_heads=8, linear_key_head_dim=128,
+                linear_value_head_dim=128, hc_count=4, hc_lowrank=32, eos_token_id=248044, num_experts=8,
+                num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+                indexer_n_heads=4, indexer_head_dim=128, indexer_budget=48, output_gate_type="sigmoid",
+                ple_layer_ids=[2], ngram_vocab_size_base=1000, ple_embed_dim=256, split_ngram_parts=8,
+                rope_parameters={"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25,
+                                 "mrope_section": [11, 11, 10], "mrope_interleaved": True})
+    vision = dict(depth=2, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=64, patch_size=16,
+                  spatial_merge_size=2, temporal_patch_size=2, num_position_embeddings=2304,
+                  deepstack_visual_indexes=[])
+    cfg = transformers.Qwen4MoeConfig(text_config=text, vision_config=vision, image_token_id=IMG_PAD,
+                                      video_token_id=248057, vision_start_token_id=IMG_START,
+                                      vision_end_token_id=IMG_END)
+    torch.manual_seed(13)
+    model = transformers.Qwen4MoeForConditionalGeneration(cfg)
+    with torch.no_grad():
+        for n, p_ in model.named_parameters():
+            if p_.dim() >= 2:
+                p_.normal_(0, 0.05)
+            elif "norm" in n:
+                p_.normal_(0, 0.1)
+    model.to(BF).save_pretrained(d)
+    return d
+
+
+def image_prompt(seed=5):
+    """Pixels, grids and the expanded ids of a two-image prompt: text, a 24 x 16 patch image (96 features), text, a
+    12 x 8 one (24), text. The ids' text parts are random, so image blocks sit among text blocks."""
+    import numpy as np
+    from PIL import Image
+    rng = np.random.default_rng(seed)
+    images = [Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)) for w, h in ((384, 256), (192, 128))]
+    raw = ref.read_config(image_snapshot())
+    pixels, grids = ref.image_pixels(image_snapshot(), raw, images, 4096, 4194304)
+    assert grids.tolist() == [[1, 16, 24], [1, 8, 12]], grids.tolist()
+    t = rand_ids(70, seed=seed)
+    first, second = [IMG_START] + [IMG_PAD] * 96 + [IMG_END], [IMG_START] + [IMG_PAD] * 24 + [IMG_END]
+    ids = t[:30] + first + t[30:50] + second + t[50:]
+    return raw, pixels, grids, ids
+
+
+def hf_image_model(dtype):
+    key = ("hf-image", dtype)
+    if key not in _CACHE:
+        ref.text_config(image_snapshot())
+        m = ref.Q("ForConditionalGeneration").from_pretrained(
+            image_snapshot(), dtype=dtype, attn_implementation={"text_config": "eager", "vision_config": "sdpa"})
+        m.config.text_config._experts_implementation = ref.DEFAULT_EXPERTS
+        _CACHE[key] = m.eval()
+    return _CACHE[key]
+
+
+def _image_run_equals_hf(dtype):
+    """The streamed + cached image path (image_features, image_prompt_inputs, greedy_image) against transformers'
+    own un-streamed conditional model on the same prompt: logits and every layer's residual, bitwise, the prompt whole
+    and 6 cached decode steps; the prompt in chunks of 48 (an edge inside an image) within the rounding of its own."""
+    raw, pixels, grids, ids = image_prompt()
+    hf = hf_image_model(dtype)
+    lm = hf.model.language_model
+    hh = {}
+    hooks = hidden_hooks(types.SimpleNamespace(model=lm), hh)
+    pads = torch.tensor([ids]) == IMG_PAD
+    with torch.no_grad():
+        cache = ref.mq().DynamicCache(config=hf.config.text_config)
+        out = hf(input_ids=torch.tensor([ids]), pixel_values=pixels, image_grid_thw=grids, mm_token_type_ids=pads.int(),
+                 cache=cache, use_cache=True, logits_to_keep=1)
+        rows, steps = [out.logits[0, -1].float()], []
+        for _ in range(6):
+            steps.append(int(rows[-1].argmax()))
+            out = hf(input_ids=torch.tensor([[steps[-1]]]), cache=out.cache, use_cache=True)
+            rows.append(out.logits[0, -1].float())
+    for h in hooks:
+        h.remove()
+    hf_logits = torch.stack(rows[:-1])
+    model = port_model(dtype, image_snapshot())[0]
+    feats = ref.image_features(image_snapshot(), raw, pixels, grids, dtype)
+    for chunk in (0, 48):
+        hp = {}
+        hooks = hidden_hooks(model, hp)
+        embeds, positions, delta = ref.image_prompt_inputs(model, raw, ids, feats, grids)
+        toks, logits = ref.greedy_image(model, ids, embeds, positions, delta, 6, chunk, force=steps)
+        for h in hooks:
+            h.remove()
+        if chunk:   # transformers has no chunked image prefill: the rounding of another chunking, not its bits
+            noise = float((logits - hf_logits).abs().max())
+            assert noise < (0.05 if dtype == BF else 1e-4) and (logits.argmax(-1) == hf_logits.argmax(-1)).all(), noise
+            continue
+        assert torch.equal(logits, hf_logits), (logits - hf_logits).abs().max()
+        for i in hh:
+            mine = torch.cat(hp[i])   # transformers also runs the last token, whose logits nobody compares
+            assert torch.equal(mine, torch.cat(hh[i])[:len(mine)]), f"H.L{i} differs"
+    # control: the same rows with plain 1-D positions (what a text prompt gets) must not match transformers
+    _, logits1d = ref.greedy_image(model, ids, embeds, torch.arange(len(ids)).view(1, 1, -1).expand(3, 1, -1), 0, 6,
+                                   force=steps)
+    assert not torch.equal(logits1d, hf_logits)
+    print(f"  {len(ids)} ids, 2 images ({len(feats)} features), rope delta {delta}, {steps}: logits and H.L0-3 "
+          f"bitwise; chunks of 48 within {noise:.3g}; 1-D positions differ by {(logits1d - hf_logits).abs().max():.3g}")
+
+
+def test_image_prompt_equals_hf_bf16():
+    _image_run_equals_hf(BF)
+
+
+def test_image_prompt_equals_hf_fp32():
+    _image_run_equals_hf(F32)
+
+
+def test_cli_image():
+    """`image` on the image model with a small word-level tokenizer and a one-line chat template: the pads are expanded
+    to the features, the json holds each token's top 5 (descending, the first its token) and the margin."""
+    import subprocess
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    snap, d = image_snapshot(), os.path.join(TMP, "cli-image")
+    os.makedirs(d, exist_ok=True)
+    vocab = {"<unk>": 0, "<|im_start|>": 248045, "<|im_end|>": 248046, "<|vision_start|>": IMG_START,
+             "<|image_pad|>": IMG_PAD, "<|vision_end|>": IMG_END, "user": 1, "assistant": 2, "read": 3, "the": 4,
+             "digits": 5, "\n": 6, "<think>": 7, "</think>": 8}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Split(r"<\|[a-z_]+\|>|<?/?think>|\n| ", "isolated")
+    tok.add_special_tokens(["<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"])
+    tok.save(os.path.join(d, "tokenizer.json"))
+    template = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{% for c in m.content %}{% if c.type == 'image' %}"
+                "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ c.text }}{% endif %}{% endfor %}<|im_end|>\n"
+                "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think></think>{% endif %}")
+    shutil.copytree(snap, d, dirs_exist_ok=True)
+    open(os.path.join(d, "chat_template.jinja"), "w").write(template)
+    import numpy as np
+    from PIL import Image
+    png = os.path.join(d, "a.png")
+    Image.fromarray(np.random.default_rng(1).integers(0, 256, (128, 192, 3), dtype=np.uint8)).save(png)
+    out = os.path.join(d, "answer.json")
+    r = subprocess.run([sys.executable, os.path.join(_HERE, "qwen4exp_ref.py"), "image", d, "--image", png,
+                        "--question", "read the digits", "--out", out, "--gen", "4", "--min-pixels", "4096"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
+    res = json.load(open(out))
+    assert res["grids"] == [[1, 8, 12]] and res["prompt_ids"] > 24 and len(res["steps"]) == 4, res["prompt_ids"]
+    for s in res["steps"]:
+        v = [t["logit"] for t in s["top5"]]
+        assert len(v) == 5 and v == sorted(v, reverse=True) and s["top5"][0]["id"] == s["token"]
+        assert abs(s["margin"] - (v[0] - v[1])) < 1e-6
+    print(f"  image: {res['prompt_ids']} ids, answer tokens {[s['token'] for s in res['steps']]}")
+
+
+
 TESTS = [test_fp32_dequant, test_fp32_state_dump, test_run_resumes_from_checkpoint, test_expected_names_tiny, test_real_names, test_hc_chain, test_ple_ids, test_sigmoid_gate, test_v_head_map,
          test_streamed_equals_hf_bf16, test_streamed_equals_hf_fp32, test_chunked_prefill_equals_hf,
          test_indexer_cache_bitwise, test_indexer_gaps_small_budget, test_layers_truncation, test_route_ties, test_int4_experts, test_fused_experts,
-         test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_families_streamed_equal_hf]
+         test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_families_streamed_equal_hf,
+         test_image_prompt_equals_hf_bf16, test_image_prompt_equals_hf_fp32, test_cli_image]
 
 
 def main() -> None:

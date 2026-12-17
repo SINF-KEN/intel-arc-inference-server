@@ -22,6 +22,7 @@
 #include "runtime/batch_rows.h"
 #include "runtime/inkling2/inkling2_prefill.h"
 #include "runtime/kv_pool.h"
+#include "runtime/prompt_media.h"
 #include "runtime/top_logits.h"
 
 namespace runtime::inkling2 {
@@ -99,6 +100,15 @@ class Engine {
   uint32_t max_draft() const { return kRows - 1; }
   uint32_t slot_len(uint32_t) const { return max_len_; }
   uint32_t pos() const { return committed_; }
+  // The selected request's images (runtime/prompt_media.h; only `rows`: Inkling's positions are the index, a media with
+  // pos or shift is refused), held for every later prefill of the request until the next set_media - reset(),
+  // load_state() and a prefix cache restore keep them. A prompt pass (prefill, prefill_runs; both tp cards) copies the
+  // rows over the embedding of the tokens they cover, by absolute position, so a restore that starts inside or after an
+  // image reads the same rows; the DFlash 2 and DSpark drafters read the target's tap rows, which come from the
+  // injected ones, and embed only the anchor. Only a prompt pass reads the rows: a step's token (verify, append,
+  // ingest) takes the table's, so the prompt must end in text. null: the table's rows again.
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return media_.get(); }
   // Several requests: within the pages the request holds (the scheduler takes them for its K before the step).
   uint32_t max_verify_k() const {
     uint32_t left = max_len_ - committed_;
@@ -353,6 +363,7 @@ class Engine {
   struct PassRun {
     uint32_t row0 = 0, rows = 0, position = 0, end = 0;
     View view;
+    const PromptMedia* media = nullptr;   // the request's images, or null
   };
   struct PrefillWalk {
     PrefillChunk chunk;
@@ -384,6 +395,12 @@ class Engine {
   // tp: the first row of a prompt chunk's glue that card 1 runs (card 0 the rows before it), 0 when the chunk is
   // too short to split: whole 8-row groups (ink_prefill_controller's), at least 64 rows.
   static uint32_t tp_split_rows(uint32_t rows) { return rows >= 64 ? rows / 2 / 8 * 8 : 0; }
+  // The rows of `run`'s images over the chunk's embedding rows at `x` (fp32 [rows][hidden]): each block of image
+  // tokens staged as fp32 in media_stage_, after the rows the pass staged before it, and copied on `list` after the
+  // embedding's launch.
+  void inject_media(l0::CmdList& list, void* x, const PassRun& run);
+  // A prompt pass starts: media_stage_ holds `rows` image rows (media_rows of its runs), staged from its start.
+  void begin_media_stage(uint64_t rows);
   PrefillWalk prefill_walk(const PrefillChunk& chunk, const uint32_t* ids, bool head, PrefillBuffers& s);
   // The walk up to its next all-reduce (returned; the next part starts after its sum is in place) or to its end.
   std::optional<Crossing> record_prefill_part(l0::CmdList& list, PrefillWalk& walk);
@@ -428,6 +445,7 @@ class Engine {
     bool prefill_logits = false;
     int32_t row_run = -1;   // its run in the last row step, uncommitted (rows_runs_)
     BlockHook block_hook;
+    std::shared_ptr<const PromptMedia> media;
   };
   void swap_seq(Seq& s);
 
@@ -456,6 +474,11 @@ class Engine {
   // all of them before the first reset (the allocation's contents are unknown).
   uint32_t written_ = UINT32_MAX;
   BlockHook block_hook_;
+  std::shared_ptr<const PromptMedia> media_;   // the selected request's images (set_media), or null
+  // The prompt pass's image rows, fp32 back to back in host memory: a pass records all its chunks before it waits, so
+  // each chunk's rows stay until the pass ends. One allocation, grown to the largest pass's image rows and kept.
+  std::unique_ptr<l0::Mem> media_stage_;
+  uint64_t media_staged_ = 0;   // the rows the pass has staged
   // inside a mid-prompt hook save_kv appends its copies here (the copy engine) and returns; they run beside
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;

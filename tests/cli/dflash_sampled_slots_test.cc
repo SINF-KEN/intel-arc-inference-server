@@ -194,6 +194,7 @@ struct MockInk {
   const runtime::dflash::DFlashDraftOut& draft_out() const { return seqs[cur].out; }
   uint32_t step_drafted(uint32_t, uint32_t, std::vector<uint32_t>&) { throw std::logic_error("not served"); }
   void reset() { s() = Seq{}; }
+  void set_media(std::shared_ptr<const runtime::PromptMedia>) {}   // text requests only
   uint32_t position() const { return uint32_t(seqs[cur].h.size()); }
   uint32_t max_len() const { return 1u << 30; }
   bool drafter() const { return true; }

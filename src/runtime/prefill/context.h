@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -70,10 +71,19 @@ class Context {
   Context& operator=(const Context&) = delete;
 
   void wait();
+  // `args` as a span: a launch whose last argument is there or not (the `_MR` writers' rotary positions)
   void launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz,
-              std::initializer_list<KernelArg> args, l0::Event* signal = nullptr);
+              std::span<const KernelArg> args, l0::Event* signal = nullptr);
+  void launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz,
+              std::initializer_list<KernelArg> args, l0::Event* signal = nullptr) {
+    launch(k, gx, gy, gz, std::span<const KernelArg>(args.begin(), args.size()), signal);
+  }
   void launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz,
               std::initializer_list<KernelArg> args, l0::Event* signal = nullptr) {
+    launch(k.handle(), gx, gy, gz, args, signal);
+  }
+  void launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
+              l0::Event* signal = nullptr) {
     launch(k.handle(), gx, gy, gz, args, signal);
   }
 

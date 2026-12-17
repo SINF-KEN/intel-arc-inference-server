@@ -13,11 +13,13 @@
 //   S7  rows the lookup answers keep the step's rows: four rows dealt K 1, each proposer answering 7 drafts, fill the
 //       16-row step (7, 3, 1, 1 drafts); two rows keep the 8-row step (5, 1);
 //   S8  the row budget: 8 rows for two decoding requests, the engine's 16 from three; four requests at K 3 (16-row
-//       steps) give each request its ids alone.
+//       steps) give each request its ids alone;
+//   S9  set_media reaches the selected slot's request only, and null takes it away again.
 #include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <inplace_vector>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -54,6 +56,7 @@ struct MockInk {
     std::vector<uint32_t> verified;   // the last verify's ids, uncommitted
     runtime::dflash::DFlashDraftOut out{};
     uint32_t cur[kRows] = {};
+    std::shared_ptr<const runtime::PromptMedia> media;
   };
   explicit MockInk(l0::Context& c, uint32_t n) : ctx(c), seqs(n) {}
   l0::Context& ctx;
@@ -120,7 +123,12 @@ struct MockInk {
   }
   const runtime::dflash::DFlashDraftOut& draft_out() const { return seqs[cur].out; }
   uint32_t step_drafted(uint32_t, uint32_t, std::vector<uint32_t>&) { throw std::logic_error("not served"); }
-  void reset() { s() = Seq{}; }
+  void reset() {
+    auto media = std::move(s().media);   // reset() keeps the request's images
+    s() = Seq{};
+    s().media = std::move(media);
+  }
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) { s().media = std::move(m); }
   uint32_t position() const { return uint32_t(seqs[cur].h.size()); }
   uint32_t max_len() const { return 16384; }
   bool drafter() const { return true; }
@@ -345,6 +353,19 @@ int main() {
       CHECK(n > 6 && std::equal(four[s].begin(), four[s].begin() + n, alone[s].begin()));
     }
     std::printf("S8: 8 rows for two requests, 16 from three; four requests' 16-row steps give each its ids alone\n");
+  }
+  // S9: a slot's media is its own request's; reset keeps it, null clears it
+  {
+    MockInk m(ctx, 4);
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+    const auto media = std::make_shared<runtime::PromptMedia>();
+    e.set_media(2, media);
+    CHECK(m.seqs[2].media == media && !m.seqs[0].media && !m.seqs[1].media);
+    e.reset(2);
+    CHECK(m.seqs[2].media == media);
+    e.set_media(2, nullptr);
+    CHECK(!m.seqs[2].media);
+    std::printf("S9: set_media reaches the selected slot's request, reset keeps it, null clears it\n");
   }
   std::printf("inkling2_slots_test OK\n");
   return 0;

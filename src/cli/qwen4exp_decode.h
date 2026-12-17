@@ -108,6 +108,7 @@ struct DecodeArgs {
   bool bench = false;
   MaxLenArg max_len{false, 16384};
   size_t reserve = 0;
+  size_t vision_bytes = 0;      // the vision tower on device 0, weights + scratch (runtime::less_vision)
   size_t card_bytes = 0;        // the smallest visible card's memory (cli::hardware_gate): the fit checks before a device opens
   uint32_t cards = 1;           // the visible cards (cli::hardware_gate): --parallel auto's choice (run_decode)
   size_t prefix_bytes = 0;     // b70-serve's explicit --prefix-cache-gb: pinned host memory settle keeps for it (auto
@@ -283,11 +284,15 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // B70_Q4_RESIDENT (a test placement, runtime::qwen4exp::fill_tier) forces the residents at any layer count.
 // Host memory: the PLE table, the experts' host mirrors and an explicit prefix cache are pinned
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
-// the whole model's --max-len auto stops at the first length whose mirrors would not.
+// the whole model's --max-len auto stops at the first length whose mirrors would not. `avail`: MemAvailable (a test
+// gives its own).
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
-                      const std::array<size_t, model::kQ4TpCards>& dev, const std::string& snapshot,
-                      const loader::Q4PleHost* ple_host) {   // nullptr: a model without a PLE layer
+                      const std::array<size_t, model::kQ4TpCards>& card_bytes, const std::string& snapshot,
+                      const loader::Q4PleHost* ple_host,   // nullptr: a model without a PLE layer
+                      size_t avail = loader::q4_mem_available()) {
   namespace rq = runtime::qwen4exp;
+  // the vision tower sits on device 0 (the embedding's): everything below plans against what it leaves
+  const std::array<size_t, model::kQ4TpCards> dev = runtime::less_vision(card_bytes, a.vision_bytes);
   model::Qwen4ExpDesc full = checkpoint;
   full.seqs = a.seqs;
   const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
@@ -303,7 +308,6 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                ple_ssd = ple_host ? loader::q4_ple_pinned_bytes(*ple_host, true) : 0;
   // the --max-len search counts the table as `ram` pins it (auto keeps ram's plan; ssd its own); host_line decides auto
   size_t ple = a.ple_table == DecodeArgs::PleTable::Ssd ? ple_ssd : ple_ram;
-  const size_t avail = loader::q4_mem_available();
   Settled s;
   // `note`: what the experts' figure leaves out (the --layers path: a B70_Q4_RESIDENT tier is the loader's); `embed`:
   // the embedding table's bytes (host RAM in every placement).
@@ -340,8 +344,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
     for (const rq::DevicePlan& dp : pl) {
-      const runtime::VramCard c{runtime::vram_parts(dp, dp.mtp ? "MTP head" : "decode state", "drafter"), a.reserve,
-                                dev[dp.device]};
+      const runtime::VramCard c{runtime::vram_parts(dp, dp.mtp ? "MTP head" : "decode state", "drafter"),
+                                a.reserve + (dp.device == 0 ? a.vision_bytes : 0), card_bytes[dp.device]};
       std::print(stderr, "{}", runtime::vram_block(c, dp.device, uint32_t(pl.size()), runtime::vram_utf8()));
     }
     std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"n-gram table", ple},

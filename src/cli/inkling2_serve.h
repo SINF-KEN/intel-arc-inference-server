@@ -4,6 +4,7 @@
 // engine with the same calls. This header names no Level Zero type.
 //
 // What it forwards:
+//   - set_media: the request's images, rows the engine's prompt passes copy over the image tokens' embeddings;
 //   - prefill / step / reset / pos / max_len: the engine's prefill (4096-row chunks, the planned width) and its
 //     one-row verify + commit. Greedy is the device argmax over the live vocabulary (200058 ids: the head's six
 //     padding rows are never ranked); sampled reads the step's logits row (the release's softcap applied, as
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <print>
 #include <random>
@@ -95,6 +97,9 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     eng.reset();
     fresh_ = false;
   }
+
+  // The request's images (the engine's set_media: rows over the image tokens' embeddings; reset() keeps them).
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { eng.set_media(std::move(m)); }
 
   void prefill(const std::vector<uint32_t>& ids) override {
     prefill_begin();

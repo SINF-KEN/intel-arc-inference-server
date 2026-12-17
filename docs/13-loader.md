@@ -171,7 +171,8 @@ rules:
   one that packs the head. The drop counters cover this branch too, so a packed head's `qzeros` is reported as dropped
   rather than quietly missing from the tally, and the report prints the language-model and top-level counts
   separately.
-- `model.visual.*` (333 tensors, 0.921 GB) is skipped. The checkpoint is a vision-language model served text-only.
+- `model.visual.*` (333 tensors, 0.921 GB) is skipped by this loader: the vision tower loads it, beside the engine
+  (`b70-serve --vision`; [The vision tower's weights](#the-vision-towers-weights)).
 - `mtp.*` is skipped unless the caller asks for it with `load(..., mtp = true)`. MTP (multi-token prediction) is
   Qwen3.8's small built-in draft head, used for speculative decoding. It is 15 tensors (0.849 GB) on the published
   checkpoint and 29 on the self-quantised one, which also packs 8 of them; the skip is by name and does not care.
@@ -768,10 +769,110 @@ original model's, whose pre-tokenizer split includes `\p{M}` (combining marks). 
 `b70-serve` refuses a snapshot that ships it ([17-running-models.md](17-running-models.md)). Our export ships the
 original's.
 
+## The vision tower's weights
+
+Qwen4-35B-A3B's `model.visual.*` (333 tensors, bf16, 0.893 GB in the checkpoint) is not read by `load_qwen4exp` or any
+text loader. `runtime::vision::VisionTower`'s constructor loads it from the same snapshot directory
+(`src/runtime/vision/vision_tower.cc`): a `SafetensorsSet` with every tensor outside `model.visual.` skipped, so only
+the shards that hold visual tensors are opened. Each tensor is checked by name, dtype (`BF16`) and shape; a missing or
+mis-shaped one throws naming it. `vision_desc` first holds config.json's `vision_config` to the shapes the kernels are
+built for (depth 27, width 1152, 16 heads, MLP 4,304, patch 16, temporal patch 2, merge 2, a 48 x 48 position table,
+`gelu_pytorch_tanh`, axial RoPE theta 10,000, no deepstack layers) and throws naming the field that differs; the
+merger's output width is read from `out_hidden_size`, any width (2,048 on Qwen4-35B-A3B, 2,560 on Qwen3.8-Flash-Next,
+5,120 on Qwen3.8-27B). `has_vision` is true when `vision_config` is present and the index lists `model.visual.*`.
+
+The 333 tensors are 27 blocks x 12 (norm1 and norm2 weight and bias, `attn.qkv`, `attn.proj`, `mlp.linear_fc1` and
+`linear_fc2` weight and bias) + the patch embedding (weight, bias) + the position table + the merger (norm,
+`linear_fc1`, `linear_fc2`, weight and bias each). The loader changes the layout of the linears only, to what `pf_gemm`
+reads (`gemm_l0`'s untransposed form: B is `[K][N]`, N a multiple of 256, K a multiple of 32, 64-byte bases and 16-byte
+pitches):
+
+| tensor | checkpoint | on the device |
+|---|---|---|
+| each Linear weight | `[N][K]` | transposed to `[K][N padded to 256]`, the padding zero |
+| `patch_embed.proj.weight` | `[1152][3][2][16][16]` | the Conv3d as a Linear of the patch's 1,536 values: `[1536][1280]` |
+| `attn.qkv.weight` | `[3456][1152]` | `[1152][3584]` |
+| `attn.proj.weight`, `linear_fc2` N | `[1152][1152]` | `[1152][1280]` |
+| `mlp.linear_fc1.weight` | `[4304][1152]` | `[1152][4352]`; its bias padded with zeros to 4,320 |
+| `mlp.linear_fc2.weight` | `[1152][4304]` | `[4320][1280]`: K padded to 4,320 with zero rows, so the zero activations of fc1's padded outputs add nothing |
+| `merger.linear_fc1.weight` | `[4608][4608]` | `[4608][4608]` |
+| `merger.linear_fc2.weight` | `[2048][4608]` | `[4608][2048]` |
+| biases, norms | `[n]` | as they are |
+| `pos_embed.weight` | `[2304][1152]` | as it is (the kernel resamples it a patch at a time) |
+| RoPE `inv_freq` | not in the checkpoint | 18 floats, `1 / theta^(2j / 36)` |
+
+Every tensor starts on a 256-byte offset of one device allocation. The bytes, from `runtime::vision::weight_bytes`
+(`tests/runtime/qwen4_vision_plan_test.cc` recomputes them from the shapes): one block is 32,322,304 B (32,292,864 of it
+the four linears), 27 blocks 872,702,208 B; the embedding 3,932,160 + 2,304 + the position table 5,308,416; the merger
+61,359,616 B; the table of `inv_freq` 256 B: **943,304,960 B** (899.6 MiB), 50.2 MB over the checkpoint's 893.1 MB,
+which is the padding and the alignment. The host transposes each weight through a staging buffer while it loads, as
+large as the largest Linear on the device: the merger's first, 4,608 x 4,608 (42.5 MB), at output widths 2,048 and
+2,560; its last, 4,608 x 5,120 (47.2 MB), at 5,120.
+
+The scratch is a second allocation, `runtime::vision::scratch_bytes(desc, max_patches)`: the residual stream, the norm
+output (which the attention reuses for its output) and q, k, v head-major, 11,520 bytes a patch (rows padded to 256),
+plus 71.3 MB for the GEMMs' 2,048-row chunks (fp32 sums, the MLP and merger activations, the features' staging, the
+patches' staging). For 5,040 patches (a 1,440 x 900 screenshot) 130,285,568 B; 8,160 (1,920 x 1,080) 165,675,008 B;
+65,536 (the processor's largest image) 826,277,888 B.
+
+## Inkling's vision tower weights
+
+Inkling 2 Mini's `model.visual.*` (422 tensors, bf16, 636,512,256 B inside the release's one
+`model-00001-of-00001.safetensors`, beside the NVFP4 experts) is not read by the text loader.
+`runtime::vision::InklingTower`'s constructor loads it from the same snapshot directory
+(`src/runtime/vision/inkling_tower.cc`) as `VisionTower` loads the Qwen tower's: a `SafetensorsSet` with every tensor
+outside `model.visual.` skipped, each tensor checked by name, dtype and shape, a missing or mis-shaped one throwing
+naming it. `inkling_vision_desc` first holds config.json's `vision_config` to what the kernels are built for
+(`inkling2_vision`, 23 layers, width 1,024, 16 heads, `mlp_ratio` 4.0, native patch 20, merge 2, a 32 x 32 position
+table, projection 4,096 with no bias, LayerNorm 1e-5, `gelu`, axial RoPE theta 10,000; the text width is the model's,
+2,304 on Mini) and throws naming the field that differs. `has_inkling_vision` is true when `vision_config.model_type` is
+`inkling2_vision` and the index lists `model.visual.*`.
+
+The 422 tensors are the embeddings (`backbone.embeddings.class_embedding`, `cls_position_embedding`,
+`patch_embedding.weight` `[1024][1200]`, `position_embedding` `[1024][1024]`), `backbone.ln_pre` (weight, bias), 23
+blocks x 18 (`backbone.layers.N.`: `ln_1` and `ln_2` weight and bias, `ls_1.gamma` and `ls_2.gamma`, `mlp.c_fc` and
+`mlp.c_proj` weight and bias, `self_attn.{q,k,v,out}_proj` weight and bias) and the projector (`proj_in.weight`
+`[4096][4096]`, `proj_out.weight` `[2304][4096]`, no biases). Their transformers names differ (`ln_1` is
+`layernorm_before`, `c_fc` is `fc1`, `ls_1.gamma` is `lambda_1`, `proj_in` is `merger.linear_1`);
+`tools/oracle/inkling2_vision_ref.py` carries the mapping. As for the Qwen tower the loader changes the layout of the
+linears only, to what `pf_gemm` reads:
+
+| tensor | checkpoint | on the device |
+|---|---|---|
+| each Linear weight | `[N][K]` | transposed to `[K][N padded to 256]`, the padding zero (every N here is already a multiple of 256) |
+| `patch_embedding.weight` | `[1024][1200]` | `[1216][1024]`: K padded to 1,216 (a multiple of 32) with zero rows; the host stages each patch row padded with zeros to match |
+| `q_proj`, `k_proj`, `v_proj` weight and bias | 3 x `[1024][1024]`, 3 x `[1024]` | stacked into one `[1024][3072]` and one `[3072]`: columns (q, k, v) x (head, d) |
+| `self_attn.out_proj.weight`, `mlp.c_proj` N | `[1024][1024]` | `[1024][1024]` |
+| `mlp.c_fc.weight` | `[4096][1024]` | `[1024][4096]` |
+| `mlp.c_proj.weight` | `[1024][4096]` | `[4096][1024]` |
+| `proj_in.weight`, `proj_out.weight` | `[4096][4096]`, `[2304][4096]` | `[4096][4096]`, `[4096][2304]` |
+| biases, norms, `ls_*.gamma` | `[n]` | as they are |
+| `position_embedding` | `[1024][1024]` | as it is (the kernel resamples it a patch at a time) |
+| `class_embedding`, `cls_position_embedding` | `[1024]` each | not uploaded: their bf16 sum is the class token's row, which the host writes into the residual stream |
+| a zero vector | not in the checkpoint | 4,096 bf16: the bias of the patch embed and of both projector Linears, which have none |
+| RoPE `inv_freq` | not in the checkpoint | 16 floats, `1 / theta^(2j / 32)` (equal to the model's own table) |
+
+Every tensor starts on a 256-byte offset of one device allocation. The bytes, from
+`runtime::vision::weight_bytes(InklingDesc)` (`tests/runtime/inkling_vision_plan_test.cc` recomputes them from the
+shapes): one block is 25,196,544 B, 23 blocks 579,520,512 B; the embedding 2,490,368 + the position table 2,097,152 +
+`ln_pre` 4,096 + the zero vector 8,192 + `inv_freq` 256; the projector 52,428,800 B: **636,549,376 B** (607.1 MiB),
+37,120 B over the checkpoint's 636,512,256 B (the patch embed's 16 zero rows, the zero vector and `inv_freq`, less the
+two class vectors).
+
+The scratch is a second allocation, `runtime::vision::scratch_bytes(desc, max_patches)`: the residual stream (and the
+projector's padded read of it), the norm output (which the attention reuses for its output) and q, k, v head-major,
+10,240 bytes a row (rows padded to 256, one more row than patches for the class token), plus 64.7 MB for the GEMMs'
+2,048-row chunks (fp32 sums, the MLP and projector activations, the features' staging, the patches' staging). The
+patches of an image are 4 a token: 1,920 x 1,080 (1,296 tokens, 5,184 patches) 121,374,720 B, so the tower takes
+757,924,096 B (722.8 MiB) on card 0; the largest image `--vision-max-pixels 4194304` takes (2,621 tokens, 10,484
+patches) 173,803,520 B, 810,352,896 B in all (772.8 MiB); 65,536 patches 738,459,648 B.
+`cli::InklingVisionSide::planned_bytes(dir, max_pixels)` is the sum the planner keeps off device 0.
+
 ## Deliberately not loaded
 
-- `model.visual.*` (333 tensors, 0.921 GB): the checkpoint is a vision-language model and this project serves text
-  only ([03-models.md](03-models.md)).
+- `model.visual.*` (333 tensors, 0.921 GB on Qwen3.8; 0.893 GB on Qwen4-35B-A3B): the text loaders skip them. The
+  vision tower loads them (the section above) for Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B; Inkling
+  2 Mini's (`model.visual.*`, 422 tensors, 0.637 GB) are its own tower's ("Inkling's vision tower weights" above).
 - `mtp.*` (15 tensors, 0.849 GB on the published checkpoint; 29 on the self-quantised one): skipped unless the caller
   asks for the head (`load(..., mtp = true)`, which `--spec mtp` and `--spec auto` do). The skip is counted in the
   report, which keeps it a decision rather than an oversight. The self-quantised checkpoint's 29-tensor head is

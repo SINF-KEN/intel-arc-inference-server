@@ -65,8 +65,8 @@ class Walk {
        const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C, const l0::Mem* injected,
        const Qwen4ExpMtpPrefill* mtp, const Control* ctl, const uint32_t* ids, const Q4TpPrefill* tp,
        const Q4PfRing* ring, const Q4PfTaps* taps = nullptr,
-       const void* ple_stage = nullptr, bool rsplit = false, uint32_t rows = 0)
-      : cx_(cx), kc_(kc), s_(s), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), bp_(&b), pos_(pos), C_(C),
+       const void* ple_stage = nullptr, bool rsplit = false, uint32_t rows = 0, const Q4PfMedia* media = nullptr)
+      : media_(media), cx_(cx), kc_(kc), s_(s), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), bp_(&b), pos_(pos), C_(C),
         injected_(injected), dense_(pf_dense_rows(pos, C)), mtp_(mtp), ctl_(ctl),
         ids_(ids), tp_(tp), ring_(ring), taps_(taps), ple_stage_(ple_stage), split_(tp && tp_split_rows(pos, C)),
         ctrl_(ctl), rows_(C),
@@ -92,7 +92,7 @@ class Walk {
   template <class F>
   void run_each(F&& fn, uint32_t l, bool ple = false) {
     if (runs_.empty()) return fn();
-    const auto was = std::tuple{bp_, pos_, C_, dense_, ctl_, ids_, ple_stage_, mtp_, rows_};
+    const auto was = std::tuple{bp_, pos_, C_, dense_, ctl_, ids_, ple_stage_, mtp_, rows_, media_};
     for (uint32_t h = 0; h < runs_.size(); ++h) {
       const Q4PfRun& r = runs_[h];
       if (before_) before_(h, l, ple);
@@ -105,10 +105,11 @@ class Walk {
       ple_stage_ = r.ple_stage;
       mtp_ = r.mtp;
       rows_ = r.C;
+      media_ = r.media;
       ro_ = r.row0;
       fn();
     }
-    std::tie(bp_, pos_, C_, dense_, ctl_, ids_, ple_stage_, mtp_, rows_) = was;
+    std::tie(bp_, pos_, C_, dense_, ctl_, ids_, ple_stage_, mtp_, rows_, media_) = was;
     ctrl_ = ctl_;
     ro_ = 0;
   }
@@ -123,6 +124,7 @@ class Walk {
     // (tp: both cards gather their rows from the one table in host RAM)
     launch(kc_(kq::pf_embed_variant(sh()), "pf_embed_gather"), 1, C_, 1,
            {PtrArg(ids_), PtrArg(tp_ ? tp_->embed : part_.embed->ptr()), PtrArg(x_()), arg_val(C_)});
+    inject_rows(0, C_);
     src_ = HcSrc::Embed;
   }
   void end() {
@@ -149,6 +151,7 @@ class Walk {
     // the split: this card's rows only (the peer's x rows land here from its first gated residual on)
     launch(kc_(kq::pf_embed_variant(sh()), "pf_embed_gather"), 1, mine_, 1,
            {PtrArg(ids_ + r0_), PtrArg(tp_->embed), PtrArg(xo_()), arg_val(mine_)});
+    inject_rows(r0_, r0_ + mine_);
     src_ = HcSrc::Embed;
   }
   void tp_unit(uint32_t u) {
@@ -305,6 +308,9 @@ class Walk {
     require(d_.head_dim == kq::kHd && d_.gdn_head == kq::kGdnHd &&
                 d_.rope_dims == kq::kRopeDims && d_.conv_taps == kq::kConvTaps,
             "the descriptor is not its shape set's (" + d_.name + "); the kernels bake it");
+    require(runs_.empty() ? (media_ != nullptr) == kq::shapes_of(d_)->mrope
+                           : std::ranges::all_of(runs_, [&](const Q4PfRun& r) { return (r.media != nullptr) == kq::shapes_of(d_)->mrope; }),
+            "a chunk of " + d_.name + " " + (kq::shapes_of(d_)->mrope ? "without its rotary positions (Q4PfMedia)" : "with images: its binaries take none"));
     require(&s_.desc == &c_ || s_.desc.layers == d_.layers, "the prefill scratch was sized for another descriptor");
     require(s_.max_len == b().max_len, "the prefill scratch's score rows were sized for another max_len");
     if (tp_) {   // the card's buffers are one card's placement at the card's shapes
@@ -360,11 +366,30 @@ class Walk {
   const void* ctrl() const { return ctrl_; }   // the device's Control, or the head's for its pass
   // A binary that reads or writes the KV: with several requests its paged twin (kernels::kv_paged), the request's page
   // table set as argument `pages_at` - its last - before launch() sets the others (a launch captures them all).
-  l0::Kernel& kv_kernel(const std::string& v, const char* entry, uint32_t pages_at) {
-    if (!b().pages) return kc_(v, entry);
-    l0::Kernel& k = kc_(kernels::kv_paged(v), entry);
-    k.arg_ptr(pages_at, b().pages);
+  // `rpos`: the _MR binary's last argument, the chunk's rotary positions (after the page table).
+  l0::Kernel& kv_kernel(const std::string& v, const char* entry, uint32_t pages_at, bool rpos = false) {
+    l0::Kernel& k = b().pages ? kc_(kernels::kv_paged(v), entry) : kc_(v, entry);
+    if (b().pages) k.arg_ptr(pages_at, b().pages);
+    if (rpos) k.arg_ptr(pages_at + (b().pages ? 1 : 0), media_->pos3);
     return k;
+  }
+  // The rows of this chunk's images over x after the embedding gather: chunk rows [lo, hi) of those `runs` name, copied
+  // from the staged bf16 rows on the in-order list (the gather before, the first layer's combine after). A pass's runs
+  // each at the run's rows of the pass.
+  void inject_rows(uint32_t lo, uint32_t hi) {
+    if (runs_.empty()) {
+      put_rows(media_, 0, lo, hi);
+    } else {
+      for (const Q4PfRun& r : runs_) put_rows(r.media, r.row0, 0, r.C);
+    }
+  }
+  void put_rows(const Q4PfMedia* m, uint32_t row0, uint32_t lo, uint32_t hi) {
+    if (!m) return;
+    const size_t row = size_t(d_.hidden) * 2;
+    for (const std::array<uint32_t, 2>& run : m->runs) {
+      const uint32_t a = std::max(run[0], lo), b = std::min(run[0] + run[1], hi);
+      if (a < b) cx_.copy(static_cast<uint8_t*>(x_()) + size_t(row0 + a) * row, reinterpret_cast<const uint8_t*>(m->rows) + size_t(a) * row, size_t(b - a) * row);
+    }
   }
   // The int8 prompt pass over the int8 cache scores a QSA layer's rows in int8 when the chunk has no dense rows (their
   // flash reads the bf16 q): Qwen3.8's KV8_I8S
@@ -957,17 +982,17 @@ class Walk {
     // the int8 pass over the int8 cache on a chunk without dense rows (i8s()): q as int8 + its scales (in ab: a||b's
     // rows are GDN's) for the sparse rows' int8 scores
     if (i8s())
-      launch(kv_kernel(kq::kv8_variant(prep_v) + "_I8S", "attn_prep_kv8", 11), c_.q_heads + c_.kv_heads, C_, 1,
+      launch(kv_kernel(kq::kv8_variant(prep_v) + "_I8S", "attn_prep_kv8", 11, media_ != nullptr), c_.q_heads + c_.kv_heads, C_, 1,
              {PtrArg(ctrl()), PtrArg(part), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),
               PtrArg(q16), PtrArg(nullptr), PtrArg(b().k_layer(l)), PtrArg(b().v_layer(l)),
               PtrArg(b().k_scale_layer(l)), PtrArg(b().v_scale_layer(l)), PtrArg(s_.ab.ptr())});
     else if (d_.kv8)
-      launch(kv_kernel(kq::kv8_variant(prep_v), "attn_prep_kv8", 10), c_.q_heads + c_.kv_heads, C_, 1,
+      launch(kv_kernel(kq::kv8_variant(prep_v), "attn_prep_kv8", 10, media_ != nullptr), c_.q_heads + c_.kv_heads, C_, 1,
              {PtrArg(ctrl()), PtrArg(part), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),
               PtrArg(q16), PtrArg(nullptr), PtrArg(b().k_layer(l)), PtrArg(b().v_layer(l)),
               PtrArg(b().k_scale_layer(l)), PtrArg(b().v_scale_layer(l))});
     else
-      launch(kv_kernel(prep_v, "pf_attn_prep", 8), c_.q_heads + c_.kv_heads, C_, 1,
+      launch(kv_kernel(prep_v, "pf_attn_prep", 8, media_ != nullptr), c_.q_heads + c_.kv_heads, C_, 1,
              {PtrArg(ctrl()), PtrArg(part), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),
               PtrArg(q16), PtrArg(nullptr), PtrArg(b().k_layer(l)), PtrArg(b().v_layer(l))});
     prefill::profile_wait(cx_, Phase::kAttnPrep);
@@ -986,8 +1011,8 @@ class Walk {
     const uint32_t qi = d_.qsa_before(l);
     void* idx_f32 = run_rows(s_.idx_f32, size_t(pf_ld(d_.idx_n())) * 4);
     const std::string qv = kq::pf_qsa_variant(R_, false, sh());
-    // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys) _PF - grid (5, C)
-    launch(kv_kernel(qv, "q4_qsa_prep", 7), d_.idx_heads + 1, C_, 1,
+    // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys[, rpos]) _PF - grid (5, C)
+    launch(kv_kernel(qv, "q4_qsa_prep", 7, media_ != nullptr), d_.idx_heads + 1, C_, 1,
            {PtrArg(ctrl()), PtrArg(idx_f32), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),
             PtrArg(idx_q_()), PtrArg(b().tail_layer(l)), PtrArg(b().idx_keys_layer(l))});
     // q4_qsa_ring(ctrl, idx_f32, tail) - grid (1, 8): the last min(8, C) raw keys, after every read of the ring
@@ -1491,15 +1516,16 @@ class Walk {
       // pf_attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v) q16 _KVO - grid (2, rows): the
       // head's K / V at its positions; the kv heads only (the q heads' rows went to q16, which nothing reads)
       if (d_.kv8)   // kv8.cl's writer, the kv heads only (_KVO), and the scales
-        launch(kv_kernel(kq::kv8_variant(kernels::kv_only(kq::pf_attn_prep_q4_variant(sh()))), "attn_prep_kv8", 10),
+        launch(kv_kernel(kq::kv8_variant(kernels::kv_only(kq::pf_attn_prep_q4_variant(sh(), true))), "attn_prep_kv8", 10),
                d_.kv_heads, rows, 1,
                {PtrArg(ctrl()), PtrArg(part), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()), PtrArg(q16),
                 PtrArg(nullptr), PtrArg(mb.k()), PtrArg(mb.v()), PtrArg(mb.k_scale()), PtrArg(mb.v_scale())});
       else
-        launch(kv_kernel(kernels::kv_only(kq::pf_attn_prep_q4_variant(sh())), "pf_attn_prep", 8), d_.kv_heads, rows, 1,
+        launch(kv_kernel(kernels::kv_only(kq::pf_attn_prep_q4_variant(sh(), true)), "pf_attn_prep", 8), d_.kv_heads, rows, 1,
                {PtrArg(ctrl()), PtrArg(part), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()), PtrArg(q16),
                 PtrArg(nullptr), PtrArg(mb.k()), PtrArg(mb.v())});
-      const std::string qv = kq::pf_qsa_variant(R_, false, sh());
+      // the head keeps index positions: its binaries are the untagged ones (it only proposes what the target verifies)
+      const std::string qv = kq::pf_qsa_variant(R_, false, sh(), true);
       // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys) _PF - grid (5, rows); q4_qsa_ring - grid (1, 8)
       launch(kv_kernel(qv, "q4_qsa_prep", 7), d_.idx_heads + 1, rows, 1,
              {PtrArg(ctrl()), PtrArg(s_.idx_f32.ptr()), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),
@@ -1511,6 +1537,7 @@ class Walk {
     cx_.copy(mb.hh_row(0), at(*mtp_->R, size_t(C_) * row), row);       // R_{pos+C-1}: the next chunk's row 0
   }
 
+  const Q4PfMedia* media_;   // this chunk's images (a pass: the run's inside run_each), or null
   prefill::Context& cx_;
   prefill::KernelCache& kc_;
   Qwen4ExpPrefillScratch& s_;
@@ -1602,8 +1629,9 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, const void* ple_stage,
-                   uint32_t rows) {
-  Walk(cx, kc, s, m, part, b, pos, C, injected, mtp, ctl, ids, nullptr, ring, taps, ple_stage, false, rows)
+                   uint32_t rows, const Q4PfMedia* media) {
+  Walk(cx, kc, s, m, part, b, pos, C, injected, mtp, ctl, ids, nullptr, ring, taps, ple_stage, false, rows,
+       media)
       .run();
 }
 
@@ -1630,7 +1658,7 @@ void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
   uint32_t total = 0;
   for (const Q4PfRun& r : runs) total += r.C;
   Walk w(cx, kc, s, m, part, *runs[0].b, runs[0].pos, total, nullptr, runs[0].mtp, ctl, runs[0].ids, nullptr,
-         ring, nullptr, runs[0].ple_stage, false, rows);
+         ring, nullptr, runs[0].ple_stage, false, rows, runs[0].media);
   w.set_runs(runs, before);
   w.run();
 }
@@ -1736,7 +1764,8 @@ void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array
         if (k.rsplit) throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: a pass's rows are not split");
       }
       w[h][r].emplace(*k.cx, *k.kc, *k.s, m, *k.part, k.runs.empty() ? *k.b : *k.runs[0].b, pos[h], C[h], nullptr,
-                      k.mtp, k.ctl, k.ids, k.tp, k.ring, k.taps, k.ple_stage, k.rsplit);
+                      k.mtp, k.ctl, k.ids, k.tp, k.ring, k.taps, k.ple_stage, k.rsplit, 0,
+                      k.runs.empty() ? k.media : k.runs[0].media);
       if (!k.runs.empty()) w[h][r]->set_runs(k.runs, {});
       if (k.rsplit != chunks[h][0].rsplit)
         throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: the row split is the chunk's on both cards");

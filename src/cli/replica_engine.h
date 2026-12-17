@@ -228,6 +228,12 @@ class ReplicaEngine : public server::BatchEngineIface {
       else batch(slot).reset(local(slot));
     });
   }
+  void set_media(uint32_t slot, std::shared_ptr<const runtime::PromptMedia> m) override {
+    on(slot, [&] {
+      if (single(slot)) card(slot).set_media(m);
+      else batch(slot).set_media(local(slot), m);
+    });
+  }
 
   // A card with slots cuts as cli::SlotsEngine::prefill_cut does (the same rule over its Card::chunk_cap - the card
   // engine's prefill_chunk_cap() - and runtime::Engine::kBlock), without a call on the card.

@@ -161,8 +161,27 @@ ToolCallOut tool_call_out(const ToolCall& call) {
           .function = {call.name, call.arguments.dump(-1, ' ', false, json::error_handler_t::replace)}};
 }
 
+// The image a content part names: OpenAI's image_url ({"url": ...} or the URL alone), the Responses API's
+// input_image (its image_url), transformers' image (its image / url / base64 field). Null: not an image part.
+const ojson* image_ref(const ojson& part) {
+  const std::string type =
+      part.contains("type") && part.at("type").is_string() ? part.at("type").get<std::string>() : "";
+  if (type == "image_url" || type == "input_image") {
+    const ojson* info = part.contains("image_url") ? &part.at("image_url") : nullptr;
+    if (info && info->is_object()) info = info->contains("url") ? &info->at("url") : nullptr;
+    if (!info) invalid("content part of type '" + type + "' holds no image_url");
+    return info;
+  }
+  if (type == "image") {
+    for (const char* key : {"image", "url", "base64"})
+      if (part.contains(key)) return &part.at(key);
+    invalid("content part of type 'image' holds no image (its image, url or base64 field)");
+  }
+  return nullptr;
+}
+
 // Messages as OpenAI clients send them: content may be null (an assistant turn
-// holding only tool calls) or a list of text parts; tool-call arguments arrive as a
+// holding only tool calls) or a list of text and image parts; tool-call arguments arrive as a
 // JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads).
 ojson normalize_message(const ojson& message) {
   ojson out = message;
@@ -170,21 +189,27 @@ ojson normalize_message(const ojson& message) {
   if (out.at("role") == "developer") out["role"] = "system";
   const ojson& content = message.at("content");
   if (content.is_array()) {
-    for (const ojson& part : content) {
-      // an image / video / audio part is refused by name - no served model loads its encoder.
-      // A text-bearing part of another type (input_text) stays text.
-      static const char* const kMedia[] = {"image", "image_url", "input_image", "video", "video_url", "input_video",
-                                           "audio", "input_audio", "file", "input_file"};
+    for (size_t i = 0; i < content.size(); ++i) {
+      const ojson& part = content[i];
+      // an image part in any of its forms becomes {"type": "image_url", "image_url": {"url": ...}} - the server takes
+      // it where the model's vision tower is loaded and refuses it otherwise. A video / audio / file part is refused
+      // by name - no served model loads its encoder. A text-bearing part of another type (input_text) stays text.
+      if (const ojson* url = part.is_object() ? image_ref(part) : nullptr) {
+        if (!url->is_string()) invalid("an image part's URL must be a string");
+        out["content"][i] = ojson{{"type", "image_url"}, {"image_url", {{"url", *url}}}};
+        continue;
+      }
+      static const char* const kMedia[] = {"video", "video_url", "input_video", "audio", "input_audio", "file",
+                                           "input_file"};
       const bool media = part.is_object() && part.contains("type") && part.at("type").is_string() &&
                          std::any_of(std::begin(kMedia), std::end(kMedia),
                                      [&](const char* m) { return part.at("type") == m; });
       if (media) {
         invalid("content part of type '" + part.at("type").get<std::string>() +
-                "' is refused: this server serves text only - the vision encoder (images, video) and any audio "
-                "encoder are not loaded");
+                "' is refused: this server takes text and images - no video or audio encoder is loaded");
       }
       if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) {
-        invalid("content parts must be text parts");
+        invalid("content parts must be text or image parts");
       }
     }
   } else if (!content.is_string() && !content.is_null()) {
@@ -438,7 +463,10 @@ std::string error_body(const std::string& message, const std::string& type) {
   struct ErrorBody {
     Error error;
   };
-  return json_struct::write(ErrorBody{{message, type, nullptr, nullptr}}).dump();
+  // a message that is not valid UTF-8 (a refusal quoting the request) has the bad bytes replaced: the error path
+  // must not throw
+  return json_struct::write(ErrorBody{{message, type, nullptr, nullptr}}).dump(-1, ' ', false,
+                                                                               json::error_handler_t::replace);
 }
 
 std::string completion_body(const Request& r, const std::string& id, uint64_t created,

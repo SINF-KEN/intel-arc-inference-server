@@ -51,6 +51,10 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive). The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
+| `--vision off\|on\|P` | `off` | image input: the model's vision tower on card 0 (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini has its own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
+| `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). The tower's scratch on card 0 grows with it |
+| `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `--mm-processor-kwargs '{"min_pixels": 524288}'`: a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`, so the tower's scratch and the plan do not change. Inkling 2 Mini's processor never rescales, so it refuses the flag |
+| `--limit-mm-per-prompt JSON` | `{"image": 64}` | vLLM's flag: the most images one request may hold, `'{"image": N}'` (images are the only kind this server reads; any other key is refused). A request of more is refused (400) before any of its images is read. 64: about the 60 screenshots of 1,920 x 1,080 whose features the server keeps (an agent sends every earlier screenshot each turn) and the 71 a one-card Qwen3.8-27B context holds with the tower; 64 fresh images at the decoder's worst (a 100 MP progressive JPEG of 99 scans decodes for ~6.5 s) are ~7 minutes of decode for that request, outside the tower's lock and stopped when its client goes. See [images](#images) |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
 | `--prefill-chunk auto\|4k\|8k\|16k` | `auto` | the prompt pass's chunk width, on every model that takes a prompt pass (below the table) |
@@ -214,6 +218,91 @@ Chat clients that drop the model's reasoning from the history (opencode does) ch
 turn. `--prefix-split-last` makes each next turn a prefix cache hit exactly where it diverges. Use it for agentic
 sessions and leave it off for benchmarks. Every agentic recipe below includes it.
 
+### Images
+
+Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B read images in chat requests, as the releases do: they
+ship one vision tower design (only its merger's width follows the model). It is off by default, so a plain start keeps
+its whole context: `--vision on` loads the checkpoint's own tower on card 0, `--vision P` the one in checkpoint P (a
+checkpoint without `model.visual.*` takes the release's: `--vision Qwen/Qwen3.8-27B`; a tower whose output width is
+not the model's hidden size is refused at the start). It works on one card, with
+`--max-num-seqs`, and under `--parallel tp` and `replica` (card 1's requests take the features through host memory);
+every request's images take effect through the prompt pass (`--prefill-backend l0` and `l0-int8`), the decode and
+verify lists, both KV forms and the MTP and DFlash proposers. A request sends each image as a content part, in any of
+the forms OpenAI-style clients use:
+
+```json
+{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0..."}}
+```
+
+(`input_image`, and transformers' `{"type": "image", "image": ...}`, are taken the same way.) The URL is a `data:`
+URL or bare base64; an `http(s)` URL is refused, since the server fetches nothing. PNG, JPEG, WebP, GIF (its first
+frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video and audio parts are refused.
+
+- **What the model sees.** The image is decoded and preprocessed on the host as transformers' image processor does
+  (`src/vision`): PNG, WebP (through libwebp, the library PIL decodes it with), GIF and BMP bit for bit, JPEG within 3
+  levels of libjpeg-turbo's pixels. One picture differs on purpose: a 16-bit gray PNG keeps each sample's high byte, as
+  every other 16-bit PNG does, where PIL clips it at 255 and the model would see a white page. Its size is rounded to
+  multiples of 32 between 65,536 pixels and `--vision-max-pixels`; each 32 x 32 square is one token of the prompt, at
+  the three-axis positions transformers gives it (tests/server/qwen4_mrope_cases.json is transformers' own layout).
+  `--vision-min-pixels N` raises the smallest image: a smaller picture is scaled up to N pixels, as vLLM's
+  `--mm-processor-kwargs '{"min_pixels": N}'` does (524288 for a 512 x 208 picture of digits: 540 image tokens, 96 at
+  the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
+  `--vision-max-pixels` when the two are close; that picture is refused (400).
+- **Limits.** A request is refused (400) before any of its images is decoded when it holds more than
+  `--limit-mm-per-prompt` images (64 by default), when an image's header is refused (its format, size, a JPEG of more
+  than 100 scans, more tiles than Inkling's limit), or when the images' tokens, counted from their headers, take the
+  prompt past the context; `/tokenize` counts them from the headers alone, with nothing decoded and no tower run. A JPEG
+  of more than 100 scans is refused because stb_image and libjpeg-turbo put no limit on a progressive file's scans and
+  each one walks every block (a 485 KB file of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's
+  progressive file has about 10. An image's own fault, including a host allocation its size asks for, is a 400 that
+  names the image; a tower failure is a 500.
+- **Other requests.** A request's images are decoded and preprocessed on its own thread once the server has admitted
+  it (a full queue answers 503 before any image is decoded), and only the tower run itself is one at a time across the
+  server: a large image delays other requests' tower runs by its own run, not by its decode. The decodes in flight
+  hold at most 400 MP of decoded pixels (~2.4 GB of host memory: four of the largest, 100 MP, at once), and a request
+  whose client has gone stops before its next image and before each tower run.
+- **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
+  pixels: 1.248 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
+  (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
+  the experts are sized (the startup chart counts it in card 0's reserve; `--vision-max-pixels` shrinks its scratch);
+  without it none of it is held. Only card 0 runs the tower. On one card and under `tp` card 0's plan gives up its bytes
+  (`tp`'s two cards hold one context, the one card 0 leaves room for). Under `replica` Qwen3.8-27B's card 1 plans the
+  text alone, a context of its own, while Qwen4-35B-A3B's and Qwen3.8-Flash-Next's card 1 loads card 0's plan, made with
+  the tower's bytes kept off card 0, and leaves those bytes free. Under `replica-tp` Qwen3.8-27B's second pair plans the
+  text alone; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's two pairs load one plan, made with the tower's bytes kept off
+  each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, through b70-serve's own
+  planners on the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 163,072
+  positions become 145,152 (`replica`'s card 1 keeps 163,072); the full 262,144 fits today only with `--kv-cache int8`,
+  and still does with it and no proposer or MTP (with the DFlash 2 drafter's int4 export: 250,624 positions with the
+  tower, 247,552 on `l0-int8`; DSpine 227,840 and 224,768). Four requests on one card's pool lose about 10 % of the pool
+  (186,368 to 167,936 positions, bf16 KV, no proposer). An explicit `--max-len 262144` that starts without the tower is
+  refused with it on one card (and `replica`'s card 0) beside a drafter, or four requests with MTP, on the int8 cache;
+  the refusal names the tower's share and `--vision off`. `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps
+  its context on one card (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to
+  the host tier instead; see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where
+  Qwen3.8-27B's prompt pass keeps its linears' slabs for the session, is counted after the tower on card 0: with
+  `--vision on` it may keep fewer of them there and make the rest again each chunk, with the same bytes out.
+- **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
+  without image input, and the three Qwen models bind release 1.9.2's text kernels: the plain attention preps (and
+  the indexer preps of Qwen4-35B-A3B and Qwen3.8-Flash-Next), built with 1.9.2's command lines from the same
+  preprocessed source. Only a start with the tower binds their M-RoPE builds (`_MR`), where a text request's three
+  positions are its index and the `_MR` builds give the plain builds' bits.
+  [12-kernels.md](12-kernels.md#m-rope-the-_mr-twins) lists the binaries and what was compared.
+- **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
+  sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
+  tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
+  Each token's key is a 31-bit word of that digest, and the 8 keys before the image take 31 bits each of a sha256 of
+  it: a restore past an image's first token compares 248 bits of it whatever its token count (a one-token image too),
+  in RAM, on disk and in a slot's own session. Another image in its place restores no further than 8 tokens before it.
+- **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images (digits, a
+  colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
+  image token count.
+
+The tower, its kernels and the engines' image paths have been checked on the CPU against transformers
+(docs/12-kernels.md, "Vision tower kernels", "M-RoPE: the `_MR` twins"), and on a B70: `qwen4_vision_test` holds
+Qwen4-35B-A3B's tower to the same oracle (an encode takes 140 ms for a 5,040-patch screenshot and 309 ms for a 1,920 x
+1,080 page), and `qwen_media_test` and `qwen4exp_media_test` pass on Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+
 ### The disk tier
 
 `--prefix-cache-disk DIR` keeps a copy of every prefix cache entry in `DIR`, written in the background while the
@@ -240,8 +329,10 @@ line. Without the flag nothing changes: no thread, no file, no check.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
   revision, and its files' names, sizes and modification times, so weights exported again into the same directory are
   another model), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs tensor parallel (`tp`, or
-  `replica-tp`'s pairs; `replica` shares one card's files) and the build (the executable and every
-  compiled kernel, byte for byte) are the ones that wrote it. A server started with another of them reads and writes
+  `replica-tp`'s pairs; `replica` shares one card's files), with `--vision` the tower's checkpoint (its path and its
+  files' names, sizes and modification times, as the model's) and the image processor's pixel limits (a start without
+  `--vision` adds nothing to the namespace), and the build (the executable and every compiled kernel, byte for byte)
+  are the ones that wrote it. A server started with another of them reads and writes
   another subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup:
   the files no server reads any more age out under the cap. A file that is damaged, truncated or not complete is deleted
   at the start or when it is first read, and costs one earlier restore point. The write is to a temporary name, synced
@@ -625,6 +716,14 @@ whole (no `--layers`):
 - `--max-len auto` takes the longest of 65,536, 131,072 and 262,144 whose projected decode speed stays within 1 % of
   65,536's, and never less than 65,536.
 - The placement is static; experts are not swapped while serving.
+- With images on (`--vision on`, [Images](#images))
+  card 0 also holds the vision tower, 1.21 GB at the default `--vision-max-pixels`, and the plan takes it off card 0
+  first, so card 0 keeps fewer experts (and, on one card with `--layers`, fewer layers or less context). Planned
+  (qwen4exp_plan_test, over `l0` / `l0-int8`, both KV caches, 1 to 4 requests, MTP and DFlash, at 65,536 and the longest
+  context): under `tp` card 0 keeps 21 experts a layer fewer and card 1 none. For `l0`, bf16 KV, one request and MTP at
+  65,536 that is 422 -> 401 experts a layer resident on card 0 (projected decode 15.44 -> 17.68 ms a token).
+  `--max-len auto` picks the same context with the tower as without in all 24 combinations. Without `--vision on` none
+  of this is held.
 - `--host-experts auto` (the default) computes the experts in host memory on the CPU wherever a startup measurement
   says that beats reading them over PCIe, per number of rows a step (1 for a plain step, 2-4 for a verify), and
   re-decides from the observed CPU time while serving. Under `tp` each card's halves go to the CPU, both cards' in one
@@ -644,7 +743,10 @@ kernel can move the server's host memory to swap, and the experts read from it t
 takes the planner's N for the cards and `--max-len`.
 
 The prefill scratch is about 1.5 GB per card (the 512 MiB expert weight batch and score rows that grow with
-`--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills.
+`--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills. With `--vision on` the vision
+tower's 1.21 GB comes off card 0 before either is sized: `--layers auto` at the smallest context takes one layer fewer
+in every combination, and `--max-len auto` for those layers does not fall (`l0`, bf16 KV, MTP: 32,512 positions at 20
+layers without it, 52,992 at 19 with it).
 
 Launch counts (computed): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
 up to 2048 (`--prefill-chunk C`) on the `l0` backend: flash attention for positions that see at most 2051 others,
@@ -923,7 +1025,8 @@ Thinking Machines' Inkling 2 Mini (`model_type inkling2_loop`, Apache-2.0) is a 
 - its own speculative drafter (DSpark: three draft layers and a recurrent Markov head), shipped as `mtp.safetensors`.
 
 It runs from the release itself: the experts in their own NVFP4 / MXFP8 codes, decoded exactly in the kernels; the
-attention, gate and output projections int8 at load. Images and audio are refused (no encoder is loaded).
+attention, gate and output projections int8 at load. It reads images in chat requests ([below](#images-inkling-2-mini));
+audio is refused (no encoder is loaded).
 
 ```sh
 I=thinkingmachines/Inkling-2-Mini
@@ -1020,6 +1123,60 @@ back to one id a step otherwise. The drafter's pass grows with the context (its 
 position): 0.41 plain steps at 128k on one card, 0.43 at 128k and 0.59 at 512k under `tp`; the server's K reads the
 measured costs at the request's depth. Weights are 17.8 GB on the card, the drafter 1.9 GB.
 
+### Images (Inkling 2 Mini)
+
+The release's checkpoint holds its vision tower (`model.visual.backbone.*`, 23 layers of width 1024, 636.5 MB), and
+b70-serve runs it on card 0 under `--vision on` (`--vision P` runs another checkpoint's tower and image processor; the
+default, `off`, refuses image parts and holds no VRAM for them). A request sends images as for Qwen4-35B-A3B
+([above](#images)): `image_url`, `input_image` or transformers' `image` parts, a `data:` URL or bare base64. The image
+processor cuts the image into 40 x 40 pixel tiles at its own size (never rescaled) and each tile is one token: an image
+of w x h pixels takes ceil(w / 40) x ceil(h / 40) tiles. `--vision-max-pixels` is a limit in tiles, max_pixels / 1,600
+(2,621 at the default 4,194,304), which also sizes the tower's scratch; an image of more tiles is refused with a 400,
+not scaled down. The edge tiles are padded, so a picture within the pixel count can still be over: 2,048 x 2,048
+(4,194,304 pixels) is 52 x 52 = 2,704 tiles and is refused at the default.
+
+- **What the prompt holds.** The release's chat template writes each image part as its own message,
+  `<|message_user|><|content_image|><|unused_200054|><|end_message|>` (user and tool messages only; the template refuses
+  an image in a system or assistant message), and the processor expands the one `<|unused_200054|>` to the image's
+  `ceil(height / 40) x ceil(width / 40)` tokens, a 1,024 x 1,024 image 26 x 26 = 676. Nothing else wraps them. The
+  server does the same expansion, in the client's order; a text part that holds the image token itself is refused.
+- **Positions.** Inkling's text attention has a relative position bias and `position_ids` is `arange`: an image's tokens
+  are ordinary positions, with no M-RoPE and nothing shifted after them. The only change an image makes is the
+  tokens' embeddings: transformers' `masked_scatter` puts the tower's rows over the output of `embed_tokens` (the
+  table's row through the embedding norm), so the engine copies the rows over the normed embedding of those tokens, in
+  fp32 (bf16 widened exactly), in every prompt pass: one card, `replica` and `--max-num-seqs` slots and `tp` (both
+  cards), chunk cuts through an image, and a prefix cache restart that begins inside or after one. The rows of a pass
+  wait in host memory, 9.2 KB an image token, until the pass ends.
+- **The drafters.** DFlash 2 and DSpark read the target's tap rows, which come from the injected embeddings; they embed
+  only the anchor (a generated token). transformers has no drafter or MTP head for Inkling, so there is nothing else to
+  match. A step (verify, append, the `--prefix-split-last` ingest) takes the table's row: only a prompt pass reads
+  image rows, and a chat prompt ends in text.
+- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's, the 8 keys before it included),
+  so a turn restores past an unchanged image and no further than 8 tokens before another.
+- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images are counted against
+  the context and `--limit-mm-per-prompt` from their headers before any is decoded (an image of more tiles than the
+  limit is refused from its header too), a JPEG of more than 100 scans is refused, and images are decoded on their
+  requests' threads after admission, with only the tower run one at a time across the server.
+- **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
+  for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on
+  the CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33
+  to 321 rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). On a B70 the whole tower is within
+  `inkling_vision_test`'s bars of transformers, and an encode takes 4.0 ms at 8 tokens and 5.0-8.4 ms at 78.
+- **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.81 GB at the default `--vision-max-pixels`:
+  636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names it). Under `replica` card
+  1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
+  each pair's first card. Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
+  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 83,968; the tower stops 1,048,576
+  under `tp` only with the int8 prompt pass: for 7 or 8 requests with the DFlash 2 drafter, whose pool holds one
+  request up to 1,009,664 / 964,608 with it, and for one request with the DSpark drafter, up to 1,005,824 (without
+  `--vision on` none of it is held).
+
+```sh
+./build/src/cli/b70-serve $I --vision on           # the tower on card 0
+./build/src/cli/b70-serve $I --vision on --parallel tp --kv-cache int8 --max-len 1048576   # a million positions
+./build/src/cli/b70-serve $I                       # no tower, no VRAM held (the default)
+```
+
 ## Kolibri-1
 
 Aleph Alpha's Kolibri-1 (`model_type kolibri1`) is an MoE model:
@@ -1097,7 +1254,8 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
   `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
   pass on the card, for a client that runs d1's own host code (prompts, packing, pointer reads, calibration).
-  `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served.
+  `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served, and `--vision` is
+  refused.
 - `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
   row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
   embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a

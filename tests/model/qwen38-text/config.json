@@ -1,0 +1,7 @@
+{
+  "_comment": "a text-only export's stub for --vision's refusals (cli_reject_serve_vision_text_*): no image id",
+  "architectures": ["Qwen3_5ForConditionalGeneration"],
+  "model_type": "qwen3_5",
+  "hidden_size": 5120,
+  "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "rope_type": "default"}
+}

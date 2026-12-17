@@ -55,11 +55,28 @@
 //       same, and with several requests on one card the shared 16 rows' stage (Qwen4ExpEngine::build_rows), on
 //       tp the row cards (Qwen4ExpTpEngine::build_rows); under tp the prompt pass's rows startup picks (the 8192-row
 //       scratch up to 98304) fit with every routed expert still on the cards.
+//   17. The vision tower's bytes on device 0 under Qwen4-35B-A3B's plan; under tp the prompt pass's rows startup picks
+//       fit what the tower leaves.
+//   18. The same for Flash-Next (out_hidden 2560): one card (--layers auto) and tp x l0 / l0-int8 x kv bf16 / int8 x
+//       the MTP head or the DFlash drafter x 1, 2 and 4 requests (tp) at 65536 and the longest context that keeps
+//       every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is left
+//       (under tp at the prompt pass's rows startup picks too), the tier sized without the tower would not fit; the
+//       experts moved to the host tier, the projected decode and the context lost are printed per mode.
+//   In both, b70-serve's own planner too (cli::qwen4exp::settle, the tower's bytes in DecodeArgs::vision_bytes as
+//   b70-serve sets them; one card's whole model and --layers auto, tp) at --max-len auto and 65536, with the tower and
+//   without: the plan it settles with the tower - context, prompt rows, layers, expert tiers - fits the cards with
+//   the tower's bytes off device 0, and the one it settles without does not fit there wherever the tower moved
+//   experts, rows or context (printed: how often).
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -67,6 +84,7 @@
 
 #include "check.h"
 #include "cli/pipeline_args.h"
+#include "cli/qwen4exp_decode.h"
 #include "common/json.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/dflash_layout.h"
@@ -77,6 +95,7 @@
 #include "runtime/dflash/dflash_sizes.h"
 #include "runtime/memory_plan.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
+#include "runtime/vision/vision_tower.h"
 
 namespace {
 
@@ -156,10 +175,11 @@ size_t one_card_slabs(const Qwen4ExpDesc& d, const Q4Placement& pl, uint32_t max
 
 // tp's prompt-pass rows at `max_len` with the shape set built up to 8192 rows (cli/qwen4exp_decode.h's tp_chunk_choice,
 // host memory holding any tier): the plan at those rows with each card's tier fits, and a plan that keeps every routed
-// expert on the cards at kPfC still does at them. The rows it picks.
+// expert on the cards at kPfC still does at them. The rows it picks. `caps`: the cards' bytes (card 0's less a vision
+// tower's).
 uint32_t tp_rows_fit(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp, const model::DFlashDesc* df,
-                     loader::DraftFormat format) {
-  const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
+                     loader::DraftFormat format,
+                     const std::array<size_t, model::kQ4TpCards>& caps = {kCard, kCard}) {
   const Q4Placement pl = Q4Placement::tp2(d, model::Q4TpEnds::Split);
   const auto at = [&](uint32_t rows) {
     return rq::tp_expert_budget(d, pl, max_len, true, mtp, true, caps, kReserve, rows, df, format);
@@ -180,6 +200,78 @@ uint32_t tp_rows_fit(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp, const mo
   return rows;
 }
 
+// b70-serve's planner (cli::qwen4exp::settle) for `d` (its pass, KV form and requests set) with the tower's `vision`
+// bytes and without: tp or one card (`layers_auto`: --layers auto, else the whole model), at `len`, with the MTP head
+// or the drafter `df`. The plan settled with the tower, rebuilt from what settle chose (context, prompt rows, layers,
+// expert tiers), fits the cards less the tower on device 0; `moved` counts the plans settled without the tower that
+// would not. Host memory is given as 1 TB: this machine's MemAvailable decides nothing. settle's startup lines go to
+// /dev/null.
+struct CliTower {
+  size_t plans = 0, moved = 0;
+};
+void cli_tower(CliTower& st, const Qwen4ExpDesc& d, bool tp, bool layers_auto, cli::MaxLenArg len, bool mtp,
+               const model::DFlashDesc* df, size_t vision, const std::string& snapshot) {
+  cli::qwen4exp::DecodeArgs a;
+  a.max_len = len;
+  a.reserve = kReserve;
+  a.lm_head = loader::LmHeadForm::Int8;
+  a.pipe.mode = tp ? cli::Parallel::Tp : cli::Parallel::One;
+  a.layers_auto = layers_auto;
+  a.prefill = true;
+  a.load_mtp = mtp;
+  if (df) a.dflash = *df;
+  a.seqs = d.seqs;
+  a.kv8 = d.kv8;
+  a.pp_backend = d.pf_int8 ? runtime::PrefillBackend::L0Int8 : runtime::PrefillBackend::L0;
+  const std::array<size_t, model::kQ4TpCards> caps{kCard, kCard}, less = runtime::less_vision(caps, vision);
+  const auto fits_less = [&](size_t bytes) {
+    a.vision_bytes = bytes;
+    std::fflush(stderr);
+    const int saved = ::dup(2), null = ::open("/dev/null", O_WRONLY);
+    ::dup2(null, 2);
+    const auto restore = [&] {
+      std::fflush(stderr);
+      ::dup2(saved, 2);
+      ::close(saved);
+      ::close(null);
+    };
+    const cli::qwen4exp::Settled s = [&] {
+      try {
+        cli::qwen4exp::Settled r = cli::qwen4exp::settle(d, a, caps, snapshot, nullptr, size_t(1) << 40);
+        restore();
+        return r;
+      } catch (const std::exception& e) {
+        restore();
+        std::fprintf(stderr, "settle refused (%s, %s, %u request(s), tower %zu B): %s\n", tp ? "tp" : "one card",
+                     layers_auto ? "--layers auto" : "the whole model", d.seqs, bytes, e.what());
+        std::exit(1);
+      }
+    }();
+    std::vector<rq::DevicePlan> pl =
+        tp ? rq::tp_plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format)
+           : rq::plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format);
+    if (s.tier && tp)
+      for (uint32_t r = 0; r < 2; ++r) {
+        std::vector<rq::DevicePlan> c{pl[r]};
+        rq::apply_tier(c, model::q4_tp_card(s.desc, r), r == 0 ? *s.tier : *s.tier1);
+        pl[r] = c[0];
+      }
+    else if (s.tier)
+      rq::apply_tier(pl, s.desc, *s.tier);
+    return rq::fits(pl, less, kReserve);
+  };
+  const bool fits = fits_less(vision);
+  if (!fits)
+    std::fprintf(stderr, "settled with the tower, does not fit beside it: %s, %s, %u request(s), %s, %s, %s, "
+                 "--max-len %s\n",
+                 tp ? "tp" : "one card", layers_auto ? "--layers auto" : "the whole model", d.seqs,
+                 d.pf_int8 ? "l0-int8" : "l0", d.kv8 ? "kv int8" : "kv bf16", df ? "DFlash" : mtp ? "MTP" : "-",
+                 len.is_auto ? "auto" : std::to_string(len.value).c_str());
+  CHECK(fits);
+  st.moved += !fits_less(0);
+  ++st.plans;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -194,6 +286,12 @@ int main(int argc, char** argv) {
   }
   const Qwen4ExpDesc& ours = model::qwen4exp();
   const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
+  // a snapshot directory for b70-serve's planner (sections 17 and 18): it holds no routing profile, so settle fills
+  // the expert tiers in id order
+  const std::string snapshot =
+      (std::filesystem::temp_directory_path() / ("qwen4exp_plan_" + std::to_string(::getpid()))).string() + "/";
+  std::filesystem::create_directories(snapshot);
+  std::ofstream(snapshot + "config.json") << "{}";
 
   // --- 1. the persistent sizes ---------------------------------------------------------------------------
   CHECK_EQ(rq::kv_bytes_per_pos(ours), size_t(12) * (2 * 512 * 2 + (128 / 2 + 8) / 4));
@@ -1291,7 +1389,7 @@ int main(int argc, char** argv) {
                   const auto card = mode == 2 ? model::q4_tp_card(d, dev) : d;
                   if (pf_int8) {
                     namespace kq = kernels::qwen4exp;
-                    const auto variants = kq::pf_int8_variants(card);
+                    const auto variants = kq::pf_int8_variants(card, kq::shapes(d));
                     CHECK(std::find(variants.begin(), variants.end(), kq::pf_hcfin_i8_variant(card.hidden)) !=
                           variants.end());
                   }
@@ -1452,6 +1550,376 @@ int main(int argc, char** argv) {
                 "int8; int8 and int4 drafters; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n",
                 df_cases);
   }
+  // --- 17. The vision tower's bytes on device 0 (Qwen4-35B-A3B's images) - every mode, pass and KV form ---------------
+  // 1.2 GB (the tower's weights + scratch) come off device 0 (runtime::less_vision) before the KV, the expert cache and
+  // the prompt scratch are sized: at 65536 and at the longest context that still keeps every card an expert cache the
+  // plan builds and fits. The longest context without the tower can lose positions to it; the planner's own search
+  // gives how many, per mode (the largest loss over the combinations)
+  {
+    std::string types;
+    for (uint32_t l = 0; l < 40; ++l) types += std::string(l ? ",": "") + (l % 4 == 3 ? "\"full_attention\"" : "\"linear_attention\"");
+    const std::string cfg =
+        R"({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"hc_count":4,)"
+        R"("hc_lowrank":256,"vocab_size":248320,"max_position_embeddings":1048576,"linear_num_key_heads":16,)"
+        R"("linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,)"
+        R"("num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"indexer_n_heads":4,"indexer_head_dim":128,)"
+        R"("indexer_budget":2048,"indexer_compress_ratio":4,"indexer_kv_heads":1,"hidden_act":"silu",)"
+        R"("output_gate_type":"sigmoid","num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,)"
+        R"("shared_expert_intermediate_size":512,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,)"
+        R"("ple_embed_dim":2048,"ple_conv_kernel_size":4,"make_ngram_vocab_size_divisible_by":512,)"
+        R"("ngram_vocab_size_base":10000000,"eos_token_id":248044,"mtp_num_hidden_layers":1,"num_hidden_layers":40,)"
+        R"("rms_norm_eps":1e-06,"full_attention_interval":4,"rope_parameters":{"partial_rotary_factor":0.25,)"
+        R"("rope_theta":10000000,"rope_type":"default"},"layer_types":[)" + types + "]}}";
+    const Qwen4ExpDesc m = model::qwen4exp_desc(common::json::parse(cfg), ours.forms);
+    constexpr size_t kVision = 1200000000ull;
+    const std::array<size_t, model::kQ4TpCards> vcaps = runtime::less_vision(caps, kVision);
+    CHECK_EQ(vcaps[0], caps[0] - kVision);
+    CHECK_EQ(vcaps[1], caps[1]);
+    CHECK_EQ(runtime::less_vision(caps, caps[0] + 1)[0], size_t(0));
+    size_t cases = 0;
+    CliTower served;   // b70-serve's planner with the tower (cli_tower)
+    uint32_t lost_seen[2] = {0, 0};   // the most positions the tower costs, one card and tp
+    uint32_t lost_least[2] = {~0u, ~0u};   // the fewest
+    uint32_t auto_cases = 0, auto_cut = 0, auto_lost = 0;   // --max-len auto, one card
+    uint32_t longest_seen = 0;
+    for (const bool tp : {false, true})
+      for (const bool pf_int8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t n : {1u, 2u, 4u}) {
+            Qwen4ExpDesc d = m;
+            d.pf_int8 = pf_int8;
+            d.kv8 = kv8;
+            d.seqs = n;
+            const Q4Placement place = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
+            const auto budget = [&](const Q4Placement& pl, uint32_t L, size_t vision) {
+              const auto c = runtime::less_vision(caps, vision);
+              return tp ? rq::tp_expert_budget(d, pl, L, true, true, true, c, kReserve)
+                        : rq::expert_budget(d, pl, L, true, true, true, c, kReserve);
+            };
+            const auto longest_at = [&](size_t vision) {
+              uint32_t longest = 65536;
+              for (uint32_t L = 131072; L <= d.trained_max_len; L *= 2) {
+                try {
+                  const rq::ExpertBudget b = budget(place, L, vision);
+                  if (b.cache[0] == 0 || (b.devices == 2 && b.cache[1] == 0)) break;
+                } catch (const std::exception&) {
+                  break;
+                }
+                longest = L;
+              }
+              return longest;
+            };
+            const uint32_t without = longest_at(0), with = longest_at(kVision);
+            longest_seen = std::max(longest_seen, without);
+            // the exact longest context (steps of 4096) that keeps every card an expert cache, with and without the tower
+            const auto exact = [&](size_t vision) {
+              const auto ok = [&](uint32_t L) {
+                try {
+                  const rq::ExpertBudget b = budget(place, L, vision);
+                  return b.cache[0] != 0 && (b.devices != 2 || b.cache[1] != 0);
+                } catch (const std::exception&) {
+                  return false;
+                }
+              };
+              uint32_t lo = 65536 / 4096, hi = d.trained_max_len / 4096 + 1;   // ok(lo * 4096), not ok(hi * 4096)
+              while (hi - lo > 1) {
+                const uint32_t mid = (lo + hi) / 2;
+                (ok(mid * 4096) ? lo : hi) = mid;
+              }
+              return lo * 4096;
+            };
+            const uint32_t lost = exact(0) - exact(kVision);
+            lost_seen[tp] = std::max(lost_seen[tp], lost);
+            lost_least[tp] = std::min(lost_least[tp], lost);
+            // b70-serve's --max-len auto (cli::qwen4exp::settle's rule, one card): the longest of 65536 * 2^k whose
+            // plan fits and whose projected decode stays within 1% of 65536's, with and without the tower
+            if (!tp) {
+              const auto auto_len = [&](size_t vision) {
+                const auto c = runtime::less_vision(caps, vision);
+                const std::vector<uint32_t> none;
+                const auto tier_at = [&](uint32_t L, rq::ExpertBudget& b) {
+                  b = rq::expert_budget(d, place, L, true, true, true, c, kReserve);
+                  return rq::fill_tier(d, b, nullptr);
+                };
+                rq::ExpertBudget b;
+                const rq::ExpertTier first = tier_at(65536, b);
+                const double t0 = rq::tier_decode_ms(b, first, none, false);
+                uint32_t best = 65536;
+                for (uint32_t L = 65536; L <= d.trained_max_len; L *= 2) {
+                  const rq::ExpertTier t = tier_at(L, b);
+                  std::vector<rq::DevicePlan> pl = rq::plan(d, place, L, true, true, false, true);
+                  rq::apply_tier(pl, d, t);
+                  if (!rq::fits(pl, c, kReserve) || rq::tier_decode_ms(b, t, none, false) > 1.01 * t0) break;
+                  best = L;
+                }
+                return best;
+              };
+              const uint32_t a0 = auto_len(0), a1 = auto_len(kVision);
+              auto_cases += 1;
+              auto_cut += a1 < a0;
+              auto_lost = std::max(auto_lost, a0 - a1);
+            }
+            for (const uint32_t L : {0u, 65536u, with})   // 0: --max-len auto
+              cli_tower(served, d, tp, false, cli::MaxLenArg{L == 0, L}, true, nullptr, kVision, snapshot);
+            for (const uint32_t L : {65536u, with}) {
+              const char* mn = tp ? "tp" : "one card";
+              const std::string what = std::format("Qwen4-35B-A3B {} request(s), {}, {}, kv {}, tower {} B, at {}", n, mn,
+                                                   pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", kVision, L);
+              try {
+                const std::vector<rq::DevicePlan> pd = tp ? rq::tp_plan(d, place, L, true, true, false, true)
+                                                          : rq::plan(d, place, L, true, true, false, true);
+                CHECK_EQ(pd.size(), size_t(tp ? 2 : 1));
+                const rq::ExpertBudget b = budget(place, L, kVision);
+                if (tp) {
+                  std::vector<rq::DevicePlan> fit;
+                  for (uint32_t r = 0; r < 2; ++r) {
+                    std::vector<rq::DevicePlan> c{pd[r]};
+                    rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
+                    fit.push_back(c[0]);
+                  }
+                  CHECK(rq::fits(fit, vcaps, kReserve));
+                  tp_rows_fit(d, L, true, nullptr, loader::DraftFormat::Int8, vcaps);   // the rows startup picks
+                } else {
+                  std::vector<rq::DevicePlan> fit = pd;
+                  rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
+                  CHECK(rq::fits(fit, vcaps, kReserve));
+                }
+                ++cases;
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                CHECK(false);
+              }
+            }
+          }
+    std::printf("Qwen4-35B-A3B with 1.2 GB of vision tower on device 0: %zu configurations planned and fit; the longest "
+                "context that keeps every card an expert cache (up to %u) loses %u to %u positions on one card, %u to %u under "
+                "tp (over the pass, KV form and request count)\n",
+                cases, longest_seen, lost_least[0], lost_seen[0], lost_least[1], lost_seen[1]);
+    std::printf("  --max-len auto (the longest of 65536 * 2^k whose plan fits and whose projected decode stays within 1%% of "
+                "65536's): the tower shortens it in %u of %u combinations on one card (by up to %u positions)\n",
+                auto_cut, auto_cases, auto_lost);
+    std::printf("  b70-serve's planner (cli::qwen4exp::settle, one card and tp, --max-len auto, 65536 and the longest "
+                "above): %zu plans fit with the tower off device 0; %zu of the plans settled without it would not fit "
+                "there\n", served.plans, served.moved);
+    CHECK(served.moved > 0);
+  }
+  // --- 18. The vision tower's bytes on device 0 (Flash-Next's images) - every mode, pass, KV form, proposer ----------
+  // The tower is the same one as Qwen4-35B-A3B's at Flash-Next's text width (out_hidden 2560) and --vision-max-pixels'
+  // default 4,194,304 pixels: its weights + scratch come off device 0 (runtime::less_vision) before the KV, the expert
+  // tier and the prompt scratch are sized. The whole model (tp) with its routed experts partly in host memory: the
+  // tower's VRAM moves experts to the host tier, and the longest context that keeps every card an expert cache can
+  // shrink. One card (--layers auto) has every expert resident: the tower takes layers. The default (65536) and the
+  // longest context, with the MTP head and the DFlash drafter, 1 / 2 / 4 requests (tp), l0 / l0-int8, kv bf16 / int8:
+  // every plan builds and fits what the tower leaves.
+  {
+    runtime::vision::VisionDesc vd;
+    vd.out_hidden = ours.hidden;
+    const uint32_t patches = 4194304 / (vd.patch * vd.patch);
+    const size_t kTower = runtime::vision::weight_bytes(vd) + runtime::vision::scratch_bytes(vd, patches);
+    const std::array<size_t, model::kQ4TpCards> vcaps = runtime::less_vision(caps, kTower);
+    CHECK(vcaps[0] == caps[0] - kTower && vcaps[1] == caps[1] && kTower > 1000000000ull && kTower < 2000000000ull);
+    const model::DFlashDesc dd = flash_next_drafter(ours);
+    const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
+    // per mode (one card, tp), over the pass, KV form, request count and proposer: the experts a layer on card 0 /
+    // card 1 the tower moves to the host tier (the largest, at 65536 and at the longest), the projected decode it adds
+    // (ms a token), the longest context's loss, --max-len auto's, and (one card) the layers and context it takes; the
+    // plain run's (l0, kv bf16, one request, MTP) residents a layer and decode, without the tower and with it
+    struct Stat {
+      uint32_t moved[2][2] = {{0, 0}, {0, 0}}, lost_lo = ~0u, lost_hi = 0, auto_cut = 0, auto_cases = 0, auto_lost = 0;
+      double ms_add[2] = {0, 0};
+      uint32_t n_without = 0, n_with = 0, len_lost = 0, layers_cut = 0, layers_lost = 0;
+      size_t cases = 0;
+      uint32_t plain_n[2] = {0, 0}, plain_len[2] = {0, 0}, plain_r[2][2][2] = {};   // [without, with]; [at][card][..]
+      double plain_ms[2][2] = {};                                                    // [at][without, with]
+    } st[2];
+    CliTower served;   // b70-serve's planner with the tower (cli_tower)
+    for (const int mode : {0, 1})   // 0 one card (--layers auto), 1 tp
+      for (const bool pf_int8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const bool dflash : {false, true})
+            for (const uint32_t n : {1u, 2u, 4u}) {
+              if (mode == 0 && n > 1) continue;   // --max-num-seqs above 1 is tp
+              Qwen4ExpDesc d = ours;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              d.seqs = n;
+              const bool mtp = !dflash;
+              const model::DFlashDesc* df = dflash ? &dd : nullptr;
+              const char* mn = mode == 0 ? "one card" : "tp";
+              const std::string what = std::format("{} request(s), {}, {}, kv {}, {}, tower {} B", n, mn,
+                                                   pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                                                   dflash ? "DFlash" : "MTP", kTower);
+              Stat& s = st[mode];
+              for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536}}) {
+                cli_tower(served, d, mode == 1, false, len, mtp, df, kTower, snapshot);   // the whole model
+                // --layers auto, the development mode: settle plans its layers with the MTP head only (no drafter term)
+                if (mode == 0 && mtp) cli_tower(served, d, false, true, len, mtp, df, kTower, snapshot);
+              }
+              try {
+                if (mode == 0) {   // --layers auto's N at the smallest auto context, then --max-len auto for it
+                  const auto layers_at = [&](size_t vision) {
+                    const size_t card = runtime::less_vision(caps, vision)[0];
+                    return rq::layers_that_fit(d, runtime::kMinAutoMaxLen, true, mtp, card, kReserve, true, df, i4);
+                  };
+                  const uint32_t n0 = layers_at(0), n1 = layers_at(kTower);
+                  CHECK(n1 > 0 && n1 <= n0);
+                  const auto longest = [&](uint32_t layers, const std::array<size_t, model::kQ4TpCards>& c) {
+                    const Qwen4ExpDesc t = rq::truncated(d, layers);
+                    return rq::max_len_that_fits(t, Q4Placement::one(t), true, mtp, c, kReserve, d.trained_max_len,
+                                                 true, df, i4);
+                  };
+                  const uint32_t len0 = longest(n0, caps), len1 = longest(n1, vcaps);
+                  CHECK(len1 > 0);
+                  const auto one_card_plan = [&](const Qwen4ExpDesc& t, uint32_t L) {
+                    return rq::plan(t, Q4Placement::one(t), L, true, mtp, false, true, rq::kPfC, df, i4);
+                  };
+                  for (const uint32_t L : {std::min(65536u, len1), len1})
+                    CHECK(rq::fits(one_card_plan(rq::truncated(d, n1), L), vcaps, kReserve));
+                  if (n1 < d.layers) {   // n1 is the largest N that fits what the tower leaves
+                    const Qwen4ExpDesc more = rq::truncated(d, n1 + 1);
+                    CHECK(!rq::fits(one_card_plan(more, runtime::kMinAutoMaxLen), vcaps, kReserve));
+                  }
+                  if (n1 < n0) {   // the N that fit without the tower is refused naming its layers
+                    const Qwen4ExpDesc t0 = rq::truncated(d, n0);
+                    throws_naming("layers [0, " + std::to_string(n0) + ")", [&] {
+                      rq::require_fits(one_card_plan(t0, runtime::kMinAutoMaxLen), vcaps, kReserve);
+                    });
+                  }
+                  ++s.cases;
+                  if (!pf_int8 && !kv8 && mtp) {
+                    s.plain_n[0] = n0;
+                    s.plain_n[1] = n1;
+                    s.plain_len[0] = len0;
+                    s.plain_len[1] = len1;
+                  }
+                  s.layers_cut += n1 < n0;
+                  s.layers_lost = std::max(s.layers_lost, n0 - n1);
+                  s.len_lost = std::max(s.len_lost, len0 > len1 ? len0 - len1 : 0u);
+                  s.n_without = std::max(s.n_without, n0);
+                  s.n_with = std::max(s.n_with, n1);
+                  continue;
+                }
+                const Q4Placement pl = Q4Placement::tp2(d, model::Q4TpEnds::Split);
+                const auto budget = [&](uint32_t L, size_t vision) {
+                  return rq::tp_expert_budget(d, pl, L, true, mtp, true, runtime::less_vision(caps, vision), kReserve,
+                                              rq::kPfC, df, i4);
+                };
+                const auto tier = [&](const rq::ExpertBudget& b, uint32_t card) {
+                  return rq::tp_fill_tier(d, b, card, nullptr);
+                };
+                const auto has_cache = [&](const rq::ExpertBudget& b) {
+                  return b.cache[0] != 0 && (b.devices != 2 || b.cache[1] != 0);
+                };
+                // the longest context (steps of 4096, up to the trained 262144) that keeps every card an expert cache
+                const auto exact = [&](size_t vision) {
+                  const auto ok = [&](uint32_t L) {
+                    try {
+                      return has_cache(budget(L, vision));
+                    } catch (const std::exception&) {
+                      return false;
+                    }
+                  };
+                  uint32_t lo = 65536 / 4096, hi = d.trained_max_len / 4096 + 1;
+                  while (hi - lo > 1) {
+                    const uint32_t mid = (lo + hi) / 2;
+                    (ok(mid * 4096) ? lo : hi) = mid;
+                  }
+                  return lo * 4096;
+                };
+                const uint32_t lost = exact(0) - exact(kTower);
+                s.lost_lo = std::min(s.lost_lo, lost);
+                s.lost_hi = std::max(s.lost_hi, lost);
+                // --max-len auto (settle's rule, host memory aside): the longest of 65536 * 2^k that keeps every card
+                // an expert cache and whose projected decode stays within 1% of 65536's
+                const auto auto_len = [&](size_t vision) {
+                  const std::vector<uint32_t> none;
+                  rq::ExpertBudget b = budget(65536, vision);
+                  const double t0 = rq::tier_decode_ms(b, tier(b, 0), none, false);
+                  uint32_t best = 65536;
+                  for (uint32_t L = 65536; L <= d.trained_max_len; L *= 2) {
+                    b = budget(L, vision);
+                    if (!has_cache(b) || rq::tier_decode_ms(b, tier(b, 0), none, false) > 1.01 * t0) break;
+                    best = L;
+                  }
+                  return best;
+                };
+                const uint32_t a0 = auto_len(0), a1 = auto_len(kTower);
+                ++s.auto_cases;
+                s.auto_cut += a1 < a0;
+                s.auto_lost = std::max(s.auto_lost, a0 - a1);
+                const uint32_t with = exact(kTower);
+                uint32_t li = 0;
+                for (const uint32_t L : {65536u, with}) {
+                  const std::vector<rq::DevicePlan> pd =
+                      rq::tp_plan(d, pl, L, true, mtp, false, true, rq::kPfC, df, i4);
+                  CHECK_EQ(pd.size(), size_t(2));
+                  const rq::ExpertBudget b = budget(L, kTower), b0 = budget(L, 0);
+                  CHECK_EQ(b.capacity[0], caps[0] - kTower);
+                  CHECK_EQ(b.capacity[1], caps[1]);
+                  CHECK(has_cache(b));
+                  // with the tower the tier fits the cards; the tier sized without it (the same placement) does not
+                  const auto apply = [&](const rq::ExpertBudget& bb) {
+                    std::vector<rq::DevicePlan> fit = pd;
+                    for (uint32_t r = 0; r < 2; ++r) {
+                      std::vector<rq::DevicePlan> c{pd[r]};
+                      rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, bb, r, nullptr));
+                      fit[r] = c[0];
+                    }
+                    return fit;
+                  };
+                  CHECK(rq::fits(apply(b), vcaps, kReserve));
+                  if (b0.cache[0] > 0) CHECK(!rq::fits(apply(b0), vcaps, kReserve));
+                  tp_rows_fit(d, L, mtp, df, i4, vcaps);   // the prompt pass's rows startup picks
+                  // the experts a layer resident on each card without the tower and with it
+                  const std::vector<uint32_t> none;
+                  for (uint32_t card = 0; card < 2; ++card) {
+                    const uint32_t r0 = tier(b0, card).n_vram(0);
+                    const uint32_t r1 = tier(b, card).n_vram(0);
+                    s.moved[li][card] = std::max(s.moved[li][card], r0 > r1 ? r0 - r1 : 0u);
+                    if (!pf_int8 && !kv8 && mtp && n == 1) {
+                      s.plain_r[li][card][0] = r0;
+                      s.plain_r[li][card][1] = r1;
+                    }
+                  }
+                  const double ms0 = rq::tier_decode_ms(b0, tier(b0, 0), none, false);
+                  const double ms1 = rq::tier_decode_ms(b, tier(b, 0), none, false);
+                  s.ms_add[li] = std::max(s.ms_add[li], ms1 - ms0);
+                  if (!pf_int8 && !kv8 && mtp && n == 1) {
+                    s.plain_ms[li][0] = ms0;
+                    s.plain_ms[li][1] = ms1;
+                  }
+                  ++li;
+                  ++s.cases;
+                }
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                CHECK(false);
+              }
+            }
+    std::printf("Flash-Next with the vision tower (%zu B: weights %zu + scratch %zu at %u patches) on device 0:\n",
+                kTower, runtime::vision::weight_bytes(vd), runtime::vision::scratch_bytes(vd, patches), patches);
+    std::printf("  one card, --layers auto at %u: %u layers without it, %u with (fewer in %u of %zu runs, by up "
+                "to %u); --max-len auto for the layers: %u -> %u positions (l0, kv bf16, MTP), up to %u shorter\n",
+                runtime::kMinAutoMaxLen, st[0].plain_n[0], st[0].plain_n[1], st[0].layers_cut, st[0].cases,
+                st[0].layers_lost, st[0].plain_len[0], st[0].plain_len[1], st[0].len_lost);
+    const Stat& s = st[1];
+    std::printf("  tp: %zu plans fit; experts a layer moved to the host tier (most over the combinations, card 0 / "
+                "card 1): %u / %u at 65536, %u / %u at the longest; projected decode +%.2f / +%.2f ms a token\n",
+                s.cases, s.moved[0][0], s.moved[0][1], s.moved[1][0], s.moved[1][1], s.ms_add[0], s.ms_add[1]);
+    for (const uint32_t li : {0u, 1u})
+      std::printf("      l0, kv bf16, 1 request, MTP, at %s: experts a layer resident %u -> %u on card 0, %u -> %u "
+                  "on card 1; projected decode %.2f -> %.2f ms a token\n", li ? "the longest" : "65536",
+                  s.plain_r[li][0][0], s.plain_r[li][0][1], s.plain_r[li][1][0], s.plain_r[li][1][1],
+                  s.plain_ms[li][0], s.plain_ms[li][1]);
+    std::printf("      the longest context that keeps every card an expert cache loses %u to %u positions; "
+                "--max-len auto is shorter in %u of %u combinations (by up to %u)\n", s.lost_lo, s.lost_hi,
+                s.auto_cut, s.auto_cases, s.auto_lost);
+    std::printf("  b70-serve's planner (cli::qwen4exp::settle; one card's whole model and --layers auto, tp; --max-len "
+                "auto and 65536): %zu plans fit with the tower off device 0; %zu of the plans settled without it would "
+                "not fit there\n", served.plans, served.moved);
+    CHECK(served.moved > 0);
+  }
+  std::filesystem::remove_all(snapshot);
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
               n_ours_1, b16, b16 / 1e9, f32, f32 / 1e9);

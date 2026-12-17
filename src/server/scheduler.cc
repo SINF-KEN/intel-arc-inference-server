@@ -211,6 +211,7 @@ struct Scheduler::Impl {
   uint64_t next_order = 0;                    // mu
   uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
   int incoming = 0;                           // mu: requests received and not yet submitted (incoming())
+  size_t placed = 0;                          // mu: places held for requests not yet submitted (take_place())
   bool stopping = false;                      // mu
   bool cancel_all = false;                    // mu: cancel_all() asked, the next tick cancels every request
   std::thread thread;
@@ -241,6 +242,7 @@ struct Scheduler::Impl {
   std::vector<uint32_t> pool_group;   // per card: the pool its pages come from (BatchEngineIface::pool_group)
   std::vector<uint64_t> ended;
   uint64_t ends = 0;
+  std::vector<bool> media;   // the slot holds its last request's images (BatchEngineIface::set_media)
   // per-card stepping (BatchEngineIface::steps_per_card) - each card's step in flight: its requests and rows.
   bool per_card = false;
   struct CardStep {
@@ -280,6 +282,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     impl_->pool_group.push_back(engine_.pool_group(c));
   }
   impl_->ended.assign(impl_->n_slots, 0);
+  impl_->media.assign(impl_->n_slots, opts_.media_held);
   impl_->n_pairs = std::max<uint32_t>(engine_.pairs(), 1);
   if (impl_->n_pairs > 1) {
     impl_->pair_waiting.resize(impl_->n_pairs);
@@ -346,7 +349,7 @@ double Scheduler::now() const {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
+std::shared_ptr<Job> Scheduler::submit(SchedRequest r, bool placed) {
   if (r.prompt.empty()) throw std::invalid_argument("prompt encodes to zero tokens");
   if (r.prompt.size() + 1 > impl_->max_len) {
     throw std::invalid_argument("prompt is " + std::to_string(r.prompt.size()) +
@@ -361,7 +364,8 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const size_t free = impl_->n_slots - impl_->active;
-    if (impl_->queued() >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
+    if (placed) --impl_->placed;
+    else if (impl_->queued() + impl_->placed >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
     job->arrived = now();
     job->order = impl_->next_order++;
     impl_->waiting.push_back(job);
@@ -369,6 +373,19 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   }
   impl_->cv.notify_all();
   return job;
+}
+
+bool Scheduler::take_place() {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  const size_t free = impl_->n_slots - impl_->active;
+  if (impl_->queued() + impl_->placed >= free + opts_.queue_depth * impl_->n_pairs) return false;
+  ++impl_->placed;
+  return true;
+}
+
+void Scheduler::give_place() {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  --impl_->placed;
 }
 
 void Scheduler::incoming(int delta) {
@@ -401,7 +418,7 @@ void Scheduler::cancel_all() {
 
 size_t Scheduler::waiting() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->queued();
+  return impl_->queued() + impl_->placed;
 }
 
 size_t Scheduler::active() const {
@@ -494,7 +511,7 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
     if (impl_->slots[s] || impl_->slot_len[s] < need) continue;
     if (avoid >= 0 && same_pool(s, static_cast<uint32_t>(avoid))) continue;
     if (only >= 0 && pair_of(s) != static_cast<uint32_t>(only)) continue;
-    uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
+    uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
     // in a pool only a match that continues the slot's session counts - a shorter one (a shared first id)
     // would drop that session from the card for nothing, while a slot holding no pages is free.
     if (pooled(s) && m < cache_held(s)) m = 0;
@@ -609,11 +626,14 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     // a slot whose idle session this request does not continue gives that session up as an eviction does,
     // but holds none of its prefix cache entries: this request continues only m of its ids (PrefixSlots::evict).
     if (pooled(slot) && engine_.pages_held(slot) != 0) {
-      const uint32_t m = cache_ ? cache_->match(slot, job->req.prompt) : 0;
+      const uint32_t m = cache_ ? cache_->match(slot, cache_ids(*job)) : 0;
       if (!cache_ || m < cache_held(slot)) evict(slot, m);
     }
-    if (cache_) restart = cache_->begin(slot, job->req.prompt);
+    if (cache_) restart = cache_->begin(slot, cache_ids(*job));
     else engine_.reset(slot);
+    // the request's positions and image rows - and plain positions again after a request with images on the slot
+    if (job->req.media || impl_->media[slot]) engine_.set_media(slot, job->req.media);
+    impl_->media[slot] = job->req.media != nullptr;
     // the reservation the admission made room for (tick: reserve_upto) - a restore onto shared pages may
     // need one more, its first write's private copy: idle sessions on the card make it.
     const uint32_t upto = reserve_upto(*job, slot);
@@ -1458,7 +1478,7 @@ int Scheduler::pick_pair(const Job& job, const std::vector<size_t>& queued) cons
     ++free_all[p];
     if (impl_->slot_len[s] < need) continue;
     ++free_fit[p];
-    uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
+    uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
     if (pooled(s) && m < cache_held(s)) m = 0;
     match[p] = std::max(match[p], m);
     if (pooled(s) && !card_busy(impl_->slot_card[s]))
@@ -1628,6 +1648,7 @@ bool Scheduler::pause(uint32_t slot) {
   }
   std::vector<uint32_t> ids = newest->req.prompt;   // what it resumes from: its prompt and every id it kept
   ids.insert(ids.end(), newest->kept.begin(), newest->kept.end());
+  if (!newest->req.keys.empty()) newest->req.keys.insert(newest->req.keys.end(), newest->kept.begin(), newest->kept.end());
   const uint32_t held = cache_->evict(s, UINT32_MAX);
   engine_.reset(s);
   impl_->slots[s] = nullptr;

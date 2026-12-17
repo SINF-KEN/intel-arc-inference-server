@@ -1,6 +1,7 @@
 // b70-serve -- the OpenAI-compatible server over the replayed runtime::Engine (Qwen3.8) and the other families'
 // engines, picked by config.json's model_type; with --parallel tp over runtime::TpEngine, Qwen3.8 with every layer
 // split over two B70s.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -48,8 +49,12 @@
 #include "cli/serve_reconfigure.h"
 #include "cli/spec_args.h"
 #include "cli/serve_adapters.h"
+#include "cli/inkling_vision_side.h"   // --vision: Inkling 2 Mini's image input
+#include "cli/vision_side.h"           // --vision: the Qwen family's image input
+#include "common/json.h"
 #include "kernels/dflash_kernels.h"   // the Flash-Next drafter's candidate count
 #include "kernels/kernels.h"
+#include "kernels/vision/vision_kernels.h"   // the M-RoPE sections the _MR builds bake
 #include "l0/context.h"
 #include "loader/flash_next_dflash.h"
 #include "loader/lm_head_int8.h"
@@ -316,6 +321,26 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
+  [[=Help("off|on|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
+                      "--vision-max-pixels, taken from the context). off: image parts are refused. on: the\n"
+                      "checkpoint's own tower; P: another checkpoint's tower and image processor, a directory\n"
+                      "or HF repo id (the model's release).")]]
+  std::string vision = "off";   // (cli/vision_side.h)
+  [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
+               "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Inkling\n"
+               "2 Mini's processor never rescales (40 x 40 pixel tiles), so there a larger image is refused.")]]
+  Arg<uint32_t> vision_max_pixels{4194304};
+  [[=Help("N", "the smallest image, pixels: a smaller one is scaled up to it as the image processor does\n"
+               "(default: the checkpoint's own, 65,536; vLLM's mm-processor-kwargs min_pixels). A 512 x 208\n"
+               "picture is 96 image tokens at 65,536 and 540 at 524,288. At most --vision-max-pixels.\n"
+               "Inkling 2 Mini's processor never rescales, so it takes none.")]]
+  Arg<uint32_t> vision_min_pixels;
+  [[=Help("JSON", "vLLM's flag: the most images one request may hold, '{\"image\": N}' (images are the only\n"
+                  "kind taken); a request of more is refused before any of them is read. 64: about the 60\n"
+                  "1,920 x 1,080 screenshots whose features the server keeps (an agent sends every earlier one\n"
+                  "each turn) and the 71 a one-card Qwen3.8-27B context holds; 64 fresh images at the decoder's\n"
+                  "worst (a 100 MP progressive JPEG, ~6.5 s each) are ~7 minutes of decode for that request.")]]
+  Arg<std::string> limit_mm_per_prompt{R"({"image": 64})"};
   [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
                           "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
                           "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
@@ -587,6 +612,37 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   ci::check_seqs(f.parallel, seqs, f.spec);
 
   const std::string snapshot_dir = loader::resolve_snapshot(path);
+  // --vision: the checkpoint's tower (model.visual.backbone.*) on card 0, the embedding's, where an image is encoded.
+  // Its image processor cuts an image into 40 x 40 pixel tiles at the image's own size and never rescales it, so
+  // --vision-max-pixels is the largest image taken (a larger one is refused) and sizes the tower's scratch.
+  std::string vision_dir;   // the checkpoint whose tower runs (empty: none, the default)
+  if (f.vision_min_pixels.given)
+    throw std::runtime_error("--vision-min-pixels: Inkling 2 Mini's image processor cuts 40 x 40 pixel tiles at the "
+                             "image's own size and never rescales it, so there is no smallest image; drop the flag");
+  if (f.vision == "off" && f.vision_max_pixels.given)
+    throw std::runtime_error("--vision-max-pixels sizes the vision tower, which is off: add --vision on");
+  if (f.vision != "off") {
+    std::string dir;
+    try {
+      dir = f.vision == "on" ? snapshot_dir : loader::resolve_snapshot(f.vision);
+    } catch (const std::exception& error) {
+      throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+    }
+    if (!runtime::vision::has_inkling_vision(dir))
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower " +
+                               "(model.visual.backbone.*); give --vision Inkling 2 Mini's release " +
+                               "(thinkingmachines/Inkling-2-Mini), which does");
+    cli::InklingVisionSide::check_width("--vision " + f.vision, dir);   // its rows are the model's embedding rows
+    vision_dir = dir;
+    // an image's cached tokens are keyed by its patches' digest, not by the tower that encoded them: the tower is named
+    // by its path and its files (as the model's own part of the namespace)
+    if (!options.prefix_disk.dir.empty())
+      options.prefix_disk.model += " vision " + std::filesystem::weakly_canonical(vision_dir).string() +
+                                   std::format(" files {:016x}", server::disk_snapshot_hash(vision_dir));
+  }
+  // kept off card 0 by every plan below
+  const size_t vision_bytes =
+      vision_dir.empty() ? 0 : cli::InklingVisionSide::planned_bytes(vision_dir, f.vision_max_pixels.value);
   // The DFlash 2 drafter: --draft-model, else the Hugging Face cache's copy - our packed int4 export when it is
   // downloaded, else the bf16 release. --spec auto takes it in every mode; DSpark (the checkpoint's own) otherwise.
   std::string dflash_dir;
@@ -665,8 +721,25 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   else if (f.spec != "off" && !draft)
     std::print(stderr, "spec: off - this checkpoint has no mtp.safetensors (its drafter)\n");
   // The one-card plan (the planner's, b70-decode --plan's); replica plans it on each card.
-  const auto plan = [&](size_t capacity) {
-    return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass);
+  const auto plan = [&](size_t capacity, size_t vision) {
+    return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass,
+                              vision);
+  };
+  // The vision side: Inkling's tower on card 0 once its engine is built, in the VRAM every plan kept for it; every
+  // serve path below takes its images through options.vision (replica: card 1's requests too - the features cross
+  // in host memory).
+  const auto load_vision = [&](l0::Context& card) {
+    if (vision_dir.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string pad_token = cli::InklingVisionSide::config(vision_dir).image_token;
+    const std::optional<uint32_t> pad = tokenizer.t.token_to_id(pad_token);
+    if (!pad) throw std::runtime_error("tokenizer.json has no " + pad_token + ", the image token the processor names");
+    auto side = std::make_shared<cli::InklingVisionSide>(card, vision_dir, *pad, f.vision_max_pixels.value);
+    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images up to {:d} tiles of 40 x 40 "
+               "pixels, from {}\n", double(side->device_bytes()) / 1e9,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+               cli::InklingVisionSide::max_tokens(side->processor(), f.vision_max_pixels.value), vision_dir.c_str());
+    options.vision = std::move(side);
   };
 
   options.chat_format = server::ChatFormat::inkling();
@@ -708,7 +781,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   // --parallel auto: one card when the asked context fits it, else tp (one request on two cards).
   if (f.parallel == "auto" && !replica && !length.is_auto && hw.cards >= 2) {
     try {
-      (void)plan(d0.memory_bytes());
+      (void)plan(d0.memory_bytes(), vision_bytes);
     } catch (const std::runtime_error&) {
       tp = true;
       std::print(stderr, "parallel: auto -> tp (the context does not fit one card)\n");
@@ -725,10 +798,10 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     // tp plans 4,096-row chunks and takes ri::TpEngine::chunk_rows of each prompt.
     const size_t capacity = std::min(d0.memory_bytes(), c1.memory_bytes());
     const uint32_t fits = ri::tp_max_len_that_fits(desc, checkpoint.layout(), capacity, reserve, draft,
-                                                   chunk, kv8, int8_pass);
+                                                   chunk, kv8, int8_pass, vision_bytes);
     if (seqs > 1) {   // several requests on the cards' KV page pools, both cards' alike
       const auto pool = ci::served_tp_pool(desc, checkpoint.layout(), capacity, reserve, length, seqs, draft,
-                                           chunk, kv8, int8_pass);
+                                           chunk, kv8, int8_pass, vision_bytes);
       const std::unique_ptr<PinnedAlloc> prefix_alloc =
           make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/true);
       const bool hooked = options.prefix_cache_bytes != 0;
@@ -737,6 +810,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
         set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                             : std::span<const ri::DepthCost>(ri::kTpCosts));
       ri::TpEngine engine(d0, c1, checkpoint, pool, draft, chunk, kv8, int8_pass);
+      load_vision(d0);
       for (uint32_t i = 0; i < 2; ++i)
         std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                            i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -782,12 +856,14 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (len == 0 || len > fits)
       throw std::runtime_error("Inkling 2 Mini does not fit two cards at --max-len " + std::to_string(length.value) +
                                " with the " + (kv8 ? "int8" : "bf16") + " KV cache. Use --max-len auto or at most " +
-                               std::to_string(fits) + (kv8 ? "." : ", or add --kv-cache int8."));
+                               std::to_string(fits) + (kv8 ? "." : ", or add --kv-cache int8.") +
+                               ci::tower_note(vision_bytes));
     const auto t_load = std::chrono::steady_clock::now();
     if (draft)
       set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                           : std::span<const ri::DepthCost>(ri::kTpCosts));
     E engine(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
+    load_vision(d0);
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                          i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -833,8 +909,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       capacity = std::min({capacity, first->memory_bytes(), second->memory_bytes()});
       ctx.push_back({first, second});
     }
+    // one pool shape for both pairs, so each keeps the tower's bytes off its first card (the tower is d0's)
     const auto pool = ci::served_tp_pool(desc, checkpoint.layout(), capacity, reserve, length, pair_seqs, draft,
-                                         chunk, kv8, int8_pass);
+                                         chunk, kv8, int8_pass, vision_bytes);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
         make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/true);
     const bool hooked = options.prefix_cache_bytes != 0;
@@ -858,6 +935,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                                                                   options.spec_dflash_lookup, hooked, ri::kRows, draft));
       cards.push_back({nullptr, chunk, slots.back().get()});
     }
+    load_vision(d0);
     cli::ReplicaEngine router(cards, hooked, /*wide_stride=*/true, std::nullopt, uint32_t(ctx.size()));
     std::optional<server::LiveCost> live;
     if (draft) {
@@ -904,7 +982,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     const char* name = replica ? (i ? "card 1" : "card 0") : "card";
     if (per_card[i] > 1) {   // several requests on the card's KV page pool
       const auto pool = ci::served_pool(desc, checkpoint.layout(), c.memory_bytes(), reserve, length, per_card[i], draft,
-                                        chunk, kv8, int8_pass);
+                                        chunk, kv8, int8_pass, i == 0 ? vision_bytes : 0);
       engines.push_back(std::make_unique<ri::Engine>(c, checkpoint, pool, draft, chunk, kv8, int8_pass));
       lens.push_back(pool.cap);
       std::print(stderr, "{}\n", runtime::format_memory(name, ri::pool_sizes(desc, checkpoint.layout(), pool, draft, chunk,
@@ -917,7 +995,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       std::print(stderr, "{}\n", pools.back());
       continue;
     }
-    const uint32_t len = plan(c.memory_bytes());
+    const uint32_t len = plan(c.memory_bytes(), i == 0 ? vision_bytes : 0);   // the tower is card 0's
     engines.push_back(std::make_unique<ri::Engine>(c, checkpoint, len, draft, chunk, kv8, int8_pass));
     lens.push_back(len);
     pools.emplace_back();
@@ -927,10 +1005,12 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   std::print(stderr, "load: {:.1f} s ({} engine{})\n",
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), engines.size(),
              engines.size() > 1 ? "s" : "");
+  load_vision(d0);
   if (draft) {
     const size_t capacity = d0.memory_bytes();
-    const uint32_t without = std::min(D::trained_max_len, ri::max_len_that_fits(desc, checkpoint.layout(), capacity, reserve,
-                                                                                false, chunk, kv8, int8_pass));
+    const uint32_t without = std::min(D::trained_max_len,
+                                      ri::max_len_that_fits(desc, checkpoint.layout(), capacity, reserve + vision_bytes,
+                                                            false, chunk, kv8, int8_pass));
     const size_t vram = ri::sizes(desc, checkpoint.layout(), lens[0], true, chunk, kv8, int8_pass).memory().drafter;
     std::print(stderr, "spec: {}, up to {:d} drafts a step (the K a request's acceptance picks), {:.2f} GB of card "
                "memory{}; prompt lookup inside it on{}\n",
@@ -1091,6 +1171,65 @@ struct Qwen4ExpFiles {
   std::optional<loader::Q4PleHost> ple;   // empty: a model without a PLE layer
 };
 
+using cli::QwenVision;
+
+// The token an image's rows replace in the prompt: config.json's image_token_id - the served model's (`snapshot_dir`),
+// or, in a text-only export whose config names none, that of the checkpoint whose tower runs (`vision_dir`: the same
+// model's release, check_width holds it to the served model's width). `flag`: "--vision P". run() calls it before the
+// load, so a config that names none is refused there.
+uint32_t image_token_id(const std::string& flag, const std::string& snapshot_dir, const std::string& vision_dir) {
+  for (const std::string& dir : {snapshot_dir, vision_dir})
+    if (const common::json::Value cfg = loader::read_json(dir + "config.json"); cfg.is_object())
+      if (const common::json::Value* id = cfg.find("image_token_id"); id != nullptr && id->is_number())
+        return uint32_t(id->num());
+  throw std::runtime_error(flag + ": neither " + snapshot_dir + "config.json nor " + vision_dir + "config.json gives " +
+                           "image_token_id, the token an image's rows replace in the prompt; add the served model's " +
+                           "to its config.json");
+}
+
+// The served model's M-RoPE, before the load: the _MR kernels bake the sections an image's h and w positions take
+// (kernels::vision::kMropeSection), so the mrope_section and mrope_interleaved the served model's config.json names
+// (text_config's, or the top level's in a text-only export) must be theirs. The rope is the language model's: the
+// tower's checkpoint (--vision P) does not decide it.
+void check_mrope(const std::string& flag, const std::string& snapshot_dir) {
+  const std::string path = snapshot_dir + "config.json";
+  const common::json::Value cfg = loader::read_json(path);
+  const common::json::Value* text = cfg.find("text_config");
+  const common::json::Value& tc = text != nullptr && text->is_object() ? *text : cfg;
+  const auto& want = kernels::vision::kMropeSection;
+  for (const char* key : {"rope_parameters", "rope_scaling"}) {
+    const common::json::Value* rp = tc.find(key);
+    if (rp == nullptr || !rp->is_object()) continue;
+    const std::string field = std::string(text != nullptr ? "text_config." : "") + key + ".";
+    if (const common::json::Value* s = rp->find("mrope_section");
+        s != nullptr && !(s->is_array() && s->arr().size() == 3 &&
+                          std::ranges::equal(s->arr(), want, [](const common::json::Value& v, unsigned w) {
+                            return v.is_number() && v.num() == w;
+                          })))
+      throw std::runtime_error(std::format("{}: {}: {}mrope_section is not [{}, {}, {}], the M-RoPE sections the "
+                                           "kernels are built for; the served model's images would take other "
+                                           "positions", flag, path, field, want[0], want[1], want[2]));
+    if (const common::json::Value* i = rp->find("mrope_interleaved"); i != nullptr && !(i->is_bool() && i->boolean()))
+      throw std::runtime_error(flag + ": " + path + ": " + field + "mrope_interleaved is not true, the M-RoPE the " +
+                               "kernels are built for (h and w on every third frequency)");
+  }
+}
+
+// The tower on card 0 (the embedding's), in the VRAM the plan kept for it, into options.vision: every request's images
+// reach the engine through it (replica: card 1's requests too - the features cross in host memory).
+void attach_vision(server::Options& options, l0::Context& card0, const std::string& snapshot_dir, const QwenVision& v) {
+  if (v.dir.empty()) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint32_t pad = image_token_id("--vision " + v.dir, snapshot_dir, v.dir);
+  auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
+  const uint32_t tokens = cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge());
+  std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
+             "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+             side->processor().min_pixels, side->processor().max_pixels, tokens, v.dir.c_str());
+  options.vision = std::move(side);
+}
+
 // the DFlash round's stop calibrated from the model's drafter: Qwen4-35B-A3B's measured rates, else Qwen3.8-Flash-Next's
 const server::DraftCalib::SeedTable& dflash_seed(const std::string& snapshot_dir) {
   return cli::qwen4exp::model_name(snapshot_dir) == "Qwen4-35B-A3B" ? server::kQwen4Dflash2CalibSeed
@@ -1177,6 +1316,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.hc_slab_bytes = s.hc_slab_bytes;
     model.desc.seqs = s.desc.seqs;
+    model.desc.mrope = !a.vision_dir.empty();   // --vision: the target binds the M-RoPE builds
     cq::Q4Drafter* drafter = nullptr;
     if (a.dflash.on) {
       loader::DFlashWeights w = [&] {
@@ -1194,6 +1334,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     engines[g]->set_prefill_asked(da.pp_chunk);
     engines[g]->prepare_prefill();
   }
+  // the tower on pair 0's first card (settle kept its bytes off device 0 of each pair: the pairs load alike)
+  attach_vision(options, root, a.snapshot_dir, QwenVision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0});
   E& e0 = *engines[0];
   const uint32_t per = e0.seqs();
   if (tokenizer.vocab_used() != e0.model().desc.vocab_used)
@@ -1362,6 +1504,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
+  model.desc.mrope = !a.vision_dir.empty();   // --vision: the target binds the M-RoPE builds
   // the DFlash 2 drafter (cli/qwen4exp_dflash.h): its weights on the last card (tp: card 0)
   std::optional<cq::Q4Drafter> drafter;
   if (a.dflash.on) {
@@ -1372,6 +1515,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     }();
     drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
   }
+  // --vision: the tower on card 0 (attach_vision)
+  const QwenVision vision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0};
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
     disk_namespace_tp(options);
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
@@ -1379,6 +1524,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     if (drafter) drafter->attach(engine, ctx, s.max_len);
     engine.set_prefill_asked(da.pp_chunk);
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
+    attach_vision(options, engine.context(0), a.snapshot_dir, vision);
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
     if (engine.seqs() > 1 && drafter && cq::Q4Drafter::rows_drafter(engine)) engine.build_rows();
     if (engine.seqs() > 1 && engine.rows_built()) {
@@ -1518,6 +1664,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   engine.set_prefill_asked(da.pp_chunk);
   engine.prepare_prefill();   // every card's prefill scratch and the binaries' check at load, not in a request
   std::print(stderr, "{}\n", engine.memory_line().c_str());
+  attach_vision(options, engine.context(), a.snapshot_dir, vision);
   if (tokenizer.vocab_used() != engine.model().desc.vocab_used)
     std::print(stderr, "note: {} defines {:d} ids, the greedy argmax masks from {:d}; sampling masks from {:d}\n",
                tok_path.c_str(), tokenizer.vocab_used(), engine.model().desc.vocab_used, tokenizer.vocab_used());
@@ -1534,6 +1681,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.hc_slab_bytes = s.hc_slab_bytes;
     model1.desc.seqs = s.desc.seqs;
+    model1.desc.mrope = !a.vision_dir.empty();
     std::optional<cq::Q4Drafter> drafter1;   // card 1's own drafter (weights, ring, sessions), as card 0's
     if (a.dflash.on) {
       loader::DFlashWeights w = [&] {
@@ -1813,6 +1961,7 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
   const model::ModelDesc& card = *pair.card;
   const uint32_t len = pair.len;
   const std::string& layout = pair.layout;
+  attach_vision(options, d0, a.snapshot_dir, a.vision);
   if (tokenizer.vocab_used() != card.vocab_used)
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
                        "from {:d}\n",
@@ -1885,10 +2034,12 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
   for (uint32_t i = 0; i < ctx.size(); ++i) {
     TpServe each = a;
     each.max_num_seqs = cli::per_pair_requests(a.max_num_seqs, uint32_t(ctx.size()));
+    each.vision.bytes = cli::tower_bytes_on(i, a.vision.bytes);   // pair 0's first card's: the others plan the text
     std::print(stderr, "pair {:d} (cards {:d} and {:d}): ", i, pairs[i][0], pairs[i][1]);
     built.push_back(std::make_unique<cli::TpPair>(*ctx[i][0], *ctx[i][1], each, tokenizer.vocab_used(), hooked,
                                                   "pair " + std::to_string(i) + ": "));
   }
+  attach_vision(options, root, a.snapshot_dir, a.vision);
   const model::ModelDesc& card = *built[0]->card;
   if (tokenizer.vocab_used() != card.vocab_used)
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
@@ -1957,6 +2108,7 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
 // the odd one); a card's requests share its KV page pool (cli::settle_pool over that card's own memory), and a card with
 // several is a cli::SlotsEngine behind the replica engine - N requests at once.
 struct ReplicaServe {
+  QwenVision vision;
   std::string snapshot_dir;
   cli::MaxLenArg max_len_arg;
   uint32_t trained = 0;
@@ -1995,6 +2147,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
       return loader::load(c, a.snapshot_dir, cli::load_len(a.max_len_arg, a.trained),
                           /*mtp=*/a.mtp_k > 0, a.lm_head);
     }();
+    model.mrope = !a.vision.dir.empty();   // --vision (card 1's requests too): the M-RoPE writers
     // on each card, as on one card: the head's 2-bit copy the greedy verify lists scan (without it a
     // card's verify ranked the head otherwise, and replica's ids differed from one card's).
     cli::dflash::main_candidate_head(c, model, a.mtp_k > 0);
@@ -2009,23 +2162,26 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     const uint32_t asked_cap = a.pp_asked ? runtime::prefill_chunk_cap_for(a.pp_asked, *model.desc) : 0;
     pf.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, a.max_len_arg);
     const uint32_t seqs = (a.max_num_seqs + 1 - i) / 2;   // card 0 the odd one
+    // card 0 also runs the vision tower (card 1's requests take its features through host memory): its plan keeps
+    // the tower's bytes beside the reserve; card 1's plan is the text plan
+    const size_t vision = cli::tower_bytes_on(i, a.vision.bytes);
     std::vector<uint32_t> slot_lens;
     uint32_t max_len = 0;
     // a card's requests share its KV page pool, as on one card (beside a drafter too).
     runtime::PoolShape pool;
     std::print(stderr, "card {:d}: ", i);
     if (seqs > 1) {
-      pool = cli::settle_pool(c, model, a.max_len_arg, seqs, a.mem_reserve, pf, a.kv_cache, drafter_plan);
+      pool = cli::settle_pool(c, model, a.max_len_arg, seqs, a.mem_reserve, pf, a.kv_cache, drafter_plan, vision);
       max_len = uint32_t(pool.positions());
       slot_lens.assign(seqs, pool.cap);
     } else {
-      max_len = cli::settle(c, model, a.max_len_arg, a.mem_reserve, pf, a.kv_cache, drafter_plan);
+      max_len = cli::settle(c, model, a.max_len_arg, a.mem_reserve, pf, a.kv_cache, drafter_plan, vision);
       slot_lens = {max_len};
     }
     size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
     const runtime::PrefillPath settled = cli::settle_chunk_cap(c, model, max_len, a.mem_reserve, pf, a.kv_cache,
                                                                drafter_plan, asked_cap, i, 2, pool.pages != 0 ? &pool : nullptr,
-                                                               &spare);
+                                                               &spare, vision);
     const uint32_t chunk_cap = settled.chunk_cap;
     const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                      " KV pages, one up to " + std::to_string(pool.cap)
@@ -2052,6 +2208,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     drafters.push_back(std::move(drafter));
     engines.push_back(std::move(engine));
   }
+  attach_vision(options, d0, a.snapshot_dir, a.vision);
   options.eos_ids = a.eos;
   // The prefix store: one pinned allocation in the shared context, sized after both loads.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
@@ -2167,6 +2324,24 @@ int run(int argc, char** argv) {
       throw std::runtime_error("--reasoning-budget expects -1 or a non-negative integer, got '" + v + "'");
     options.reasoning_budget = std::stoll(v);
   }
+  {   // --limit-mm-per-prompt (vLLM's flag): '{"image": N}', the most images one request may hold
+    const std::string& v = f.limit_mm_per_prompt.value;
+    if (f.limit_mm_per_prompt.given && f.vision == "off")
+      throw std::runtime_error("--limit-mm-per-prompt caps a request's images, and the vision tower is off: add "
+                               "--vision on");
+    const nlohmann::json o = nlohmann::json::parse(v, nullptr, false);
+    if (!o.is_object() || !o.contains("image"))
+      throw std::runtime_error("--limit-mm-per-prompt expects a JSON object such as '{\"image\": 16}', got '" + v +
+                               "'");
+    for (const auto& [kind, n] : o.items())
+      if (kind != "image")
+        throw std::runtime_error("--limit-mm-per-prompt: this server reads images only, not " + kind +
+                                 "; give '{\"image\": N}'");
+    const nlohmann::json& n = o.at("image");
+    if (!n.is_number_unsigned() || n.get<uint64_t>() > UINT32_MAX)
+      throw std::runtime_error("--limit-mm-per-prompt: \"image\" expects a whole number of images, got " + n.dump());
+    options.image_limit = n.get<uint32_t>();
+  }
   {   // the override's presence_penalty replaces the built-in loop default (generation_defaults checks the JSON)
     const nlohmann::json o = nlohmann::json::parse(f.override_generation_config, nullptr, false);
     options.override_presence = o.is_object() && o.contains("presence_penalty");
@@ -2186,6 +2361,12 @@ int run(int argc, char** argv) {
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_cache_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
+  // the d1 route (cli/d1_serve.h: d1-Omni-2B, d1-2B) reads text ids in one pass: the image flags would do nothing
+  // there, so they are refused before anything is set up.
+  const bool d1 = cli::d1::is_d1(path);
+  if (d1 && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
+    throw std::runtime_error("--vision: d1-Omni-2B and d1-2B answer on text ids and read no images; drop the --vision "
+                             "flags");
   // --prefix-cache-disk: the directory and its cap are checked before the model loads.
   if (f.prefix_cache_disk.empty() && f.prefix_cache_disk_gb != "auto")
     throw std::runtime_error("--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk; "
@@ -2280,7 +2461,7 @@ int run(int argc, char** argv) {
     }
   }
   // d1-Omni-2B and d1-2B answer at slot rows in one pass: their own routes, none of the chat server's.
-  if (cli::d1::is_d1(path)) {
+  if (d1) {
     // its pass is one call a request: the stop waits for the one running; a signal before it listens (the load) exits
     const cli::StopOnSignal on_signal([](int sig) {
       if (httplib::Server* svr = g_d1.load()) svr->stop();
@@ -2297,6 +2478,45 @@ int run(int argc, char** argv) {
   if (cli::inkling2::is_inkling2(path)) return serve_inkling(path, f, options);
   // the Qwen4 family's several requests: its own rule, before the Qwen family's.
   const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
+  // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Qwen3.8-Flash-Next,
+  // Qwen4-35B-A3B; Inkling 2 Mini's own is serve_inkling's).
+  if (f.vision == "off" && f.vision_max_pixels.given)
+    throw std::runtime_error("--vision-max-pixels sizes the vision tower, which is off: add --vision on");
+  if (f.vision == "off" && f.vision_min_pixels.given)
+    throw std::runtime_error("--vision-min-pixels sets the vision tower's smallest image, and the tower is off: add "
+                             "--vision on");
+  if (f.vision_min_pixels.given && f.vision_min_pixels.value == 0)
+    throw std::runtime_error("--vision-min-pixels 0 is no image size: give the smallest image in pixels (at least one "
+                             "image token's 1,024), or drop the flag for the checkpoint's own");
+  if (f.vision_min_pixels.given && f.vision_min_pixels.value > f.vision_max_pixels.value)
+    throw std::runtime_error("--vision-min-pixels " + std::to_string(f.vision_min_pixels.value) +
+                             " is above --vision-max-pixels " + std::to_string(f.vision_max_pixels.value) +
+                             ", the largest image; lower it or raise --vision-max-pixels");
+  // the checkpoint whose tower and image processor run (empty: none, the default), checked before the device
+  std::string vision_dir;
+  if (f.vision != "off") {
+    std::string dir;
+    bool has = false;
+    try {
+      dir = loader::resolve_snapshot(f.vision == "on" ? path : f.vision);
+      has = runtime::vision::has_vision(dir);
+    } catch (const std::exception& error) {
+      throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+    }
+    if (!has)
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); give " +
+                               "--vision the served model's own release (its Hugging Face repo id), which does");
+    // the tower's rows are the served model's embedding rows: its width, its image token and its M-RoPE, before the
+    // device
+    const std::string model_dir = f.vision == "on" ? dir : loader::resolve_snapshot(path);
+    cli::VisionSide::check_width("--vision " + f.vision, dir, model_dir);
+    (void)image_token_id("--vision " + f.vision, model_dir, dir);
+    check_mrope("--vision " + f.vision, model_dir);
+    vision_dir = dir;
+    if (!options.prefix_disk.dir.empty())
+      options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
+                                                                   f.vision_min_pixels.value);
+  }
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));
   else max_num_seqs = cli::check_max_num_seqs(pipe, max_num_seqs, have_max_num_seqs);
@@ -2579,7 +2799,20 @@ int run(int argc, char** argv) {
     qs.prefix_auto = prefix_auto;
     qs.prefix_cache_gb = prefix_cache_gb;
     qa.prefix_bytes = prefix_auto ? 0 : size_t(prefix_cache_gb) << 30;   // settle counts an explicit cache
+    // --vision: the tower's VRAM kept off device 0 before the KV and the experts are sized
+    qs.vision_dir = vision_dir;
+    qs.vision_max_pixels = f.vision_max_pixels.value;
+    qs.vision_min_pixels = f.vision_min_pixels.value;
+    if (!qs.vision_dir.empty())
+      qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels, qs.vision_min_pixels);
     return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
+  }
+  // --vision on Qwen3.8: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
+  QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value, 0};
+  if (!vision_dir.empty()) {
+    qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels);
+    std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower beside the context; --vision off gives it back to "
+               "the context, --vision-max-pixels N shrinks the tower's scratch\n", qwen_vision.bytes / 1e9);
   }
   runtime::PrefillPath pp_path = cli::prefill_path(
       true, have_pp_backend ? pp_backend : runtime::prefill::default_prefill_backend());
@@ -2614,7 +2847,8 @@ int run(int argc, char** argv) {
   // --parallel auto with an asked context: one card when the model and the context fit it, else tensor parallel
   // (cli::fits_one_card, from the checkpoint's descriptor before the load).
   if (pipe.mode == cli::Parallel::Auto &&
-      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve)) {
+      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes,
+                          mem_reserve + qwen_vision.bytes)) {
     if (hw.cards < 2)
       throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "
                                "shows one - a shorter --max-len, or both cards visible (ZE_AFFINITY_MASK=0,1)");
@@ -2627,6 +2861,7 @@ int run(int argc, char** argv) {
   if (pipe.tp() || pipe.mode == cli::Parallel::ReplicaTp) {   // tensor parallel, serve_tp's own flow
     if (dflash.on) options.mtp_adaptive.cost = cli::dflash::cost(dflash, lm_head, true);   // TP's own table
     TpServe ts;
+    ts.vision = qwen_vision;
     ts.backend = pp_path.backend;
     ts.pp_asked = pp_asked;
     ts.auto_why = tp_why;
@@ -2649,6 +2884,7 @@ int run(int argc, char** argv) {
   }
   if (pipe.replica()) {   // one engine per card behind the scheduler
     ReplicaServe rs;
+    rs.vision = qwen_vision;
     rs.snapshot_dir = snapshot_dir;
     rs.max_len_arg = max_len_arg;
     rs.trained = trained;
@@ -2677,6 +2913,7 @@ int run(int argc, char** argv) {
     return loader::load(context, snapshot_dir, cli::load_len(max_len_arg, trained),
                         /*mtp=*/mtp_k > 0, lm_head);
   }();
+  model.mrope = !vision_dir.empty();   // --vision: the M-RoPE writers
   cli::dflash::main_candidate_head(context, model, mtp_k > 0);   // before the plan
   // the drafter beside the target, before the plan (its weights and buffers, and the engine's verify
   // slots and prefill taps for it, come out of what auto can give the context).
@@ -2687,6 +2924,7 @@ int run(int argc, char** argv) {
   const uint32_t asked_cap = pp_asked ? runtime::prefill_chunk_cap_for(pp_asked, *model.desc) : 0;
   pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg);
   const runtime::DrafterPlan drafter_plan = drafter_load ? drafter_load->plan : runtime::DrafterPlan{};
+  // the tower also sits on this card: the plans keep its bytes beside the reserve (qwen_vision.bytes)
   // --max-num-seqs (slots): N > 1 sequences on this card, several requests at once (not beside a draft
   // vocabulary: refused above). 1: settle()'s one slot.
   // the N requests share a KV page pool (settle_pool: what N sequences' state leaves, in pages; a
@@ -2696,17 +2934,18 @@ int run(int argc, char** argv) {
   uint32_t max_len = 0;
   runtime::PoolShape pool;
   if (max_num_seqs > 1) {
-    pool = cli::settle_pool(context, model, max_len_arg, max_num_seqs, mem_reserve, pp_path, kv_cache, drafter_plan);
+    pool = cli::settle_pool(context, model, max_len_arg, max_num_seqs, mem_reserve, pp_path, kv_cache, drafter_plan,
+                            qwen_vision.bytes);
     max_len = uint32_t(pool.positions());
     slot_lens.assign(max_num_seqs, pool.cap);
   } else {
-    max_len = cli::settle(context, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan);
+    max_len = cli::settle(context, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan, qwen_vision.bytes);
     slot_lens = {max_len};
   }
   size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
   const runtime::PrefillPath settled =
       cli::settle_chunk_cap(context, model, max_len, mem_reserve, pp_path, kv_cache, drafter_plan, asked_cap, 0, 1,
-                            pool.pages != 0 ? &pool : nullptr, &spare);
+                            pool.pages != 0 ? &pool : nullptr, &spare, qwen_vision.bytes);
   const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                    " KV pages, one up to " + std::to_string(pool.cap)
                                              : std::to_string(max_len);
@@ -2727,6 +2966,7 @@ int run(int argc, char** argv) {
   // one-time rotated column-scale pass.
   engine.prepare_prefill();
   std::print(stderr, "{}\n", engine.memory_line().c_str());
+  attach_vision(options, context, snapshot_dir, qwen_vision);
   // the sampler masks at the tokenizer's count, the greedy argmax at the
   // descriptor's vocab_used (argmax.cl VOCAB_USED). They agree on every model served:
   // Qwen3.8 248077. A checkpoint whose

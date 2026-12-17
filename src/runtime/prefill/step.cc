@@ -131,6 +131,7 @@ struct WalkRun {
   uint32_t kv_base;
   const void* pages;
   const PrefillTaps* taps;
+  const uint32_t* rpos;   // the run's rotary positions (ChunkMedia::pos3), or null
 };
 WalkRun walk_run(const PassRun& r, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem) {
   const PrefillSlot* slot = r.slot;
@@ -143,7 +144,20 @@ WalkRun walk_run(const PassRun& r, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_me
           static_cast<uint8_t*>(slot && slot->conv_ring ? slot->conv_ring : conv_ring_mem.ptr()),
           slot && !pages ? slot->kv_base : 0,
           pages,
-          r.taps};
+          r.taps,
+          r.media ? r.media->pos3 : nullptr};
+}
+
+// After the embedding gather: the rows of every run's media over the pass's residual rows (row0 + chunk row) - the
+// image tokens' embeddings, copied from the staged bf16 rows on the in-order list.
+void inject_media_rows(Context& cx, void* resid, uint32_t hidden, std::span<const PassRun> runs) {
+  const size_t row = size_t(hidden) * 2;
+  for (const PassRun& r : runs) {
+    if (!r.media || !r.media->rows) continue;
+    for (const std::array<uint32_t, 2>& run : r.media->runs)
+      cx.copy(static_cast<uint8_t*>(resid) + size_t(r.row0 + run[0]) * row,
+              reinterpret_cast<const uint8_t*>(r.media->rows) + size_t(run[0]) * row, size_t(run[1]) * row);
+  }
 }
 
 // A layer's mixer after its input norm (x holds the normed rows of every run): qkv||z, a||b, then each run's
@@ -214,13 +228,14 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
     if (kv8) {   // the same three launches over the int8 cache
       attn_prep_chunk_kv8(cx, kc, s, r.rows, r.ctrl, qkv, small.gdn.as<float>(), m.rope.as<float>(), lay, r.pages,
                           kv8_int8_scores(d, backend, r.pos, r.rows),
-                          !r.pages && kv8_own_rows(d, backend, r.pos, r.rows));
+                          !r.pages && kv8_own_rows(d, backend, r.pos, r.rows), r.rpos);
       profile_wait(cx, Phase::kAttnPrep);
       attn_chunk_kv8(cx, kc, s, r.pos, r.rows, s.pf_q.as<uint16_t>(), lay, backend, r.pages);
       attn_gate_chunk_kv8(cx, kc, s, r.rows, attn_rows(r.rows, backend), qkv, o, sgn,
                           had ? at(q->xq(), r.row0 * orow) : nullptr, had ? q->xs().as<float>() + r.row0 : nullptr);
     } else {
-      attn_prep_chunk(cx, kc, s, r.rows, r.ctrl, qkv, small.gdn.as<float>(), m.rope.as<float>(), kk, vv, r.pages);
+      attn_prep_chunk(cx, kc, s, r.rows, r.ctrl, qkv, small.gdn.as<float>(), m.rope.as<float>(), kk, vv, r.pages, false,
+                      r.rpos);
       profile_wait(cx, Phase::kAttnPrep);
       attn_chunk(cx, kc, s, r.pos, r.rows, s.pf_q.as<uint16_t>(), kk, vv, backend, r.pages);
       attn_gate_chunk(cx, kc, s, r.rows, attn_rows(r.rows, backend), qkv, o, sgn,
@@ -360,6 +375,7 @@ void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMode
   // embed: ids -> resid, bf16 [C][hidden].
   cx.launch(kc(kernels::pf_embed_gather_variant(s.desc().hidden), "pf_embed_gather"), 1, C, 1,
             {PtrArg(s.ids.ptr()), PtrArg(m.embed.ptr()), PtrArg(s.resid.ptr()), arg_val(C)});
+  inject_media_rows(cx, s.resid.ptr(), d.hidden, runs);
 
   uint32_t gdn = 0, fa = 0;
   walk_layers(cx, kc, s, m, runs, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, backend, q,
@@ -371,8 +387,8 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
                 uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C, l0::Mem& gdn_state_mem,
                 l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem,
                 const KvLayout& kv, PrefillBackend backend, Int8State* q, const PrefillTaps* taps,
-                const PrefillSlot* slot) {
-  const PassRun run{0, C, pos, ctrl, slot, taps};
+                const PrefillSlot* slot, const ChunkMedia* media) {
+  const PassRun run{0, C, pos, ctrl, slot, taps, media};
   step_pass(cx, kc, s, m, max_len, {&run, 1}, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, backend, q);
 }
 
@@ -405,8 +421,9 @@ void tp_fold(Context& cx, KernelCache& kc, PrefillScratch& s, const uint16_t* p0
 void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m, uint32_t max_len,
                   void* ctrl, uint32_t pos, uint32_t C, uint32_t unit, l0::Mem& gdn_state_mem,
                   l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv,
-                  const TpUnitIo& io, PrefillBackend backend, Int8State* q, const PrefillSlot* slot) {
-  const PassRun run{0, C, pos, ctrl, slot, nullptr};
+                  const TpUnitIo& io, PrefillBackend backend, Int8State* q, const PrefillSlot* slot,
+                  const ChunkMedia* media) {
+  const PassRun run{0, C, pos, ctrl, slot, nullptr, media};
   step_tp_unit(cx, kc, s, m, max_len, {&run, 1}, unit, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, io,
                backend, q);
 }
@@ -443,6 +460,7 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedM
   if (unit == 0) {
     cx.launch(kc(kernels::pf_embed_gather_variant(d.hidden), "pf_embed_gather"), 1, C, 1,
               {PtrArg(io.ids), PtrArg(m.embed.ptr()), PtrArg(io.resid), arg_val(C)});
+    inject_media_rows(cx, io.resid, d.hidden, runs);
     pf_res_fold(cx, kc, s, 0u, nullptr, io.resid, C);   // layer 0's leading norm: nothing to fold
   } else {
     tp_fold(cx, kc, s, io.p0, io.p1, io.resid, C);

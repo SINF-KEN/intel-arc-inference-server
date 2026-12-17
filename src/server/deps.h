@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "runtime/prompt_media.h"
 #include "server/lookup_in_dflash.h"   // LookupInDFlashOptions (lookup_policy)
 
 namespace server {
@@ -185,6 +186,12 @@ struct EngineIface {
   // that call runs; a request that samples draws it here from the prompt's last logits row, as that call would.
   // std::nullopt (the default) where the engine cannot say: the server learns it from the call.
   virtual std::optional<uint32_t> pending_id(const Sampling&) { return std::nullopt; }
+  // A request's images (runtime/prompt_media.h): its tokens' rotary positions and the embedding rows its prompt pass
+  // takes in place of the table's, for every later prefill, ingest and step until the next set_media (reset() keeps
+  // them); null: positions are the index again. Only an engine whose model has a vision tower takes them.
+  virtual void set_media(std::shared_ptr<const runtime::PromptMedia>) {
+    throw std::logic_error("EngineIface: this engine takes no images");
+  }
 
   // the prefix cache's engine calls, runtime::Engine's behind
   // EngineAdapter. Defaults throw, so an engine without them runs with the cache off only.

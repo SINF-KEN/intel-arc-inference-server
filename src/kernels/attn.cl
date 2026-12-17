@@ -317,6 +317,23 @@
 
 #include "bf16.h"
 
+// -DMROPE (the Qwen family's M-RoPE, mrope.h): attn_prep ropes row p at p + Control::rope_shift - with BATCH_ROWS, at
+// p + the row's own word BROW_SHIFT of the row table (runtime::BatchRow::shift: each row is its slot's request's).
+// Unset, ROPE_P is the identity and the source below is byte for byte what it was: the one-row and tree forms' call
+// sites hold ROPE_P in parentheses of their own, so their shifted form needs none.
+#ifdef MROPE
+#ifdef BATCH_ROWS
+#ifndef BROW_SHIFT
+#error "attn_prep BATCH_ROWS with MROPE: BROW_SHIFT (the row table's shift word) must be defined"
+#endif
+#define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
+#else
+#define ROPE_P(p) (p) + ctrl[CTRL_SHIFT]
+#endif
+#else
+#define ROPE_P(p) p
+#endif
+
 // sigmoid(x) = 1 / (1 + exp(-x)), plain `exp` (not `native_exp`). It is the
 // LAST op of attn_reduce for the same reason prep.cl keeps its SiLU last:
 // everything before it stays bit-comparable with the host.
@@ -451,11 +468,11 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
 #ifdef TREE
   // the row's position is pos + its depth in the draft tree; its K / V still go to slot pos + m
   __global const float* restrict cs =
-      rope + (size_t)(pos + ((__global const uchar*)(ctrl + CTRL_TREE))[TREE_DEPTH + m]) * 2 * ROT_HALF;
+      rope + (size_t)(ROPE_P(pos + ((__global const uchar*)(ctrl + CTRL_TREE))[TREE_DEPTH + m])) * 2 * ROT_HALF;
 #elif !defined(BATCH_ROWS)
-  __global const float* restrict cs = rope + (size_t)(pos + mr) * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)(ROPE_P(pos + mr)) * 2 * ROT_HALF;
 #else
-  __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
   float outv;
   if (i < ROT_HALF) {

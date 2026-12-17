@@ -238,8 +238,10 @@ class PrefixSession {
   // snapshot there is stored; true stops the pass there (the engine's hook throws, the chunks already submitted finish)
   // and begin() throws Cancelled, the resident session unknown as after any throw. With the cache off the engine has
   // no hook and the pass runs to its end.
+  // `keys` (a prompt with images, server/images.h): the ids the cache matches and stores in place of `prompt`'s, which
+  // the engine prefills.
   Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
-               const std::function<bool()>& cancelled = {});
+               const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr);
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written

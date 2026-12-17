@@ -47,7 +47,8 @@ sudo sh install_intel_compute.sh runtime 26.44.40734.8
 ```
 
 The binaries need glibc 2.43 or newer (they are built on Ubuntu 26.04), OpenSSL 3 (`libssl.so.3`, part of every
-current distribution) and access to the render nodes
+current distribution), libwebp 7 (`libwebp.so.7`; Ubuntu and Debian `libwebp7`, Fedora `libwebp`) and access to the
+render nodes
 (`stat -c %g /dev/dri/renderD128` names the group to run as, e.g. `render`; the fast two-card session also
 needs peer-to-peer between the cards, native from kernel 7.4).
 

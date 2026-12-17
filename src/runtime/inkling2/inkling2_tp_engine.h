@@ -60,6 +60,10 @@ class TpEngine {
       pre(!int8_pass || kv8);
   ~TpEngine();
   void reset();
+  // The selected request's images (Engine::set_media's contract), on both cards: each embeds every prompt row.
+  void set_media(const std::shared_ptr<const PromptMedia>& m) {
+    for (auto& e : cards_) e->set_media(m);
+  }
   uint32_t append(uint32_t token);
   uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk)
       pre(pending() == 0 && !ids.empty() && ids.size() <= max_len() - position())

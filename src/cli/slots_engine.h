@@ -355,6 +355,9 @@ class SlotsEngineT : public server::BatchEngineIface {
     pending_.at(slot).on = false;   // discarded, as EngineAdapter::reset discards its own
     on(slot).reset();
   }
+  void set_media(uint32_t slot, std::shared_ptr<const runtime::PromptMedia> m) override {
+    on(slot).set_media(std::move(m));   // the slot's own adapter: an engine without a vision tower refuses
+  }
 
   // The serial server's cut (ReplicaEngine's): the whole prompt in the engine's own chunks, so a prompt prefilled
   // alone is bitwise the one-slot server's. A chunk stalls every decoding slot for its duration (the record measures

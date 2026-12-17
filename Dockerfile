@@ -55,7 +55,7 @@ ARG INTEL_COMPUTE_TAG=26.44.40734.8
 COPY tools/install_intel_compute.sh /usr/local/bin/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         software-properties-common ca-certificates curl git cmake ninja-build pkg-config python3 build-essential ccache \
-        libssl-dev \
+        libssl-dev libwebp-dev \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libze1=1.34.0-1~26.04~ppa1 \
@@ -83,11 +83,12 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
 FROM ${UBUNTU} AS runtime
 # libssl3t64 (libssl.so.3) and ca-certificates: b70-serve's new-version check (HTTPS to api.github.com, verified
 # against the system CA store). ca-certificates already pulls libssl3t64 in through openssl; named so it stays.
+# libwebp7 (libwebp.so.7): WebP image input.
 # The Level Zero driver: the same compute-runtime release as the build stage (INTEL_COMPUTE_TAG).
 ARG INTEL_COMPUTE_TAG=26.44.40734.8
 COPY tools/install_intel_compute.sh /usr/local/bin/
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        software-properties-common ca-certificates curl libssl3t64 \
+        software-properties-common ca-certificates curl libssl3t64 libwebp7 \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libze1=1.34.0-1~26.04~ppa1 \

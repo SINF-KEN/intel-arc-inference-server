@@ -12,6 +12,14 @@
 //   3. the prompt pass's readers: pf_flash_attn_kv8_Q24KV2 (the dense rows) and q4_pf_sparse_attn_Q24KV2_KV8 against the
 //      same twin in the rotated basis (cosine >= 0.99999); pf_attn_gate_kv8_Q24KV2 within one bf16 ulp of
 //      rne(rne(unrotate(o)) x sigmoid(gate)) (kv8.h's unrotate: the device's op order).
+//   4. the M-RoPE writers (_MR, what an engine loaded with the vision tower binds): every one built at every head form
+//      (24 / 4, 12 / 2, 24 / 2, 12 / 1, 16 / 2, 8 / 1) - decode at M 1..8, 16, 32 (bf16 and int8 KV, paged), the prompt
+//      pass's (bf16, int8, int8 q in either name order, own rows, paged) - against its plain twin on the same inputs,
+//      every output byte: at identity positions the plain binary's bits; at shifted positions (decode's
+//      Control::rope_shift -37, the prompt pass's rpos p - 37 on every axis) and the prompt pass's 3D positions (an
+//      8 x 8 grid's (t, h, w) over 64 of 80 rows, the text after it at p + shift) the plain binary's bits over a rope
+//      table whose row p holds, for frequency i, the row of p's position on axis mrope_axis(i) (mrope.h): the same
+//      cos / sin values, so the same bits.
 // qwen4exp_kv8_test --bench: the readers' device time, int8 against bf16 on the same lists (decode: attention + reduce
 // at p 131072, 2049 listed; prompt: the sparse flash over 64 rows of 2048..2051 listed at pos 131072) - lists of 50
 // launches, a warm-up, then 3 rounds A / B interleaved; the median round in us a launch.
@@ -36,6 +44,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -645,6 +654,152 @@ int decode_against(Dev& dv, const std::string& dir) {
   return 0;
 }
 
+// ---- 4. the M-RoPE writers ------------------------------------------------------------------------------------------
+// the axis (0 t, 1 h, 2 w) frequency i reads (mrope.h, MROPE_H_END 33, MROPE_W_END 30)
+uint32_t mrope_axis(uint32_t i) { return i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : 0; }
+
+// `rope` with rows [lo, lo + n) holding, for frequency i, the row of that token's position on its axis: pos3 is
+// u32 [n][3], (t, h, w) of tokens lo .. lo + n - 1
+std::vector<float> mixed_rope(const std::vector<float>& rope, uint32_t lo, const std::vector<uint32_t>& pos3) {
+  std::vector<float> t = rope;
+  for (size_t r = 0; r < pos3.size() / 3; ++r)
+    for (uint32_t i = 0; i < 32; ++i) {
+      const uint32_t src = pos3[r * 3 + mrope_axis(i)];
+      t[(lo + r) * 64 + i] = rope[size_t(src) * 64 + i];
+      t[(lo + r) * 64 + 32 + i] = rope[size_t(src) * 64 + 32 + i];
+    }
+  return t;
+}
+
+void mrope_writers(Dev& dv) {
+  constexpr uint32_t rows = 2 * kernels::kKvPage, pos = 777, C = 80, lo = pos - pos % 4;
+  const std::vector<float> rope = rope_table(rows);
+  const std::vector<uint32_t> pages{1, 0};   // the paged builds over the two pages swapped
+  l0::Mem rb = dv.up(rope), sb = dv.up(rnd(512, 0.5f, 1.5f, 71)), pg = dv.up(pages);
+  // the prompt pass's positions from the group start lo: identity, p - 37 on every axis, and 3D (an 8 x 8 grid at
+  // rows 8..71, the text after it at p + 8 - 64); decode's rows p at p - 37
+  std::vector<uint32_t> ident, shifted, grid, dshift;
+  for (uint32_t p = lo; p < pos + C; ++p) {
+    ident.insert(ident.end(), {p, p, p});
+    shifted.insert(shifted.end(), {p - 37, p - 37, p - 37});
+    if (p < pos + 8 || p >= pos + 72) {
+      const uint32_t t = p < pos + 8 ? p : p + 8 - 64;
+      grid.insert(grid.end(), {t, t, t});
+    } else {
+      const uint32_t g = p - pos - 8;
+      grid.insert(grid.end(), {pos + 8, pos + 8 + g / 8, pos + 8 + g % 8});
+    }
+  }
+  for (uint32_t p = 37; p < rows; ++p) dshift.insert(dshift.end(), {p - 37, p - 37, p - 37});
+  // the plain binary's tables and the _MR binary's positions
+  l0::Mem rb_shift = dv.up(mixed_rope(rope, lo, shifted)), rb_grid = dv.up(mixed_rope(rope, lo, grid)),
+          rb_dshift = dv.up(mixed_rope(rope, 37, dshift));
+  l0::Mem rp_ident = dv.up(ident), rp_shift = dv.up(shifted), rp_grid = dv.up(grid);
+  Ctl ctl(dv.ctx);
+  int runs = 0;
+  const int failed_before = failures;
+  // `mr` over rb at its positions (rpos, or the Control's shift) against `plain` over `prb`, on the same partials,
+  // every output zeroed first and every byte compared. `outs`: the outputs in argument order after the rope table; the
+  // prompt pass's take a null gate after q.
+  const auto compare = [&](const std::string& plain, const std::string& mr, const char* entry, uint32_t wg,
+                           std::array<uint32_t, 3> g3, const std::vector<size_t>& outs, size_t partials,
+                           bool null_gate, bool paged, const l0::Mem* rpos, const l0::Mem& prb, const char* what) {
+    l0::Mem pb = dv.up(rnd(partials, -2.f, 2.f, 72));
+    std::array<std::vector<l0::Mem>, 2> o;
+    for (int a = 0; a < 2; ++a) {
+      for (size_t n : outs) o[a].push_back(dv.zeros(n));
+      l0::Module m(dv.ctx, kernels::path(a == 0 ? plain : mr));
+      l0::Kernel k = m.kernel(entry);
+      k.group_size(wg);
+      uint32_t i = 0;
+      for (const void* p : {ctl.m.ptr(), pb.ptr(), sb.ptr(), (a == 0 ? prb : rb).ptr()}) k.arg_ptr(i++, p);
+      for (size_t j = 0; j < outs.size(); ++j) {
+        k.arg_ptr(i++, o[a][j].ptr());
+        if (j == 0 && null_gate) k.arg_ptr(i++, nullptr);
+      }
+      if (paged) k.arg_ptr(i++, pg.ptr());
+      if (a == 1 && rpos) k.arg_ptr(i++, rpos->ptr());
+      l0::CmdList list = l0::CmdList::regular(dv.ctx);
+      list.launch(k, g3[0], g3[1], g3[2]);
+      list.close();
+      dv.q.execute(list, &dv.f);
+      dv.f.wait();
+    }
+    size_t differ = 0;
+    for (size_t j = 0; j < outs.size(); ++j) {
+      const std::vector<uint8_t> x = dv.rd<uint8_t>(o[0][j], outs[j]), y = dv.rd<uint8_t>(o[1][j], outs[j]);
+      for (size_t b = 0; b < x.size(); ++b) differ += x[b] != y[b];
+    }
+    ++runs;
+    if (differ) std::printf("  %s %s: %zu bytes differ from %s\n", mr.c_str(), what, differ, plain.c_str());
+    check(differ == 0, (mr + " " + what + ": not its plain twin's bytes").c_str());
+  };
+  for (const auto& [qh, kvh] :
+       std::vector<std::pair<uint32_t, uint32_t>>{{24, 4}, {12, 2}, {24, 2}, {12, 1}, {16, 2}, {8, 1}}) {
+    const uint32_t qkvn = (2 * qh + 2 * kvh) * HD;
+    const size_t kv16 = size_t(rows) * kvh * HD * 2, sc = size_t(rows) * kvh * 2;
+    // decode, verify and wide forms: M rows at pos, the shift a Control word (split-K partials: 8 slices' room)
+    for (const uint32_t M : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, 32u})
+      for (bool kv8 : {false, true})
+        for (bool paged : {false, true}) {
+          std::string plain = kv8 ? kernels::attn_prep_kv8_variant(M, qh, kvh) : kernels::attn_prep_variant(M, qh, kvh);
+          std::string mr =
+              kv8 ? kernels::attn_prep_kv8_variant(M, qh, kvh, true) : kernels::attn_prep_variant(M, qh, kvh, true);
+          if (paged) {
+            plain = kernels::kv_paged(plain);
+            mr = kernels::kv_paged(mr);
+          }
+          if (!exists(kernels::path(plain)) || !exists(kernels::path(mr))) continue;
+          const size_t qf = size_t(M) * qh * HD * 4;
+          const std::vector<size_t> outs =
+              kv8 ? std::vector<size_t>{qf, qf, kv16, kv16, sc, sc} : std::vector<size_t>{qf, qf, kv16, kv16};
+          for (const int32_t shift : {0, -37}) {
+            ctl.at(pos, M);
+            ctl.m.as<runtime::Control>()->rope_shift = shift;
+            compare(plain, mr, kv8 ? "attn_prep_kv8" : "attn_prep", 256, {qh + kvh, M, 1}, outs,
+                    size_t(8) * M * qkvn, false, paged, nullptr, shift ? rb_dshift : rb,
+                    shift ? "shift -37" : "identity");
+          }
+        }
+    // the prompt pass's writers: C rows at pos, the positions a last argument
+    const std::string w8 = kernels::pf_attn_prep_kv8_variant(qh, kvh),
+                      w8mr = kernels::pf_attn_prep_kv8_variant(qh, kvh, false, true);
+    enum Kind { kQ16, kKv8, kI8s, kOwn };
+    struct Pf {
+      Kind kind;
+      std::string plain, mr;
+    };
+    const std::vector<Pf> pf{
+        {kQ16, kernels::pf_attn_prep_q16_variant(qh, kvh), kernels::pf_attn_prep_q16_variant(qh, kvh, true)},
+        {kKv8, w8, w8mr},
+        {kI8s, w8 + "_I8S", w8mr + "_I8S"},   // either name order of the int8-q builds
+        {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh), kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh, true)},
+        {kOwn, kernels::pf_attn_prep_kv8_variant(qh, kvh, true),
+         kernels::pf_attn_prep_kv8_variant(qh, kvh, true, true)}};
+    const size_t qb = size_t(C) * qh * HD * 4, qs = size_t(C) * qh * 4, own = size_t(C) * kvh * HD * 2;
+    for (const Pf& w : pf)
+      for (bool paged : {false, true}) {
+        const std::string plain = paged ? kernels::kv_paged(w.plain) : w.plain,
+                          mr = paged ? kernels::kv_paged(w.mr) : w.mr;
+        if (!exists(kernels::path(plain)) || !exists(kernels::path(mr))) continue;
+        // q, then K / V (and their scales, q's scales, the own rows)
+        const std::vector<size_t> outs = w.kind == kQ16   ? std::vector<size_t>{qb, kv16, kv16}
+                                         : w.kind == kKv8 ? std::vector<size_t>{qb, kv16, kv16, sc, sc}
+                                         : w.kind == kI8s ? std::vector<size_t>{qb, kv16, kv16, sc, sc, qs}
+                                                          : std::vector<size_t>{qb, kv16, kv16, sc, sc, own, own};
+        ctl.at(pos, C);
+        for (const auto& [rp, prb, what] : {std::tuple{&rp_ident, &rb, "identity"},
+                                            std::tuple{&rp_shift, &rb_shift, "shift -37"},
+                                            std::tuple{&rp_grid, &rb_grid, "3D"}})
+          compare(plain, mr, w.kind == kQ16 ? "pf_attn_prep" : "attn_prep_kv8", kernels::kPfPrepWg, {qh + kvh, C, 1},
+                  outs, size_t(C) * qkvn, true, paged, rp, *prb, what);
+      }
+  }
+  check(runs > 0, "no _MR writer is built beside its plain twin");
+  std::printf("4. M-RoPE writers: %d runs (identity, shifted, 3D) of every _MR writer built against its plain twin - "
+              "%s\n", runs, failures == failed_before ? "bitwise" : "DIFFERS");
+}
+
 int prep_against(Dev& dv, const std::string& dir) {
   constexpr uint32_t C = 4096;
   Ctl ctl(dv.ctx);
@@ -764,6 +919,7 @@ int main(int argc, char** argv) {
   writers(dv);
   decode_reader(dv);
   prompt_readers(dv);
+  mrope_writers(dv);
   if (failures) {
     std::printf("qwen4exp_kv8_test: %d FAIL(s)\n", failures);
     return 1;

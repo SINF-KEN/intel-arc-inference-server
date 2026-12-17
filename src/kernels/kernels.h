@@ -674,9 +674,12 @@ inline std::string gdn_step_variant(unsigned M, unsigned gdn_k = kRefGdnKHeads,
 // it in the name turns a disagreement into "no such binary" at capture instead
 // of a buffer strided one way and written another. The block cut from 256 to 64 moved
 // it from 256 to 64 and is why it is a parameter at all.
-inline std::string attn_prep_variant(unsigned M, unsigned q = kRefFaQHeads,
-                                     unsigned kv = kRefFaKvHeads) {
-  return "attn_prep_M" + std::to_string(M) + fa_suffix(q, kv);
+// `mr`: the M-RoPE build (`_MR`, -DMROPE, mrope.h): the target's attention writer, roped at p + Control::rope_shift
+// (the row table's shift with the `_ROWS` builds) - the Qwen family's images. Every binary a model with a tower binds
+// for the target's layers is this one; the MTP head's (`_S1`) and the plain name are index positions.
+inline std::string attn_prep_variant(unsigned M, unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads,
+                                     bool mr = false) {
+  return "attn_prep_M" + std::to_string(M) + fa_suffix(q, kv) + (mr ? "_MR" : "");
 }
 inline std::string attn_decode_variant(unsigned M, unsigned MAXLEN, unsigned BLOCK,
                                        unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
@@ -738,8 +741,8 @@ inline std::string attn_prep_s1_variant(unsigned M, unsigned q = kRefFaQHeads,
 // more arguments (the K and V scales). Additive: no existing binary's name or command
 // line moves, and a bf16 engine binds none of these.
 inline std::string attn_prep_kv8_variant(unsigned M, unsigned q = kRefFaQHeads,
-                                         unsigned kv = kRefFaKvHeads) {
-  return attn_prep_variant(M, q, kv) + "_KV8";
+                                         unsigned kv = kRefFaKvHeads, bool mr = false) {
+  return attn_prep_variant(M, q, kv, mr) + "_KV8";
 }
 inline std::string attn_prep_s1_kv8_variant(unsigned M, unsigned q = kRefFaQHeads,
                                             unsigned kv = kRefFaKvHeads) {

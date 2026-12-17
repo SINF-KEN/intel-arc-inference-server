@@ -98,9 +98,13 @@ bool kv8_split_in_place(const model::ModelDesc& d, uint32_t pos, uint32_t C);
 //     for every call below that takes it (Qwen3.8's flash forms only).
 //     `kv_only` launches the kv heads' work-groups only (grid (4, C), the KV_ONLY build): the K / V
 //     written as above, `s.pf_q` not at all - for a caller that never reads it (the MTP head's prompt pass).
+//     `rpos` (ChunkMedia::pos3, the walk's chunk): the M-RoPE build (`_MR`), which ropes each row at its (t, h, w) from
+//     device memory u32 [pos % 4 + C][3] from token pos - pos % 4 instead of at pos + m; null is the plain build above.
+//     Not with `kv_only`: the MTP head keeps index positions. The same for attn_prep_chunk_kv8.
 void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                      const float* qkv_partials, const float* fa_small, const float* rope,
-                     uint16_t* kv_k, uint16_t* kv_v, const void* pages = nullptr, bool kv_only = false);
+                     uint16_t* kv_k, uint16_t* kv_v, const void* pages = nullptr, bool kv_only = false,
+                     const uint32_t* rpos = nullptr);
 
 // (2) Causal attention of the C queries over the cache rows [0, pos + C).
 //     Writes `s.pf_o` -- fp32 [24][rows][256], per-head stride `rows * 256`
@@ -150,7 +154,8 @@ bool kv8_own_rows(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uin
 // `own` (kv8_own_rows): also the chunk's K / V rows as bf16 into the widened scratch (unpaged).
 void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                          const float* qkv_partials, const float* fa_small, const float* rope,
-                         const KvLayer& kv, const void* pages = nullptr, bool int8_q = false, bool own = false);
+                         const KvLayer& kv, const void* pages = nullptr, bool int8_q = false, bool own = false,
+                         const uint32_t* rpos = nullptr);
 void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                     const uint16_t* q, const KvLayer& kv, PrefillBackend backend, const void* pages = nullptr);
 void attn_gate_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C,

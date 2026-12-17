@@ -746,3 +746,17 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
               OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 # ==== a tp sequence slot's prompt pass ==== (end) ====
+
+# ==== the M-RoPE builds of the Qwen3.8 prompt-pass writers ==== (begin) ====
+# Additive only: the decode block's rule (src/kernels/CMakeLists.txt) for the prompt pass: pf_attn_prep_q16 and
+# pf_attn_prep_kv8 (and their `_I8S` and `_own` forms) at 24 / 4, 16 / 2 and a tensor-parallel card's 12 / 2 heads
+# and their paged twins, each also as `_MR` after the shape suffix with -DMROPE_ROWS: a last argument holds the chunk's
+# (t, h, w) rotary positions. The MTP head's kv-only writers (`_KVO`) are not twinned: the head keeps index positions.
+get_property(_mr_pf DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+list(FILTER _mr_pf INCLUDE REGEX "^kernel_pf_attn_prep_(q16|kv8)(_I8S|_own)?(_Q16KV2|_Q12KV2)?(_PG[0-9]+)?$")
+foreach(_t IN LISTS _mr_pf)
+  string(REGEX REPLACE "^kernel_" "" _n "${_t}")
+  string(REGEX REPLACE "^(pf_attn_prep_(q16|kv8)(_I8S|_own)?(_Q16KV2|_Q12KV2)?)(.*)$" "\\1_MR\\5" _mr "${_n}")
+  add_mr_twin(${_n} ${_mr} 1)
+endforeach()
+# ==== the M-RoPE builds of the Qwen3.8 prompt-pass writers ==== (end) ====

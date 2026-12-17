@@ -25,6 +25,7 @@
 #include "runtime/tp_names.h"
 #include "runtime/tp_protocol.h"
 #include "runtime/prefill_backend.h"
+#include "runtime/prompt_media.h"
 #include "runtime/side_thread.h"
 #include "runtime/tap_drafter.h"
 #include "runtime/top_logits.h"
@@ -154,6 +155,12 @@ class TpEngine {
   void reset();
   // With MTP each id runs verify(0) + commit(0) (pos 0: the plain list and the hidden copy) - Engine's rule.
   void ingest(const std::vector<uint32_t>& ids);
+  // Engine::set_media's contract on both cards, for the selected slot: with the tower loaded (both cards'
+  // loader::LoadedModel::mrope) both cards' attention preps are the M-RoPE builds (Control::rope_shift of both
+  // Controls, the row table's shift in the row lists, each card's staging of a prompt chunk's rotary positions and
+  // image rows); the MTP head keeps index positions.
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return seq().media.get(); }
   // the prompt by prefill on both cards (the header's **Prefill**), from pos(): afterwards pos() is
   // pos + ids.size() and the first generated id is in both Controls' cur_token, as after ingest(). `chunk` (0 = the
   // cap) bounds a chunk's rows. prepare_prefill() allocates the scratch, the crossing's buffers and events (prefill()
@@ -388,6 +395,7 @@ class TpEngine {
     std::optional<CapturedStep> flush;
   };
   struct Seq {
+    std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
     uint32_t base = 0, len = 0;
     uint32_t states = 1;              // its GDN states (gdn_live's modulus): one, with a proposer too
     uint32_t first = 0;               // the GDN index of its state 0 (the row lists' pool numbering)

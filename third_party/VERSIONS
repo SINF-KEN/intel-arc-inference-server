@@ -3,6 +3,7 @@
 json          https://github.com/nlohmann/json   v3.12.0                                  aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
 minja         https://github.com/google/minja    021c2293c187789ef13d56c6cfd89c9b134fd80f  8ce4ea4dfe0332c0384ad626774c3b86beb0498af7d1bc47a24c3b3ac4768320 593f0f70d722074a0cb048f394e42e0ed480e803bc0ed06975ae2917f86ff395
 httplib       https://github.com/yhirose/cpp-httplib v0.54.1                                 5933c14b2d0f45212925ed18ca579841f5fce717f431fc20cec712423e905b10
+stb_image     https://github.com/nothings/stb        1da9ade1e66195252114f5da497f244704a6c58d  e5694c23d5cbad935f5e5cfaec648fcb9eca2aea525835be325a8352f1502594
 #
 # minja carries b70 patches (every one marked "b70 patch" in the source,
 # each tested against Jinja2 by tests/tokenizer/minja_ext_test.cc). The sha256s above are the
@@ -43,3 +44,13 @@ httplib       https://github.com/yhirose/cpp-httplib v0.54.1                    
 #   chat-template.hpp  b70 patch (spec 24e): the rewrite's "Failed to parse arguments" notice is printed once per process
 #                      (tests/tokenizer/minja_ext_test.cc, case_tool_call_probe_pythonic).
 # The Qwen3.8 / Agnes template tests are unchanged by them (byte-identical renders).
+#
+# stb_image (third_party/stb/stb_image.h, v2.34; public domain or MIT) decodes the images every model's vision input
+# accepts (src/vision). It carries two b70 patches, each marked "b70 patch" in the source and tested against PIL's
+# decode by tests/vision/image_test.cc. The sha256 above is the patched header; upstream at the pin it was
+#   dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020
+#   stb_image.h  the last pair of a row in the 2x1 chroma upsampler (4:2:2 JPEG) used input[w-2] for the near sample
+#                where it is input[w-1], so the second-to-last column of such a picture came out up to 130 levels off;
+#                and a progressive JPEG's single-component scans skipped the last blocks of the scan once the reader had
+#                seen the next marker, although the bit buffer still held their data (corner blocks lost their AC
+#                coefficients, up to 98 levels off). With both, the decode is within 3 levels of libjpeg-turbo's.

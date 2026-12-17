@@ -80,6 +80,13 @@ struct ClientGone : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The 400 of a request's image `k` (from 0) of `n` that the vision side refused: what is wrong with it - a property of
+// the image (VisionIface's std::invalid_argument), or the host memory its size asks for (std::bad_alloc).
+BadRequest image_refusal(size_t k, size_t n, const std::string& why) {
+  return BadRequest("image " + std::to_string(k + 1) + " of " + std::to_string(n) + ": " + why);
+}
+constexpr const char* kNoImageMemory = "the host memory it needs cannot be allocated";
+
 // A request the engine failed: the reply's error body, and the same reason on the server's log (the client may not
 // print the body; the log would otherwise show nothing for it).
 std::string server_error(const std::exception& error) {
@@ -186,6 +193,7 @@ struct Server::Impl {
   std::atomic<uint64_t> next_log{0};
   uint64_t created = unix_time();
   std::unique_ptr<PrefixSession> prefix;
+  bool media = false;   // the serial engine holds the last request's images (EngineIface::set_media)
   // the request's ids (and, with lookup_history, earlier requests' generated ids).
   PromptLookup lookup;
   std::deque<std::vector<uint32_t>> lookup_history;
@@ -383,6 +391,7 @@ void Server::start_scheduler(bool restart) {
   so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
   so.step_k = impl_->step_k;
   so.kv_usage = opts_.metrics;
+  so.media_held = restart && opts_.vision != nullptr;
   if (opts_.prefix_cache_bytes != 0) {
     if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
     impl_->slot_cache = over_disk(disk_of(opts_), restart, impl_->disk_off, [&](const DiskConfig* disk) {
@@ -540,15 +549,25 @@ void Server::release() {
   impl_->queue_changed.notify_all();
 }
 
-std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces) {
+std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images) {
   std::string prompt;
   pieces.clear();
+  images.clear();
+  // parse_request brought every image part to this form; only the Qwen4 format writes its pads
+  const bool has_images = r.chat && std::ranges::any_of(r.messages, [](const nlohmann::ordered_json& m) {
+    const nlohmann::ordered_json& c = m.at("content");
+    return c.is_array() && std::ranges::any_of(c, [](const nlohmann::ordered_json& p) {
+      return p.is_object() && p.contains("type") && p.at("type") == "image_url";
+    });
+  });
+  if (has_images && !opts_.vision)
+    throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on)");
   try {
     if (!r.chat) {
       prompt = r.prompt;
     } else if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4) {
       // the release's encoder, in pieces: message data stays plain text (server/chat_qwen4.h)
-      pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort));
+      pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images);
       for (const PromptPiece& p : pieces) prompt += p.text;
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
@@ -565,10 +584,77 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     } else {
       prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
     }
+    // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
+    // Qwen4's encoder returned its own above)
+    if (has_images && images.empty())
+      for (const nlohmann::ordered_json& m : r.messages)
+        if (const nlohmann::ordered_json& c = m.at("content"); c.is_array())
+          for (const nlohmann::ordered_json& p : c)
+            if (p.is_object() && p.contains("type") && p.at("type") == "image_url")
+              images.push_back(p.at("image_url").at("url").get<std::string>());
   } catch (const std::exception& error) {
     throw BadRequest(error.what());
   }
   return prompt;
+}
+
+std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, const std::vector<std::string>& images,
+                                           uint32_t max_len, std::vector<VisionIface::Probe>& probes) {
+  probes.clear();
+  if (images.empty()) return ids;
+  if (images.size() > opts_.image_limit)
+    throw BadRequest(std::to_string(images.size()) + " images in one request; this server takes at most " +
+                     std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
+  std::vector<uint32_t> tokens;
+  uint64_t len = ids.size();   // the prompt with every image's pad expanded
+  for (size_t k = 0; k < images.size(); ++k) {
+    try {
+      probes.push_back(opts_.vision->probe(images[k]));
+    } catch (const std::invalid_argument& error) {
+      throw image_refusal(k, images.size(), error.what());
+    } catch (const std::bad_alloc&) {
+      throw image_refusal(k, images.size(), kNoImageMemory);
+    }
+    tokens.push_back(probes.back().tokens);
+    len += uint64_t(tokens.back()) - 1;
+  }
+  if (len + 1 > max_len)
+    throw BadRequest("prompt is " + std::to_string(len) + " tokens with its " + std::to_string(images.size()) +
+                     " images; max_model_len is " + std::to_string(max_len));
+  try {
+    return expand_pads(ids, tokens, opts_.vision->pad_id());
+  } catch (const std::invalid_argument& error) {   // the text holds the image token itself
+    throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
+  }
+}
+
+ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
+                                const std::vector<VisionIface::Probe>& probes, const std::function<bool()>& gone) {
+  if (images.empty()) return {std::move(ids), {}, nullptr};
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<VisionIface::Image> encoded;
+  for (size_t k = 0; k < images.size(); ++k) {
+    if (gone())
+      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before its image " +
+                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    try {
+      encoded.push_back(opts_.vision->encode(images[k], probes[k], gone));
+    } catch (const VisionIface::Cancelled&) {
+      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) in its image " +
+                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    } catch (const std::invalid_argument& error) {
+      throw image_refusal(k, images.size(), error.what());
+    } catch (const std::bad_alloc&) {
+      throw image_refusal(k, images.size(), kNoImageMemory);
+    }
+  }
+  // the pads were checked against the images with their headers (probe_images)
+  ImagePrompt p = opts_.chat_format.kind == ChatFormat::Kind::Inkling   // image tokens in the ordinary 1D positions
+                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge())
+                      : expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
+  std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  return p;
 }
 
 Server::Outcome Server::generate(const Request& r, const std::shared_ptr<SessionStore>& store,
@@ -577,11 +663,17 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   Outcome outcome;
   outcome.t_generate = steady_seconds();
   std::vector<PromptPiece> pieces;
-  const std::string prompt = render_prompt(r, pieces);
+  std::vector<std::string> images;
+  const std::string prompt = render_prompt(r, pieces, images);
   outcome.t_rendered = steady_seconds();
-  outcome.prompt_ids = pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
-  outcome.t_encoded = steady_seconds();
   const uint32_t max_len = deps_.engine.max_len();
+  std::vector<uint32_t> ids =
+      pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
+  std::vector<VisionIface::Probe> probes;
+  (void)probe_images(ids, images, max_len, probes);
+  ImagePrompt ip = with_images(std::move(ids), images, probes, gone);
+  outcome.prompt_ids = std::move(ip.ids);
+  outcome.t_encoded = steady_seconds();
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
     throw BadRequest("prompt is " + std::to_string(outcome.prompt_ids.size()) +
@@ -598,12 +690,15 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   PrefixSession& session = *impl_->prefix;
   wait_stored();
   outcome.t_stored = steady_seconds();
+  // the engine's positions and image rows for this request - and plain positions again after a request with images
+  if (ip.media || impl_->media) deps_.engine.set_media(ip.media);
+  impl_->media = ip.media != nullptr;
   // The prompt-end snapshot's state and KV are stored after the first id is out (generate_tail). A cancel stops the
   // prompt pass at its next snapshot point (with the prefix cache on): the ids before it stay stored, the request ends
   // as one cancelled in decode does.
   try {
     outcome.prefix = session.begin(outcome.prompt_ids, r.chat && opts_.prefix_split_last, /*defer_prompt_end=*/true,
-                                   gone);
+                                   gone, ip.media ? &ip.keys : nullptr);
   } catch (const PrefixSession::Cancelled& c) {
     outcome.cancelled = true;
     outcome.finish_reason = "length";
@@ -1297,14 +1392,18 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
       throw BadRequest("continue_final_message is not supported: the prompt always ends with the assistant turn's "
                        "start, as a chat request's does");
     const Request parsed = parse_request(request.body, body.contains("messages"));
+    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     std::vector<uint32_t> ids;
+    std::vector<std::string> images;
     {
       std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
       std::vector<PromptPiece> pieces;
-      const std::string prompt = render_prompt(parsed, pieces);
+      const std::string prompt = render_prompt(parsed, pieces, images);
       ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
     }
-    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
+    // each image's tokens from its header: nothing is decoded, no tower runs
+    std::vector<VisionIface::Probe> probes;
+    ids = probe_images(ids, images, max_len, probes);
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
                          "application/json");
   } catch (const BadRequest& error) {
@@ -1702,7 +1801,7 @@ struct Server::BatchedRun {
     std::shared_ptr<void> counted;
 };
 
-std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
+std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, const std::function<bool()>& gone) {
   using Run = BatchedRun;
   std::shared_ptr<SessionLookup::Request> store_request;
   if (opts_.session_lookup)
@@ -1710,13 +1809,44 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   auto run = std::make_shared<Run>();
   Outcome& outcome = run->out;
   std::string prompt;
+  std::vector<std::string> images;
+  std::vector<uint32_t> ids;
   {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
     std::vector<PromptPiece> pieces;
-    prompt = render_prompt(r, pieces);
-    outcome.prompt_ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
+    prompt = render_prompt(r, pieces, images);
+    ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
   }
+  // the images' headers are read outside the prompt lock: another request's prompt is not held behind them
   const uint32_t max_len = impl_->batch->max_len();
+  std::vector<VisionIface::Probe> probes;
+  (void)probe_images(ids, images, max_len, probes);
+  {   // a control route's turn: wait for it before the images and the submit
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+    ++impl_->runs;
+  }
+  run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
+    {
+      std::lock_guard<std::mutex> lock(impl->state_mutex);
+      --impl->runs;
+    }
+    impl->queue_changed.notify_all();
+  });
+  // An image request takes its place in the queue before its images are decoded, so a full queue refuses it (Busy)
+  // before any image work, as it refuses a text request; the place is the submit's, or given back on the way out.
+  Scheduler& sched = *impl_->sched;
+  struct Place {
+    Scheduler& s;
+    bool held = false;
+    ~Place() {
+      if (held) s.give_place();
+    }
+  } place{sched};
+  if (!images.empty() && !(place.held = sched.take_place()))
+    throw Busy("server busy: " + std::to_string(sched.waiting()) + " requests queued");
+  ImagePrompt ip = with_images(std::move(ids), images, probes, gone);
+  outcome.prompt_ids = std::move(ip.ids);
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
     throw BadRequest("prompt is " + std::to_string(outcome.prompt_ids.size()) +
@@ -1737,6 +1867,8 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
 
   SchedRequest sr;
   sr.prompt = outcome.prompt_ids;
+  sr.keys = std::move(ip.keys);
+  sr.media = std::move(ip.media);
   sr.max_tokens = r.max_tokens.value_or(UINT32_MAX);
   sr.min_tokens = r.min_tokens;
   sr.ignore_eos = r.ignore_eos;
@@ -1838,24 +1970,13 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   };
 
   std::shared_ptr<Job> job;   // the scheduler holds the run's callbacks until on_done
-  {   // a control route's turn: wait for it before the submit
-    std::unique_lock<std::mutex> lock(impl_->state_mutex);
-    impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
-    ++impl_->runs;
-  }
-  run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
-    {
-      std::lock_guard<std::mutex> lock(impl->state_mutex);
-      --impl->runs;
-    }
-    impl->queue_changed.notify_all();
-  });
   try {
-    job = impl_->sched->submit(std::move(sr));
+    job = sched.submit(std::move(sr), place.held);
   } catch (const std::invalid_argument& error) {
     throw BadRequest(error.what());
   }
-  if (!job) throw Busy("server busy: " + std::to_string(impl_->sched->waiting()) + " requests queued");
+  place.held = false;   // a placed request's submit took its place
+  if (!job) throw Busy("server busy: " + std::to_string(sched.waiting()) + " requests queued");
   run->job = job;
   return run;
 }
@@ -1918,7 +2039,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       Scheduler* s;
       ~Submitted() { s->incoming(-1); }
     } submitted{sched};
-    return submit_batched(parsed);
+    return submit_batched(parsed, [&] { return stopping() || request.is_connection_closed(); });
   };
   try {
     run = submit();
@@ -1933,6 +2054,11 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       return;
     }
     refused = error.what();
+  } catch (const std::exception& error) {   // gone while its images were encoded, or the tower failed (a device fault)
+    meter_failed(dynamic_cast<const ClientGone*>(&error) != nullptr);
+    response.status = 500;
+    response.set_content(server_error(error), "application/json");
+    return;
   }
   if (!parsed.stream) {
     try {

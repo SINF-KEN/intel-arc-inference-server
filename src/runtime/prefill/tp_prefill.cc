@@ -62,6 +62,7 @@
 #include "runtime/buffers.h"
 #include "runtime/control.h"
 #include "runtime/prefill/attn.h"
+#include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/kernels.h"
@@ -70,6 +71,7 @@
 #include "runtime/prefill/profile.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "runtime/prefill/step.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/tp_engine.h"
 #include "runtime/tp_engine_card.h"
 #include "runtime/tp_plan.h"
@@ -175,6 +177,10 @@ struct TpPfCard {
   // runs, and the walk's attention reads pos / n_active per chunk.
   l0::Mem ctl;       // Control [kPair][kMaxPassRuns]: each chunk's runs (prefill(): run 0)
   l0::Mem ids;       // u32 [kPair][cap]
+  // with a vision tower (TpEngine::prepare_prefill), a request's images staged for each chunk of a pair like its ids
+  // (written while nothing runs; the positions copied to the card at the chunk's start)
+  [[=gs::Outside("a chunk's rotary positions and image rows: host memory, the positions' device copy in the reserve")]]
+  std::array<std::unique_ptr<prefill::MediaStage>, kPair> media;
   ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
   std::unique_ptr<l0::Mem> hid, hslab, hctl;   // the MTP head's (make_mtp)
   // with a drafter, the taps of the prompt's last window() positions, bf16 [window][taps][hidden] - row i
@@ -265,6 +271,8 @@ void TpEngine::prepare_prefill() {
       new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_, slots() > 1 ? seqs_[0].len : 0), &destroy_tp_prefill);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     TpPfCard& k = *pf_->c[r];
+    if (cd(0).model.mrope)   // a vision tower: every chunk's rotary positions (the _MR writers' last argument)
+      for (auto& m : k.media) m = std::make_unique<prefill::MediaStage>(k.ctx, pf_cap_, d.hidden);
     if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // widening scratch, at the card's 2 kv heads
     if (pf_backend_ == PrefillBackend::L0Int8) {
       k.int8 = std::make_unique<prefill::Int8State>(k.ctx, prefill_int8_max_k(d), pf_cap_);
@@ -363,6 +371,12 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     throw std::runtime_error("runtime::TpEngine::prefill: pos " + std::to_string(base) + " + " +
                              std::to_string(ids.size()) + " ids exceeds max_len " + std::to_string(max_len()) +
                              " - the KV cache and the RoPE table stop there. Start a new session with reset().");
+  // the steps after the prompt rope their token at p + shift: its last tokens are text after the last image
+  if (const uint32_t end = base + uint32_t(ids.size());
+      media() && end >= media()->pos.size() && !qwen4exp::media_decodable(media(), end, end, cd(0).model.desc->hidden))
+    throw std::runtime_error(
+        "runtime::TpEngine::prefill: the prompt ends inside an image's tokens: end it with text (the chat template's "
+        "assistant turn)");
   // a sequence slot's pages for the call's positions, taken before a chunk writes (Engine::prefill's rule)
   need_pages(cur_, kv_write_from(cur_), base + uint32_t(ids.size()), "prefill");
   prepare_prefill();
@@ -425,12 +439,18 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     const uint32_t last_h = n_ch - 1;
     // Both cards' lists are idle (the previous pair was waited for): the pair's events, Controls and ids.
     p.reset_events();
+    std::array<std::array<prefill::ChunkMedia, kPair>, model::kTpSize> chunk_media;   // each card's staging of the pair
     for (uint32_t r = 0; r < model::kTpSize; ++r)
       for (uint32_t h = 0; h < n_ch; ++h) {
         TpPfCard& k = *p.c[r];
         k.control(h)->pos = pp.pos[h];
         k.control(h)->n_active = pp.rows[h];
         std::memcpy(k.ids_of(h), ids.data() + (pp.pos[h] - base), size_t(pp.rows[h]) * 4);
+        if (k.media[h]) {
+          k.media[h]->begin();
+          chunk_media[r][h] = k.media[h]->stage(media(), pp.pos[h], pp.rows[h]);
+          k.media[h]->upload(k.cx);
+        }
       }
     p.in_flight = true;
     for (uint32_t u = 0; u < U; ++u)
@@ -458,7 +478,8 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           }
           prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, k.control(h), pp.pos[h], C, u,
                                 card.persist.gdn_state, card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v,
-                                card.persist.kv_lay, io, pf_backend_, k.int8.get(), slots() > 1 ? &pslot[r] : nullptr);
+                                card.persist.kv_lay, io, pf_backend_, k.int8.get(), slots() > 1 ? &pslot[r] : nullptr,
+                                k.media[h] ? &chunk_media[r][h] : nullptr);
           // a mixer unit's fold left layer u / 2 - 1's output in resid - its taps of the window's rows.
           if (drafter_ && u % 2 == 0 && pp.pos[h] + C > df_from) {
             const uint32_t r0 = df_from > pp.pos[h] ? df_from - pp.pos[h] : 0;
@@ -507,7 +528,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
             fail("the MTP head's prefill needs " + std::to_string(passes) + " passes a chunk (built for " +
                  std::to_string(TpPfCard::kHeadPasses) + ")");
           for (uint32_t q = 0; q < passes; ++q) {
-            Control* c = k.head_ctl(h, q);
+            Control* c = k.head_ctl(h, q);   // index positions, as Engine's head
             c->pos = (pos == 0 ? 0 : pos - 1) + q * prefill::tp_mtp_kv_pass(k.s);
             c->n_active = std::min(prefill::tp_mtp_kv_pass(k.s), prefill::mtp_kv_rows(pos, C) - q * prefill::tp_mtp_kv_pass(k.s));
             hctl[q] = c;
@@ -587,7 +608,7 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   const size_t K = runs.size();
   std::vector<uint32_t> base(K);
   uint32_t total = 0;
-  for (size_t k = 0; k < K; ++k) {
+  for (size_t k = 0; k < K; ++k) {   // every run checked before any takes pages, so a refused call holds none
     const PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
     for (size_t j = 0; j < k; ++j)
@@ -599,10 +620,16 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     if (size_t(base[k]) + r.n > size_t(max_len()))
       bad("slot " + std::to_string(r.slot) + ": pos " + std::to_string(base[k]) + " + " + std::to_string(r.n) +
           " ids exceeds its " + std::to_string(max_len()) + " positions");
-    need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the call writes
+    if (const uint32_t end = base[k] + r.n; media() && end >= media()->pos.size() &&
+                                            !qwen4exp::media_decodable(media(), end, end, cd(0).model.desc->hidden))
+      bad("slot " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
     total += r.n;
   }
   if (total > kPair * cap) bad(std::to_string(total) + " rows exceed two passes of " + std::to_string(cap));
+  for (size_t k = 0; k < K; ++k) {   // each run's pages before the call writes
+    select(runs[k].slot);
+    need_pages(cur_, kv_write_from(cur_), base[k] + runs[k].n, "prefill");
+  }
   prepare_prefill();
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     if (!settle(r)) fail("card " + std::to_string(r) + "'s last decode step is still running");
@@ -690,18 +717,25 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   // Both cards' lists are idle: the call's events, each part's Control and ids.
   p.reset_events();
   std::array<std::array<std::vector<prefill::PassRun>, kPair>, model::kTpSize> pass;
+  // each part's images (its slot's), staged back to back per card and pass
+  std::array<std::array<std::vector<prefill::ChunkMedia>, kPair>, model::kTpSize> pmedia;
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     for (uint32_t h = 0; h < n_ch; ++h) {
       TpPfCard& k = *p.c[r];
+      pmedia[r][h].resize(parts[h].size());
+      if (k.media[h]) k.media[h]->begin();
       for (uint32_t j = 0; j < parts[h].size(); ++j) {
         const Part& t = parts[h][j];
         Control* c = k.control(h, j);
         c->pos = t.pos;
         c->n_active = t.rows;
         std::memcpy(k.ids_of(h) + t.row0, runs[t.k].ids + (t.pos - base[t.k]), size_t(t.rows) * 4);
+        if (k.media[h])
+          pmedia[r][h][j] = k.media[h]->stage(seqs_[runs[t.k].slot].media.get(), t.pos, t.rows, t.row0);
         pass[r][h].push_back(prefill::PassRun{t.row0, t.rows, t.pos, c, slots() > 1 ? &pslot[t.k][r] : nullptr,
-                                              nullptr});
+                                              nullptr, k.media[h] ? &pmedia[r][h][j] : nullptr});
       }
+      if (k.media[h]) k.media[h]->upload(k.cx);
     }
   // the last unit's halves cross for every row with the MTP head, else for each ending run's head row: one run's head
   // row alone (prefill()'s), several runs' whole pass

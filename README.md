@@ -114,6 +114,9 @@ d1-Omni-2B its own release or our W8A8 export for the faster pass.
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
 `--n-gram-location ram`).
 
+Every chat model above reads images in chat requests with `--vision on` (its vision tower on card 0; see
+[images](docs/17-running-models.md#images) and [Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini)).
+
 ---
 
 ## Install
@@ -161,7 +164,7 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound
 kernels. The host also needs Intel's compute runtime 26.44.40734.8 with its IGC 2.43.9, the release the Docker image
 and the kernels are built with, from [Intel's releases](https://github.com/intel/compute-runtime/releases):
 `sudo tools/install_intel_compute.sh runtime 26.44.40734.8` installs it, the Level Zero loader (`libze1`
-1.34.0 or newer) and glibc 2.43 or newer.
+1.34.0 or newer), libwebp 7 (`libwebp7`, WebP image input) and glibc 2.43 or newer.
 
 ```sh
 tar -xzf intel-inference-server-1.9.2-linux-x86_64.tar.gz
@@ -175,7 +178,8 @@ tar -xzf intel-inference-server-1.9.2-linux-x86_64.tar.gz
 <br>
 
 With the [Dockerfile](Dockerfile) (`docker build -t urakozz/intel-arc-inference-server .`), or directly with Intel's
-compute runtime and `ocloc`, the Level Zero loader, GCC 16, CMake and Rust (for the tokenizer):
+compute runtime and `ocloc`, the Level Zero loader, GCC 16, CMake, libwebp (`libwebp-dev`, for WebP image input) and
+Rust (for the tokenizer):
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

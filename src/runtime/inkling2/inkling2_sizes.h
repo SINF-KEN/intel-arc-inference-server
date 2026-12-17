@@ -234,9 +234,12 @@ uint32_t max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2W
 // `--parallel tp`: each card's sizes (card r's layout tp_weights(d, layout, r)), and the longest context both hold.
 std::array<Sizes, 2> tp_sizes(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t max_len,
                               bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false);
+// `vision_bytes`: the vision tower's weights and scratch on card 0 (the embedding's card, where an image is encoded):
+// card 0 holds that much more than `reserve`, so the context and the pool are what card 0 has left. One card takes
+// them in its `reserve` (cli::inkling2::served_max_len adds them).
 uint32_t tp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout,
                               size_t capacity, size_t reserve, bool draft, uint32_t prefill_rows = 0, bool kv8 = false,
-                              bool int8_pass = false);
+                              bool int8_pass = false, size_t vision_bytes = 0);
 
 // Several requests on one KV page pool (`--max-num-seqs N`): one card (and each card under `replica`) up to
 // kMaxSeqs, `tp` up to kMaxTpSeqs on one pool split by heads over both cards. The full visits' K / V
@@ -267,7 +270,7 @@ PoolShape pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2Wei
     pre(seqs >= 2 && seqs <= kMaxSeqs && limit >= kMaxLenQuantum);
 PoolShape tp_pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t seqs,
                             size_t capacity, size_t reserve, uint32_t limit, bool draft, uint32_t prefill_rows = 0,
-                            bool kv8 = false, bool int8_pass = false)
+                            bool kv8 = false, bool int8_pass = false, size_t vision_bytes = 0)
     pre(seqs >= 2 && seqs <= kMaxTpSeqs && limit >= kMaxLenQuantum);
 
 // The int8 prompt pass's linears, (name under the layer's prefix, K, N), and one layer's rotated bytes: an int8

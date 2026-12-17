@@ -1,11 +1,13 @@
 #include "runtime/prefill/attn.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
+#include <span>
 #include <string>
 
 #include "kernels/prefill/pf_kernels.h"
@@ -128,27 +130,46 @@ void set_attn_mode_for_test(AttnMode m) { g_mode.store(int(m)); }
 
 const char* attn_mode_name(AttnMode m) { return m == AttnMode::Flash ? "flash" : "composed"; }
 
+namespace {
+// One prompt-pass writer's launch: `args`, then - the _MR binary's last argument - the chunk's rotary positions when
+// `rpos` is set (ChunkMedia::pos3); without it the plain binary's own arguments.
+void launch_writer(Context& cx, l0::Kernel& k, uint32_t gx, uint32_t C, std::initializer_list<KernelArg> args,
+                   const uint32_t* rpos) {
+  std::array<KernelArg, 16> a;
+  size_t n = 0;
+  for (const KernelArg& x : args) a[n++] = x;
+  const void* const positions = rpos;   // the argument is this pointer's address
+  if (rpos) a[n++] = KernelArg{&positions, sizeof positions};
+  cx.launch(k, gx, C, 1, std::span<const KernelArg>(a.data(), n));
+}
+}  // namespace
+
 void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                      const float* qkv_partials, const float* fa_small, const float* rope,
-                     uint16_t* kv_k, uint16_t* kv_v, const void* pages, bool kv_only) {
+                     uint16_t* kv_k, uint16_t* kv_v, const void* pages, bool kv_only, const uint32_t* rpos) {
   // grid (q-heads + kv-heads, C) - 28 work-groups per row on Qwen3.8; kv_only kv-heads.
   const uint32_t q_heads = s.desc().fa_q_heads, kv_heads = s.desc().fa_kv_heads;
   const uint32_t gx = kv_only ? kv_heads : q_heads + kv_heads;
+  require(!(kv_only && rpos), "attn_prep_chunk: the head's kv-only writer keeps index positions (no rotary positions)");
+  const bool mr = rpos != nullptr;   // the M-RoPE build
   auto name = [&](std::string v) { return kv_only ? kernels::kv_only(v) : v; };
   // Argument 5 is `attn_gate`, which the Q_BF16 build does not write (the gate
   // is read from `qkv_partials` by `pf_attn_gate`). Null rather than a spare
   // buffer, so a build that DID write it would fault at once instead of
   // silently filling scratch nobody reads.
   if (pages) {   // a slot's paged KV
-    cx.launch(kc(name(kernels::kv_paged(kernels::pf_attn_prep_q16_variant(q_heads, kv_heads))), "pf_attn_prep"),
-              gx, C, 1,
-              {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
-               PtrArg(nullptr), PtrArg(kv_k), PtrArg(kv_v), PtrArg(pages)});
+    launch_writer(cx, kc(name(kernels::kv_paged(kernels::pf_attn_prep_q16_variant(q_heads, kv_heads, mr))),
+                         "pf_attn_prep"),
+                  gx, C,
+                  {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                   PtrArg(nullptr), PtrArg(kv_k), PtrArg(kv_v), PtrArg(pages)},
+                  rpos);
     return;
   }
-  cx.launch(kc(name(kernels::pf_attn_prep_q16_variant(q_heads, kv_heads)), "pf_attn_prep"), gx, C, 1,
-            {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope),
-             PtrArg(s.pf_q.ptr()), PtrArg(nullptr), PtrArg(kv_k), PtrArg(kv_v)});
+  launch_writer(cx, kc(name(kernels::pf_attn_prep_q16_variant(q_heads, kv_heads, mr)), "pf_attn_prep"), gx, C,
+                {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                 PtrArg(nullptr), PtrArg(kv_k), PtrArg(kv_v)},
+                rpos);
 }
 
 void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
@@ -352,20 +373,26 @@ void require_kv8_path(PrefillBackend) {
 
 void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                          const float* qkv_partials, const float* fa_small, const float* rope,
-                         const KvLayer& kv, const void* pages, bool int8_q, bool own) {
+                         const KvLayer& kv, const void* pages, bool int8_q, bool own, const uint32_t* rpos) {
   require(kv.int8(), "attn_prep_chunk_kv8 needs the int8 cache's scales");
   const uint32_t q_heads = s.desc().fa_q_heads, kv_heads = s.desc().fa_kv_heads;
+  const bool mr = rpos != nullptr;   // the M-RoPE build: the chunk's rotary positions are the last argument
   if (int8_q && pages) {   // the same launch with q as int8 and its scales (KV8_I8S)
-    cx.launch(kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_i8s_variant(q_heads, kv_heads)), "attn_prep_kv8"),
-              q_heads + kv_heads, C, 1, {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
-                  PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kv8_q_scales(s)),
-                  PtrArg(pages)});
+    launch_writer(cx, kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_i8s_variant(q_heads, kv_heads, mr)),
+                         "attn_prep_kv8"),
+                  q_heads + kv_heads, C,
+                  {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                   PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kv8_q_scales(s)),
+                   PtrArg(pages)},
+                  rpos);
     return;
   }
   if (int8_q) {
-    cx.launch(kc(kernels::pf_attn_prep_kv8_i8s_variant(q_heads, kv_heads), "attn_prep_kv8"), q_heads + kv_heads, C, 1,
-              {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
-               PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kv8_q_scales(s))});
+    launch_writer(cx, kc(kernels::pf_attn_prep_kv8_i8s_variant(q_heads, kv_heads, mr), "attn_prep_kv8"),
+                  q_heads + kv_heads, C,
+                  {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                   PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kv8_q_scales(s))},
+                  rpos);
     return;
   }
   // kv8.cl's attn_prep_kv8 at PF = 1: grid (q-heads + kv-heads, C), no gate (null, as for
@@ -373,23 +400,27 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
   if (own) {   // also the chunk's rows as bf16 into the widened scratch (kv8.cl KV8_OWN; a tp card, unpaged)
     auto* kr = s.kv8_raw_buffer().as<uint16_t>();
     auto* vr = kr + size_t(s.kv8_len) * kv_heads * kHeadDim;
-    cx.launch(kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, true), "attn_prep_kv8"), q_heads + kv_heads, C, 1,
-              {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
-               PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kr), PtrArg(vr)});
+    launch_writer(cx, kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, true, mr), "attn_prep_kv8"),
+                  q_heads + kv_heads, C,
+                  {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                   PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kr), PtrArg(vr)},
+                  rpos);
     return;
   }
   if (pages) {   // a slot's paged KV
-    cx.launch(kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads)), "attn_prep_kv8"),
-              q_heads + kv_heads, C, 1,
-              {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
-               PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(pages)});
+    launch_writer(cx, kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, false, mr)),
+                         "attn_prep_kv8"),
+                  q_heads + kv_heads, C,
+                  {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                   PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(pages)},
+                  rpos);
     return;
   }
-  cx.launch(kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads), "attn_prep_kv8"),
-            q_heads + kv_heads, C, 1,
-            {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope),
-             PtrArg(s.pf_q.ptr()), PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks),
-             PtrArg(kv.vs)});
+  launch_writer(cx, kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, false, mr), "attn_prep_kv8"),
+                q_heads + kv_heads, C,
+                {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
+                 PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs)},
+                rpos);
 }
 
 void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,

@@ -231,12 +231,14 @@ PoolShape pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t capa
 }
 
 PoolShape tp_pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t capacity, size_t reserve,
-                            uint32_t limit, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass) {
-  if (capacity < reserve) return {seqs, 0, 0};
+                            uint32_t limit, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass,
+                            size_t vision_bytes) {
+  if (capacity < reserve + vision_bytes) return {seqs, 0, 0};
   const std::array<L, 2> cards{tp_weights(d, layout, 0).layout, tp_weights(d, layout, 1).layout};
   return largest_pool(seqs, limit, [&](const PoolShape& s) {
     for (uint32_t r = 0; r < 2; ++r)
-      if (pool_sizes(d, cards[r], s, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() > capacity - reserve)
+      if (pool_sizes(d, cards[r], s, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() >
+          capacity - reserve - (r == 0 ? vision_bytes : 0))
         return false;
     return true;
   });
@@ -257,13 +259,13 @@ uint32_t longest(Fits fits) {
 }  // namespace
 
 uint32_t tp_max_len_that_fits(const D& d, const L& layout, size_t capacity, size_t reserve, bool draft,
-                              uint32_t prefill_rows, bool kv8, bool int8_pass) {
-  if (capacity < reserve) return 0;
+                              uint32_t prefill_rows, bool kv8, bool int8_pass, size_t vision_bytes) {
+  if (capacity < reserve + vision_bytes) return 0;
   const std::array<L, 2> cards{tp_weights(d, layout, 0).layout, tp_weights(d, layout, 1).layout};
   return longest([&](uint32_t pages) {
     for (uint32_t r = 0; r < 2; ++r)
       if (sizes(d, cards[r], pages * kMaxLenQuantum, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() >
-          capacity - reserve)
+          capacity - reserve - (r == 0 ? vision_bytes : 0))
         return false;
     return true;
   });

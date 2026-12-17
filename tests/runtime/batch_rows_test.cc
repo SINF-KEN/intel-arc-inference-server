@@ -51,6 +51,7 @@ void check_device_layout() {
   CHECK_EQ(kernels::batch_row::kSrc, 2u);
   CHECK_EQ(kernels::batch_row::kDst, 3u);
   CHECK_EQ(kernels::batch_row::kSlot, 4u);
+  CHECK_EQ(kernels::batch_row::kShift, 7u);
   CHECK_EQ(sizeof(runtime::BatchRowTable), size_t{1024});   // 32 rows
 }
 
@@ -68,6 +69,12 @@ void check_rules() {
   CHECK_EQ(t[5].src, 2u);
   CHECK_EQ(t[7].dst, 11u);
   CHECK(runtime::run_lengths(t) == (std::vector<uint32_t>{4, 4}));
+  // each run's rotary shift (its request's images) is every one of its rows': the _MR builds read it from the table
+  RowRun shifted0{0, 100, 2, 0, {4, 5}}, shifted1{2, 50, 3, 2, {8, 9, 10}};
+  shifted0.shift = -37;
+  const runtime::RowTable ts = runtime::make_rows(lay, {shifted0, shifted1});
+  CHECK(ts[0].shift == -37 && ts[1].shift == -37 && ts[2].shift == 0 && ts[4].shift == 0);
+  CHECK_EQ(t[0].shift, 0);
   // A run may write its own src (the tile is read before the first write: in-place row 0).
   CHECK(!throws([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {1, 5}}, {3, 10, 1, 3, {3}}}); }));
   // The rules.

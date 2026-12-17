@@ -1,0 +1,8 @@
+{
+  "_comment": "qwen38-text with an image token and M-RoPE sections the _MR kernels are not built for",
+  "architectures": ["Qwen3_5ForConditionalGeneration"],
+  "model_type": "qwen3_5",
+  "hidden_size": 5120,
+  "image_token_id": 248056,
+  "rope_parameters": {"mrope_interleaved": true, "mrope_section": [16, 24, 24], "rope_type": "default"}
+}
