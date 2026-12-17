@@ -1,0 +1,10 @@
+# The image tests' fixtures: encoded pictures and the raw bf16 / RGB arrays the tests compare bit for bit. Binary, so
+# a diff does not print their bytes and a checkout with core.autocrlf does not rewrite the 0x0a bytes in them.
+tests/vision/**/*.bf16 binary
+tests/vision/**/*.rows binary
+tests/vision/**/*.rgb binary
+tests/vision/**/*.png binary
+tests/vision/**/*.jpg binary
+tests/vision/**/*.gif binary
+tests/vision/**/*.bmp binary
+tests/vision/**/*.webp binary
