@@ -53,7 +53,7 @@ class InklingTower {
   // Blocks until the device is done. The tower's work goes on its own immediate lists (the compute list, which the
   // host waits for before each copy on its synchronous copy list) over its own allocations, so other lists may run on
   // the card meanwhile: b70-serve encodes on the request's thread beside other requests' decode, one encode at a time
-  // (cli::InklingVisionSide's mutex). Throws when grid_t is not 1, a grid side is 0, or the image has more than
+  // (server::VisionIface's tower lock). Throws when grid_t is not 1, a grid side is 0, or the image has more than
   // max_patches / merge^2 tokens.
   void encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint16_t* out);
   uint32_t max_patches() const { return max_patches_; }

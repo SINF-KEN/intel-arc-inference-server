@@ -49,7 +49,7 @@ class VisionTower {
   // [t*h*w / merge^2][out_hidden] (host memory). Blocks until the device is done. The tower's work goes on its own
   // immediate lists (the compute list, which the host waits for before each copy on its synchronous copy list) over
   // its own allocations, so other lists may run on the card meanwhile: b70-serve encodes on the request's thread
-  // beside other requests' decode, one encode at a time (cli::VisionSide's mutex). Throws when h or w is not a
+  // beside other requests' decode, one encode at a time (server::VisionIface's tower lock). Throws when h or w is not a
   // multiple of merge, a grid side is 0, or t*h*w > max_patches. Each of the t frames is attended on its own.
   void encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint16_t* out);
   uint32_t max_patches() const { return max_patches_; }
