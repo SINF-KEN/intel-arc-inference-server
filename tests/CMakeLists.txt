@@ -4282,6 +4282,16 @@ if(TARGET b70-serve)
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one
     cli_reject_serve_qwen4exp_tokenizer
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
+  # --vision P beside a text-only export (tests/model/qwen38-text: no text_config, no image_token_id), refused before
+  # the load: no config names the image token (the tower's stub, qwen38-tower, names none either), and the served
+  # model's own M-RoPE sections - not the tower checkpoint's - are the ones checked
+  b70_serve_reject(cli_reject_serve_vision_text_image_token ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-text
+    --vision ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-tower EXPECT "config.json gives image_token_id, the token")
+  b70_serve_reject(cli_reject_serve_vision_text_mrope ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-text-mrope
+    --vision ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-tower
+    EXPECT "rope_parameters.mrope_section is not [11, 11, 10], the M-RoPE sections the kernels are built for")
+  set_tests_properties(cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope
+    PROPERTIES LABELS vision)
 endif()
 # ==== Qwen3.8-Flash-Next served ==== (end) ====
 
@@ -5778,6 +5788,7 @@ set(B70_HOST_TESTS
   cli_reject_serve_vision_min_pixels_above_max cli_reject_serve_vision_min_pixels_inkling
   cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero
   cli_reject_serve_vision_no_tower_inkling)
+list(APPEND B70_HOST_TESTS cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
   get_test_property(${t} LABELS labels)
