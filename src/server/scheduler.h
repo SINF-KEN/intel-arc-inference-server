@@ -140,6 +140,10 @@ struct SchedulerOptions {
   uint32_t dflash_lookup_window = 0;
   // b70-serve --metrics: kv_usage() kept current after every tick.
   bool kv_usage = false;
+  // The engine's slots may hold an earlier scheduler's images (BatchEngineIface::set_media; the engine keeps them
+  // across reset_to_load): each slot's first request sets its own, null for a text one. The server's restart after a
+  // control route, with a vision side.
+  bool media_held = false;
 };
 
 struct Finish {

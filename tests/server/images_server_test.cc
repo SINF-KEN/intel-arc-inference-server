@@ -18,7 +18,9 @@
 //   7. the Qwen family's format (a chat template that writes the pad): an image part whose text holds the image token
 //      itself refused (400), as on Inkling's;
 //   8. a refusal whose text is not valid UTF-8 is a 400 with a JSON body, and the serial server serves the next
-//      request (its turn was given back).
+//      request (its turn was given back);
+//   9. a server of several requests: an image request on a slot, then POST /v1/control/reset or reconfigure, then a
+//      text request on that slot - the engine's images cleared (set_media(null)) and the answer a fresh server's.
 //
 // usage: images_server_test
 #include <array>
@@ -159,6 +161,8 @@ struct Fixture {
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = true;
+    // the control routes switch only the server's own settings (spec-fixed-k on a server of several requests)
+    options.reconfigure = [](const nlohmann::json&, server::Options&) { return server::Reconfigured{}; };
     if (vision) options.vision = fake = std::make_shared<FakeVision>(inkling ? kInkPad : kPad);
     server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, batch);
     CHECK(server->start());
@@ -175,6 +179,7 @@ struct Fixture {
     const json j = json::parse(response->body);
     if (r.status != 200) {
       r.error = j.at("error").at("message").get<std::string>();
+    } else if (route.starts_with("/v1/control/")) {
     } else if (route == "/tokenize") {
       r.prompt_ids = j.at("tokens").get<std::vector<uint32_t>>();
     } else {
@@ -370,6 +375,28 @@ int main() {
     const Reply next = f.chat(json::array({turn("user", "look at this and what is it")}));
     CHECK_EQ(next.status, 200);
     std::printf("a refusal that is not valid UTF-8: 400 (%s), the next request served\n", r.error.c_str());
+  }
+  {   // 9: a slot's images do not outlive POST /v1/control/reset or /v1/control/reconfigure (the engine keeps them
+      // across its reset_to_load): the next text request on the slot answers as on a fresh server
+    MockBatchEngine b(2), b_fresh(2);
+    Fixture f(0, true, &b), fresh(0, true, &b_fresh);
+    b.words = b_fresh.words = f.engine.words;
+    const json pic = json::array({turn("user", json::array({text("look at this"), image("cat"), text("what is it")}))});
+    const json words = json::array({turn("user", "look at this and what is it")});
+    const Reply want = fresh.chat(words);
+    CHECK_EQ(want.status, 200);
+    CHECK(f.chat(words).out_ids == want.out_ids);   // (the mock tokenizer numbers words as it first sees them)
+    for (const auto& [route, body] : {std::pair<std::string, json>{"/v1/control/reset", json::object()},
+                                      {"/v1/control/reconfigure", {{"spec-fixed-k", true}}}}) {
+      CHECK_EQ(f.chat(pic).status, 200);
+      CHECK(b.slot[0].media != nullptr);   // the image request ran on slot 0
+      CHECK_EQ(f.post(route, body).status, 200);
+      const Reply r = f.chat(words);
+      CHECK_EQ(r.status, 200);
+      CHECK(b.slot[0].media == nullptr);   // set_media(null) before the text request
+      CHECK(r.out_ids == want.out_ids);
+      std::printf("%s: the next text request on the image's slot answers as on a fresh server\n", route.c_str());
+    }
   }
   return 0;
 }

@@ -281,7 +281,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     impl_->pool_group.push_back(engine_.pool_group(c));
   }
   impl_->ended.assign(impl_->n_slots, 0);
-  impl_->media.assign(impl_->n_slots, false);
+  impl_->media.assign(impl_->n_slots, opts_.media_held);
   impl_->n_pairs = std::max<uint32_t>(engine_.pairs(), 1);
   if (impl_->n_pairs > 1) {
     impl_->pair_waiting.resize(impl_->n_pairs);
