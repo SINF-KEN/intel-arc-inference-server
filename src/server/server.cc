@@ -80,6 +80,13 @@ struct ClientGone : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The 400 of a request's image `k` (from 0) of `n` that the vision side refused: what is wrong with it - a property of
+// the image (VisionIface's std::invalid_argument), or the host memory its size asks for (std::bad_alloc).
+BadRequest image_refusal(size_t k, size_t n, const std::string& why) {
+  return BadRequest("image " + std::to_string(k + 1) + " of " + std::to_string(n) + ": " + why);
+}
+constexpr const char* kNoImageMemory = "the host memory it needs cannot be allocated";
+
 // A request the engine failed: the reply's error body, and the same reason on the server's log (the client may not
 // print the body; the log would otherwise show nothing for it).
 std::string server_error(const std::exception& error) {
@@ -591,37 +598,60 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
   return prompt;
 }
 
-ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images, uint32_t max_len) {
-  if (images.empty()) return {std::move(ids), {}, nullptr};
-  const auto t0 = std::chrono::steady_clock::now();
-  std::vector<VisionIface::Image> encoded;
-  size_t len = ids.size();   // the prompt with the images encoded so far expanded (one pad an image before)
-  for (const std::string& url : images) {
+std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, const std::vector<std::string>& images,
+                                           uint32_t max_len, std::vector<VisionIface::Probe>& probes) {
+  probes.clear();
+  if (images.empty()) return ids;
+  if (images.size() > opts_.image_limit)
+    throw BadRequest(std::to_string(images.size()) + " images in one request; this server takes at most " +
+                     std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
+  std::vector<uint32_t> tokens;
+  uint64_t len = ids.size();   // the prompt with every image's pad expanded
+  for (size_t k = 0; k < images.size(); ++k) {
     try {
-      encoded.push_back(opts_.vision->encode(url));
+      probes.push_back(opts_.vision->probe(images[k]));
     } catch (const std::invalid_argument& error) {
-      throw BadRequest("image " + std::to_string(encoded.size() + 1) + " of " + std::to_string(images.size()) + ": " +
-                       error.what());
+      throw image_refusal(k, images.size(), error.what());
+    } catch (const std::bad_alloc&) {
+      throw image_refusal(k, images.size(), kNoImageMemory);
     }
-    const VisionIface::Image& im = encoded.back();
-    const uint32_t merge = opts_.vision->merge();
-    len += size_t(im.grid_t) * (im.grid_h / merge) * (im.grid_w / merge) - 1;
-    // each image's features are copied into the prompt's media: a request of more images than the context holds is
-    // refused at the first one past it, not after encoding them all
-    if (len + 1 > max_len)
-      throw BadRequest("prompt is " + std::to_string(len) + " tokens with " + std::to_string(encoded.size()) +
-                       " of its " + std::to_string(images.size()) + " images; max_model_len is " +
-                       std::to_string(max_len));
+    tokens.push_back(probes.back().tokens);
+    len += uint64_t(tokens.back()) - 1;
   }
-  ImagePrompt p;
+  if (len + 1 > max_len)
+    throw BadRequest("prompt is " + std::to_string(len) + " tokens with its " + std::to_string(images.size()) +
+                     " images; max_model_len is " + std::to_string(max_len));
   try {
-    if (opts_.chat_format.kind == ChatFormat::Kind::Inkling)   // image tokens in the ordinary 1D positions
-      p = expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
-    else
-      p = expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
+    return expand_pads(ids, tokens, opts_.vision->pad_id());
   } catch (const std::invalid_argument& error) {   // the text holds the image token itself
     throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
   }
+}
+
+ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
+                                const std::vector<VisionIface::Probe>& probes, const std::function<bool()>& gone) {
+  if (images.empty()) return {std::move(ids), {}, nullptr};
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<VisionIface::Image> encoded;
+  for (size_t k = 0; k < images.size(); ++k) {
+    if (gone())
+      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before its image " +
+                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    try {
+      encoded.push_back(opts_.vision->encode(images[k], probes[k], gone));
+    } catch (const VisionIface::Cancelled&) {
+      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) in its image " +
+                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    } catch (const std::invalid_argument& error) {
+      throw image_refusal(k, images.size(), error.what());
+    } catch (const std::bad_alloc&) {
+      throw image_refusal(k, images.size(), kNoImageMemory);
+    }
+  }
+  // the pads were checked against the images with their headers (probe_images)
+  ImagePrompt p = opts_.chat_format.kind == ChatFormat::Kind::Inkling   // image tokens in the ordinary 1D positions
+                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge())
+                      : expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
   std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   return p;
@@ -637,9 +667,11 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   const std::string prompt = render_prompt(r, pieces, images);
   outcome.t_rendered = steady_seconds();
   const uint32_t max_len = deps_.engine.max_len();
-  ImagePrompt ip = with_images(
-      pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true), images,
-      max_len);
+  std::vector<uint32_t> ids =
+      pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
+  std::vector<VisionIface::Probe> probes;
+  (void)probe_images(ids, images, max_len, probes);
+  ImagePrompt ip = with_images(std::move(ids), images, probes, gone);
   outcome.prompt_ids = std::move(ip.ids);
   outcome.t_encoded = steady_seconds();
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
@@ -1369,8 +1401,9 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
       const std::string prompt = render_prompt(parsed, pieces, images);
       ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
     }
-    // the images encode outside the prompt lock, as submit_batched's do
-    ids = with_images(std::move(ids), images, max_len).ids;
+    // each image's tokens from its header: nothing is decoded, no tower runs
+    std::vector<VisionIface::Probe> probes;
+    ids = probe_images(ids, images, max_len, probes);
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
                          "application/json");
   } catch (const BadRequest& error) {
@@ -1768,7 +1801,7 @@ struct Server::BatchedRun {
     std::shared_ptr<void> counted;
 };
 
-std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
+std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, const std::function<bool()>& gone) {
   using Run = BatchedRun;
   std::shared_ptr<SessionLookup::Request> store_request;
   if (opts_.session_lookup)
@@ -1784,9 +1817,35 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
     prompt = render_prompt(r, pieces, images);
     ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
   }
-  // the images encode outside the prompt lock: another request's prompt is not held behind them
+  // the images' headers are read outside the prompt lock: another request's prompt is not held behind them
   const uint32_t max_len = impl_->batch->max_len();
-  ImagePrompt ip = with_images(std::move(ids), images, max_len);
+  std::vector<VisionIface::Probe> probes;
+  (void)probe_images(ids, images, max_len, probes);
+  {   // a control route's turn: wait for it before the images and the submit
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+    ++impl_->runs;
+  }
+  run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
+    {
+      std::lock_guard<std::mutex> lock(impl->state_mutex);
+      --impl->runs;
+    }
+    impl->queue_changed.notify_all();
+  });
+  // An image request takes its place in the queue before its images are decoded, so a full queue refuses it (Busy)
+  // before any image work, as it refuses a text request; the place is the submit's, or given back on the way out.
+  Scheduler& sched = *impl_->sched;
+  struct Place {
+    Scheduler& s;
+    bool held = false;
+    ~Place() {
+      if (held) s.give_place();
+    }
+  } place{sched};
+  if (!images.empty() && !(place.held = sched.take_place()))
+    throw Busy("server busy: " + std::to_string(sched.waiting()) + " requests queued");
+  ImagePrompt ip = with_images(std::move(ids), images, probes, gone);
   outcome.prompt_ids = std::move(ip.ids);
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
@@ -1911,24 +1970,13 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   };
 
   std::shared_ptr<Job> job;   // the scheduler holds the run's callbacks until on_done
-  {   // a control route's turn: wait for it before the submit
-    std::unique_lock<std::mutex> lock(impl_->state_mutex);
-    impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
-    ++impl_->runs;
-  }
-  run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
-    {
-      std::lock_guard<std::mutex> lock(impl->state_mutex);
-      --impl->runs;
-    }
-    impl->queue_changed.notify_all();
-  });
   try {
-    job = impl_->sched->submit(std::move(sr));
+    job = sched.submit(std::move(sr), place.held);
   } catch (const std::invalid_argument& error) {
     throw BadRequest(error.what());
   }
-  if (!job) throw Busy("server busy: " + std::to_string(impl_->sched->waiting()) + " requests queued");
+  place.held = false;   // a placed request's submit took its place
+  if (!job) throw Busy("server busy: " + std::to_string(sched.waiting()) + " requests queued");
   run->job = job;
   return run;
 }
@@ -1991,7 +2039,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       Scheduler* s;
       ~Submitted() { s->incoming(-1); }
     } submitted{sched};
-    return submit_batched(parsed);
+    return submit_batched(parsed, [&] { return stopping() || request.is_connection_closed(); });
   };
   try {
     run = submit();
@@ -2006,6 +2054,11 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       return;
     }
     refused = error.what();
+  } catch (const std::exception& error) {   // gone while its images were encoded, or the tower failed (a device fault)
+    meter_failed(dynamic_cast<const ClientGone*>(&error) != nullptr);
+    response.status = 500;
+    response.set_content(server_error(error), "application/json");
+    return;
   }
   if (!parsed.stream) {
     try {
