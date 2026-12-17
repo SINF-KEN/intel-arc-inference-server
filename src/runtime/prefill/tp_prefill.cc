@@ -607,7 +607,7 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   const size_t K = runs.size();
   std::vector<uint32_t> base(K);
   uint32_t total = 0;
-  for (size_t k = 0; k < K; ++k) {
+  for (size_t k = 0; k < K; ++k) {   // every run checked before any takes pages, so a refused call holds none
     const PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
     for (size_t j = 0; j < k; ++j)
@@ -622,10 +622,13 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     if (const uint32_t end = base[k] + r.n; media() && end >= media()->pos.size() &&
                                             !qwen4exp::media_decodable(media(), end, end, cd(0).model.desc->hidden))
       bad("slot " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
-    need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the call writes
     total += r.n;
   }
   if (total > kPair * cap) bad(std::to_string(total) + " rows exceed two passes of " + std::to_string(cap));
+  for (size_t k = 0; k < K; ++k) {   // each run's pages before the call writes
+    select(runs[k].slot);
+    need_pages(cur_, kv_write_from(cur_), base[k] + runs[k].n, "prefill");
+  }
   prepare_prefill();
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     if (!settle(r)) fail("card " + std::to_string(r) + "'s last decode step is still running");

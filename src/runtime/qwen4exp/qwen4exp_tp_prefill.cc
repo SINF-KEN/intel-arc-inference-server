@@ -978,15 +978,22 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   }
   const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
   std::vector<uint32_t> base(K);
-  for (uint32_t k = 0; k < K; ++k) {   // what prefill() does before its chunks, on the run's request
+  for (uint32_t k = 0; k < K; ++k) {   // every run checked before any takes pages, so a refused call holds none
     use(runs[k].slot);
     if (q().broken) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
-    q().rows_at = kNoRows;
-    claim();
     base[k] = q().cards[0]->ctl->pos;
     if (size_t(base[k]) + runs[k].n > max_len_)
       bad("pos " + std::to_string(base[k]) + " + " + std::to_string(runs[k].n) + " ids exceeds max_len " +
           std::to_string(max_len_));
+    const PromptMedia* const pm = q().media.get();
+    if (kernels::qwen4exp::shapes(d).mrope && pm && base[k] + runs[k].n >= pm->pos.size() &&
+        !media_decodable(pm, base[k] + runs[k].n, base[k] + runs[k].n, d.hidden))
+      bad("request " + std::to_string(runs[k].slot) + "'s prompt ends inside an image's tokens");
+  }
+  for (uint32_t k = 0; k < K; ++k) {   // what prefill() does before its chunks, on the run's request
+    use(runs[k].slot);
+    q().rows_at = kNoRows;
+    claim();
     for (uint32_t r = 0; r < 2; ++r) {
       Card& c = *q().cards[r];
       if (c.pending && !c.fence.wait_for(uint64_t(opt_.timeout_ms) * 1000000ull))
@@ -999,10 +1006,6 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     }
     flush_projection();
     need_pages(base[k] + runs[k].n, "a prompt");
-    const PromptMedia* const pm = q().media.get();
-    if (kernels::qwen4exp::shapes(d).mrope && pm && base[k] + runs[k].n >= pm->pos.size() &&
-        !media_decodable(pm, base[k] + runs[k].n, base[k] + runs[k].n, d.hidden))
-      bad("request " + std::to_string(runs[k].slot) + "'s prompt ends inside an image's tokens");
   }
   // The passes: the runs in order, each pass up to cap rows (a run that does not fit leads the next with its rest).
   struct Part {

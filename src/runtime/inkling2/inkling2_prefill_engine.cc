@@ -152,6 +152,7 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
   std::vector<PassRun> pass;
   uint32_t rows = 0;
+  // every run checked before any takes pages, so a refused call holds none
   for (size_t k = 0; k < runs.size(); ++k) {
     const PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
@@ -159,6 +160,12 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
       if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
     if (pending_ != 0 || size_t(r.n) > max_len_ - committed_) bad("slot " + std::to_string(r.slot) + " has no room");
+    rows += r.n;
+  }
+  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
+  rows = 0;
+  for (const PrefillRunIn& r : runs) {
+    select(r.slot);
     for (uint32_t i = 0; i < r.n; ++i) contract_assert(r.ids[i] < D::vocab);
     flush_rows();
     const uint32_t end = committed_ + r.n;
@@ -168,7 +175,6 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     std::copy(r.ids, r.ids + r.n, staging + rows);
     rows += r.n;
   }
-  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
   const auto first = kernels_.size();
   uint64_t image_rows = 0;
   for (const PassRun& r : pass) image_rows += media_rows(r.media, r.position, r.position + r.rows, D::hidden);

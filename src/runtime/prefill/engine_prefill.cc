@@ -353,7 +353,8 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     fail(std::to_string(runs.size()) + " runs (1 to " + std::to_string(kMaxPassRuns) + ")");
   if (block_hook_) fail("a block hook is set (each run ends at its snapshot point; the caller stores after the call)");
   const uint32_t cap = prefill_chunk_cap();
-  // Per run, what prefill() does before its first chunk, on the run's slot.
+  // Per run, what prefill() checks before its first chunk, on the run's slot: every run before any takes pages, so a
+  // refused call holds none.
   std::vector<uint32_t> base(runs.size()), row0(runs.size());
   uint32_t rows = 0;
   for (size_t k = 0; k < runs.size(); ++k) {
@@ -373,11 +374,14 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     if (const uint32_t end = base[k] + r.n; media() && end >= media()->pos.size() &&
                                             !qwen4exp::media_decodable(media(), end, end, model_.desc->hidden))
       fail("slot " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
-    need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the pass writes
     row0[k] = rows;
     rows += r.n;
   }
   if (rows > cap) fail(std::to_string(rows) + " rows exceed the chunk cap " + std::to_string(cap));
+  for (size_t k = 0; k < runs.size(); ++k) {   // each run's pages before the pass writes
+    select(runs[k].slot);
+    need_pages(cur_, kv_write_from(cur_), base[k] + runs[k].n, "prefill");
+  }
 
   prepare_prefill();
   const PrefillBackend backend = prefill_backend();

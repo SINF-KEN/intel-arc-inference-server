@@ -761,7 +761,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     ~Done() { prefilling_ = nullptr; }
   } done;
   std::vector<uint32_t> base(K);
-  for (uint32_t i = 0; i < K; ++i) {
+  for (uint32_t i = 0; i < K; ++i) {   // every run checked before any takes pages, so a refused call holds none
     const PrefillRunIn& r = runs[i];
     use(r.slot);
     if (q().broken) throw std::runtime_error("prefill: a chunk failed earlier in this session; reset() first");
@@ -771,12 +771,16 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     base[i] = stage_control()->pos;
     require(size_t(base[i]) + r.n <= max_len_, "pos " + std::to_string(base[i]) + " + " + std::to_string(r.n) +
                                                     " ids exceeds max_len " + std::to_string(max_len_));
-    require(settle(), "request " + std::to_string(r.slot) + "'s last decode step is still running");
-    need_pages(base[i] + r.n, "a prompt");
     const PromptMedia* const pm = q().media.get();
     require(!kernels::qwen4exp::shapes(d).mrope || !pm || base[i] + r.n < pm->pos.size() ||
                 media_decodable(pm, base[i] + r.n, base[i] + r.n, d.hidden),
             "request " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
+  }
+  for (uint32_t i = 0; i < K; ++i) {
+    const PrefillRunIn& r = runs[i];
+    use(r.slot);
+    require(settle(), "request " + std::to_string(r.slot) + "'s last decode step is still running");
+    need_pages(base[i] + r.n, "a prompt");
     if (spec_on()) {
       flush_gdn();
       q().verify_k = kNoVerify;

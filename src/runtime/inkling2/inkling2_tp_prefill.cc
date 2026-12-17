@@ -301,7 +301,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
   std::array<std::vector<Part>, 2> parts;
   std::vector<uint32_t> base(runs.size());
   uint32_t fill[2] = {0, 0};
-  for (size_t k = 0; k < runs.size(); ++k) {
+  for (size_t k = 0; k < runs.size(); ++k) {   // every run checked and placed before any takes pages
     const Engine::PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
     for (size_t j = 0; j < k; ++j)
@@ -310,8 +310,6 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
     if (pending() != 0 || size_t(r.n) > max_len() - position()) bad("slot " + std::to_string(r.slot) + " has no room");
     for (uint32_t i = 0; i < r.n; ++i) contract_assert(r.ids[i] < D::vocab);
     base[k] = position();
-    prepare(base[k] + r.n, "prefill");
-    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + r.n);
     uint32_t pos = base[k], left = r.n;
     uint32_t a = std::min(left, lane_cap - fill[0]);
     if (a < left) a = a / 64 * 64;
@@ -326,6 +324,11 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       parts[1].push_back({k, pos, left, fill[1]});
       fill[1] += left;
     }
+  }
+  for (size_t k = 0; k < runs.size(); ++k) {
+    select(runs[k].slot);
+    prepare(base[k] + runs[k].n, "prefill");
+    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + runs[k].n);
   }
   const uint32_t n = parts[1].empty() ? 1 : 2;
   std::array<uint32_t*, 2> staging{};
