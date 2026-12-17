@@ -99,7 +99,7 @@ bool kv8_split_in_place(const model::ModelDesc& d, uint32_t pos, uint32_t C);
 //     `kv_only` launches the kv heads' work-groups only (grid (4, C), the KV_ONLY build): the K / V
 //     written as above, `s.pf_q` not at all - for a caller that never reads it (the MTP head's prompt pass).
 //     `rpos` (ChunkMedia::pos3, the walk's chunk): the M-RoPE build (`_MR`), which ropes each row at its (t, h, w) from
-//     host memory u32 [pos % 4 + C][3] from token pos - pos % 4 instead of at pos + m; null is the plain build above.
+//     device memory u32 [pos % 4 + C][3] from token pos - pos % 4 instead of at pos + m; null is the plain build above.
 //     Not with `kv_only`: the MTP head keeps index positions. The same for attn_prep_chunk_kv8.
 void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                      const float* qkv_partials, const float* fa_small, const float* rope,

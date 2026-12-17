@@ -59,10 +59,13 @@ struct Qwen4ExpPrefillState {
     std::unique_ptr<Q4LendState> lend;     // the scratch lent to the tier between prefills (with the ring)
     Dev(l0::Context& c, const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows)
         : cx(c), kc(c), s(c, d, max_len, rows), ctl(c, l0::MemKind::Host, kPfDepth * sizeof(Control)) {}
-    // a request's images (qwen4exp_media.h), a chunk slot each in host memory outside the device plan: the chunk's
-    // rotary positions (u32 [rows + 4 * (seqs + 1)][3]: a pass's runs back to back), the rows it takes (bf16 [rows][hidden], lazy:
-    // only a request with rows) and what the walk reads
+    // with a vision tower (Qwen4ExpDesc::mrope), a request's images (qwen4exp_media.h), a chunk slot each outside the
+    // device plan: the chunk's rotary positions (u32 [rows + 4 * (seqs + 1)][3]: a pass's runs back to back) written in
+    // host memory and copied once a chunk to the device copy the walk's preps read (12 B a row: in the plan's reserve),
+    // the rows it takes (bf16 [rows][hidden], lazy: only a request with rows) and what the walk reads
     [[=gs::Outside("host memory: a chunk's rotary positions")]] std::unique_ptr<l0::Mem> pos3[kPfDepth];
+    [[=gs::Outside("a chunk's rotary positions' device copy: 12 B a row, in the plan's reserve")]]
+    std::unique_ptr<l0::Mem> pos3_dev[kPfDepth];
     [[=gs::Outside("host memory: a chunk's staged image rows")]] std::unique_ptr<l0::Mem> rows_stage[kPfDepth];
     Q4PfMedia media[kPfDepth];
     MediaRuns media_runs[kPfDepth];
@@ -138,8 +141,11 @@ void Qwen4ExpEngine::prepare_prefill() {
   ps->dev = std::make_unique<Qwen4ExpPrefillState::Dev>(stage_ctx(), d, max_len_, rows);
   Qwen4ExpPrefillState::Dev& D = *ps->dev;
   if (kernels::qwen4exp::shapes(d).mrope)   // every chunk's rotary positions, the index for a text request
-    for (auto& m : D.pos3)   // a pass: each run starts up to 3 tokens early
-      m = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, size_t(rows + 4 * (seqs() + 1)) * 3 * 4);
+    for (uint32_t k = 0; k < kPfDepth; ++k) {   // a pass: each run starts up to 3 tokens early
+      const size_t bytes = size_t(rows + 4 * (seqs() + 1)) * 3 * 4;
+      D.pos3[k] = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, bytes);
+      D.pos3_dev[k] = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Device, bytes);
+    }
   if (q().mtp) {
     D.mtp_R = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Device, pf_dev_sizes(d, rows, true).mtp_R);
     D.hctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, kPfDepth * sizeof(Control));
@@ -542,7 +548,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
             std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, size_t(model_.pf_rows) * d.hidden * 2);
       fill_chunk_media(pm, c.pos, c.C, d.hidden, D.pos3[k]->as<uint32_t>(),
                        rows ? D.rows_stage[k]->as<uint16_t>() : nullptr, 0, D.media_runs[k]);
-      D.media[k] = {D.pos3[k]->as<uint32_t>(), rows ? D.rows_stage[k]->as<uint16_t>() : nullptr, D.media_runs[k]};
+      D.cx.copy(D.pos3_dev[k]->ptr(), D.pos3[k]->ptr(), size_t(c.pos % kMediaBlock + c.C) * 3 * 4);   // before the walk
+      D.media[k] = {D.pos3_dev[k]->as<uint32_t>(), rows ? D.rows_stage[k]->as<uint16_t>() : nullptr, D.media_runs[k]};
     }
     if (q().mtp) {   // the head's pass covers positions pos - 1 .. pos + C - 2 (from 0 at pos 0)
       Control* h = D.hctl->as<Control>() + k;
@@ -851,7 +858,8 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
                                       dst + size_t(t.row0) * Q4PleStage::row_bytes(d)));
     }
   }
-  for (uint32_t j = 0, pos_off = 0; j < parts.size(); ++j) {
+  uint32_t pos_off = 0;   // the positions staged so far (a part's from its group start)
+  for (uint32_t j = 0; j < parts.size(); ++j) {
     const Part& t = parts[j];
     const PrefillRunIn& r = runs[t.k];
     use(r.slot);
@@ -889,7 +897,8 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       uint32_t* pos3 = D.pos3[0]->as<uint32_t>() + size_t(pos_off) * 3;
       uint16_t* stage = rows ? D.rows_stage[0]->as<uint16_t>() : nullptr;
       fill_chunk_media(pm, t.pos, t.rows, d.hidden, pos3, stage, t.row0, pruns[j]);
-      pmedia[j] = {pos3, stage ? stage + size_t(t.row0) * d.hidden : nullptr, pruns[j]};
+      pmedia[j] = {D.pos3_dev[0]->as<uint32_t>() + size_t(pos_off) * 3,
+                   stage ? stage + size_t(t.row0) * d.hidden : nullptr, pruns[j]};
       media = &pmedia[j];
     }
     pr.push_back({t.row0, t.pos, t.rows, &stage_buffers(), c, D.ids_at(0) + t.row0,
@@ -897,6 +906,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
                   q().mtp ? &mp[j] : nullptr, tp, media});
     pos_off += t.pos % kMediaBlock + t.rows;
   }
+  if (D.pos3[0]) D.cx.copy(D.pos3_dev[0]->ptr(), D.pos3[0]->ptr(), size_t(pos_off) * 3 * 4);   // before the pass
   Control* pc = P.pass_ctl->as<Control>();   // the pass's Control: its first part's at the pass's rows
   *pc = *pr[0].ctl;
   pc->n_active = fill;

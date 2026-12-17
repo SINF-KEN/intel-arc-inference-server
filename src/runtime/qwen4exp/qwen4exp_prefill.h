@@ -390,9 +390,9 @@ bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& 
                      const model::Qwen4ExpDesc& card, uint32_t max_len, uint32_t rows, const void* taps, uint32_t pos,
                      uint32_t n);
 
-// A chunk's images (qwen4exp_media.h; a shape set with M-RoPE - Flash-Next's, Qwen4-35B-A3B's - whose _MR binaries read
-// it: every chunk of that set carries one, a text chunk's with the index as positions; every other set none): host
-// memory the device reads.
+// A chunk's images (qwen4exp_media.h; a shape set with M-RoPE bound - Flash-Next's or Qwen4-35B-A3B's loaded with the
+// vision tower - whose _MR binaries read it: every chunk carries one, a text chunk's with the index as positions; every
+// other set none): `pos3` in device memory (copied there once a chunk), `rows` in host memory.
 // `pos3`: u32 [pos % kMediaBlock + C][3], (t, h, w) of tokens pos - pos % kMediaBlock .. pos + C - 1 (the attention
 // prep's rows and the indexer's group start before the chunk); `rows`: bf16 [C][hidden] with the chunk's row r at r,
 // valid in the chunk rows `runs` name ({first, count}, ascending): after the embedding gather the walk copies them over x.

@@ -282,6 +282,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     if (pf_media_) {
       pf_media_->begin();
       chunk_media = pf_media_->stage(pm, base + uint32_t(off), C);
+      pf_media_->upload(pfx_->cx);
     }
     if (mtp_) {
       // the head keeps index positions (its writers are the plain binaries, whatever the request's images shift): it
@@ -455,6 +456,7 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     pass[k] = prefill::PassRun{row0[k], r.n, base[k], control_, slots() > 1 ? &pslot[k] : nullptr,
                                drafter_ ? &ptaps[k] : nullptr, pf_media_ ? &pmedia[k] : nullptr};
   }
+  if (pf_media_) pf_media_->upload(pfx_->cx);
   prefill::step_pass(pfx_->cx, pfx_->kc, *pf_, model_, buffers_.max_len, pass, persist_.gdn_state,
                      persist_.conv_ring, persist_.kv_k, persist_.kv_v, persist_.kv_lay, backend, q);
   // The ending runs' last rows normed before any run's head pass or projection writes the scratch: the MTP head's

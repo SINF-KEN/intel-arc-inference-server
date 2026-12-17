@@ -178,8 +178,8 @@ struct TpPfCard {
   l0::Mem ctl;       // Control [kPair][kMaxPassRuns]: each chunk's runs (prefill(): run 0)
   l0::Mem ids;       // u32 [kPair][cap]
   // with a vision tower (TpEngine::prepare_prefill), a request's images staged for each chunk of a pair like its ids
-  // (host memory, written while nothing runs)
-  [[=gs::Outside("host memory: a chunk's rotary positions and image rows")]]
+  // (written while nothing runs; the positions copied to the card at the chunk's start)
+  [[=gs::Outside("a chunk's rotary positions and image rows: host memory, the positions' device copy in the reserve")]]
   std::array<std::unique_ptr<prefill::MediaStage>, kPair> media;
   ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
   std::unique_ptr<l0::Mem> hid, hslab, hctl;   // the MTP head's (make_mtp)
@@ -449,6 +449,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         if (k.media[h]) {
           k.media[h]->begin();
           chunk_media[r][h] = k.media[h]->stage(media(), pp.pos[h], pp.rows[h]);
+          k.media[h]->upload(k.cx);
         }
       }
     p.in_flight = true;
@@ -734,6 +735,7 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         pass[r][h].push_back(prefill::PassRun{t.row0, t.rows, t.pos, c, slots() > 1 ? &pslot[t.k][r] : nullptr,
                                               nullptr, k.media[h] ? &pmedia[r][h][j] : nullptr});
       }
+      if (k.media[h]) k.media[h]->upload(k.cx);
     }
   // the last unit's halves cross for every row with the MTP head, else for each ending run's head row: one run's head
   // row alone (prefill()'s), several runs' whole pass

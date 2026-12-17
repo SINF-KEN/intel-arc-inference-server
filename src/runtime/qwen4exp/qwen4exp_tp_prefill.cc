@@ -84,9 +84,12 @@ struct Q4TpPrefillState {
     // chunk h's slot k: fp32 [2 slices][rows][hidden]
     // chunk h's slot k at walk rows `rows`: fp32 [2 slices][rows][hidden]
     size_t slot_off(uint32_t h, uint32_t k, uint32_t rows) const { return (size_t(h) * 2 + k) * 2 * rows * hidden; }
-    // a request's images (qwen4exp_media.h), a chunk each, host memory outside the device plan: the rotary
-    // positions, the staged rows (lazy) and what the walk reads
+    // with a vision tower (Qwen4ExpDesc::mrope), a request's images (qwen4exp_media.h), a chunk each outside the
+    // device plan: the rotary positions written in host memory and copied before the walk to the device copy its preps
+    // read (12 B a row: in the plan's reserve), the staged rows (lazy) and what the walk reads
     [[=gs::Outside("host memory: a chunk's rotary positions")]] std::unique_ptr<l0::Mem> pos3[kTpPfChunks];
+    [[=gs::Outside("a chunk's rotary positions' device copy: 12 B a row, in the plan's reserve")]]
+    std::unique_ptr<l0::Mem> pos3_dev[kTpPfChunks];
     [[=gs::Outside("host memory: a chunk's staged image rows")]] std::unique_ptr<l0::Mem> rows_stage[kTpPfChunks];
     Q4PfMedia media[kTpPfChunks];
     MediaRuns media_runs[kTpPfChunks];
@@ -203,9 +206,11 @@ void Qwen4ExpTpEngine::prepare_prefill() {
     ps->dev[r] = std::make_unique<Q4TpPrefillState::Dev>(q().cards[r]->ctx, q().cards[r]->desc, d, max_len_, rows);
     ps->dev[r]->hidden = d.hidden;
     if (kernels::qwen4exp::shapes(d).mrope)   // every chunk's rotary positions, the index for a text request
-      for (auto& m : ps->dev[r]->pos3)
-        m = std::make_unique<l0::Mem>(q().cards[r]->ctx, l0::MemKind::Host,
-                                      size_t(rows + 4 * (seqs() + 1)) * 3 * 4);   // a pass's runs start up to 3 early
+      for (uint32_t h = 0; h < kTpPfChunks; ++h) {
+        const size_t bytes = size_t(rows + 4 * (seqs() + 1)) * 3 * 4;   // a pass's runs start up to 3 early
+        ps->dev[r]->pos3[h] = std::make_unique<l0::Mem>(q().cards[r]->ctx, l0::MemKind::Host, bytes);
+        ps->dev[r]->pos3_dev[h] = std::make_unique<l0::Mem>(q().cards[r]->ctx, l0::MemKind::Device, bytes);
+      }
     ps->dev[r]->cx.set_phase_waits(false);   // a wavefront: a phase wait would wait on the other card's unappended units
     ps->dev[r]->ring = make_pf_ring(q().cards[r]->ctx, model_.parts[r], q().cards[r]->desc);
     prepare_hc_slabs(q().cards[r]->ctx, ps->dev[r]->cx, ps->dev[r]->kc, model_.desc, model_.parts[r],
@@ -801,7 +806,9 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
                                                         size_t(model_.pf_rows) * d.hidden * 2);
           fill_chunk_media(pm, pos[h], C[h], d.hidden, D.pos3[h]->as<uint32_t>(),
                            rows ? D.rows_stage[h]->as<uint16_t>() : nullptr, 0, D.media_runs[h]);
-          D.media[h] = {D.pos3[h]->as<uint32_t>(), rows ? D.rows_stage[h]->as<uint16_t>() : nullptr, D.media_runs[h]};
+          D.cx.copy(D.pos3_dev[h]->ptr(), D.pos3[h]->ptr(), size_t(pos[h] % kMediaBlock + C[h]) * 3 * 4);
+          D.media[h] = {D.pos3_dev[h]->as<uint32_t>(), rows ? D.rows_stage[h]->as<uint16_t>() : nullptr,
+                        D.media_runs[h]};
         }
         Control* rc = D.rctl_at(h);   // the row split's: this card's rows of the chunk
         *rc = *c;
@@ -1124,7 +1131,9 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
           uint16_t* stage = rows ? D.rows_stage[h]->as<uint16_t>() : nullptr;
           const size_t at = size_t(r) * all.size() + j;
           fill_chunk_media(pm, t.pos, t.rows, d.hidden, pos3, stage, t.row0, pruns[at]);
-          pmedia[at] = {pos3, stage ? stage + size_t(t.row0) * d.hidden : nullptr, pruns[at]};
+          uint32_t* const dev = D.pos3_dev[h]->as<uint32_t>() + size_t(pos_off) * 3;   // the run's, before the walk
+          D.cx.copy(dev, pos3, size_t(t.pos % kMediaBlock + t.rows) * 3 * 4);
+          pmedia[at] = {dev, stage ? stage + size_t(t.row0) * d.hidden : nullptr, pruns[at]};
           media = &pmedia[at];
         }
         pr[h][r].push_back({t.row0, t.pos, t.rows, &q().cards[r]->buffers, c, D.ids_at(h) + t.row0, ple,

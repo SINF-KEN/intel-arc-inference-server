@@ -127,7 +127,7 @@
 #include "bf16.h"
 
 // -DMROPE_ROWS (Qwen4's M-RoPE, mrope.h): a last argument `rpos` holds each row's (t, h, w) and frequency i's cos / sin
-// come from the row of its axis. Unset, RCS(ii) is the row pointer `cs` and the source below is token for token what it
+// come from the row of its axis. Unset, RCS(ii) is the row pointer `cs` and the source below is byte for byte what it
 // was.
 #ifdef MROPE_ROWS
 #include "mrope.h"
@@ -227,9 +227,19 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
   for (uint j = 0; j < SGJ; ++j) y[j] = bf16f(rne_bf16(x[j] * rstd * w[j]));
 
   // the partial RoPE below over dims 0..63 (values 0..3): cos / sin of dim l + 16 j at l + 16 (j % 2)
-#ifdef MROPE_ROWS   // frequencies l and l + 16 from their axes' rows: at index positions the block read's values
-  const float2 c = (float2)(RCS(l)[l], RCS(l + 16u)[l + 16u]);
-  const float2 sn = (float2)(RCS(l)[ROT_HALF + l], RCS(l + 16u)[ROT_HALF + l + 16u]);
+#ifdef MROPE_ROWS
+  // a row whose three positions are one (every text token) is that table row, block read as below; an image token's
+  // frequencies l and l + 16 come from their axes' rows. The branch is uniform: the sub-group is one row's.
+  __global const uint* restrict p3 = rpos + (pos % MROPE_BLK + m) * 3;
+  float2 c, sn;
+  if (p3[0] == p3[1] && p3[0] == p3[2]) {
+    __global const float* restrict cs = rope + (size_t)p3[0] * 2 * ROT_HALF;
+    c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
+    sn = as_float2(intel_sub_group_block_read2((const __global uint*)(cs + ROT_HALF)));
+  } else {
+    c = (float2)(RCS(l)[l], RCS(l + 16u)[l + 16u]);
+    sn = (float2)(RCS(l)[ROT_HALF + l], RCS(l + 16u)[ROT_HALF + l + 16u]);
+  }
 #else
   __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
   const float2 c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
