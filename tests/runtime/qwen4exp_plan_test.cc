@@ -62,11 +62,21 @@
 //       every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is left
 //       (under tp at the prompt pass's rows startup picks too), the tier sized without the tower would not fit; the
 //       experts moved to the host tier, the projected decode and the context lost are printed per mode.
+//   In both, b70-serve's own planner too (cli::qwen4exp::settle, the tower's bytes in DecodeArgs::vision_bytes as
+//   b70-serve sets them; one card's whole model and --layers auto, tp) at --max-len auto and 65536, with the tower and
+//   without: the plan it settles with the tower - context, prompt rows, layers, expert tiers - fits the cards with
+//   the tower's bytes off device 0, and the one it settles without does not fit there wherever the tower moved
+//   experts, rows or context (printed: how often).
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -74,6 +84,7 @@
 
 #include "check.h"
 #include "cli/pipeline_args.h"
+#include "cli/qwen4exp_decode.h"
 #include "common/json.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/dflash_layout.h"
@@ -189,6 +200,78 @@ uint32_t tp_rows_fit(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp, const mo
   return rows;
 }
 
+// b70-serve's planner (cli::qwen4exp::settle) for `d` (its pass, KV form and requests set) with the tower's `vision`
+// bytes and without: tp or one card (`layers_auto`: --layers auto, else the whole model), at `len`, with the MTP head
+// or the drafter `df`. The plan settled with the tower, rebuilt from what settle chose (context, prompt rows, layers,
+// expert tiers), fits the cards less the tower on device 0; `moved` counts the plans settled without the tower that
+// would not. Host memory is given as 1 TB: this machine's MemAvailable decides nothing. settle's startup lines go to
+// /dev/null.
+struct CliTower {
+  size_t plans = 0, moved = 0;
+};
+void cli_tower(CliTower& st, const Qwen4ExpDesc& d, bool tp, bool layers_auto, cli::MaxLenArg len, bool mtp,
+               const model::DFlashDesc* df, size_t vision, const std::string& snapshot) {
+  cli::qwen4exp::DecodeArgs a;
+  a.max_len = len;
+  a.reserve = kReserve;
+  a.lm_head = loader::LmHeadForm::Int8;
+  a.pipe.mode = tp ? cli::Parallel::Tp : cli::Parallel::One;
+  a.layers_auto = layers_auto;
+  a.prefill = true;
+  a.load_mtp = mtp;
+  if (df) a.dflash = *df;
+  a.seqs = d.seqs;
+  a.kv8 = d.kv8;
+  a.pp_backend = d.pf_int8 ? runtime::PrefillBackend::L0Int8 : runtime::PrefillBackend::L0;
+  const std::array<size_t, model::kQ4TpCards> caps{kCard, kCard}, less = runtime::less_vision(caps, vision);
+  const auto fits_less = [&](size_t bytes) {
+    a.vision_bytes = bytes;
+    std::fflush(stderr);
+    const int saved = ::dup(2), null = ::open("/dev/null", O_WRONLY);
+    ::dup2(null, 2);
+    const auto restore = [&] {
+      std::fflush(stderr);
+      ::dup2(saved, 2);
+      ::close(saved);
+      ::close(null);
+    };
+    const cli::qwen4exp::Settled s = [&] {
+      try {
+        cli::qwen4exp::Settled r = cli::qwen4exp::settle(d, a, caps, snapshot, nullptr, size_t(1) << 40);
+        restore();
+        return r;
+      } catch (const std::exception& e) {
+        restore();
+        std::fprintf(stderr, "settle refused (%s, %s, %u request(s), tower %zu B): %s\n", tp ? "tp" : "one card",
+                     layers_auto ? "--layers auto" : "the whole model", d.seqs, bytes, e.what());
+        std::exit(1);
+      }
+    }();
+    std::vector<rq::DevicePlan> pl =
+        tp ? rq::tp_plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format)
+           : rq::plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format);
+    if (s.tier && tp)
+      for (uint32_t r = 0; r < 2; ++r) {
+        std::vector<rq::DevicePlan> c{pl[r]};
+        rq::apply_tier(c, model::q4_tp_card(s.desc, r), r == 0 ? *s.tier : *s.tier1);
+        pl[r] = c[0];
+      }
+    else if (s.tier)
+      rq::apply_tier(pl, s.desc, *s.tier);
+    return rq::fits(pl, less, kReserve);
+  };
+  const bool fits = fits_less(vision);
+  if (!fits)
+    std::fprintf(stderr, "settled with the tower, does not fit beside it: %s, %s, %u request(s), %s, %s, %s, "
+                 "--max-len %s\n",
+                 tp ? "tp" : "one card", layers_auto ? "--layers auto" : "the whole model", d.seqs,
+                 d.pf_int8 ? "l0-int8" : "l0", d.kv8 ? "kv int8" : "kv bf16", df ? "DFlash" : mtp ? "MTP" : "-",
+                 len.is_auto ? "auto" : std::to_string(len.value).c_str());
+  CHECK(fits);
+  st.moved += !fits_less(0);
+  ++st.plans;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -203,6 +286,12 @@ int main(int argc, char** argv) {
   }
   const Qwen4ExpDesc& ours = model::qwen4exp();
   const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
+  // a snapshot directory for b70-serve's planner (sections 17 and 18): it holds no routing profile, so settle fills
+  // the expert tiers in id order
+  const std::string snapshot =
+      (std::filesystem::temp_directory_path() / ("qwen4exp_plan_" + std::to_string(::getpid()))).string() + "/";
+  std::filesystem::create_directories(snapshot);
+  std::ofstream(snapshot + "config.json") << "{}";
 
   // --- 1. the persistent sizes ---------------------------------------------------------------------------
   CHECK_EQ(rq::kv_bytes_per_pos(ours), size_t(12) * (2 * 512 * 2 + (128 / 2 + 8) / 4));
@@ -1488,6 +1577,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(vcaps[1], caps[1]);
     CHECK_EQ(runtime::less_vision(caps, caps[0] + 1)[0], size_t(0));
     size_t cases = 0;
+    CliTower served;   // b70-serve's planner with the tower (cli_tower)
     uint32_t lost_seen[2] = {0, 0};   // the most positions the tower costs, one card and tp
     uint32_t lost_least[2] = {~0u, ~0u};   // the fewest
     uint32_t auto_cases = 0, auto_cut = 0, auto_lost = 0;   // --max-len auto, one card
@@ -1569,6 +1659,8 @@ int main(int argc, char** argv) {
               auto_cut += a1 < a0;
               auto_lost = std::max(auto_lost, a0 - a1);
             }
+            for (const uint32_t L : {0u, 65536u, with})   // 0: --max-len auto
+              cli_tower(served, d, tp, false, cli::MaxLenArg{L == 0, L}, true, nullptr, kVision, snapshot);
             for (const uint32_t L : {65536u, with}) {
               const char* mn = tp ? "tp" : "one card";
               const std::string what = std::format("Qwen4-35B-A3B {} request(s), {}, {}, kv {}, tower {} B, at {}", n, mn,
@@ -1606,6 +1698,10 @@ int main(int argc, char** argv) {
     std::printf("  --max-len auto (the longest of 65536 * 2^k whose plan fits and whose projected decode stays within 1%% of "
                 "65536's): the tower shortens it in %u of %u combinations on one card (by up to %u positions)\n",
                 auto_cut, auto_cases, auto_lost);
+    std::printf("  b70-serve's planner (cli::qwen4exp::settle, one card and tp, --max-len auto, 65536 and the longest "
+                "above): %zu plans fit with the tower off device 0; %zu of the plans settled without it would not fit "
+                "there\n", served.plans, served.moved);
+    CHECK(served.moved > 0);
   }
   // --- 18. The vision tower's bytes on device 0 (Flash-Next's images) - every mode, pass, KV form, proposer ----------
   // The tower is the same one as Qwen4-35B-A3B's at Flash-Next's text width (out_hidden 2560) and --vision-max-pixels'
@@ -1636,6 +1732,7 @@ int main(int argc, char** argv) {
       uint32_t plain_n[2] = {0, 0}, plain_len[2] = {0, 0}, plain_r[2][2][2] = {};   // [without, with]; [at][card][..]
       double plain_ms[2][2] = {};                                                    // [at][without, with]
     } st[2];
+    CliTower served;   // b70-serve's planner with the tower (cli_tower)
     for (const int mode : {0, 1})   // 0 one card (--layers auto), 1 tp
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
@@ -1653,6 +1750,11 @@ int main(int argc, char** argv) {
                                                    pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
                                                    dflash ? "DFlash" : "MTP", kTower);
               Stat& s = st[mode];
+              for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536}}) {
+                cli_tower(served, d, mode == 1, false, len, mtp, df, kTower, snapshot);   // the whole model
+                // --layers auto, the development mode: settle plans its layers with the MTP head only (no drafter term)
+                if (mode == 0 && mtp) cli_tower(served, d, false, true, len, mtp, df, kTower, snapshot);
+              }
               try {
                 if (mode == 0) {   // --layers auto's N at the smallest auto context, then --max-len auto for it
                   const auto layers_at = [&](size_t vision) {
@@ -1812,7 +1914,12 @@ int main(int argc, char** argv) {
     std::printf("      the longest context that keeps every card an expert cache loses %u to %u positions; "
                 "--max-len auto is shorter in %u of %u combinations (by up to %u)\n", s.lost_lo, s.lost_hi,
                 s.auto_cut, s.auto_cases, s.auto_lost);
+    std::printf("  b70-serve's planner (cli::qwen4exp::settle; one card's whole model and --layers auto, tp; --max-len "
+                "auto and 65536): %zu plans fit with the tower off device 0; %zu of the plans settled without it would "
+                "not fit there\n", served.plans, served.moved);
+    CHECK(served.moved > 0);
   }
+  std::filesystem::remove_all(snapshot);
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
               n_ours_1, b16, b16 / 1e9, f32, f32 / 1e9);

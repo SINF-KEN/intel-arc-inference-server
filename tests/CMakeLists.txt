@@ -2981,7 +2981,8 @@ set_tests_properties(qwen4exp_ple_test PROPERTIES LABELS qwen4exp)
 # the memory plan - N per card, the split by bytes, the full model refused. Host only.
 add_executable(qwen4exp_plan_test runtime/qwen4exp_plan_test.cc)
 target_include_directories(qwen4exp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower)
+# b70_qwen4exp_runtime: cli::qwen4exp::settle, b70-serve's planner (sections 17 and 18)
+target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower b70_qwen4exp_runtime)
 add_test(NAME qwen4exp_plan_test COMMAND qwen4exp_plan_test)
 set_tests_properties(qwen4exp_plan_test PROPERTIES LABELS qwen4exp)
 # the loader on the card - the synthetic checkpoint (with the MTP head) and our export at 18 layers
