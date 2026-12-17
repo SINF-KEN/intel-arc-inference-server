@@ -1704,9 +1704,10 @@ feature, so the CPU runs the same source.
   layers = 11 x 10^9 pairs, 3.2 TFLOP counting an FMA as 2. At the fp32 vector peak of the card (256 EUs x 16 lanes x 2
   x 2.8 GHz = 22.9 TFLOP/s, computed) and 30-50% of it, as a broadcast-operand FMA loop with this much register use
   runs, that is 0.28-0.46 s a screenshot; the cost grows as the square of the patches (8,160 patches: x 2.6; 65,536: x
-  169). It is not measured: no card has run it. It was the part of the tower that costs most (about 75-85% of the encode
-  time by the same arithmetic). The tower now launches `vis_flash_attn` below; this kernel is still built and is the
-  reference that one is checked against, on the CPU and on the card (`tests/runtime/vis_flash_attn_test.cc`).
+  169). Measured on the card ([below](#vis_flash_attn)): 11.90 ms a layer at 5,040 patches, 0.32 s an image. It was the
+  part of the tower that costs most (about 75-85% of the encode time by the same arithmetic). The tower now launches
+  `vis_flash_attn` below; this kernel is still built and is the reference that one is checked against, on the CPU and on
+  the card (`tests/runtime/vis_flash_attn_test.cc`).
 
 ### `vis_flash_attn`
 
@@ -1800,8 +1801,10 @@ The same attention on the matrix engine, in the form of `pf_flash_attn`: the sam
   memory may be): 0.99842 on 8 x 12 (`vis_attn` in the same walk: 0.99958) and 0.99904 on 44 x 10, minimum row cosines
   0.972 and 0.963 (the bf16 oracle's: 0.934 and 0.948): as close to the fp32 run as the bf16 oracle's own run or closer.
 - `tests/runtime/qwen4_vision_plan_test.cc` (host only) pins the allocation sizes; `tests/runtime/qwen4_vision_test.cc`
-  runs the tower on the card against the oracle's cases with the bars in its header. The card's own answer, and the time
-  of an encode, are not in this document until that test has run on one.
+  runs the tower on the card against the oracle's cases with the bars in its header. On a B70 the features' mean cosine
+  against the fp32 run is 0.99961 on 8 x 12 (the bf16 oracle's: 0.99367), 0.99736 on a 56 x 90 screenshot (0.98747) and
+  0.99673 and 0.99754 on two 68 x 120 pages of large digits (0.99622 and 0.99717); a second encode is bitwise the first
+  and takes 6.4 ms at 96 patches, 140 ms at 5,040 and 309 ms at 8,160.
 
 ---
 
@@ -1852,10 +1855,10 @@ binary; neither is launched by a tower: `vis_attn` and `vis_attn_hd64` are the r
 compare `vis_flash_attn` and `vis_flash_attn_hd64` with. With 64 the work-item holds 64 + 64 floats and the 256-register
 build leaves headroom. The segment is the whole image and its class token: `seg0 = 0`, `seg_len = 1 + patches`.
 
-Derived cost (not measured: no card has run it): per (query, key, head) 128 FMAs and one `exp2`; a 5,185-row image is
-16 heads x 5,185^2 x 23 layers = 9.9 x 10^9 pairs, 2.5 TFLOP counting an FMA as 2, which at 30-50% of the fp32 vector
-peak (22.9 TFLOP/s) is 0.22-0.37 s; it grows with the square of the rows (10,485 rows, the default limit's largest
-image: x 4.1).
+Derived cost (measured below: 8.75 ms a layer at 5,185 rows, 0.20 s an image): per (query, key, head) 128 FMAs and one
+`exp2`; a 5,185-row image is 16 heads x 5,185^2 x 23 layers = 9.9 x 10^9 pairs, 2.5 TFLOP counting an FMA as 2, which at
+30-50% of the fp32 vector peak (22.9 TFLOP/s) is 0.22-0.37 s; it grows with the square of the rows (10,485 rows, the
+default limit's largest image: x 4.1).
 
 ### `vis_flash_attn_hd64`
 
@@ -1954,8 +1957,9 @@ FMA as 2): 2.5 TFLOP, 14 ms at the 183 TFLOP/s peak; about ten fp32 vector opera
   matrix-engine attention rounds the softmax weights to bf16 as the oracle's torch attention does.
 - `tests/runtime/inkling_vision_plan_test.cc` (host only) pins the allocation sizes and
   `cli::InklingVisionSide::planned_bytes`; `tests/runtime/inkling_vision_test.cc` runs the tower on the card against the
-  oracle's cases with the bars in its header. The card's own answer, and the time of an encode, are not in this document
-  until that test has run on one.
+  oracle's cases with the bars in its header. On a B70 the features' mean cosine against the fp32 run is 0.99982 on the
+  8-token grid (the bf16 oracle's: 0.99985) and 0.99938-0.99976 on three 78-token pages of digits (0.99929-0.99976); a
+  second encode is bitwise the first and takes 4.0 ms at 8 tokens and 5.0-8.4 ms at 78.
 
 ---
 

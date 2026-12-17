@@ -229,8 +229,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   image token count.
 
 The tower, its kernels and the engines' image paths have been checked on the CPU against transformers
-(docs/12-kernels.md, "Vision tower kernels", "M-RoPE: the `_MR` twins"); the timings on a card are not measured yet, and
-the card tests (`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 engine.
+(docs/12-kernels.md, "Vision tower kernels", "M-RoPE: the `_MR` twins"), and on a B70: `qwen4_vision_test` holds
+Qwen4-35B-A3B's tower to the same oracle (an encode takes 140 ms for a 5,040-patch screenshot and 309 ms for a 1,920 x
+1,080 page), and `qwen_media_test` and `qwen4exp_media_test` pass on Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.
 
 ### The disk tier
 
@@ -1085,8 +1086,8 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
 - **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
   for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on
   the CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33
-  to 321 rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). It has not run on a card yet: no encode time is
-  measured.
+  to 321 rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). On a B70 the whole tower is within
+  `inkling_vision_test`'s bars of transformers, and an encode takes 4.0 ms at 8 tokens and 5.0-8.4 ms at 78.
 - **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.81 GB at the default `--vision-max-pixels`:
   636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names it). Under `replica` card
   1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
