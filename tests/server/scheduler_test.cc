@@ -326,6 +326,35 @@ void test_disconnect() {
               "threaded cancel ends after %u ids\n", e_fin.completion_tokens);
 }
 
+// cancel_all (the server stopping): every request - decoding, prefilling a long prompt in chunks, or queued - ends
+// Cancelled at the next tick, the prefilling one after the chunk it was given.
+void test_cancel_all() {
+  MockBatchEngine eng(2);
+  configure(eng);
+  Scheduler s(eng, opts(/*chunk=*/8));
+  Out a, b, c;
+  auto ja = s.submit(make({P(31, 5), 500, {}}, a, eng));
+  CHECK(ja);
+  while (a.ids.size() < 3) s.tick();
+  auto jb = s.submit(make({P(32, 600), 30, {}}, b, eng));   // a chunk of 8 ids a tick beside A's row
+  auto jc = s.submit(make({P(33, 5), 30, {}}, c, eng));     // no free slot: queued
+  CHECK(jb && jc);
+  for (int i = 0; i < 3; ++i) s.tick();
+  CHECK(b.ids.empty());
+  CHECK_EQ(s.waiting(), size_t(1));
+  const size_t a_ids = a.ids.size();
+  s.cancel_all();
+  s.tick();
+  for (const Out* o : {&a, &b, &c}) {
+    CHECK_EQ(o->done_calls, 1);
+    CHECK_EQ(o->fin.reason, Finish::Cancelled);
+  }
+  CHECK_EQ(a.ids.size(), a_ids);   // no step after the cancel
+  CHECK(b.ids.empty());
+  CHECK(s.waiting() == 0 && s.active() == 0);
+  std::printf("cancel_all: a decoding, a prefilling and a queued request all end Cancelled at the next tick\n");
+}
+
 // the bounded queue, and the prefix plan taken at the slot grant.
 void test_queue_and_plan_at_grant() {
   {
@@ -2006,6 +2035,7 @@ int main() {
   test_per_row_stops();
   test_ends_after_every_truncate();
   test_disconnect();
+  test_cancel_all();
   test_queue_and_plan_at_grant();
   test_batched_admission();
   test_fairness();

@@ -365,18 +365,29 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 #endif
 
-// RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS requests in one launch, grid
-// dimension 2 the request. The segment table is two words after the pointers: byte z of `run_r0` is request z's first
-// row in the list and byte z of `run_n` its rows (the list's runs, back to back: 4 rows each, or beside the drafter 8
-// and 4); request z's rows are rows run_r0 .. run_r0 + run_n - 1 of the partials, a||b and gdn_o, at most M (the
-// build's rows: the widest run's), and its Control, conv ring, state and pending rows are the z-th of the pointer
+// RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS (4 or 8) requests in one launch,
+// grid dimension 2 the request. The segment table is two words after the pointers (src/kernels/runs_table.h): byte z
+// of `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the list's runs, back to back: 4
+// rows each, or beside the drafter 8 and 4); request z's rows are rows run_r0 .. run_r0 + run_n - 1 of the partials,
+// a||b and gdn_o, at most M (the build's rows: the widest run's), and its Control, conv ring, state and pending rows are the z-th of the pointer
 // arguments (request 0 the plain arguments, 1.. the RUNS - 1 after them). A work-group runs exactly the one-sequence
 // kernel's code on its request's buffers at its run's rows, so every request is bitwise its own launch at its rows;
 // the requests' work-groups share nothing. One launch a layer in place of one a request: q4m's row list ran 4 x 30
 // launches of 192 work-groups.
 #ifdef RUNS
-#if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0) || RUNS < 2 || RUNS > 4
-#error "gdn_step RUNS: the one-sequence DEFERRED build, 2..4 requests"
+#if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0)
+#error "gdn_step RUNS: the one-sequence DEFERRED build"
+#endif
+#include "runs_table.h"
+// request z's four pointers, z = 1..RUNS - 1 in turn, then the segment table
+#define GDN_RUN_ARGS(z)                                                                                          \
+  , __global const uint *restrict ctrl##z, __global ushort *restrict conv_ring##z, __global float *restrict state##z, \
+      __global uchar *restrict pend##z
+#if RUNS == 8
+#define RUNS_PTRS4 \
+  GDN_RUN_ARGS(1) GDN_RUN_ARGS(2) GDN_RUN_ARGS(3) GDN_RUN_ARGS(4) GDN_RUN_ARGS(5) GDN_RUN_ARGS(6) GDN_RUN_ARGS(7) RUNS_TABLE_ARGS
+#else
+#define RUNS_PTRS4 GDN_RUN_ARGS(1) GDN_RUN_ARGS(2) GDN_RUN_ARGS(3) RUNS_TABLE_ARGS
 #endif
 #endif
 
@@ -701,24 +712,19 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #ifdef ROW0
                        , __global float* restrict state_x, __global ushort* restrict conv_x
 #endif
-#ifdef RUNS   // requests 1..3 (header, RUNS): Control, conv ring, state, pending rows
-                       , __global const uint* restrict ctrl1, __global ushort* restrict conv_ring1,
-                       __global float* restrict state1, __global uchar* restrict pend1,
-                       __global const uint* restrict ctrl2, __global ushort* restrict conv_ring2,
-                       __global float* restrict state2, __global uchar* restrict pend2,
-                       __global const uint* restrict ctrl3, __global ushort* restrict conv_ring3,
-                       __global float* restrict state3, __global uchar* restrict pend3,
-                       const uint run_r0, const uint run_n
+#ifdef RUNS   // requests 1..RUNS - 1 (header, RUNS): Control, conv ring, state, pending rows
+                       RUNS_PTRS4
 #endif
                        ) {
 #ifdef RUNS
   // request z's buffers and rows (header, RUNS); uniform across the work-group
-  const uint run_z = get_group_id(2), run_rows = (run_n >> (8 * run_z)) & 0xFFu;
+  const uint run_z = get_group_id(2), run_rows = RUN_BYTE(run_n, run_z);
   {
-    const uint r0 = (run_r0 >> (8 * run_z)) & 0xFFu;
-    if (run_z == 1) ctrl = ctrl1, conv_ring = conv_ring1, state = state1, pend = pend1;
-    if (run_z == 2) ctrl = ctrl2, conv_ring = conv_ring2, state = state2, pend = pend2;
-    if (run_z == 3) ctrl = ctrl3, conv_ring = conv_ring3, state = state3, pend = pend3;
+    const uint r0 = RUN_BYTE(run_r0, run_z);
+    RUN_PICK(ctrl, ctrl, run_z);
+    RUN_PICK(conv_ring, conv_ring, run_z);
+    RUN_PICK(state, state, run_z);
+    RUN_PICK(pend, pend, run_z);
     qkvz_partials += (size_t)r0 * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
     ab_out += (size_t)r0 * AB_STRIDE;
     gdn_o += (size_t)r0 * HEADS * DIM;
@@ -801,6 +807,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   if (n_act > M) n_act = M;                // the compiled variant is the ceiling
 #ifdef RUNS
   if (n_act > run_rows) n_act = run_rows;  // and the run's rows (header, RUNS)
+  // a request with no rows here and none pending (a tp card's 32-row list: a request that does not step) reads
+  // nothing: its state would be read for no replay and no row (a layer's 1 MB at q4m's card heads)
+  if (n_act == 0 && (ctrl[CTRL_PEND] & 0xFFu) == 0) return;   // uniform across the work-group
 #endif
 #ifdef TREE
   __global const uchar* restrict tr = (__global const uchar*)(ctrl + CTRL_TREE);

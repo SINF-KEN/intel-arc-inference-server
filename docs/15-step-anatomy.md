@@ -384,8 +384,9 @@ A GDN layer is 2 norm launches, the slab dequantisation and GEMM pairs of three 
 `gdn_chunk` launches and 2 more norms. An attention layer has the same skeleton with `pf_attn_prep`, `pf_attn_gate` and
 the attention itself. Only the composed attention's count depends on C (it computes QK^T per 256-row block, so the
 masked half is skipped); the rest does not, so one set of binaries serves every `--prefill-chunk` width. The default
-chunk cap is 2048, widened to 4096 when the memory plan has room for it beside the context; `b70-decode
---prefill-chunk C` sets it explicitly.
+chunk cap is 2048, widened to 4096 when the memory plan has room for it beside the context, and on the int8 pass to
+8192 or 16384 with an explicit `--max-len` where 4 GB stay free for the resident slabs; `--prefill-chunk` sets it
+explicitly (up to 16384).
 
 The sycl-tla backend that came before needed 656 host waits per chunk and ten times the scratch memory. Moving the
 linears onto Level Zero was worth +6.76% on prefill, all of it in the linears, and the extra launches cost no host

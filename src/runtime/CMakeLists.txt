@@ -45,10 +45,11 @@ add_subdirectory(qwen4exp)
 # directory, beside the engines it serves (runtime::Engine wires it in).
 add_subdirectory(dflash)
 
-# d1-Omni-2B's one pass (LFM3's text model) on one card: runtime::lfm3::Pass over the prompt pass's kernels.
-add_library(b70_lfm3_runtime STATIC lfm3/lfm3_pass.cc)
+# d1-Omni-2B's one pass (LFM3's text model) on one card: runtime::lfm3::Pass over the prompt pass's kernels, and the
+# host side of the decision routes (runtime::lfm3::Decider: prompts, packing, readouts, written values).
+add_library(b70_lfm3_runtime STATIC lfm3/lfm3_pass.cc lfm3/decide.cc lfm3/written.cc)
 target_include_directories(b70_lfm3_runtime PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_lfm3_runtime PUBLIC b70_lfm3_loader b70_prefill_host b70_l0)
+target_link_libraries(b70_lfm3_runtime PUBLIC b70_lfm3_loader b70_prefill_host b70_l0 b70_tokenizer b70_third_party_json)
 b70_target_kernel_dir(b70_lfm3_runtime)
 
 add_library(b70_inkling2_plan STATIC inkling2/inkling2_sizes.cc inkling2/inkling2_prefill.cc

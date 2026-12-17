@@ -1,5 +1,6 @@
 #include "server/chat_format.h"
 
+#include <format>
 #include <stdexcept>
 
 #include "server/json_struct.h"
@@ -132,6 +133,32 @@ std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const
   if (format.kind == ChatFormat::Kind::Qwen4) return std::make_unique<OutputStream>(ends_with(prompt, "<think>"), tools);
   // Qwen: with thinking on, the prompt ends in "<think>\n" and the output opens with reasoning.
   return std::make_unique<OutputStream>(ends_with(prompt, "<think>\n"), tools);
+}
+
+float default_presence_penalty(const ChatFormat& format, bool thinking) {
+  switch (format.kind) {
+    case ChatFormat::Kind::Qwen:
+    case ChatFormat::Kind::Qwen4:
+      return thinking ? 0.0f : 1.5f;
+    case ChatFormat::Kind::Kolibri:
+    case ChatFormat::Kind::Inkling:
+      break;
+  }
+  return 0.5f;
+}
+
+std::string loop_default_line(const ChatFormat& format, bool override_presence, float override_value) {
+  const std::string tail = " for sampled requests that name no presence_penalty; ids inside a tool call exempt";
+  if (override_presence)
+    return override_value == 0.0f ? "loop default: off (--override-generation-config presence_penalty 0)"
+                                  : std::format("loop default: presence penalty {:.2f} (--override-generation-config){}",
+                                                override_value, tail);
+  const float off = default_presence_penalty(format, false), on = default_presence_penalty(format, true);
+  const bool card = format.kind == ChatFormat::Kind::Qwen || format.kind == ChatFormat::Kind::Qwen4;
+  const std::string value = off == on ? std::format("presence penalty {:.2f}", off)
+                                      : std::format("presence penalty {:.2f} with thinking off, {:.2f} with it on", off, on);
+  return "loop default: " + value + (card ? " (built in: the model card's)" : " (built in: the model card names none)") +
+         tail;
 }
 
 }  // namespace server

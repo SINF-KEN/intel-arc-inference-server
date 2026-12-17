@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
@@ -49,13 +50,13 @@ class TpEngine {
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
            bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
-      pre(prefill_rows <= kPrefillRows)
+      pre(prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   // Several requests on the cards' KV page pools (tp_pool_that_fits): pool.seqs requests, each up to pool.cap.
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool,
            bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
-      pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && prefill_rows <= kPrefillRows)
+      pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   ~TpEngine();
   void reset();
@@ -143,9 +144,12 @@ class TpEngine {
   // Tests: the next submission leaves card `card`'s list out, so the other card's first all-reduce waits for a part
   // that never comes (a failed crossing).
   void drop_next(uint32_t card) pre(card < 2) { drop_ = int(card); }
-  // The prompt pass's chunk: two chunks in flight need several a prompt, so 2,048 rows, and 4,096 from 8k on, where
-  // the wider chunk's own speed wins (measured at 16k: 5,896 -> 6,384 t/s). prefill() takes at most this.
-  static uint32_t chunk_rows(size_t prompt) { return prompt >= 2 * size_t(kPrefillRows) ? kPrefillRows : 2048; }
+  // The prompt pass's chunk: two chunks in flight need several a prompt, so 2,048 rows, and 4,096 (or the wider
+  // chunk the scratch holds) from 8k on, where the wider chunk's own speed wins (measured at 16k: 5,896 -> 6,384
+  // t/s). prefill() takes at most this.
+  uint32_t chunk_rows(size_t prompt) const {
+    return prompt >= 2 * size_t(kPrefillRows) ? std::max(kPrefillRows, prefill_rows_) : 2048;
+  }
   Engine& card(uint32_t i) pre(i < 2) { return *cards_[i]; }
   MemoryComponents memory(uint32_t i) const pre(i < 2);
 

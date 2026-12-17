@@ -148,11 +148,16 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
         (CpuExperts::built_for(model_.desc) || cpu_experts == CpuExperts::Mode::All))
       q().cpu = std::make_unique<CpuExperts>(std::vector<l0::Context*>{&ctx}, model_, cpu_experts,
                                              seq_ ? seqs_[0]->cpu.get() : cpu_pool_of);
-    s.step.emplace(build(s.ctx, model_, part, s.buffers, tap_.get(), nullptr));
-    if (q().cpu) {
+    // the plain step takes the verify lists' override too: under force_linear Gemv verify(0) binds gemv where the
+    // shape has a one-row gemm_sm row (kernels::pool_plain_tuning), so a plain step left on that row parts from it
+    {
       ListSpec ls;
-      ls.cpu = q().cpu.get();
-      s.step_cpu.emplace(build(s.ctx, model_, part, s.buffers, tap_.get(), nullptr, ls));
+      ls.opt = cap_;
+      s.step.emplace(build(s.ctx, model_, part, s.buffers, tap_.get(), nullptr, ls));
+      if (q().cpu) {
+        ls.cpu = q().cpu.get();
+        s.step_cpu.emplace(build(s.ctx, model_, part, s.buffers, tap_.get(), nullptr, ls));
+      }
     }
     if (mtp) {
       q().mtp = std::make_unique<Qwen4ExpMtpBuffers>(s.ctx, d, max_len, kWideRows);
@@ -1647,6 +1652,9 @@ Qwen4ExpEngine::RowVerify Qwen4ExpEngine::prepare_verify_rows(const std::vector<
   }
   Control* rc = G.st->ctl;
   rc->n_active = all;
+  rc->cut_rows = 0;   // each run's rows past its drafts: the MoE plans none of their pairs
+  for (size_t i = 0; i < runs.size(); ++i)
+    for (uint32_t r = runs[i].k + 1; r < per[i]; ++r) rc->cut_rows |= 1u << (row0[i] + r);
   for (size_t i = 0; i < runs.size(); ++i) {
     use(runs[i].slot);
     claim();

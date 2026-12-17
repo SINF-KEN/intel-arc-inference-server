@@ -216,10 +216,10 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
   return s;
 }
 
-// the prefill chunk cap (2048 or 4096), in two steps around settle().
+// the prefill chunk cap (2048, 4096, 8192 or 16384), in two steps around settle().
 //
 //   asked = runtime::prefill_chunk_cap_for(--prefill-chunk C, desc)   0 when no C was given;
-//                                                                     refuses C > 4096
+//                                                                     refuses C > 16384
 //   path.chunk_cap = planned_chunk_cap(asked)    what settle() plans max_len at
 //   max_len = settle(..., path, ...)
 //   cap = settle_chunk_cap(..., max_len, path, ..., asked)   what the engine is given
@@ -230,9 +230,10 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // - max_len (and every request slot) is planned
 // at 2048 and 4096 is taken only when the plan at those lengths has room for it
 // (runtime::prefill_chunk_cap_that_fits, or runtime::plan_pool beside --max-num-seqs). Qwen3.8's
-// hooked prefill runs its 4096-row chunks to the prompt's end on both prompt passes (runtime/prefill_chunks.h),
-// so a prefix-cache hit after a turn restarts at most 4095 rows back. There is no
-// environment variable or server flag for it: the engine side chooses.
+// hooked prefill runs its chunks to the prompt's end on both prompt passes (runtime/prefill_chunks.h),
+// so on one card a prefix-cache hit after a turn restarts at most one chunk back (4095 rows at 4096). There is no
+// environment variable for it: the engine side chooses. On the int8 pass an explicit --max-len takes 8192 or 16384
+// rows where kWideSlabRoom stays free (runtime::prefill_chunk_cap_that_fits, tp_chunk_cap_that_fits).
 //
 // One case since 2026-11-24 reverses that: --max-len auto on the bf16 prompt pass (l0) plans at
 // 4096 (the three-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
@@ -301,7 +302,7 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
                         "gives the longer context"
                       : "the context was sized for 4096-row chunks, the faster prompt pass; --prefill-backend l0-int8 "
                         "(the int8 cache) or two cards give the longer context"
-          : cap == runtime::PrefillScratchDims::kCMax ? "the plan at this max_len has room for it"
+          : cap >= runtime::PrefillScratchDims::kCMax ? "the plan at this max_len has room for it"
                                                       : "4096 would not fit beside this max_len";
   }
   if (path.prefill && why) std::print(stderr, "prefill chunk cap: {:d} ({})\n", cap, why);   // the default says nothing

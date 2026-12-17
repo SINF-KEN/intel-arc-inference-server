@@ -140,8 +140,21 @@
 #error "kv8 PREP_SG: the prompt pass's writer (KV8_PREP, PF = 1) only"
 #endif
 
+// GATE_SG (on for every KV8_GATE build, unless the command line sets it 0): the gate one sub-group
+// a (head, row), its kernel below.
+#ifndef GATE_SG
+#if KV8_GATE
+#define GATE_SG 1
+#else
+#define GATE_SG 0
+#endif
+#endif
+#if GATE_SG && !KV8_GATE
+#error "kv8 GATE_SG: the gate (KV8_GATE) only"
+#endif
+
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
-#if KV8_DEC || KV8_FLASH || PREP_SG
+#if KV8_DEC || KV8_FLASH || PREP_SG || GATE_SG
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #endif
@@ -257,22 +270,14 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 //   prefill (PF = 1): attn_q is bf16 [C][24][256] = rne_bf16(rotate(roped q)); no gate
 //     (pf_attn_gate_kv8 reads it out of qkv_partials); one slice at row base m * QKV_N.
 //   RUNS (with KV_PAGED, decode, not BATCH_ROWS): the list over several requests' runs in one launch, attn.cl's
-//     attn_prep's RUNS (its header): ctrl1..3, pages1..3, run_r0 and run_n after the other arguments; row m at row
+//     attn_prep's RUNS (its header): ctrl1.., pages1.., run_r0 and run_n after the other arguments; row m at row
 //     m - run_r0[z] of its request z (RoPE, the K / V row, the limit), at row m of the partials, attn_q and attn_gate.
 // ---------------------------------------------------------------------------
 #if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_OWN || KV8_I8S)
 #error "attn_prep_kv8 RUNS: the decode pool form (KV_PAGED)"
 #endif
 #ifdef RUNS
-// row m's request in the segment table (attn.cl's attn_prep, RUNS)
-inline uint run_of(uint m, uint run_r0) {
-  uint z = 0;
-  for (uint i = 1; i < 4; ++i) {
-    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
-    if (r0 != 0 && m >= r0) z = i;
-  }
-  return z;
-}
+#include "runs_table.h"   // row m's request in the segment table (attn.cl's attn_prep, RUNS)
 #endif
 #ifndef CTRL_POS
 #error "kv8 prep: CTRL_POS must be defined"
@@ -572,10 +577,8 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
                             , __global const uint* restrict pages
 #endif
 #ifdef RUNS
-                            , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
-                            __global const uint* restrict ctrl3, __global const uint* restrict pages1,
-                            __global const uint* restrict pages2, __global const uint* restrict pages3,
-                            const uint run_r0, const uint run_n
+                            RUNS_PTRS(__global const uint* restrict, ctrl)
+                            RUNS_PTRS(__global const uint* restrict, pages) RUNS_TABLE_ARGS
 #endif
 #ifdef MROPE_ROWS
                             , __global const uint* restrict rpos
@@ -594,11 +597,10 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 
 #ifdef RUNS
   const uint run_z = run_of(m, run_r0);   // the row's request and its row in its run (header, RUNS)
-  if (run_z == 1) ctrl = ctrl1, pages = pages1;
-  if (run_z == 2) ctrl = ctrl2, pages = pages2;
-  if (run_z == 3) ctrl = ctrl3, pages = pages3;
-  const uint mr = m - ((run_r0 >> (8 * run_z)) & 0xFFu);
-  uint n_act = min(ctrl[CTRL_NACT], (run_n >> (8 * run_z)) & 0xFFu);
+  RUN_PICK(ctrl, ctrl, run_z);
+  RUN_PICK(pages, pages, run_z);
+  const uint mr = m - RUN_BYTE(run_r0, run_z);
+  uint n_act = min(ctrl[CTRL_NACT], RUN_BYTE(run_n, run_z));
 #else
   const uint mr = m;           // the row's position past pos
   uint n_act = ctrl[CTRL_NACT];
@@ -1149,11 +1151,75 @@ __kernel void attn_reduce_v2_kv8(__global const uint* restrict ctrl,
 
 #if KV8_GATE
 // ---------------------------------------------------------------------------
-// pf_attn_gate_kv8 - grid (24 q-heads, C), work-group 256: pf_attn.cl's pf_attn_gate on
-// the un-rotated row. o fp32 [24][rows][256] (pf_o, head stride `stride_h`), rotated.
+// pf_attn_gate_kv8 - grid (24 q-heads, C): pf_attn.cl's pf_attn_gate on the un-rotated row.
+// o fp32 [24][rows][256] (pf_o, head stride `stride_h`), rotated.
 //   x   = unrotate(o[h][m][.])[d]
 //   out[m][h 256 + d] = rne_bf16(f32(rne_bf16(x)) sigmoid(f32(rne_bf16(gate))))
 // ---------------------------------------------------------------------------
+#if GATE_SG
+// GATE_SG: one sub-group a (head, row) - work-group 16 (kernels::kPfGateWg), the grid as below. Lane l
+// holds dims l + 16 j in its j-th value, every value in registers: the un-rotation's flip, then its
+// FWHT's stages h = 1..8 across the lanes by xor shuffles and 16..128 in the registers (each element's
+// additions kv8_fwht's, in its order), x 0.0625 - every output byte the work-group form's (the kernel
+// after #else).
+#if HD != 256
+#error "kv8 GATE_SG: head_dim 256 (16 values a lane)"
+#endif
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void pf_attn_gate_kv8(__global const float* restrict o,
+                               __global const float* restrict qkv_partials,
+                               __global ushort* restrict out, uint stride_h) {
+  const uint h = get_group_id(0);
+  const uint m = get_group_id(1);
+  const uint l = get_sub_group_local_id();
+  float x[16];
+#pragma unroll
+  for (uint r = 0; r < 2u; ++r) {
+    const float8 ov = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(o + (size_t)h * stride_h + (size_t)m * HD + r * 128u)));
+    x[8u * r + 0u] = ov.s0; x[8u * r + 1u] = ov.s1; x[8u * r + 2u] = ov.s2; x[8u * r + 3u] = ov.s3;
+    x[8u * r + 4u] = ov.s4; x[8u * r + 5u] = ov.s5; x[8u * r + 6u] = ov.s6; x[8u * r + 7u] = ov.s7;
+  }
+#pragma unroll
+  for (uint j = 0; j < 16u; ++j) x[j] = kv8_flip(x[j], 16u * j + l);
+#pragma unroll
+  for (uint hh = 1u; hh < 16u; hh <<= 1) {
+#pragma unroll
+    for (uint j = 0; j < 16u; ++j) {
+      const float ot = intel_sub_group_shuffle_xor(x[j], hh);
+      x[j] = (l & hh) ? (ot - x[j]) : (x[j] + ot);
+    }
+  }
+#pragma unroll
+  for (uint hj = 1u; hj < 16u; hj <<= 1) {
+#pragma unroll
+    for (uint j = 0; j < 16u; ++j) {
+      if ((j & hj) == 0u) {
+        const float a = x[j], c = x[j + hj];
+        x[j] = a + c;
+        x[j + hj] = a - c;
+      }
+    }
+  }
+  ushort b[16];
+#pragma unroll
+  for (uint r = 0; r < 2u; ++r) {
+    const float8 gv = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(qkv_partials + (size_t)m * QKV_N + (size_t)h * 2 * HD + HD + r * 128u)));
+    const float ga[8] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7};
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      const float xu = x[8u * r + i] * 0.0625f;
+      const float g = bf16f(rne_bf16(ga[i]));
+      b[8u * r + i] = rne_bf16(bf16f(rne_bf16(xu)) * sigmoid_f32(g));
+    }
+  }
+  __global ushort* restrict dst = out + (size_t)m * OUT_N + (size_t)h * HD;
+  intel_sub_group_block_write_us8(dst, vload8(0, b));
+  intel_sub_group_block_write_us8(dst + 128, vload8(1, b));
+}
+#else  // GATE_SG
 __attribute__((reqd_work_group_size(KV8_WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(KV8_SG)))
 __kernel void pf_attn_gate_kv8(__global const float* restrict o,
@@ -1168,6 +1234,7 @@ __kernel void pf_attn_gate_kv8(__global const float* restrict o,
       bf16f(rne_bf16(qkv_partials[(size_t)m * QKV_N + (size_t)h * 2 * HD + HD + d]));
   out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(bf16f(rne_bf16(x)) * sigmoid_f32(g));
 }
+#endif  // GATE_SG
 
 // pf_attn_gate_kv8_had - grid (1, C), work-group OUT_N / 64: the int8 prompt pass's gate (pf_attn.cl's pf_attn_gate_had)
 // on the un-rotated row - pf_attn_gate_kv8's words straight into pf_had.h's rotation and quantisation (xq / xs, the

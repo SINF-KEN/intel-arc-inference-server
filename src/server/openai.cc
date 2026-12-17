@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <format>
 #include <iterator>
 #include <limits>
 #include <utility>
@@ -287,6 +288,50 @@ Sampling generation_sampling(const json& g) {
   return s;
 }
 
+Sampling override_generation(Sampling s, const json& o) {
+  if (!o.is_object()) throw std::invalid_argument("--override-generation-config is not a JSON object");
+  const auto number = [&](const std::string& key, double lo, double hi, bool open_lo) {
+    const json& v = o.at(key);
+    const bool ok = v.is_number() && std::isfinite(v.get<double>()) &&
+                    (open_lo ? v.get<double>() > lo : v.get<double>() >= lo) && v.get<double>() <= hi;
+    if (!ok)
+      throw std::invalid_argument("--override-generation-config " + key + " is not a number in " + (open_lo ? "(" : "[") +
+                                  std::format("{:g}, {:g}]", lo, hi));
+    return static_cast<float>(v.get<double>());
+  };
+  for (const auto& [key, value] : o.items()) {
+    if (key == "temperature") {
+      s.temperature = number(key, 0.0, 1e6, false);
+      s.greedy = s.temperature == 0.0f;
+    } else if (key == "top_p") {
+      s.top_p = number(key, 0.0, 1.0, true);
+    } else if (key == "top_k") {
+      if (!is_uint(value)) throw std::invalid_argument("--override-generation-config top_k is not a non-negative integer");
+      s.top_k = value.get<uint32_t>();
+    } else if (key == "min_p") {
+      s.min_p = number(key, 0.0, 1.0, false);
+    } else if (key == "repetition_penalty") {
+      s.repetition_penalty = number(key, 0.0, FLT_MAX, true);
+    } else if (key == "presence_penalty" || key == "frequency_penalty") {
+      (key == "presence_penalty" ? s.presence_penalty : s.frequency_penalty) = number(key, -2.0, 2.0, false);
+    } else {
+      throw std::invalid_argument("--override-generation-config " + key + ": not a sampling field (temperature, top_p, "
+                                  "top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty)");
+    }
+  }
+  return s;
+}
+
+Sampling with_loop_default(const Request& r, float loop_presence, bool override_presence) {
+  Sampling s = r.sampling;
+  if (!r.names_presence) {
+    if (!override_presence && !s.greedy) s.presence_penalty = loop_presence;
+    s.presence_exempt = s.presence_penalty != 0.0f;
+  }
+  if (!r.names_frequency) s.frequency_exempt = s.frequency_penalty != 0.0f;
+  return s;
+}
+
 std::vector<uint32_t> generation_eos_ids(const json& g) {
   if (!g.is_object() || !g.contains("eos_token_id"))
     throw std::invalid_argument("generation_config.json has no eos_token_id");
@@ -398,6 +443,8 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
   out.sampling.top_k = tail.top_k.value_or(out.sampling.top_k);
   if (tail.top_p) out.sampling.top_p = static_cast<float>(*tail.top_p);
   if (tail.repetition_penalty) out.sampling.repetition_penalty = static_cast<float>(*tail.repetition_penalty);
+  out.names_presence = tail.presence_penalty.has_value();
+  out.names_frequency = tail.frequency_penalty.has_value();
   if (tail.presence_penalty) out.sampling.presence_penalty = static_cast<float>(*tail.presence_penalty);
   if (tail.frequency_penalty) out.sampling.frequency_penalty = static_cast<float>(*tail.frequency_penalty);
   if (tail.min_p) out.sampling.min_p = static_cast<float>(*tail.min_p);

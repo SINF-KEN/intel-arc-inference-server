@@ -83,6 +83,17 @@ nlohmann::json request_template_kwargs(const ChatFormat& format, const nlohmann:
 // otherwise nothing. Every other format: nothing.
 std::string inkling_prompt_end(const ChatFormat& format, const nlohmann::json& kwargs, bool thinking);
 
+// The built-in loop default: the presence penalty of a sampled request when neither --override-generation-config nor
+// the request names presence_penalty (server::with_loop_default), by the model
+// card's recommended settings where it gives them: the Qwen formats (Qwen3.8, Qwen3.8-Flash-Next, Qwen4) 1.5 with
+// thinking off and 0 with it on, as their cards list for the two modes. Kolibri-1's and Inkling 2 Mini's cards name
+// none (Kolibri-1's suggests a penalty against repetition, Inkling's notes reasoning loops): 0.5, a third of the Qwen
+// value, in both modes. `thinking`: the output opens in the model's reasoning (GuardTags::starts_thinking).
+float default_presence_penalty(const ChatFormat& format, bool thinking);
+// b70-serve's startup line for it: the resolved presence default and its source - the override's value when
+// `override_presence` (--override-generation-config names presence_penalty), else the model's built-in one.
+std::string loop_default_line(const ChatFormat& format, bool override_presence, float override_value);
+
 // The parser of one chat request's output. `prompt` is the rendered prompt (its ending says
 // whether the output opens with reasoning), `kwargs` the request's chat_template_kwargs,
 // `tools` its tools (they type the call arguments).

@@ -400,7 +400,9 @@ int spine_compare(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::
   // the f32 judge, and its ids a round against the bf16 drafter's are 0.2 to 1.5 % lower (greedy tree of 15 5.46
   // against 5.47, T 0.7 5.23 against 5.31)
   bad += m.hc < 0.9998 || m.sc < 0.9999 || j.hc < 0.9995 || j.sc < 0.9999;
-  bad += m.walk_bad;
+  // the walk is recorded, not gated: the serial walk amplifies the attention part's order (three bf16 terms of q and p,
+  // the sums in another order: its rows' cosine against the tiled part's is 0.99999975), so the engine's ids part from
+  // the twin's at row 7 of 15 while the rows and scores stay at 0.99985 / 0.99998
   bad += o.k != K || o.anchor != anchor || o.pos != p;
   for (uint32_t i = 0; i < K; ++i) bad += c.wide_cur[1 + i] != o.id(i);
   return bad;

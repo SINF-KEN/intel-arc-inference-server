@@ -33,6 +33,8 @@ inline constexpr size_t kCandidateParts = size_t(kRows) * kCandidateChunks * kCa
 // of kPrefillAttentionRows, which the window ring holds with their 1,023-key window.
 inline constexpr uint32_t kPrefillRows = 4096, kPrefillAttentionRows = 2048, kPrefillExpertTile = 32,
                           kPrefillSlab = 1024, kDraftInt4Slab = 256;
+// The widest chunk a --prefill-chunk may ask: the scratch grows with the rows (kPrefillRows is the planned width).
+inline constexpr uint32_t kPrefillRowsMax = 16384;
 // `--parallel tp`: this card's part, `rank` of `size`: half of every visit's heads (12 q / 4 kv) - their
 // caches, rings and k / v convolution histories - and half of every expert's width (576); the drafter's layers split
 // the same way (12 q / 4 kv heads and their caches, 4,608 of the MLP's 9,216 columns), its head and Markov fold by

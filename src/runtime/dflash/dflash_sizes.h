@@ -34,6 +34,8 @@
 //   logits       fp32 [R][head_rows]; tpart fp32 [R][ceil(head_rows / 4096)][16][2]; cand u32 / unary fp32 [R][16]
 //   hid          fp32 [S][M][selector rank] (DFlash 2; Kolibri DSpark: [M][Markov rank] of ones - its walk is df_select V2's)
 //   candidate    u32 [R][80] with the candidate head (64 or 80 used); tpart then holds up to top80 per chunk
+//   rowsum       fp32 [hidden / 64][R rounded up to 8] with the candidate head past 8 head rows: the 2-bit pass's row
+//                sums (kernels::gemm_sm_rowsum)
 namespace runtime::dflash {
 
 // q's bytes at `rows` rows (a multiple of 8): the fp32 rows and df_qkv_prep's hi, mid, lo bf16 split of them.
@@ -72,6 +74,7 @@ struct DFlashSizes : SessionSizes {
   [[=gs::scratch, =gs::zero_on_reset]] size_t unary = 0;
   [[=gs::scratch, =gs::zero_on_reset]] size_t hid = 0;
   [[=gs::scratch, =gs::zero_on_reset]] size_t candidate = 0;
+  [[=gs::scratch, =gs::zero_on_reset]] size_t rowsum = 0;
   // DSpine: the last bridge's raw rows x norm_w (bf16), its packed q | s | v rows and rms (the walk's), the base logits
   [[=gs::scratch, =gs::zero_on_reset]] size_t ds_raw = 0;
   [[=gs::scratch, =gs::zero_on_reset]] size_t ds_packed = 0;
@@ -111,9 +114,12 @@ DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t h
                   loader::DraftFormat format = loader::DraftFormat::Int8, bool candidate_head = false,
                   uint32_t rows = kernels::dflash::kM);
 // the batched draft's widest list beside several sequences - four blocks of kM rows for the int4
-// drafter with the candidate head (its binaries), one block for the other forms.
-inline uint32_t seqs_rows(loader::DraftFormat f, bool candidate_head) {
-  return f == loader::DraftFormat::Int4G64 && candidate_head ? kernels::dflash::kSeqsRows : kernels::dflash::kM;
+// drafter with the candidate head (its binaries), one block for the other forms; `eight`: eight blocks (a tp card's
+// eight requests in one pass, Qwen4-35B-A3B's drafter).
+inline uint32_t seqs_rows(loader::DraftFormat f, bool candidate_head, bool eight = false) {
+  return f == loader::DraftFormat::Int4G64 && candidate_head
+             ? (eight ? kernels::dflash::kSeqsRowsWide : kernels::dflash::kSeqsRows)
+             : kernels::dflash::kM;
 }
 // The row tables and the row lists' taps of a drafter beside several sequence slots (0 for one).
 RowsSizes rows_sizes(const DFlashSizes& s, uint32_t seqs);

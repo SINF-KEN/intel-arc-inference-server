@@ -34,6 +34,7 @@ The page has four parts:
 | `B70_PF_GDN_DUMP` | the prompt pass | unset | a directory: the inputs of three delta-net calls are written there for debugging. It waits on the host, so never use it in a timed run |
 | `B70_GIT_SHA` | `b70-decode --bench` | `unknown` | the commit printed in the bench row. A tree copied without `.git` cannot know it, so whoever runs the bench sets it |
 | `XDG_CACHE_HOME` | `--session-record`, `--session-lookup`, the n-gram table check | `~/.cache` | the cache directory: the session recordings (`b70/session-lookup/`) and the n-gram table's check record (`b70/`) live under it |
+| `B70_EXTRA_KERNELS` | every load of a compiled kernel | unset | `0` loads each variant's own binary even where the build also made an extra form of it (`extra_<variant>.bin`, from a `kernels-extra/` folder in the tree): to run and time the public kernels in a tree that has extra forms |
 | `B70_REQUIRE_GPU_LOCK` | both CLIs | unset | set on a machine whose card jobs must hold a lock: opening a card then fails unless `B70_GPU_LOCK_HELD` is also set (the lock helper sets it for the command it runs) |
 
 ## Switches for experiments: single models

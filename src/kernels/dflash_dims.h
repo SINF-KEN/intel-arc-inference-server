@@ -18,6 +18,10 @@ inline constexpr unsigned kSeqs = 4;
 // the batched draft's widest list - kSeqs blocks of kM rows, block z at rows kM z .. (the int4 drafter
 // with the candidate head; the other forms keep one list of kM rows).
 inline constexpr unsigned kSeqsRows = kSeqs * kM;
+// a tp card's eight requests in one pass: eight blocks of kM rows (the int4 drafter beside the split draft; one card
+// serves four requests)
+inline constexpr unsigned kSeqsWide = 8;
+inline constexpr unsigned kSeqsRowsWide = kSeqsWide * kM;
 inline constexpr unsigned kTopkChunk = 4096;              // df_topk_stage1's logits per work-group
 // df_rerank's candidates a work-group (a 16-lane sub-group each; grid (C / kRerankCands, rows)); df_rerank_top ranks a
 // row's C candidates in one work-group of C (grid (rows))

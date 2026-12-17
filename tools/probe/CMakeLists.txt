@@ -2109,6 +2109,32 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
       add_dependencies(probe_df2_linears kernel_${_name})
     endforeach()
   endforeach()
+  # every 2-bit candidate head (kernels::kSmallMTuning's layout-3 rows) at its built draft rows, the production GRF mode
+  # (256 from 31 rows): the rows by 2D block reads (XA2D, bitwise) and the rows' DPAS(a, ones) sums read from a table
+  # instead of run a column tile (ROWSUM; timing arm here: the probe's table is the weights' bytes). gemm_sm_test holds
+  # every such row bitwise to its rs0_xa0 build (the head's form before both).
+  # pdf2_gemm_sm_l3_M<M>_K<K>_N<N>_rs<0|1>_xa<0|1>
+  foreach(row "2048;248320;7 31" "2048;124160;7" "2304;200064;7 31" "2304;100032;7 31" "2560;248320;7"
+              "2560;124160;7" "5120;248320;7 15 31" "5120;124160;7 15 31")
+    list(GET row 0 _k)
+    list(GET row 1 _n)
+    list(GET row 2 _ms)
+    separate_arguments(_ms UNIX_COMMAND "${_ms}")
+    foreach(_m ${_ms})
+      set(_opt "")
+      if(_m GREATER_EQUAL 31)
+        set(_opt OPTIONS -cl-intel-256-GRF-per-thread)
+      endif()
+      foreach(_r 0 1)
+        foreach(_x 0 1)
+          set(_name pdf2_gemm_sm_l3_M${_m}_K${_k}_N${_n}_rs${_r}_xa${_x})
+          add_ocloc_kernel(${_name} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/gemm_sm.cl
+                           DEFINES M=${_m} K=${_k} N=${_n} S=1 LAYOUT=3 DEQ=1 ROWSUM=${_r} XA2D=${_x} ${_opt})
+          add_dependencies(probe_df2_linears kernel_${_name})
+        endforeach()
+      endforeach()
+    endforeach()
+  endforeach()
   foreach(_m 1 7)   # the 2-bit candidate head (layout 3) at the plain step's row and the draft's 7, with the magic dequant
     foreach(_l 0 1)
       set(_name pdf2_gemm_sm_M${_m}_K2304_N200064_L3_mg${_l})
@@ -2218,3 +2244,17 @@ endforeach()
 # a logged request's generated ids through the loop guard (host only)
 add_executable(loop_guard_replay loop_guard_replay.cc)
 target_link_libraries(loop_guard_replay PRIVATE b70_server b70_tokenizer)
+
+# --- probe_queues: can two compute queues run at once on one card? -----------------
+# `probe_queues.cl` is a PROBE kernel: no runtime path binds `pq_busy`, no production file
+# is touched. probe_queues prints the card's command-queue group table, then times one busy
+# launch alone / two launches in one list / two lists on two queues of one compute group /
+# two immediate lists / one list per compute group, at 4, 16 and 1024 work-groups, plus the
+# host submit cost and one cross-queue signal-wait pair.
+add_ocloc_kernel(pq_busy SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/probe_queues.cl)
+
+add_executable(probe_queues probe_queues.cc)
+target_include_directories(probe_queues PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(probe_queues PRIVATE b70_l0)
+b70_target_kernel_dir(probe_queues)
+add_dependencies(probe_queues kernel_pq_busy)

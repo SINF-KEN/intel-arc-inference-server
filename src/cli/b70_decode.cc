@@ -59,6 +59,7 @@
 #include "cli/qwen4exp_decode.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
+#include "cli/prefill_chunk.h"
 #include "cli/parallel_auto.h"
 #include "cli/tp_decode.h"
 #include "cli/spec_args.h"
@@ -164,10 +165,12 @@ struct Flags {
                "each length on one load, in that order, from the loaded state. One untimed\n"
                "pass of the first and its --tg ids run before them.")]]
   Arg<std::string> prefill_length;
-  [[=Help("C", "--prefill-length / --prefill: positions per chunk, at most 4096 (the\n"
-               "session's chunk cap; above 2048 the buffers hold 4096-row chunks, planned;\n"
-               "Qwen3.8-Flash-Next at most 16384: 8192 or 16384-row buffers past 4096).", "2048")]]
-  Arg<uint32_t> prefill_chunk;
+  [[=Help("auto|4k|8k|16k|N", "--prefill-length / --prefill: positions per chunk. auto is the planner's pick for\n"
+                              "the model, context and prompt pass; a width (4k, 8k, 16k, or rows) plans that\n"
+                              "scratch and is refused when the model's prompt-pass binaries are not built that\n"
+                              "wide or the plan does not fit. A wider chunk reads each weight slab fewer times\n"
+                              "and takes the VRAM of the expert cache or the context.", "auto")]]
+  Arg<std::string> prefill_chunk;
   [[=Help("", "ingest --depth synthetic ids, then replay --steps INSTRUMENTED steps and print\n"
               "the per-launch anatomy (never a bench row). Inkling times target steps with 1 to 8"
               " rows, committing one row per step, and its drafter's pass,\n"
@@ -872,10 +875,11 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
     throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
   const bool int8_pass = backend == runtime::PrefillBackend::L0Int8;
-  const uint32_t chunk = f.prefill_chunk.given ? f.prefill_chunk.value : runtime::inkling2::kPrefillRows;
-  if (chunk == 0 || chunk > runtime::inkling2::kPrefillRows)
-    throw std::runtime_error("Inkling --prefill-chunk must be between 1 and " +
-                             std::to_string(runtime::inkling2::kPrefillRows));
+  const uint32_t asked_chunk = cli::prefill_chunk_asked(f.prefill_chunk);
+  const uint32_t chunk = asked_chunk ? asked_chunk : runtime::inkling2::kPrefillRows;
+  if (chunk > runtime::inkling2::kPrefillRowsMax)
+    throw std::runtime_error("--prefill-chunk " + std::to_string(chunk) + ": Inkling's prompt pass takes at most " +
+                             std::to_string(runtime::inkling2::kPrefillRowsMax) + " rows");
   const std::vector<uint32_t> lens = prefill_lengths(f.prefill_length);
   if (std::find(lens.begin(), lens.end(), 0u) != lens.end())
     throw std::runtime_error("--prefill-length 0 would prefill nothing");
@@ -1080,7 +1084,7 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
   // the chunk rows of a prompt pass of `len` ids: --prefill-chunk, else on two cards the engine's pick for the length
   const auto rows = [&](size_t len) -> uint32_t {
     if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
-      if (!f.prefill_chunk.given) return E::chunk_rows(len);
+      if (!cli::prefill_chunk_asked(f.prefill_chunk)) return engine.chunk_rows(len);
     }
     return chunk;
   };
@@ -1214,7 +1218,7 @@ int run(int argc, char** argv) {
   const loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
   const std::vector<uint32_t> prefill_lens = prefill_lengths(f.prefill_length);
   const uint32_t prefill_len = prefill_lens.empty() ? 0 : *std::max_element(prefill_lens.begin(), prefill_lens.end());
-  const uint32_t pp_chunk = f.prefill_chunk.value;
+  const uint32_t pp_chunk = cli::prefill_chunk_asked(f.prefill_chunk);
   const bool bench = f.bench, profile = f.profile, have_n = f.n.given, prefill = f.prefill;
   const bool have_depth = f.depth.given, have_tg = f.tg.given, have_steps = f.steps.given,
              have_repeats = f.repeats.given;
@@ -1296,12 +1300,10 @@ int run(int argc, char** argv) {
   if (have_pp_chunk && !have_prefill_len && !prefill)
     throw std::runtime_error("--prefill-chunk belongs to --prefill-length and --prefill; it is the"
                              " prefill chunk width and nothing else has one");
-  if (have_pp_chunk && pp_chunk == 0)
-    throw std::runtime_error("--prefill-chunk 0 is not a chunk width; omit it for the default"
-                             " (the session's chunk cap)");
-  // Qwen3.8-Flash-Next plans scratch up to runtime::qwen4exp::kPfCMax rows
+  // Qwen3.8-Flash-Next and Qwen4-35B-A3B plan scratch up to runtime::qwen4exp::kPfCMax rows, their binaries'
+  // widths refuse an asked chunk past them (qwen4exp::pf_asked_rows); Qwen3.8 up to PrefillScratchDims::kCHuge
   const uint32_t widest = cli::qwen4exp::is_qwen4exp(path) ? runtime::qwen4exp::kPfCMax
-                                                           : runtime::PrefillScratchDims::kCMax;
+                                                           : runtime::PrefillScratchDims::kCHuge;
   if (have_pp_chunk && pp_chunk > widest)
     throw std::runtime_error("--prefill-chunk " + std::to_string(pp_chunk) + " exceeds the widest chunk, " +
                              std::to_string(widest));

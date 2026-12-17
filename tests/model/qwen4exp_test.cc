@@ -269,6 +269,8 @@ int main() {
     refused_desc("\"hc_count\": 4", "\"hc_count\": 1", "hc_count");
     refused_desc("\"indexer_budget\": 2048, \"indexer_compress_ratio\": 4",
                  "\"indexer_budget\": 2048, \"indexer_compress_ratio\": 2", "indexer_compress_ratio");
+    // two MTP layers: the loader reads mtp.layers.0 only, so every draft step would run the first
+    refused_desc("\"mtp_num_hidden_layers\": 1", "\"mtp_num_hidden_layers\": 2", "mtp_num_hidden_layers");
     // index_share_for_mtp_iteration only changes a draft step's selection (the verify selects afresh): read, not refused
     CHECK(desc(replaced(synth4_config(), "\"split_ngram_parts\"", "\"index_share_for_mtp_iteration\": true, \"split_ngram_parts\""))
               .layers == 4);
@@ -298,7 +300,8 @@ int main() {
     const std::string q4d = shape_config("q4d");
     const Qwen4ExpDesc dn = desc(q4d);
     CHECK(dn.model_type == "qwen4" && dn.name == "qwen4-27b" && model::q4_model_name(dn) == "Qwen4-27B");
-    CHECK(dn.dense() && !dn.has_ple() && dn.gate_silu && dn.layers == 64 && dn.hidden == 5120 && dn.hc_low == 320);
+    CHECK(dn.dense() && !dn.has_ple() && dn.gate_silu && dn.layers == 64 && dn.hidden == 5120 && dn.hc_low == 640);
+    CHECK(dn.hc_down_rows() == 656 && dn.trained_max_len == 1048576u);
     CHECK(dn.dense_inter == 17408 && dn.experts == 0 && dn.top_k == 0 && dn.moe_inter == 0 && dn.ple_heads == 0);
     CHECK(dn.q_heads == 24 && dn.kv_heads == 4 && dn.gqa() == 6 && dn.gdn_k_heads == 16 && dn.gdn_v_heads == 48);
     CHECK(dn.idx_heads == 16 && dn.idx_dim == 256 && dn.idx_n() == 4352 && dn.rope_dims == 64 && dn.qsa_before(64) == 16);

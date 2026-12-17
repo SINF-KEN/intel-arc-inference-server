@@ -588,15 +588,17 @@ class Walk {
       n += read ? l + 1 >= part_.first && l + 1 < part_.end : l >= part_.first && l < part_.end && l + 1 < d_.layers;
     return n;
   }
-  // A gated residual: combine_norm -> xn; the down||inject slab + pf_gemm -> down_f32 (pitch 512); then the up-mix:
+  // A gated residual: combine_norm -> xn; the down||inject slab + pf_gemm -> down_f32 (pitch ld: 512, 768 at q4d's 656
+  // down rows); then the up-mix:
   // `gemm` (the chunk's walk) on the matrix engine - q4_hc_up_act (ctrl, down_f32, a, inj) grid (C) -> the 640 bf16
   // activations in h and inj, the up linear's hi||lo slabs (q4_hc_up_slab_i8, K 640) + pf_gemm -> fp32 sums
   // [C][10240] in xg (h and xg are idle between the MoE blocks), q4_hc_up_fin (ctrl, xg, xn, x) grid (2560 / 64, C)
-  // -> x; else (the head's pass) q4_hc_up_mix _D512 _R (ctrl, down_f32, up, xn, x, inj), grid (2560 / kPfHcUpCols,
+  // -> x; else (the head's pass) q4_hc_up_mix _D<pitch> _R (ctrl, down_f32, up, xn, x, inj), grid (2560 / kPfHcUpCols,
   // C / kPfHcUpRows) -> x and inj.
   void hc(const l0::Mem& block, bool gemm = true) {
     const loader::Q4HcOffsets o = loader::q4_hc_offsets(d_, true);
     require(o.down_n == d_.hc_down_rows(), "the HC down||inject tiles are not {hc x hidden, the down rows}");
+    const uint32_t ld = kq::pf_hc_down_ld(sh());
     const float* nw = reinterpret_cast<const float*>(at(block, o.norm));
     // the norm folded into the down's and the fin's loads (kq::pf_hc_norm_load): on the tail form's rows where its
     // 128-row work-groups fill the card, and the GEMMs' padded rows of H stay inside its R_ rows. Below that (a 2048-row
@@ -644,18 +646,18 @@ class Walk {
       if (na)
         launch(kc_(kq::pf_hc_na_variant(false, sh()), "pf_gemm"), M / kernels::kPfGemmTailM, d_.hc_low / 256, 1,
                {PtrArg(Ho_()), PtrArg(b), PtrArg(s_.down_f32.ptr()), arg_val(M), arg_val(K), arg_val(d_.hc_low),
-                arg_val(K), arg_val(ns), arg_val(kq::kPfHcDownLd), arg_val(z), arg_val(z), arg_val(z),
+                arg_val(K), arg_val(ns), arg_val(ld), arg_val(z), arg_val(z), arg_val(z),
                 PtrArg(s_.xn.ptr()), PtrArg(nw)});
       else {
         const uint32_t N = tail ? d_.hc_low : ns;
         launch(kc_(tail ? kernels::pf_gemm_tail_variant(wm) : kernels::pf_gemm_m64_variant(), "pf_gemm"), M / wm,
                N / 256, 1,
                {PtrArg(s_.xn.ptr()), PtrArg(b), PtrArg(s_.down_f32.ptr()), arg_val(M), arg_val(K), arg_val(N),
-                arg_val(K), arg_val(ns), arg_val(kq::kPfHcDownLd), arg_val(z), arg_val(z), arg_val(z)});
+                arg_val(K), arg_val(ns), arg_val(ld), arg_val(z), arg_val(z), arg_val(z)});
       }
       prefill::profile_wait(cx_, Phase::kSlabGemm);
     } else {
-      slabs(false, at(block, o.down), nullptr, d_.hc_n(), o.down_n, s_.xn.ptr(), s_.down_f32.ptr(), kq::kPfHcDownLd,
+      slabs(false, at(block, o.down), nullptr, d_.hc_n(), o.down_n, s_.xn.ptr(), s_.down_f32.ptr(), ld,
             false, true, nullptr, res);
     }
     if (gemm) {
@@ -664,7 +666,7 @@ class Walk {
       const std::string v = kq::pf_hc_up_gemm_variant(R_, sh());
       if (res && part_.hc_slabs_int8) {
         const uint32_t K = d_.hc_low, N = d_.hc_n(), M = pf_pad256(rows_);
-        const auto* w = reinterpret_cast<const uint8_t*>(res + size_t(N) * (kq::kPfHcDownLd + 2 * K));
+        const auto* w = reinterpret_cast<const uint8_t*>(res + size_t(N) * (ld + 2 * K));
         launch(kc_(v, "q4_hc_up_act_i8"), rows_, 1, 1,
                {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(s_.h.ptr()), PtrArg(s_.xg.ptr()), PtrArg(injo_())});
         prefill::profile_wait(cx_, Phase::kNorm);
@@ -683,7 +685,7 @@ class Walk {
       // pf_gemm's tile: the fin in its epilogue (HC_FIN), x straight out - under the row split at every half (whole
       // 256-row tiles: the chunk's launch count is the unsplit walk's)
       if (rows_ > prefill::kPfSmallMaxRows || rsplit_) {
-        up_fin_gemm(at(block, o.up), v, res ? res + size_t(d_.hc_n()) * kq::kPfHcDownLd : nullptr, na ? nw : nullptr);
+        up_fin_gemm(at(block, o.up), v, res ? res + size_t(d_.hc_n()) * ld : nullptr, na ? nw : nullptr);
         return;
       }
       slabs(false, at(block, o.up), nullptr, 2 * d_.hc_low, d_.hc_n(), s_.h.ptr(), s_.xg.ptr(), d_.hc_n(), false, false,
@@ -1145,8 +1147,9 @@ class Walk {
     return at(s_.routes, pf_route_at(l, R_) + size_t(row0) * kRouteWords * 4);
   }
   // The router over `rows` rows of x from `x` into the route rows from `row0`: the dense GEMM, rows at pitch
-  // kPfRouterPitch (768); q4_route's _P768 build (decode's arithmetic, ROUTE_LN = 768) reads row m. Under the row split
-  // each card routes its own rows (tp_hc) - the same GEMM and q4_route on a row's x, so the rows are the whole walk's.
+  // kPfRouterPitch (768); q4_route's _P<pitch> build (decode's arithmetic, ROUTE_LN = the pitch, one sub-group a
+  // token) reads row m. Under the row split each card routes its own rows (tp_hc) - the same GEMM and q4_route on
+  // a row's x, so the rows are the whole walk's.
   void route(uint32_t l, const loader::Q4Layer& L, const void* x, uint32_t rows, uint32_t row0) {
     tiled_gemm(*L.router, s_.logits.as<float>(), x, rows);
     launch(kc_(kq::pf_route_gemm_variant(sh()), "q4_route"), 1, rows, 1,
@@ -1163,7 +1166,7 @@ class Walk {
     {
       // pf_moe_sort_mw (bitwise q4_pf_sort's buffers) + its work items
       const std::string sv = kernels::pf_moe_sort_mw_variant(d_.experts, d_.top_k);
-      const uint32_t nblk = (C_ + 63) / 64, ib = pf_items(d_, C_);
+      const uint32_t nblk = (C_ + 63) / 64, ib = pf_items_padded(d_, C_);   // the int8 down pairs items a work-group
       launch(kc_(sv, "pf_moe_hist"), nblk, 1, 1, {PtrArg(rt), PtrArg(s_.cnt.ptr()), arg_val(C_)});
       launch(kc_(sv, "pf_moe_scan"), 1, 1, 1,
              {PtrArg(s_.cnt.ptr()), PtrArg(s_.hdr.ptr()), PtrArg(s_.tiles.ptr()), PtrArg(s_.row_tok.ptr()),
@@ -1246,13 +1249,13 @@ class Walk {
           qd.indirect_host();
         }
         // pf_moe_i8_gu(items, xq, xs, W, W_sh, h, hq, hs, row_tok, bf16_rows, sig) - grid (N / its columns, items)
-        launch(qg, NG / kq::pf_moe_i8_gu_cols(c_), ib, 1,
+        launch(qg, NG / kq::pf_moe_i8_gu_cols(c_.experts, NG), ib, 1,
                {PtrArg(s_.items.ptr()), PtrArg(xq), PtrArg(xs), PtrArg(w_gu), PtrArg(L.shared->ptr()),
                 PtrArg(s_.h.ptr()), PtrArg(hq), PtrArg(hs), PtrArg(s_.row_tok.ptr()), arg_val(cmb || shb ? 1u : 0u),
                 PtrArg(sig)});
         prefill::profile_wait(cx_, Phase::kMoeGemm);
-        // pf_moe_i8_dn(items, hq, hs, W, W_sh, out) - grid (2048 / 256, items)
-        launch(qd, d_.hidden / kq::kPfMoeI8DnCols, ib, 1,
+        // pf_moe_i8_dn(items, hq, hs, W, W_sh, out) - grid (hidden / its columns, items / kPfMoeI8Wgm)
+        launch(qd, d_.hidden / kq::kPfMoeI8DnCols, pf_items_padded(d_, C_) / kq::kPfMoeI8Wgm, 1,
                {PtrArg(s_.items.ptr()), PtrArg(hq), PtrArg(hs), PtrArg(w_dn),
                 PtrArg(cmb || shb ? nullptr : at(*L.shared, L.shared_down_offset)),
                 PtrArg(tp_ ? static_cast<void*>(tp_->yf) : s_.xg.ptr())});
@@ -1714,7 +1717,7 @@ void prepare_hc_slabs(l0::Context& ctx, prefill::Context& cx, prefill::KernelCac
   if (!bytes) return;
   const kq::Q4Shapes& sh = kq::shapes(d);
   const loader::Q4HcOffsets o = loader::q4_hc_offsets(d, true);
-  const uint32_t K = d.hc_n(), LD = kq::kPfHcDownLd, K2 = 2 * d.hc_low;
+  const uint32_t K = d.hc_n(), LD = kq::pf_hc_down_ld(sh), K2 = 2 * d.hc_low;
   const bool requant = d.pf_int8 && bytes == hc_slab_plan(d, part.first, part.end).bytes;
   auto storage = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, bytes);
   l0::Kernel& down = kc(kq::pf_hc_slab_variant(sh), "q4_hc_slab_i8");

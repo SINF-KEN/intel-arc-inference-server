@@ -4,7 +4,9 @@
 #pragma OPENCL FP_CONTRACT OFF
 #include "head_gate.h"   /* GATE 2: the main head's candidates at verify, greedy steps only */
 #define WG 256
-#define SG 16
+#ifndef SG
+#define SG 32   /* 8 sub-groups a work-group: twice the work-groups resident on a core than at 16 (select1 31 rows 122 -> 86 us) */
+#endif
 #ifndef C
 #define C 64   /* the candidates a row (80 for the 2-bit head) */
 #endif
@@ -217,12 +219,12 @@ inline void select1_radix(const uint* key, const float* val, uint chunk, uint r,
 }
 
 // The C-th largest of the work-group's 256 lane best keys `mk`, for every lane (the key ranking all 256 against all
-// 256 finds). Each sub-group's (C / SG)-th largest first: the smallest of those, t0, has at least C lane bests at or
-// above it, so the C-th largest is at or above it too, and only the lanes at or above t0 (~100 of 256 on iid logits)
-// are ranked against each other - 16 + ~7 x 7 x 16 shuffles a work-group instead of 16 x 256. `best` WG words, `sgq`
+// 256 finds). Each sub-group's (C / (WG / SG))-th largest first: the smallest of those, t0, has at least C lane bests
+// at or above it, so the C-th largest is at or above it too, and only the lanes at or above t0 (~100 of 256 on iid
+// logits) are ranked against each other - SG + ~100 / SG x SG shuffles a lane instead of 256. `best` WG words, `sgq`
 // WG / SG, `tot` 2 (the count, then the key).
-#if C % SG != 0 || WG / SG != SG
-#error "df_candidate: C a multiple of the sub-group, as many sub-groups as lanes"
+#if C % (WG / SG) != 0
+#error "df_candidate: C a multiple of the sub-group count"
 #endif
 inline uint lane_best_kth(uint mk, __local uint* best, __local uint* sgq, __local uint* tot) {
   const uint lid = get_local_id(0), lane = get_sub_group_local_id();
@@ -232,10 +234,10 @@ inline uint lane_best_kth(uint mk, __local uint* best, __local uint* sgq, __loca
     gt += b > mk;
     ge += b >= mk;
   }
-  if (gt < C / SG && ge >= C / SG) sgq[get_sub_group_id()] = mk;   // every such lane holds the same key
+  if (gt < C / (WG / SG) && ge >= C / (WG / SG)) sgq[get_sub_group_id()] = mk;   // every such lane holds the same key
   if (lid == 0) tot[1] = 0;
   barrier(CLK_LOCAL_MEM_FENCE);
-  const uint t0 = sub_group_reduce_min(sgq[lane]);
+  const uint t0 = sub_group_reduce_min(lane < WG / SG ? sgq[lane] : 0xFFFFFFFFu);
   if (mk >= t0) best[atomic_inc(&tot[1])] = mk;
   barrier(CLK_LOCAL_MEM_FENCE);
   const uint n = tot[1];

@@ -34,7 +34,7 @@ class Engine {
   // it runs on the int8 cache.
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
          uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false)
-      pre(prefill_rows <= kPrefillRows)
+      pre(prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   // Several requests on one KV page pool (`--max-num-seqs N`, pool_sizes): pool.seqs requests share the full visits'
   // pool.pages pages, each up to pool.cap positions, each with its own rings, convolution histories, Control and
@@ -45,7 +45,7 @@ class Engine {
   // cannot cover them; reset gives the request's pages back. verify_rows steps several requests at once (below).
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool, bool draft,
          uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false)
-      pre(pool.seqs >= 2 && pool.seqs <= kMaxSeqs && prefill_rows <= kPrefillRows)
+      pre(pool.seqs >= 2 && pool.seqs <= kMaxSeqs && prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   uint32_t slots() const { return seqs_.empty() ? 1 : uint32_t(seqs_.size()); }
   void select(uint32_t slot) pre(slot < slots());
@@ -241,7 +241,7 @@ class Engine {
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
          uint32_t prefill_rows, bool kv8, bool int8_pass, const loader::Inkling2WeightLayout& layout,
          const Tp& tp = {}, const PoolShape& pool = {})
-      pre(prefill_rows <= kPrefillRows)
+      pre(prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8)
       pre(pool.seqs <= 1 || pool.cap == max_len);
   void loaded();   // after the upload: the int8 pass's rotated linears, then reset()
@@ -301,6 +301,11 @@ class Engine {
   void record_rows_commit(l0::CmdList& list, uint32_t rows);
   // The batched draft's pass over kDraftSeqsRows rows (record_dflash_draft's walk in the SEQS forms).
   void record_dflash_draft_seqs(l0::CmdList& list);
+  // The 2-bit head's `scales` argument at `rows` rows of x: past 8 rows its rows' sums by the binary's gemm_sm_rowsum
+  // into `table` ([hidden / 64][rows rounded up to 8] fp32, spent before the head's candidates write it), otherwise
+  // `head` (layout 3 reads no scales).
+  const void* head_scales(l0::CmdList& list, uint32_t rows, const kernels::SmallMTuning& t, const void* head,
+                          const void* x, void* table);
   // The last row step's commit, every run's count set (or its request reset): before anything else reads or writes.
   void flush_rows();
   // A row step's checks, pages, row table and pending runs, and its list (recorded once a row count, ended by

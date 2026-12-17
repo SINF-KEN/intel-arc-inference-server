@@ -260,12 +260,21 @@ uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing 
                                 size_t reserve_bytes, KvCache kv, const PrefillPath& path, bool mtp,
                                 const DrafterPlan& drafter) {
   PrefillPath wide = path;
-  wide.chunk_cap = PrefillScratchDims::kCMax;
-  for (uint32_t r = 0; r < model::kTpSize; ++r)
-    if (tp_card_plan(card, c, max_len, model_bytes[r], kv, wide, mtp, drafter).total() + reserve_bytes >
-        device_bytes[r])
-      return PrefillScratchDims::kCDefault;
-  return PrefillScratchDims::kCMax;
+  const auto holds = [&](uint32_t cap, size_t room) {
+    wide.chunk_cap = cap;
+    for (uint32_t r = 0; r < model::kTpSize; ++r)
+      if (tp_card_plan(card, c, max_len, model_bytes[r], kv, wide, mtp, drafter).total() + reserve_bytes + room >
+          device_bytes[r])
+        return false;
+    return true;
+  };
+  // The int8 pass requantises its weights once a chunk: Qwen3.8 tp 32k 4,156 -> 4,215 t/s and 64k 3,517 -> 3,570 with
+  // 16384-row chunks (8192 rows 4,176 / 3,537) at --max-len 131072, ids equal. A wider chunk is taken while
+  // kWideSlabRoom stays free on both cards; the bf16 pass keeps 4096.
+  if (path.backend == PrefillBackend::L0Int8)
+    for (const uint32_t cap : {PrefillScratchDims::kCHuge, PrefillScratchDims::kCLong})
+      if (holds(cap, kWideSlabRoom)) return cap;
+  return holds(PrefillScratchDims::kCMax, 0) ? PrefillScratchDims::kCMax : PrefillScratchDims::kCDefault;
 }
 
 }  // namespace runtime

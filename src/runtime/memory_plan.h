@@ -147,7 +147,7 @@ constexpr uint32_t kMinAutoMaxLen = 4096;
 // prefill), the int8 sign tables, Int8State's per-weight colmax temporaries, the
 // allocator's slack. An estimate, NOT a measurement: the test machine has to confirm or tune
 // it.
-constexpr double kDefaultReserveGb = 1.5;
+constexpr double kDefaultReserveGb = 1;
 
 // The largest multiple of kMaxLenQuantum, at most `cap` (the trained context),
 // whose plan total + `reserve_bytes` <= `device_bytes`. 0 when not even
@@ -161,10 +161,13 @@ uint32_t max_len_that_fits(const model::ModelDesc& desc, bool mtp, size_t model_
 // Context first (since 2026-10-27): the chunk cap a session at
 // `max_len` runs - PrefillScratchDims::kCMax when the model allows it
 // (check_prefill_chunk_cap) and the plan at max_len with that cap still fits with the
-// reserve, else kCDefault. `path.chunk_cap` is ignored (both are tried). Under
+// reserve, else kCDefault; on the int8 prompt pass the 16384 and 8192 caps first, while kWideSlabRoom stays free for
+// its resident slabs. `path.chunk_cap` is ignored (all are tried). Under
 // --max-len auto, max_len is planned at kCDefault first, so 4096 comes only from memory that
 // is there anyway: an explicit --max-len below the auto value, or a model / KV form whose
 // auto value is the trained context with room to spare.
+// What a wide chunk cap leaves free beside its plan (the int8 pass's resident slabs).
+inline constexpr size_t kWideSlabRoom = 4'000'000'000;
 uint32_t prefill_chunk_cap_that_fits(const model::ModelDesc& desc, bool mtp, size_t model_bytes,
                                      size_t device_bytes, size_t reserve_bytes, uint32_t max_len,
                                      const PrefillPath& path = {},

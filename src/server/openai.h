@@ -34,6 +34,9 @@ struct Request {
   std::vector<std::string> stop;
   bool return_token_ids = false;
   Sampling sampling;
+  // The body names presence_penalty / frequency_penalty (null is absent; 0 counts as named): the request's own, not
+  // the server's (with_loop_default).
+  bool names_presence = false, names_frequency = false;
   std::string model;
   // the OpenAI top-level `reasoning_effort` as sent (null when absent). Which models read it, and how, is
   // the chat format's (Kolibri-1 hands it to its template);
@@ -59,6 +62,18 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
 // before it, Sampling{}'s top_k 20 / top_p 0.95, which no served model's file left to the default).
 // Throws std::invalid_argument naming a field of the wrong type or range.
 Sampling generation_sampling(const nlohmann::json& generation_config);
+// vLLM's --override-generation-config: the JSON object's fields over a model's generation_config.json defaults
+// (temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty), each checked as a
+// request's field is; any other key is refused. A temperature samples (0: greedy); a request's own fields still win.
+Sampling override_generation(Sampling defaults, const nlohmann::json& overrides);
+// The request's sampling with the server-side penalties, each field layered on its own: the model's
+// generation_config.json, then the built-in loop default `loop_presence` (default_presence_penalty's, a sampled request
+// only), then --override-generation-config (`override_presence`: it names presence_penalty, whose value is in the
+// defaults and replaces the loop default; 0 turns it off), then the request's own fields. A presence or frequency
+// penalty the request does not name is the server's and exempts tool-call blocks (Sampling::presence_exempt /
+// frequency_exempt); one it names is its own, applied everywhere. repetition_penalty and frequency_penalty never
+// cancel the loop default. A greedy request gets no loop default: its ids stay the device argmax's.
+Sampling with_loop_default(const Request& r, float loop_presence, bool override_presence);
 // generation_config.json's `eos_token_id` - an integer or a non-empty list of integers (HF allows both); anything
 // else throws std::invalid_argument naming the key. (b70-serve's eos_ids, which used to hold this, calls it.)
 std::vector<uint32_t> generation_eos_ids(const nlohmann::json& generation_config);

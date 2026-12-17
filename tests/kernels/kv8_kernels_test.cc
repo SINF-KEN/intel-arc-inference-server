@@ -422,7 +422,7 @@ bool part_f(pf_harness::Dev& d) {
   l0::Kernel fk = fm.kernel("pf_flash_attn_kv8");
   l0::Kernel gk = gm.kernel("pf_attn_gate_kv8");
   fk.group_size(16 * 6);   // 6 sub-groups of 16, as pf_flash_attn
-  gk.group_size(256);
+  gk.group_size(kernels::kPfGateWg);
   bool ok = true;
   ok &= flash_case(d, fk, gk, 0, 64);
   ok &= flash_case(d, fk, gk, 777, 300);

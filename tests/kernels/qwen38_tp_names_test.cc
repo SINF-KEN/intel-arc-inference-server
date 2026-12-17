@@ -61,10 +61,12 @@ int main() {
       std::fprintf(stderr, "%s is listed as unbound (%s) but a tp list binds it\n", n.c_str(), why);
       ++bad;
     }
+  // the verify lists keep their rows pending (gdn_step_defer): no tp list binds a state slot build
+  for (const std::string& n : decode) CHECK(n.rfind("gdn_step_slots_", 0) != 0);
   CHECK_EQ(bad, 0);
   // A few names spelled out, so a change in a helper is seen here and not only as a missing file on the cards.
   for (const char* n : {"tp_cross_M1_K5120_G20_S2_X_R1", "tp_cross_M4_K5120_G20_S4_F_R0", "gdn_step_M1_GK8V24",
-                        "gdn_step_slots_M3_GK8V24", "gdn_step_slots_M8_N8_GK8V24", "attn_v2_M8_T8_Q12KV2_KV8",
+                        "gdn_step_defer_M3_GK8V24", "gdn_step_defer_M8_GK8V24", "attn_v2_M8_T8_Q12KV2_KV8",
                         "attn_verify_dpas_M8_T8_Q12KV2_SW2", "tp_argmax_M1_N124160_U123917_B124160",
                         "draft_prob_N124160_U123917", "prep_silu_mul_M1_I8704",
                         "attn_prep_M1_Q12KV2_MR_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_SW2_PG2048",

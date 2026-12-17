@@ -370,9 +370,9 @@ inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 // positions) is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The values written are unchanged.
 //
 // RUNS (with KV_PAGED, not BATCH_ROWS; undefined on every other command line): the list over several requests' runs in
-// one launch of the build at the list's rows (M). The segment table is two words after the other arguments (ctrl1..3,
-// pages1..3, then run_r0 and run_n): byte z of `run_r0` is request z's first row in the list, byte z of `run_n` its
-// rows; row m is the last run's whose first row is at or below it, at row m - run_r0[z] of its request - RoPE and the
+// one launch of the build at the list's rows (M). The segment table is two words after the other arguments (ctrl1..,
+// pages1.. - RUNS - 1 each, src/kernels/runs_table.h - then run_r0 and run_n): byte z of `run_r0` is request z's first
+// row in the list, byte z of `run_n` its rows; row m is the last run's whose first row is at or below it, at row m - run_r0[z] of its request - RoPE and the
 // K / V write at that request's pos + that row through its page table, its n_active and the run's rows the limit - and
 // at row m of the partials, attn_q and attn_gate. A work-group's code is the one-request kernel's, so every row is
 // bitwise its request's own launch.
@@ -395,15 +395,7 @@ inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 #error "attn_prep RUNS: the pool form (KV_PAGED), one row list"
 #endif
 #ifdef RUNS
-// row m's request in the segment table (header, RUNS)
-inline uint run_of(uint m, uint run_r0) {
-  uint z = 0;
-  for (uint i = 1; i < 4; ++i) {
-    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
-    if (r0 != 0 && m >= r0) z = i;
-  }
-  return z;
-}
+#include "runs_table.h"
 #endif
 __attribute__((reqd_work_group_size(WG_PREP, 1, 1)))
 __kernel void attn_prep(__global const uint* restrict ctrl,
@@ -419,10 +411,8 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
                         , __global const uint* restrict pages
 #endif
 #ifdef RUNS
-                        , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
-                        __global const uint* restrict ctrl3, __global const uint* restrict pages1,
-                        __global const uint* restrict pages2, __global const uint* restrict pages3,
-                        const uint run_r0, const uint run_n
+                        RUNS_PTRS(__global const uint* restrict, ctrl) RUNS_PTRS(__global const uint* restrict, pages)
+                        RUNS_TABLE_ARGS
 #endif
                         ) {
   const uint wg = get_group_id(0);
@@ -433,11 +423,10 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
 
 #ifdef RUNS
   const uint run_z = run_of(m, run_r0);   // the row's request and its row in its run (header, RUNS)
-  if (run_z == 1) ctrl = ctrl1, pages = pages1;
-  if (run_z == 2) ctrl = ctrl2, pages = pages2;
-  if (run_z == 3) ctrl = ctrl3, pages = pages3;
-  const uint mr = m - ((run_r0 >> (8 * run_z)) & 0xFFu);
-  uint n_act = min(ctrl[CTRL_NACT], (run_n >> (8 * run_z)) & 0xFFu);
+  RUN_PICK(ctrl, ctrl, run_z);
+  RUN_PICK(pages, pages, run_z);
+  const uint mr = m - RUN_BYTE(run_r0, run_z);
+  uint n_act = min(ctrl[CTRL_NACT], RUN_BYTE(run_n, run_z));
 #else
   const uint mr = m;            // the row's position past pos
   uint n_act = ctrl[CTRL_NACT];

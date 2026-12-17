@@ -744,9 +744,19 @@ PrefixSession::PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc
                                          engine.head_bytes());
   if (disk != nullptr) cache_->enable_disk(*disk);
   engine_.set_block_hook([this](uint32_t end, bool is_block_end) {
-    if (prompt_ != nullptr) store(*prompt_, end, is_block_end, end == head_at_);
+    if (prompt_ == nullptr) return;
+    store(*prompt_, end, is_block_end, end == head_at_);
+    // a cancelled request stops at this snapshot point, now stored; every engine's hook may throw (its Control says
+    // the chunks written, the work it submitted finishes first)
+    if (end < prefill_end_ && cancel_ != nullptr && *cancel_ && (*cancel_)()) {
+      cancelled_at_ = end;
+      throw Cancelled(end, 0);
+    }
   });
 }
+
+PrefixSession::Cancelled::Cancelled(uint32_t at, uint32_t restart)
+    : std::runtime_error("the prompt pass was cancelled at " + std::to_string(at) + " ids"), at(at), restart(restart) {}
 
 PrefixSession::~PrefixSession() {
   if (cache_) engine_.set_block_hook({});
@@ -791,7 +801,8 @@ void PrefixSession::fail() {
 }
 
 PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, bool split_last,
-                                           bool defer_prompt_end, const std::vector<uint32_t>* keys) {
+                                           bool defer_prompt_end, const std::function<bool()>& cancelled,
+                                           const std::vector<uint32_t>* keys) {
   Report r;
   const std::vector<uint32_t>& key = keys ? *keys : prompt;
   if (!cache_) {
@@ -831,10 +842,14 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
       prompt_ = &key;
       head_at_ = split_last ? 0 : end;
       defer_ = defer_prompt_end && !split_last;
+      cancel_ = &cancelled;
+      prefill_end_ = end;
+      cancelled_at_ = 0;
       cache_->hold_writes(true);
       engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
       cache_->hold_writes(false);
       defer_ = false;
+      cancel_ = nullptr;
       prompt_ = nullptr;
     }
     if (split_last) engine_.ingest({prompt.back()});
@@ -842,8 +857,11 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
   } catch (...) {
     prompt_ = nullptr;
     defer_ = false;
+    cancel_ = nullptr;
     deferred_.reset();
     cache_->release();
+    // the hook's stop, whatever an engine made of it on the way out
+    if (cancelled_at_ != 0) throw Cancelled(std::exchange(cancelled_at_, 0u), plan.restart);
     throw;
   }
   r.kind = plan.kind;

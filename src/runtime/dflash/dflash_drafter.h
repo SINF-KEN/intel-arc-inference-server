@@ -33,9 +33,10 @@ class DFlashDrafter final : public TapDrafter {
  public:
   // `head_rows`: the rows of the target head the draft list reads (vocab_size). `max_len`: the engine's (the RoPE rows). `max_k`: the deepest
   // block the engine verifies, 1 .. desc.max_k() (7 for DFlash 2's block of 8; `--spec-max`).
-  // `seqs`: the engine's sequence slots - beside several, the scratch holds the batched pass's rows.
+  // `seqs`: the engine's sequence slots - beside several, the scratch holds the batched pass's rows. `eight`: past
+  // four slots the scratch holds eight blocks (the split draft's one pass over a tp card's eight requests).
   DFlashDrafter(l0::Context& ctx, loader::DFlashWeights w, uint32_t head_rows, uint32_t max_len, uint32_t max_k,
-                uint32_t seqs = 1);
+                uint32_t seqs = 1, bool eight = false);
 
   // Captures the draft list against the engine's target model (embedding and head) and its Control block.
   // `e` must have been built with this drafter. Once. One draft list per engine slot, each over its slot's Control and session.
@@ -63,7 +64,8 @@ class DFlashDrafter final : public TapDrafter {
   void attach_sessions(l0::Context& ctx, const DFlashTarget& target, const std::vector<const l0::Mem*>& controls);
   // after attach_sessions, one card or pp: the batched draft over every request's Control (`controls`, the drafter's
   // device's; session s at s), the
-  // blocks packed into the block's rows (draft_rows_with). Once.
+  // blocks packed into the block's rows (draft_rows_with), and with the scratch at four blocks (`seqs` > 1, seqs_rows)
+  // the list of four blocks too. Once.
   void attach_rows(l0::Context& ctx, const DFlashTarget& target, const std::vector<const l0::Mem*>& controls);
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
                                    uint64_t seed) override;
@@ -85,7 +87,8 @@ class DFlashDrafter final : public TapDrafter {
                                    uint64_t seed) override;
   bool split() const override { return head_ != nullptr; }
   // after attach_split, beside several requests (add_turn_sessions): the batched draft's two lists - its layers' over
-  // the requests' Controls on the layers' card, its head's over theirs on the head's card (session s at s). Once.
+  // the requests' Controls on the layers' card, its head's over theirs on the head's card (session s at s) - at the
+  // block's rows, and with the scratch at four blocks at those too. Once.
   void attach_split_rows(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
                          const std::vector<const l0::Mem*>& layers_control,
                          const std::vector<const l0::Mem*>& head_control);
@@ -102,7 +105,13 @@ class DFlashDrafter final : public TapDrafter {
                        const std::function<void(l0::CmdList&)>& layers,
                        const std::function<void(l0::CmdList&)>& head) override;
   // beside several slots, the scratch's rows (the wide lists: rows projection at add_sessions, the draft at attach)
-  uint32_t draft_rows_max() const override { return b_.sessions.empty() ? kernels::dflash::kM : b_.draft_rows; }
+  // the eight-block list: when both session groups' runs need their four-block list (past 8 rows each), one pass of
+  // 64 rows takes the place of two of 32
+  bool draft_rows_one_pass(const std::vector<DraftRun>& runs) const override { return one_pass(by_group(runs)); }
+  // (a pass over both groups' runs, draft_rows_one_pass, takes more: the passes' price and packing stay per group)
+  uint32_t draft_rows_max() const override {
+    return b_.sessions.empty() ? kernels::dflash::kM : std::min(b_.draft_rows, kernels::dflash::kSeqsRows);
+  }
   const DFlashDraftOut& readback(uint32_t slot) override { return *b_.session(slot).readback(); }
   l0::Mem& rows_taps() override { return *b_.rows_taps; }
   std::shared_ptr<const loader::DeviceWeight> candidate_head2() const override {
@@ -142,7 +151,9 @@ class DFlashDrafter final : public TapDrafter {
 
  private:
   // the batched draft's row table (DFlashBuffers::seqs) for `runs`; true where it takes the kSeqsRows list
-  bool rows_table(uint32_t z0, const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at);
+  // `eight`: the eight-block list's table (every session's block, kSeqsRowsWide rows)
+  bool rows_table(uint32_t z0, const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
+                  bool eight = false);
   void check_rows(const std::vector<DraftRun>& runs);   // each run drafted its k
   loader::DFlashWeights w_;
   DFlashBuffers b_;
@@ -167,13 +178,20 @@ class DFlashDrafter final : public TapDrafter {
   // past kSeqs sessions (two cards' 8 requests) the batched lists bind two groups: seqs_draft_ / seqs_head_ sessions
   // 0 .. group1_ - 1, these group1_ .. sessions() - 1 (group1_ 0: one group)
   std::unique_ptr<CapturedStep> seqs_draft1_, seqs_head1_;
+  // and, at eight blocks (draft_rows kSeqsRowsWide), the split draft's one pair over every session
+  std::unique_ptr<CapturedStep> seqs_draft8_, seqs_head8_;
   uint32_t group1_ = 0;
+  // group g's batched list (`head`: a split draft's head list) at kM rows or (`wide`) at four blocks; throws where it
+  // is not built
+  CapturedStep& seqs_list(uint32_t g, bool wide, bool head) const;
   uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
+  bool one_pass(const std::array<std::vector<DraftRun>, 2>& g) const;
   // the runs of each group (a pass of either group alone)
   std::array<std::vector<DraftRun>, 2> by_group(const std::vector<DraftRun>& runs) const;
   std::unique_ptr<CapturedStep> rows_project_;   // the rows projection (several slots)
-  // the batched draft at four blocks and the rows projection at kSeqsRows rows (seqs_rows' forms).
-  std::unique_ptr<CapturedStep> seqs_draft_w_, rows_project_w_;
+  // the batched draft at four blocks and the rows projection at kSeqsRows rows (seqs_rows' forms); the split draft's
+  // head list and the second group's lists at four blocks
+  std::unique_ptr<CapturedStep> seqs_draft_w_, rows_project_w_, seqs_head_w_, seqs_draft1_w_, seqs_head1_w_;
   DFlashBuffers::Session ses() const { return const_cast<DFlashBuffers&>(b_).session(cur_); }
 };
 

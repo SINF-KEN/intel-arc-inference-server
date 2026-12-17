@@ -4,7 +4,10 @@
 //               form) on the same logits - every word of every route row (ids, order, weights, the shared gate, the
 //               two diagnostics) at C 2048 and 37; the rows: random, four-level logits (128-way ties), all equal,
 //               fifteen equal maxima across lanes and registers (the rank-9 / rank-10 boundary inside a tie), three
-//               live experts (the other slots p = 0 ties); the pad columns past the router's 528 are NaN
+//               live experts (the other slots p = 0 ties); the pad columns past the router's 528 are NaN.
+//               `--glue-against <dir>`: the _P route of another kernel dir against this build's at C 2048 / 4096 /
+//               8192, q4m's and Flash-Next's shapes, byte-equal plus this build's _P against its decode binary, the
+//               arms timed interleaved (A B A B ..., medians of 15 pairs; --same 1: the identical-binary row)
 //   2. gather   q4_pf_gather_routed + the _SHX gate||up (the shared expert's rows from x) against q4_pf_gather + the
 //               plain binary, after pf_moe_sort_mw over the routes of 1: every routed row of xg (the shared rows of
 //               the new xg stay poisoned) and every row of h up to the shared expert's last token - one card's 2560 x
@@ -26,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -113,14 +117,61 @@ struct Dev {
     std::sort(t.begin(), t.end());
     return t[t.size() / 2];
   }
+  // A and B timed in turn (A B, B A, A B ...: lists of 10 launches, three warm-up pairs, then `pairs` pairs); the
+  // medians in us a launch and the median of the pairs' B / A.
+  struct Pair {
+    double a, b, ratio;
+  };
+  Pair time_pair(const std::function<void(l0::CmdList&)>& add_a, const std::function<void(l0::CmdList&)>& add_b,
+                 int pairs = 15) {
+    l0::CmdList la = l0::CmdList::regular(ctx), lb = l0::CmdList::regular(ctx);
+    for (int i = 0; i < 10; ++i) {
+      add_a(la);
+      add_b(lb);
+    }
+    la.close();
+    lb.close();
+    const auto one = [&](l0::CmdList& l) {
+      const auto t0 = std::chrono::steady_clock::now();
+      q.execute(l, &f);
+      f.wait();
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10;
+    };
+    std::vector<double> ta, tb, tr;
+    for (int p = 0; p < 3 + pairs; ++p) {
+      double x, y;
+      if (p % 2 == 0) {
+        x = one(la);
+        y = one(lb);
+      } else {
+        y = one(lb);
+        x = one(la);
+      }
+      if (p < 3) continue;
+      ta.push_back(x);
+      tb.push_back(y);
+      tr.push_back(y / x);
+    }
+    const auto med = [](std::vector<double>& v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    return {med(ta), med(tb), med(tr)};
+  }
 };
 
 // One kernel of one binary, its group size set.
 struct K {
   l0::Module mod;
   l0::Kernel k;
-  K(Dev& d, const std::string& variant, const char* entry, uint32_t wg)
+  K(Dev& d, const std::string& variant, const char* entry, uint32_t wg)   // wg 0: the binary's required size
       : mod(d.ctx, kernels::path(variant)), k(mod, entry) {
+    if (wg == 0) {
+      ze_kernel_properties_t kp{};
+      kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+      zeKernelGetProperties(k.handle(), &kp);
+      wg = kp.requiredGroupSizeX;
+    }
     k.group_size(wg);
   }
   uint32_t spill() const {
@@ -172,6 +223,16 @@ std::vector<uint16_t> random_bf16(size_t n, float lo, float hi, uint32_t seed) {
 }
 uint32_t tmax_of(uint32_t C) { return (C * kK + kE * (kTm - 1)) / kTm + (C + kTm - 1) / kTm; }
 uint32_t items_of(uint32_t C) { return (C * kK + kE * (kMi - 1)) / kMi + (C + kMi - 1) / kMi; }
+
+std::vector<std::string> split_csv(const std::string& v, char c = ',') {
+  std::vector<std::string> out;
+  for (size_t a = 0, b; a <= v.size(); a = b + 1) {
+    b = v.find(c, a);
+    if (b == std::string::npos) b = v.size();
+    out.push_back(v.substr(a, b - a));
+  }
+  return out;
+}
 
 // ---- 1. the route ------------------------------------------------------------------------------------------------
 // Logits [kC][kLd] (the router GEMM's pitch: columns 0..511 the experts, 512 the shared gate, 513..527 zero, the rest
@@ -244,6 +305,98 @@ std::vector<uint32_t> route(Dev& d, bool timing) {
     time_pair(d, "q4_route C 2048 (256 lanes -> one sub-group)", [&](l0::CmdList& l) { l.launch(old.k, 1, kC); },
               [&](l0::CmdList& l) { l.launch(nw.k, 1, kC); });
   return d.read<uint32_t>(ra, size_t(kC) * kRw);
+}
+
+// ---- --glue-against --------------------------------------------------------------------------------------------
+// qwen4exp_pf_glue_test --glue-against <kernel dir> [--rows 2048,4096,8192] [--shapes q4m,fn] [--same 1]
+// The prefill's q4_route (_P<pitch>, the walk's binary) of another kernel directory (A: main's) against this build's
+// (B), no model load: at C rows for each shape set (q4m: Qwen4-35B-A3B's 256 experts top 8, pitch 512; fn: Flash-Next's
+// 512 top 10, pitch 768) every word of every route row (ids, order, weights, the shared gate, the two diagnostics)
+// byte-equal, and this build's _P against its own decode binary on the same logits (the prompt pass and decode route
+// identically). The two arms are then timed interleaved in one process (A B, B A ...: medians of 15 pairs after a
+// warm-up, as --moe-i8-against). --same 1 runs A with B's binary from this tree's kernel dir: the identical-binary
+// reading, 1.00 within 1 %.
+struct GlueOpts {
+  std::string a_dir;
+  bool same = false;
+};
+void glue_against(Dev& d, const GlueOpts& o, const qk::Q4Shapes& sh, uint32_t C) {
+  const uint32_t E = sh.experts, RN = qk::router_n(sh), P = kernels::pf_route_slab_pitch(RN);
+  std::mt19937 rng(77 + C);
+  std::uniform_real_distribution<float> u(-4.f, 4.f);
+  std::vector<float> lg(size_t(C) * P, std::numeric_limits<float>::quiet_NaN());
+  for (uint32_t m = 0; m < C; ++m) {
+    float* r = lg.data() + size_t(m) * P;
+    for (uint32_t e = 0; e < E; ++e) r[e] = u(rng);
+    switch (m % 8) {
+      case 4:   // four levels: 128-way ties
+        for (uint32_t e = 0; e < E; ++e) r[e] = 0.5f * float(rng() % 4);
+        break;
+      case 5:   // all equal
+        for (uint32_t e = 0; e < E; ++e) r[e] = 1.0f;
+        break;
+      case 6: {   // fifteen equal maxima over lanes and registers, a rotating set
+        const uint32_t s = m % 13;
+        for (uint32_t i = 0; i < 15; ++i) r[(s + 37 * i + 16 * (i % 3)) % E] = 6.0f;
+        break;
+      }
+      case 7:   // three live experts: the other slots are p = 0 ties
+        for (uint32_t e = 0; e < E; ++e) r[e] = -200.0f;
+        r[(m * 7) % E] = 5.0f;
+        r[(m * 7 + 100) % E] = 4.0f;
+        r[(m * 7 + 301) % E] = 5.0f;
+        break;
+      default:
+        break;
+    }
+    r[E] = u(rng);
+    for (uint32_t n = E + 1; n < RN; ++n) r[n] = 0.0f;
+  }
+  std::vector<float> compact(size_t(C) * RN);
+  for (uint32_t m = 0; m < C; ++m) std::copy_n(lg.begin() + size_t(m) * P, RN, compact.begin() + size_t(m) * RN);
+  const l0::Mem lp = d.up(lg), lc = d.up(compact), ra = d.filled(size_t(C) * kRw * 4, 0xDEADBEEFu),
+                rb = d.filled(size_t(C) * kRw * 4, 0xDEADBEEFu), rd = d.filled(size_t(C) * kRw * 4, 0xDEADBEEFu);
+  const std::string pv = qk::pf_route_gemm_variant(sh), dv = qk::route_variant(1, sh);
+  const std::string ap = o.same ? kernels::path(pv) : o.a_dir + "/" + pv + ".bin";
+  l0::Module ma(d.ctx, ap), mb(d.ctx, kernels::path(pv)), md(d.ctx, kernels::path(dv));
+  l0::Kernel ka(ma, "q4_route"), kb(mb, "q4_route"), kd(md, "q4_route");
+  ka.arg_ptr(0, lp.ptr());
+  ka.arg_ptr(1, ra.ptr());
+  kb.arg_ptr(0, lp.ptr());
+  kb.arg_ptr(1, rb.ptr());
+  kd.arg_ptr(0, lc.ptr());
+  kd.arg_ptr(1, rd.ptr());
+  for (l0::Kernel* k : {&ka, &kb, &kd}) {   // the walk launches by the kernel's own reqd_work_group_size
+    ze_kernel_properties_t pr{};
+    pr.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    zeKernelGetProperties(k->handle(), &pr);
+    k->group_size(pr.requiredGroupSizeX, pr.requiredGroupSizeY, pr.requiredGroupSizeZ);
+  }
+  d.run([&](l0::CmdList& l) { l.launch(ka, 1, C); });
+  d.run([&](l0::CmdList& l) { l.launch(kb, 1, C); });
+  d.run([&](l0::CmdList& l) { l.launch(kd, 1, C); });
+  const std::vector<uint32_t> a = d.read<uint32_t>(ra, size_t(C) * kRw), b = d.read<uint32_t>(rb, size_t(C) * kRw),
+                              dc = d.read<uint32_t>(rd, size_t(C) * kRw);
+  size_t bad = 0, bad_d = 0;
+  for (uint32_t m = 0; m < C; ++m) {
+    if (std::memcmp(&a[size_t(m) * kRw], &b[size_t(m) * kRw], kRw * 4) != 0) ++bad;
+    if (std::memcmp(&dc[size_t(m) * kRw], &b[size_t(m) * kRw], kRw * 4) != 0) ++bad_d;
+  }
+  CHECK_EQ(bad, size_t(0));
+  CHECK_EQ(bad_d, size_t(0));
+  const Dev::Pair p = d.time_pair([&](l0::CmdList& l) { l.launch(ka, 1, C); }, [&](l0::CmdList& l) { l.launch(kb, 1, C); });
+  std::printf("%s C %u: %zu rows differ from %s, %zu from decode's; q4_route %.1f -> %.1f us (%.3fx)\n", sh.name, C, bad,
+              o.same ? "itself (--same)" : "the against dir", bad_d, p.a, p.b, p.ratio);
+}
+
+int glue_against(Dev& d, const GlueOpts& o, const std::vector<uint32_t>& rows, const std::vector<std::string>& shapes) {
+  const auto want = [&](const char* n) { return std::find(shapes.begin(), shapes.end(), n) != shapes.end(); };
+  for (const uint32_t C : rows) {
+    if (want("q4m")) glue_against(d, o, qk::kQwen4Moe, C);
+    if (want("fn")) glue_against(d, o, qk::kFlashNext, C);
+  }
+  std::printf("qwen4exp_pf_glue_test --glue-against OK\n");
+  return 0;
 }
 
 // ---- 2. the gather and the gate||up ------------------------------------------------------------------------------
@@ -649,7 +802,9 @@ void moe_i8(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool 
     for (uint32_t j = 0; j < TK; ++j) routes[size_t(t) * moe_ref::kWords + moe_ref::kIds + j] = ids[j];
   }
   const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
-  const std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  while ((it.size() / 4) % qk::kPfMoeI8Wgm != 0)   // the scan pads NONE to a multiple of WGM (the i8 kernels pair items)
+    for (int w = 0; w < 4; ++w) it.push_back(pf_moe_ref::kNone);
   const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C), RT = T * kTm, rows = st.rows_used();
   const l0::Mem items = d.up(it), row_tok = d.up(st.row_tok), hdr = d.up(st.hdr);
   const l0::Mem x = d.up(random_bf16(size_t(C) * D, -1.0f, 1.0f, 43));
@@ -671,7 +826,8 @@ void moe_i8(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool 
   const bool aix = C >= kernels::pf_moe::kQ4AixMinRows && (tp ? qk::tp_pf_moe_gu_aix(qs) : qk::pf_moe_gu_aix(qs));
   const uint32_t wgn = tp ? qk::kTpPfGuWgN : kernels::pf_moe::kQ4WgN;
   const uint32_t aix_cols = tp ? qk::tp_pf_moe_gu_aix_cols(qs) : qk::pf_moe_gu_aix_cols(qs);
-  const uint32_t i8wgn = NG / 32 > 32 ? 20 : NG / 32;   // the binaries' WGN (src/kernels/CMakeLists.txt)
+  const uint32_t i8wgm = 1, i8wgn = qk::pf_moe_i8_gu_cols(E, NG) / 32;   // the gate||up's geometry (the walk's)
+  const uint32_t dnwgm = qk::kPfMoeI8Wgm, dnwgn = qk::kPfMoeI8DnCols / 32;   // the down's
   const std::string sfx = "_K" + std::to_string(D) + "_N" + std::to_string(NG) + "_TBL";
   K quant(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_quant", 64),
       gat(d, qk::pf_moe_variant(qs), "q4_pf_gather_routed", 64),
@@ -680,8 +836,9 @@ void moe_i8(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool 
          "pf_moe_q4gemm", aix ? aix_cols / 2 : wgn / 2),
       dn(d, tp ? qk::tp_pf_moe_dn_variant(true, qs) : kernels::pf_moe_q4gemm_variant(I, D, false, true), "pf_moe_q4gemm",
          128),
-      gb(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_gu", 16 * i8wgn), gc(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_gu", 16 * i8wgn),
-      dc(d, "pf_moe_i8dn_K" + std::to_string(I) + "_N" + std::to_string(D) + "_TBL", "pf_moe_i8_dn", 128);
+      gb(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_gu", 0),   // WGR row sub-groups a column block where it has them
+      gc(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_gu", 0),
+      dc(d, "pf_moe_i8dn_K" + std::to_string(I) + "_N" + std::to_string(D) + "_TBL", "pf_moe_i8_dn", 0);
   const auto args = [](K& k, std::initializer_list<const void*> a) {
     uint32_t i = 0;
     for (const void* p : a) k.k.arg_ptr(i++, p);
@@ -707,15 +864,17 @@ void moe_i8(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool 
     l.launch(gu.k, gx, n_it);
   };
   const auto a_dn = [&](l0::CmdList& l) { l.launch(dn.k, D / 256, n_it); };
+  const uint32_t i8y = (n_it + i8wgm - 1) / i8wgm;   // the gate||up's grid y: items / its WGM
+  const uint32_t dny = (n_it + dnwgm - 1) / dnwgm;   // the down's grid y: items / its WGM
   const auto b_gu = [&](l0::CmdList& l) {
     l.launch(quant.k, (C + 3) / 4);
-    l.launch(gb.k, NG / (32 * i8wgn), n_it);
+    l.launch(gb.k, NG / (32 * i8wgn), i8y);
   };
   const auto c_gu = [&](l0::CmdList& l) {
     l.launch(quant.k, (C + 3) / 4);
-    l.launch(gc.k, NG / (32 * i8wgn), n_it);
+    l.launch(gc.k, NG / (32 * i8wgn), i8y);
   };
-  const auto c_dn = [&](l0::CmdList& l) { l.launch(dc.k, D / 256, n_it); };
+  const auto c_dn = [&](l0::CmdList& l) { l.launch(dc.k, D / (32 * dnwgn), dny); };
   d.run([&](l0::CmdList& l) { a_gu(l); a_dn(l); });
   const std::vector<uint16_t> va = d.read<uint16_t>(ya, size_t(RT) * D);
   d.run([&](l0::CmdList& l) { b_gu(l); });
@@ -760,6 +919,183 @@ void moe_i8(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool 
   time_pair(d, "gate||up + down: A against C", [&](l0::CmdList& l) { a_gu(l); a_dn(l); },
             [&](l0::CmdList& l) { c_gu(l); c_dn(l); });
   std::printf("    pf_moe_i8_quant %8.1f us\n", d.time([&](l0::CmdList& l) { l.launch(quant.k, (C + 3) / 4); }));
+}
+
+// ---- --moe-i8-against -------------------------------------------------------------------------------------------
+// qwen4exp_pf_glue_test --moe-i8-against <kernel dir> [--rows 2048,4096,8192] [--shapes q4m,fn,q4m-tp,fn-tp]
+//     [--b-dir D] [--a-geom GWGMxGWGNxDWGMxDWGN] [--b-geom ...] [--same 1] [--check 0]
+// The int8 experts (pf_moe_i8.cl) of another kernel directory (A: main's binaries and grid geometry) against this
+// build's (B), no model load: at C rows, one card's and a tp card's shapes, the int8 h and scales (hq, hs), the bf16 h
+// and the down rows must be byte-equal over the sort's item list and over the same list without its last item (the
+// other parity of the count: a pair of items whose second is NONE), the quant's xq and xs byte-equal, and the quant,
+// the gate||up and the down are timed in turn
+// (A B, B A ...: medians of 15 pairs after a warm-up, the median pair's B / A). --b-dir takes B's binaries from
+// another directory where it has them (an ablation's), --a-geom / --b-geom set a grid geometry (the gate||up's and
+// the down's row and column sub-groups a work-group), --same runs A with B's, --check 0 skips the byte check. A is
+// this tree's own kernel dir with --same 1: the identical-binary reading, 1.00 within 1 %. The items are padded with
+// NONE to a multiple of kPfMoeI8Wgm as the scan does.
+// An arm's grid geometry: the gate||up's and the down's row sub-groups (WGM) and column sub-groups (WGN) a work-group.
+// The gate||up's work-group size is its binary's own (WGR row sub-groups an item where it has them).
+struct I8Geom {
+  uint32_t gwgm, gwgn, dwgm, dwgn;
+};
+struct I8Opts {
+  std::string a_dir, b_dir;   // b_dir empty: this tree's kernels
+  bool a_geom_set = false, b_geom_set = false, check = true, same = false;   // same: A runs B's geometry
+  I8Geom a_geom{}, b_geom{};
+};
+void moe_i8_against(Dev& d, const I8Opts& o, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool tp) {
+  const std::string& dir = o.a_dir;
+  if (tp) sh.inter = qk::tp_inter(qs);
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, I = sh.inter, NG = 2 * I, G = D / 64;
+  std::mt19937 rng(C);
+  std::vector<uint32_t> ids(E), routes(size_t(C) * moe_ref::kWords, 0);
+  std::iota(ids.begin(), ids.end(), 0u);
+  for (uint32_t t = 0; t < C; ++t) {
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (uint32_t j = 0; j < TK; ++j) routes[size_t(t) * moe_ref::kWords + moe_ref::kIds + j] = ids[j];
+  }
+  const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
+  std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  const uint32_t n_raw = uint32_t(it.size() / 4);
+  while ((it.size() / 4) % qk::kPfMoeI8Wgm != 0)
+    for (int w = 0; w < 4; ++w) it.push_back(pf_moe_ref::kNone);
+  const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C), RT = T * kTm;
+  const l0::Mem items = d.up(it), row_tok = d.up(st.row_tok);
+  const l0::Mem x = d.up(random_bf16(size_t(C) * D, -1.0f, 1.0f, 43));
+  const l0::Mem wgu = d.up(random_blocks(sh.gate_up_words() * (E + 1), 4097)),
+                wdn = d.up(random_blocks(sh.down_words() * (E + 1), 4098));
+  std::vector<uint64_t> rg(E), rd(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    rg[e] = reinterpret_cast<uint64_t>(wgu.as<uint32_t>() + size_t(e) * sh.gate_up_words());
+    rd[e] = reinterpret_cast<uint64_t>(wdn.as<uint32_t>() + size_t(e) * sh.down_words());
+  }
+  const l0::Mem tg = d.up(rg), td = d.up(rd);
+  const void* gsh = wgu.as<uint32_t>() + size_t(E) * sh.gate_up_words();
+  const void* dsh = wdn.as<uint32_t>() + size_t(E) * sh.down_words();
+  l0::Mem xq = d.filled(size_t(C) * (D + G * 4), 0u), h[2] = {d.filled(size_t(RT) * I * 2, 0u), d.filled(size_t(RT) * I * 2, 0u)},
+          hq[2] = {d.filled(size_t(RT) * I + size_t(RT) * (I / 64) * 4, 0u),
+                   d.filled(size_t(RT) * I + size_t(RT) * (I / 64) * 4, 0u)},
+          yc[2] = {d.filled(size_t(RT) * D * 2, 0u), d.filled(size_t(RT) * D * 2, 0u)};
+  void* xs = xq.as<uint8_t>() + size_t(C) * D;
+  void* hs[2] = {hq[0].as<uint8_t>() + size_t(RT) * I, hq[1].as<uint8_t>() + size_t(RT) * I};
+  const std::string gv = "pf_moe_i8gu_K" + std::to_string(D) + "_N" + std::to_string(NG) + "_TBL";
+  const std::string dv = "pf_moe_i8dn_K" + std::to_string(I) + "_N" + std::to_string(D) + "_TBL";
+  // main's geometry (A: the gate||up's columns a work-group as this build's, the down two items of 32 columns a
+  // work-group); this build's (B): qwen4exp_kernels.h's and src/kernels/CMakeLists.txt's
+  const I8Geom g1{1u, qk::pf_moe_i8_gu_cols(E, NG) / 32, 2u, 1u},
+               g2{1u, qk::pf_moe_i8_gu_cols(E, NG) / 32, qk::kPfMoeI8Wgm, qk::kPfMoeI8DnCols / 32};
+  const I8Geom gb = o.b_geom_set ? o.b_geom : g2;
+  const I8Geom ga = o.same ? gb : o.a_geom_set ? o.a_geom : g1;
+  const auto bin = [&](const std::string& v, const std::string& from) {   // another dir's binary where it has one
+    const std::string f = from + "/" + v + ".bin";
+    return from.empty() || !std::ifstream(f).good() ? kernels::path(v) : f;
+  };
+  l0::Module ma(d.ctx, dir + "/" + gv + ".bin"), mb(d.ctx, bin(gv, o.b_dir));
+  l0::Module da(d.ctx, dir + "/" + dv + ".bin"), db(d.ctx, bin(dv, o.b_dir));
+  l0::Module qm(d.ctx, kernels::path(gv));
+  l0::Kernel qb(qm, "pf_moe_i8_quant");
+  qb.group_size(64);
+  qb.arg_ptr(0, x.ptr()); qb.arg_ptr(1, xq.ptr()); qb.arg_ptr(2, xs); qb.arg(3, C);
+  // the against dir's quant into its own xq/xs, to compare its bytes with this build's (under --same both arms run
+  // this build's binary into the same buffer: the identical-binary timing row)
+  l0::Mem xqa = d.filled(size_t(C) * (D + G * 4), 0u);
+  void* xsa = xqa.as<uint8_t>() + size_t(C) * D;
+  l0::Module qma(d.ctx, o.same ? kernels::path(gv) : dir + "/" + gv + ".bin");
+  l0::Kernel qa(qma, "pf_moe_i8_quant");
+  qa.group_size(64);
+  qa.arg_ptr(0, x.ptr());
+  qa.arg_ptr(1, o.same ? xq.ptr() : xqa.ptr());
+  qa.arg_ptr(2, o.same ? xs : xsa);
+  qa.arg(3, C);
+  // arm 0 the against dir, arm 1 this build
+  struct Arm {
+    std::vector<l0::Kernel> gu;   // [0] int8 h, [1] bf16 h
+    l0::Kernel dn;
+    uint32_t gx, gy, dx, dy;
+  };
+  std::vector<Arm> arms;
+  for (int a = 0; a < 2; ++a) {
+    l0::Module& gm = a == 0 ? ma : mb;
+    l0::Module& dm = a == 0 ? da : db;
+    const I8Geom& g = a == 0 ? ga : gb;
+    const uint32_t gwgm = g.gwgm, gwgn = g.gwgn, dwgm = g.dwgm, dwgn = g.dwgn;
+    Arm ar{{}, l0::Kernel(dm, "pf_moe_i8_dn"), NG / (32 * gwgn), (n_it + gwgm - 1) / gwgm, D / (32 * dwgn),
+           (n_it + dwgm - 1) / dwgm};
+    for (uint32_t f = 0; f < 2; ++f) {
+      ar.gu.emplace_back(gm, "pf_moe_i8_gu");
+      l0::Kernel& k = ar.gu.back();
+      ze_kernel_properties_t kp{};
+      kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+      zeKernelGetProperties(k.handle(), &kp);
+      k.group_size(kp.requiredGroupSizeX);
+      k.arg_ptr(0, items.ptr()); k.arg_ptr(1, xq.ptr()); k.arg_ptr(2, xs); k.arg_ptr(3, tg.ptr());
+      k.arg_ptr(4, gsh); k.arg_ptr(5, h[a].ptr()); k.arg_ptr(6, hq[a].ptr()); k.arg_ptr(7, hs[a]);
+      k.arg_ptr(8, row_tok.ptr()); k.arg(9, f == 0 ? 0u : 2u);   // int8 h, then bf16 h
+      k.arg_ptr(10, d.sig());
+      k.indirect_host();
+    }
+    {   // the down's binary's own work-group size (WGR row sub-groups an item where it has them)
+      ze_kernel_properties_t kp{};
+      kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+      zeKernelGetProperties(ar.dn.handle(), &kp);
+      ar.dn.group_size(kp.requiredGroupSizeX);
+    }
+    ar.dn.arg_ptr(0, items.ptr()); ar.dn.arg_ptr(1, hq[a].ptr()); ar.dn.arg_ptr(2, hs[a]);
+    ar.dn.arg_ptr(3, td.ptr()); ar.dn.arg_ptr(4, dsh); ar.dn.arg_ptr(5, yc[a].ptr());
+    ar.dn.indirect_host();
+    arms.push_back(std::move(ar));
+  }
+  d.run([&](l0::CmdList& l) { l.launch(qb, (C + 3) / 4); });
+  d.run([&](l0::CmdList& l) { l.launch(qa, (C + 3) / 4); });
+  const auto cmp = [&](const l0::Mem& x, const l0::Mem& y) {
+    const std::vector<uint8_t> p = d.read<uint8_t>(x, x.size()), q = d.read<uint8_t>(y, y.size());
+    size_t n = 0;
+    for (size_t i = 0; i < p.size(); ++i) n += p[i] != q[i];
+    return n;
+  };
+  // both arms over the item list as the sort writes it, then over the list without its last item (the other
+  // parity: a pair whose second item is NONE - the tail of an odd count - reads no table row)
+  size_t differ = 0;
+  for (int v = 0; v < 2; ++v) {
+    if (v == 1) {
+      for (int w = 0; w < 4; ++w) it[4 * (n_raw - 1) + w] = pf_moe_ref::kNone;
+      d.imm.copy(items.ptr(), it.data(), it.size() * sizeof(uint32_t));
+    }
+    for (int a = 0; a < 2; ++a)
+      for (uint32_t f = 0; f < 2; ++f)
+        d.run([&](l0::CmdList& l) {
+          l.launch(arms[a].gu[f], arms[a].gx, arms[a].gy);
+          if (f == 0) l.launch(arms[a].dn, arms[a].dx, arms[a].dy);
+        });
+    differ += cmp(hq[0], hq[1]) + cmp(h[0], h[1]) + cmp(yc[0], yc[1]);   // hq and hs (hs at its tail)
+  }
+  const size_t qdiffer = o.same ? size_t(0) : cmp(xq, xqa);   // xq and xs (xs at its tail): the quant's bytes
+  if (o.check) {
+    CHECK_EQ(differ, size_t(0));
+    CHECK_EQ(qdiffer, size_t(0));
+  }
+  const Dev::Pair pq = d.time_pair([&](l0::CmdList& l) { l.launch(qa, (C + 3) / 4); },
+                                  [&](l0::CmdList& l) { l.launch(qb, (C + 3) / 4); });
+  const Dev::Pair pg = d.time_pair([&](l0::CmdList& l) { l.launch(arms[0].gu[0], arms[0].gx, arms[0].gy); },
+                                   [&](l0::CmdList& l) { l.launch(arms[1].gu[0], arms[1].gx, arms[1].gy); });
+  const Dev::Pair pd = d.time_pair([&](l0::CmdList& l) { l.launch(arms[0].dn, arms[0].dx, arms[0].dy); },
+                                   [&](l0::CmdList& l) { l.launch(arms[1].dn, arms[1].dx, arms[1].dy); });
+  std::printf("%s%s C %u (%u items): %zu bytes differ (hq+hs, h, down, both parities), %zu (quant xq+xs); quant %.1f -> %.1f us "
+              "(%.3fx); gate||up %.1f -> %.1f us (%.3fx), down %.1f -> %.1f us (%.3fx)\n",
+              qs.name, tp ? " tp card" : "", C, n_raw, differ, qdiffer, pq.a, pq.b, pq.ratio, pg.a, pg.b, pg.ratio, pd.a,
+              pd.b, pd.ratio);
+}
+
+int moe_i8_against(Dev& d, const I8Opts& o, const std::vector<uint32_t>& rows, const std::vector<std::string>& shapes) {
+  const auto want = [&](const char* n) { return std::find(shapes.begin(), shapes.end(), n) != shapes.end(); };
+  for (const bool tp : {false, true})
+    for (const uint32_t C : rows) {
+      if (want(tp ? "q4m-tp" : "q4m")) moe_i8_against(d, o, moe_ref::e256_shape(), qk::kQwen4Moe, C, tp);
+      if (want(tp ? "fn-tp" : "fn")) moe_i8_against(d, o, {kE, kK, kD, qk::kInter, kRn}, qk::kFlashNext, C, tp);
+    }
+  std::printf("qwen4exp_pf_glue_test --moe-i8-against OK\n");
+  return 0;
 }
 
 // ---- --tp-aix ---------------------------------------------------------------------------------------------------
@@ -974,7 +1310,7 @@ void gate_fold(Dev& d, const qk::Q4Shapes& sh, bool tp, bool kv8, uint32_t C, bo
   const l0::Mem o = d.up(of), part = d.up(pf), sgn = d.up(runtime::prefill::int8_signs(kw));
   l0::Mem y = d.filled(size_t(C) * kw * 2, 0u), xa = d.filled(size_t(C) * kw, 0u), sa = d.filled(size_t(C) * 4, 0u),
           xb = d.filled(size_t(C) * kw, 0u), sb = d.filled(size_t(C) * 4, 0u);
-  K gate(d, gv, kv8 ? "pf_attn_gate_kv8" : "pf_attn_gate", 256),
+  K gate(d, gv, kv8 ? "pf_attn_gate_kv8" : "pf_attn_gate", kv8 ? kernels::kPfGateWg : 256u),
       quant(d, kernels::pf_quant_had_variant(kw), "pf_quant_had", 16 * nblk),
       had(d, gv, kv8 ? "pf_attn_gate_kv8_had" : "pf_attn_gate_had", 16 * nblk);
   gate.k.arg_ptr(0, o.ptr());
@@ -1072,6 +1408,46 @@ int main(int argc, char** argv) {
       }
     std::printf("qwen4exp_pf_glue_test --moe-i8 OK\n");
     return 0;
+  }
+  if (argc > 2 && std::string(argv[1]) == "--glue-against") {
+    GlueOpts o;
+    o.a_dir = argv[2];
+    std::vector<uint32_t> rows = {2048, 4096, 8192};
+    std::vector<std::string> shapes = {"q4m", "fn"};
+    for (int i = 3; i + 1 < argc; i += 2) {
+      const std::string k = argv[i], v = argv[i + 1];
+      if (k == "--rows") {
+        rows.clear();
+        for (const std::string& r : split_csv(v)) rows.push_back(uint32_t(std::stoul(r)));
+      } else if (k == "--shapes") shapes = split_csv(v);
+      else if (k == "--same") o.same = v != "0";
+    }
+    return glue_against(d, o, rows, shapes);
+  }
+  if (argc > 2 && std::string(argv[1]) == "--moe-i8-against") {
+    const auto split = [](const std::string& v, char c = ',') { return split_csv(v, c); };
+    const auto geom = [&](const std::string& v) {   // "1x20x1x8": gate||up WGM x WGN, down WGM x WGN
+      const std::vector<std::string> p = split(v, 'x');
+      return I8Geom{uint32_t(std::stoul(p[0])), uint32_t(std::stoul(p[1])), uint32_t(std::stoul(p[2])),
+                    uint32_t(std::stoul(p[3]))};
+    };
+    I8Opts o;
+    o.a_dir = argv[2];
+    std::vector<uint32_t> rows = {2048, 4096, 8192};
+    std::vector<std::string> shapes = {"q4m", "fn", "q4m-tp", "fn-tp"};
+    for (int i = 3; i + 1 < argc; i += 2) {
+      const std::string k = argv[i], v = argv[i + 1];
+      if (k == "--rows") {
+        rows.clear();
+        for (const std::string& r : split(v)) rows.push_back(uint32_t(std::stoul(r)));
+      } else if (k == "--shapes") shapes = split(v);
+      else if (k == "--b-dir") o.b_dir = v;
+      else if (k == "--a-geom") o.a_geom = geom(v), o.a_geom_set = true;
+      else if (k == "--b-geom") o.b_geom = geom(v), o.b_geom_set = true;
+      else if (k == "--check") o.check = v != "0";
+      else if (k == "--same") o.same = v != "0";
+    }
+    return moe_i8_against(d, o, rows, shapes);
   }
   const std::vector<uint32_t> routes = route(d, timing);
   const l0::Mem rt = d.up(routes), x = d.up(random_bf16(size_t(kC) * kD, -0.5f, 0.5f, 600));

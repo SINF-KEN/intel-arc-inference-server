@@ -3,11 +3,15 @@
 // StateMockEngine). Every sequence runs against two servers, the cache on and the cache
 // off (--prefix-cache-gb 0, today's reset() + full prefill); the responses must be equal,
 // and the cached run's `cached_tokens` must be what the plan says.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <httplib.h>
@@ -187,6 +191,35 @@ void test_failure() {
               " continues (Review Focus 3) OK\n", r2.cached);
 }
 
+// A client that hangs up during its prompt pass stops it at the next snapshot point (every 4 ids here), not at the
+// prompt's end: the same request again restores from the last block the pass stored and answers as a server with no
+// cache does, and the request after it runs normally.
+void test_hang_up_mid_prompt() {
+  Pair t;
+  const json conv = json::array({msg("system", words("sys", 60)), msg("user", "a long question")});
+  std::atomic<bool> hung_up{false};
+  t.on.engine.on_prefill_id = [&](uint32_t pos) {
+    if (pos != 10 || hung_up) return;
+    while (!hung_up) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the client's close reaches the server's socket
+  };
+  {
+    httplib::Client client("127.0.0.1", t.on.server->bound_port());
+    client.set_read_timeout(0, 200 * 1000);
+    const json body = {{"model", "mock-model"}, {"messages", conv}, {"max_tokens", 5},
+                       {"chat_template_kwargs", {{"enable_thinking", false}}}};
+    CHECK(!client.Post("/v1/chat/completions", body.dump(), "application/json"));
+  }   // the connection closed
+  hung_up = true;
+  const auto again = t.both(conv, 5);   // waits for the cancelled request's turn to end
+  CHECK_EQ(again.cached, 12u);          // the pass stopped at 12: its snapshot there is the deepest stored
+  CHECK(again.prompt_ids.size() > 40);
+  const auto next = t.both(json::array({msg("user", "a short one")}), 5);
+  CHECK_EQ(next.status, 200);
+  std::printf("hang-up mid-prompt: the pass stopped at 12 of %zu ids, the retry restores there and answers as the "
+              "cold server OK\n", again.prompt_ids.size());
+}
+
 void test_sampling() {
   // the stored state is the prefill's, the request-end snapshot covers
   // the ids actually generated (sampled), not the argmax.
@@ -303,6 +336,31 @@ void test_small_budget() {
   std::printf("small budget: 4 turns under a 96-byte budget agree with the cold server OK\n");
 }
 
+// Thinking budget 0 without the split: the close is fed before the first id, after the prompt-end hook whose snapshot
+// stores its state and KV only after the first id is out. That snapshot must still hold the state at the prompt's end -
+// a prompt that continues the first one restores there and answers as the cold server does, which it could not if the
+// stored state had already read the close.
+void test_budget_zero_unsplit() {
+  Fixture on(size_t(1) << 20, /*split=*/false), off(0, false);
+  on.tmpl.think_tag = off.tmpl.think_tag = true;
+  const json think = {{"chat_template_kwargs", {{"enable_thinking", true}}}, {"reasoning_budget_tokens", 0}};
+  const auto a1 = on.chat(json::array({msg("user", "hi")}), 9, think);
+  const auto b1 = off.chat(json::array({msg("user", "hi")}), 9, think);
+  CHECK_EQ(a1.status, 200);
+  const std::vector<uint32_t> close = on.tok.encode("\n</think>\n\n");
+  CHECK(a1.out_ids.size() > close.size() && std::equal(close.begin(), close.end(), a1.out_ids.begin()));
+  CHECK(a1.out_ids == b1.out_ids);
+  // the first prompt's ids, then more: its prompt-end snapshot is the deepest restore point
+  const json conv = json::array({msg("user", "hi\nassistant:\n<think>\n more")});
+  const auto a2 = on.chat(conv, 9, think);
+  const auto b2 = off.chat(conv, 9, think);
+  CHECK(std::equal(a1.prompt_ids.begin(), a1.prompt_ids.end(), a2.prompt_ids.begin()));
+  CHECK_EQ(a2.cached, uint32_t(a1.prompt_ids.size()));
+  CHECK(a2.out_ids == b2.out_ids);
+  std::printf("thinking budget 0 without the split: the next prompt restores at %u, the reply a cache-off server's OK\n",
+              a2.cached);
+}
+
 // A restarted server (a new Server over the same disk directory) restores turn 2 of a conversation from the files its
 // first life wrote, and answers as a server with no cache does. `late_kv`: the first life's engine lands the block
 // hooks' KV copies only as its prefill returns, so a file written before then would hold bytes that never were KV, and
@@ -343,12 +401,14 @@ void test_disk_restart(bool late_kv) {
 int main() {
   test_conversation();
   test_failure();
+  test_hang_up_mid_prompt();
   test_sampling();
   test_same_prompt();
   test_history_drops_last_id();
   test_completions_unsplit();
   test_chat_unsplit();
   test_small_budget();
+  test_budget_zero_unsplit();
   test_disk_restart(false);
   test_disk_restart(true);
   std::printf("prefix_server_test OK\n");

@@ -442,7 +442,7 @@ void prompt_readers(Dev& dv) {
         worst_sparse = std::min(worst_sparse, cosine(want.data(), o.data() + (size_t(h) * kC + m) * HD, HD));
       }
     if (cs.pos == 4096) {   // the gate over the sparse O: un-rotation first
-      dv.go(qk::kv8_variant(qk::pf_gate_q4_variant()), "pf_attn_gate_kv8", 256, QH, cs.C, 1,
+      dv.go(qk::kv8_variant(qk::pf_gate_q4_variant()), "pf_attn_gate_kv8", kernels::kPfGateWg, QH, cs.C, 1,
             {O, dgate, out, uint32_t(kC * HD)});
       const std::vector<uint16_t> gt = dv.rd<uint16_t>(out, size_t(cs.C) * QN);
       for (uint32_t m = r0; m < cs.C; ++m)
@@ -697,7 +697,7 @@ int prep_against(Dev& dv, const std::string& dir) {
         const l0::Mem* x = &o[size_t(a) * kOut];
         const uint32_t wg = 0;   // each tree's own
         switch (kind) {
-          case kGate: ks.push_back(bound(m, "pf_attn_gate_kv8", 256, {ob, pb, x[0], C * HD})); break;
+          case kGate: ks.push_back(bound(m, "pf_attn_gate_kv8", wg, {ob, pb, x[0], C * HD})); break;
           case kKv8: ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]})); break;
           case kI8s:
             ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));

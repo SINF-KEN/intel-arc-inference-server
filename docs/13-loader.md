@@ -45,7 +45,7 @@ config parser and `LinearSrc::classify`, all described below.
 | `load_kolibri1` | Kolibri-1 | `kolibri1_*` |
 | `load_qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (see the section near the end) | `qwen4exp_*` |
 | `load_drafter` | the DFlash 2 and DSpine draft models: the bf16 original, quantised to int8 at load, or our packed int4 export, loaded as shipped | `dflash_*`, `nvfp4.h` |
-| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B: its text model's bf16 tensors, and our W8A8 export (`d1-w8a8.safetensors`, its format, version, checkpoint revision and layer types checked) | `lfm3_loader.*` |
+| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B and d1-2B: the text model's bf16 tensors, and our W8A8 export of each (`d1-w8a8.safetensors`, its format, version, layer types and source checkpoint - repo and revision - checked, so one model's export is refused for the other) | `lfm3_loader.*` |
 
 ### Three forms of Qwen3.8's output head
 

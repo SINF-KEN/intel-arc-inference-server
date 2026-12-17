@@ -402,7 +402,7 @@ void test_deal_by_cost() {
 
 // Qwen4's steps of several requests beside the drafter (runtime::qwen4exp's row lists): the static depth by requests,
 // the price of the lists that run - one card's 8- and 16-row lists, tp's second row group past 4 requests a list after
-// the first's - and the deal over them, one card at 1..4 requests and tp at 1..8 (8 requests' slots, requests 0..N-1
+// the first's, or the 32-row list over both - and the deal over them, one card at 1..4 requests and tp at 1..8 (8 requests' slots, requests 0..N-1
 // decoding). One request is its own round (its own verify and draft pass), as alone.
 void test_qwen4_rows_price() {
   namespace rq = runtime::qwen4exp;
@@ -435,6 +435,11 @@ void test_qwen4_rows_price() {
   CHECK_NEAR(price1({1, 1, 1, 1}), one.list16[2] + one.pass, 1e-12);
   CHECK_NEAR(price1({0, 0, 0, 0}), one.list16[2], 1e-12);
   CHECK(price1({7, 3, 3, 3}) == inf);
+  // the int4 drafter's pass of four blocks (32 rows): every run in one pass, priced pass32 past 8 rows
+  const auto pass32 = [&](const std::vector<uint32_t>& k) { return rq::rows_group_price(one, k, true, true, 32); };
+  CHECK_NEAR(pass32({3, 3, 3, 3}), one.list16[2] + one.pass32, 1e-12);
+  CHECK_NEAR(pass32({7, 3}), one.list16[0] + one.pass32, 1e-12);
+  CHECK_NEAR(pass32({1, 1, 1}), one.list16[1] + one.pass, 1e-12);
   // the deal: two at 0.7 keep the 8-row list, at 0.8 pay for the 16; three give the 8 rows to the likeliest; four K 3
   CHECK((server::deal_by_cost({0.7, 0.7}, {7, 7}, 16, price1) == std::vector<uint32_t>{3, 3}));
   CHECK((server::deal_by_cost({0.8, 0.8}, {7, 7}, 16, price1) == std::vector<uint32_t>{7, 7}));
@@ -502,8 +507,23 @@ void test_qwen4_rows_price() {
   CHECK((deal_tp(first(6), 0.8) == std::vector<uint32_t>{3, 3, 3, 3, 3, 3}));
   CHECK((deal_tp(first(8), 0.95) == k3));
   CHECK((deal_tp({0, 1, 4, 5}, 0.95) == std::vector<uint32_t>{7, 7, 7, 7}));
-  std::print("Qwen4 row lists: depth by requests one card 1..4 and tp 1..8, the 8-, 16-row lists and tp's second group "
-             "priced, one request its own round OK\n");
+  // a step over both groups where the 32-row list is built: the list at its count stepping, K 3 each at most, the
+  // drafter's passes after it; 8 requests K 3 each
+  const auto price32 = [&](const std::vector<uint32_t>& k) { return rq::rows_list32_price(tp, k, cap); };
+  for (uint32_t n = 2; n <= 8; ++n) {
+    CHECK_NEAR(price32(std::vector<uint32_t>(n, 3)), tp.list32[n - 2] + (n + 1) / 2 * tp.pass, 1e-12);   // 4-row blocks
+    CHECK_NEAR(price32(std::vector<uint32_t>(n, 1)), tp.list32[n - 2] + (n + 3) / 4 * tp.pass, 1e-12);   // 2-row blocks
+    CHECK_NEAR(price32(std::vector<uint32_t>(n, 0)), tp.list32[n - 2], 1e-12);
+    std::vector<uint32_t> deep(n, 3);
+    deep[n - 1] = 4;
+    CHECK(price32(deep) == inf);
+  }
+  CHECK(price32({3}) == inf);
+  CHECK(price32(std::vector<uint32_t>(9, 3)) == inf);
+  CHECK(price32(k3) < price_tp(first(8), k3));   // the 32-row list against the two groups' lists
+  CHECK((server::deal_by_cost(std::vector<double>(8, 0.95), std::vector<uint32_t>(8, 3), 32, price32) == k3));
+  std::print("Qwen4 row lists: depth by requests one card 1..4 and tp 1..8, the 8-, 16-row lists, tp's second group "
+             "and its 32-row list priced, one request its own round OK\n");
 }
 
 // The round costs the server measures (LiveCost): the prior until a round is timed, a load-time seed in plain steps of

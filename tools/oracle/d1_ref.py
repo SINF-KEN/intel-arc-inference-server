@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""CPU reference for LiquidAI d1-Omni-2B, text model only (`model.language_model.*`).
+"""CPU reference for LiquidAI d1-Omni-2B and d1-2B, text model only (`model.language_model.*`).
 
     python -m tools.oracle.d1_ref facts SNAPSHOT
     python -m tools.oracle.d1_ref run SNAPSHOT --request REQ.json --out NAME.d1.safetensors [--dtype bf16|fp32]
@@ -11,18 +11,22 @@ d1 decodes nothing: one forward pass a request, answers read at the slot rows. A
 own host code from the pinned revision, imported from the Hugging Face cache (`d1_package`); only the backbone's
 forward is ours (`D1Text.forward`), restated op by op from the vendored LFM3 classes and d1's attention function
 with every rounding point of theirs. `test_d1_ref.py` holds it bitwise to the vendored classes on a tiny LFM3.
+The model - its repository, pinned revision and code - is the one the snapshot's config.json `model_type` names
+(`MODELS`, `model_of`): the two checkpoints share the text model, d1's runner code and the LFM3 classes, and differ
+in their media parts, tokenizer, chat template and calibration.
 
 `run` writes NAME.d1.safetensors - per sequence `seq.N.ids`, `seq.N.question` (each token's question, -1 on the
 state), `seq.N.state_len`, `seq.N.state_hidden` (the state rows' final hidden); per slot, in the runner's order,
 `slot.seq`, `slot.pos`, `slot.code` (1: read through the LM head, 0: a pointer read), `slot.hidden`, and for the
 code slots `slot.lse` (the fp32 logsumexp over the vocabulary of the head's logits) and the logits at the ids the
-readout asks (`slot.ids` / `slot.logits`, `slot.ids_offsets` a code slot's run) - and NAME.d1.json: the request, each
-slot's question and kind, and the runner's calibrated answers.
+readout asks (`slot.ids` / `slot.logits`, `slot.ids_offsets` a code slot's run), the revision (and, for d1-2B, the
+repository) as metadata - and NAME.d1.json: the request, each slot's question and kind, and the runner's calibrated
+answers.
 
 `hfcheck` loads the checkpoint through its own class (`AutoModel.from_pretrained(trust_remote_code=True)`: the
-vendored LFM3-Omni with d1's attention and convolution) and answers the request with d1's `system_one`, then with
-this reference: the slot log-probabilities compared bit for bit, the pointer logits likewise, the answers for
-equality.
+vendored LFM3-Omni or LFM3-VL with d1's attention and convolution) and answers the request with d1's `system_one`,
+then with this reference: the slot log-probabilities compared bit for bit, the pointer logits likewise, the answers
+for equality.
 
 Off a GPU d1 runs the short convolution as torch's `F.conv1d` (`lfm3.lfm3_conv`), not the GPU kernel's taps summed
 in order (`integrations_lfm3._prefill`, `depthwise.shifted_sum` on ROCm); the two differ in the last bf16 bit, so
@@ -37,50 +41,74 @@ from pathlib import Path
 import sys
 import time
 import types
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-REPO = "LiquidAI/d1-Omni-2B"
-REVISION = "a0b7ef8eb06a45718a171cf08ac774a5d34432b8"
+
+class Model(NamedTuple):
+    name: str
+    repo: str
+    revision: str
+    package: str   # the module name the pinned d1 package is imported under
+    native: str    # its LFM3 classes' registration module (imports the picture processor, torchvision and pillow)
+
+
+MODELS = {  # config.json model_type -> the checkpoint
+    "lfm3_omni": Model("d1-Omni-2B", "LiquidAI/d1-Omni-2B", "a0b7ef8eb06a45718a171cf08ac774a5d34432b8", "d1_omni",
+                       "native_lfm3_omni"),
+    "lfm3_vl": Model("d1-2B", "LiquidAI/d1-2B", "8d1a2371d74692795ed438fef5c425f2978c80f0", "d1_2b", "native_lfm3_vl"),
+}
 TRANSFORMERS = "5.19.0"
 ROOT = "model.language_model."
 SKIPPED = ("model.vision_tower.", "model.multi_modal_projector.", "model.audio_encoder.", "model.audio_projector.",
            "model.codebook_embedding.", "model.depth_decoder.")
-PACKAGE = "d1_omni"   # the module name the pinned d1 package is imported under
 CHUNK = 4096          # queries a full layer attends at once off a GPU (d1's `attention.CHUNK`)
 DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32}
 
 
-def d1_code():
+def model_of(snapshot):
+    """The d1 checkpoint a snapshot holds, by its config.json `model_type`."""
+    kind = json.loads((Path(snapshot) / "config.json").read_text()).get("model_type")
+    if kind not in MODELS:
+        raise SystemExit(f"{snapshot}: model_type {kind!r} is not a d1 checkpoint's "
+                         f"({', '.join(f'{k}: {m.name}' for k, m in MODELS.items())})")
+    return MODELS[kind]
+
+
+def d1_code(model):
     """The pinned revision's code, tokenizer and calibration: the Hugging Face cache's copy (fetched without the
     weights when missing)."""
     from huggingface_hub import snapshot_download
 
     files = ["*.py", "*.json", "*.jinja"]
     try:
-        return Path(snapshot_download(REPO, revision=REVISION, allow_patterns=files, local_files_only=True))
+        return Path(snapshot_download(model.repo, revision=model.revision, allow_patterns=files,
+                                      local_files_only=True))
     except Exception:
-        return Path(snapshot_download(REPO, revision=REVISION, allow_patterns=files))
+        return Path(snapshot_download(model.repo, revision=model.revision, allow_patterns=files))
 
 
-def d1_package():
-    """d1's package from the pinned snapshot, read in place (no bytecode written into the cache)."""
+def d1_package(model):
+    """d1's package from `model`'s pinned snapshot, read in place (no bytecode written into the cache); `.model` is
+    `model`."""
     import transformers
 
     if transformers.__version__ != TRANSFORMERS:
-        raise SystemExit(f"d1_ref needs transformers {TRANSFORMERS} (the version d1-Omni-2B's config names), "
+        raise SystemExit(f"d1_ref needs transformers {TRANSFORMERS} (the version {model.name}'s config names), "
                          f"not {transformers.__version__}: tools/oracle/d1_requirements.txt")
-    if PACKAGE not in sys.modules:
+    if model.package not in sys.modules:
         sys.dont_write_bytecode = True
-        package = types.ModuleType(PACKAGE)
-        package.__path__ = [str(d1_code())]
-        sys.modules[PACKAGE] = package
-    names = ("native_lfm3_omni", "native_lfm3", "configuration_lfm3", "lfm3", "runner", "prompt", "attention",
-             "slots", "pointer", "calibration")
-    return types.SimpleNamespace(**{n: importlib.import_module(f"{PACKAGE}.{n}") for n in names})
+        package = types.ModuleType(model.package)
+        package.__path__ = [str(d1_code(model))]
+        sys.modules[model.package] = package
+    names = (model.native, "native_lfm3", "configuration_lfm3", "lfm3", "runner", "prompt", "attention", "slots",
+             "pointer", "calibration")
+    return types.SimpleNamespace(model=model,
+                                 **{n: importlib.import_module(f"{model.package}.{n}") for n in names})
 
 
 def checkpoint_names(snapshot):
@@ -149,7 +177,10 @@ class D1Text:
     as d1 serves them (q||k||v||gate, w1||w3: `lfm3.fuse_projections`)."""
 
     def __init__(self, snapshot, dtype=torch.bfloat16, package=None, device=torch.device("cpu")):
-        package = package or d1_package()
+        self.model = model_of(snapshot)
+        package = package or d1_package(self.model)
+        if package.model != self.model:
+            raise ValueError(f"{snapshot} holds {self.model.name}, the d1 package is {package.model.name}'s")
         self.snapshot, self.dtype, self.device = Path(snapshot), dtype, device
         self.config = json.loads((self.snapshot / "config.json").read_text())
         self.c = c = package.configuration_lfm3.Lfm3Config.from_dict(self.config["text_config"])
@@ -264,7 +295,7 @@ def reader(package):
         def __init__(self, snapshot, dtype=torch.bfloat16, device=torch.device("cpu")):
             from transformers import AutoTokenizer
 
-            code = d1_code()
+            code = d1_code(package.model)
             self.text = D1Text(snapshot, dtype, package, device)
             self.model, self.device = None, device
             self.tokenizer = AutoTokenizer.from_pretrained(code)
@@ -276,7 +307,7 @@ def reader(package):
             self._serve(types.SimpleNamespace(**self.text.config))
             if self.attention != "set":
                 raise ValueError(f"d1_attention {self.attention!r}: this reference runs `set` only")
-            self.token_budget, self.processor, self.revision = 65536, None, REVISION
+            self.token_budget, self.processor, self.revision = 65536, None, package.model.revision
             self.records = []
 
         def _pass(self, seqs, batch, slots, pointer):
@@ -354,8 +385,11 @@ def write_run(ref, request, answer, out):
     })
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    save_file({k: v.contiguous() for k, v in tensors.items()}, out,
-              metadata={"revision": REVISION, "dtype": str(ref.text.dtype)})
+    model = ref.text.model
+    meta = {"revision": model.revision, "dtype": str(ref.text.dtype)}
+    if model.repo != MODELS["lfm3_omni"].repo:   # d1-Omni-2B's reference files carry the revision alone
+        meta["repo"] = model.repo
+    save_file({k: v.contiguous() for k, v in tensors.items()}, out, metadata=meta)
     out.with_suffix(".json").write_text(json.dumps({"state": state, "questions": questions, "slots": slot_meta,
                                                     **answer}, indent=1) + "\n")
 
@@ -363,7 +397,7 @@ def write_run(ref, request, answer, out):
 def facts(snapshot, package):
     text = D1Text(snapshot, torch.bfloat16, package)
     c = text.c
-    print(f"revision {REVISION}  transformers {TRANSFORMERS}")
+    print(f"{text.model.repo} revision {text.model.revision}  transformers {TRANSFORMERS}")
     print(f"hidden {c.hidden_size}  layers {c.num_hidden_layers}  vocab {c.vocab_size}  heads {text.heads} x "
           f"{text.head_dim}  kv {text.kv}  mlp {c.intermediate_size}  conv taps {c.conv_L_cache}  conv bias "
           f"{c.conv_bias}  eps {text.eps}  window {text.window}  sandwich {text.sandwich}  tied "
@@ -453,7 +487,7 @@ def main():
             q.add_argument("--out", type=Path, required=True, help="NAME.d1.safetensors (and NAME.d1.json beside)")
     args = p.parse_args()
     torch.set_num_threads(args.threads)
-    package = d1_package()
+    package = d1_package(model_of(args.snapshot))
     if args.command == "facts":
         facts(args.snapshot, package)
         return

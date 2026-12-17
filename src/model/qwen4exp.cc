@@ -489,6 +489,8 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
     d.ple_base = d.ple_seed = 0;
   }
   if (t.find("mtp_num_hidden_layers")) d.mtp_layers = need_u32(d, t, "mtp_num_hidden_layers");
+  // the loader reads mtp.layers.0 only: a second head layer would leave every draft step on the first
+  if (d.mtp_layers > 1) bad(d, "'mtp_num_hidden_layers' is above 1 (the engine runs one MTP layer)");
   const uint32_t n = need_u32(d, t, "num_hidden_layers");
   if (d.has_ple() && n < d.ple_layer + 1)
     bad(d, "'num_hidden_layers' is " + std::to_string(n) + ": a checkpoint (or a synthetic prefix) keeps the PLE layer " +

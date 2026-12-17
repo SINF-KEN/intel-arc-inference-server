@@ -40,6 +40,10 @@
 //                loader::kInt8HeadKMajor holds) - the same tiles and arithmetic in the same order: bitwise
 //   COLS_SG, NT, WPF, XA2D  the column sub-groups a work-group, the column tiles a sub-group, the weights a group
 //                ahead, the rows by 2D block reads (at their defines below): thread shape and load path only - bitwise
+//   ROWSUM       LAYOUT 3, DEQ 1: the group's DPAS(a, ones) sums, the same for every column, read from `scales` as a
+//                [K/64][ROWS] fp32 table instead of run beside each column tile's DPAS; gemm_sm_rowsum (this binary's
+//                second entry, grid (K/64, row blocks), one sub-group) writes the table from the same A operands and
+//                chain - bitwise
 //   (256 GRF is the ocloc option -cl-intel-256-GRF-per-thread on the variant's line, not a define)
 //
 // **Property R (held by tests/kernels/gemm_sm_test.cc at every built M):** a DPAS output
@@ -73,6 +77,9 @@
 #endif
 #ifndef DEQ
 #define DEQ 0
+#endif
+#ifndef ROWSUM
+#define ROWSUM 0
 #endif
 #ifndef BLK2D
 #define BLK2D 0
@@ -557,7 +564,11 @@ __kernel void gemm_sm(__global const uint* restrict w,
     const float scale = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tile + 64)));
     float8 gacc[RB];
     for (int rb = 0; rb < RB; ++rb) gacc[rb] = (float8)0.0f;
-#if DEQ
+#if DEQ && ROWSUM
+    // the group's rows' DPAS(a, ones) sums, the same for every column: read from `scales` ([G][ROWS] fp32)
+    float8 sacc[RB];
+    for (int rb = 0; rb < RB; ++rb) sacc[rb] = vload8(0, (__global const float*)scales + (size_t)g * ROWS + rb * 8);
+#elif DEQ
     float8 sacc[RB];
     for (int rb = 0; rb < RB; ++rb) sacc[rb] = (float8)0.0f;
 #endif
@@ -570,7 +581,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
         short8 a;
         A_OP(a, rb, d)
         gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
-#if DEQ
+#if DEQ && !ROWSUM
         sacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, (int8)(0x3F803F80), sacc[rb]);
 #endif
       }
@@ -757,3 +768,27 @@ __kernel void gemm_sm(__global const uint* restrict w,
 #endif
 #endif
 }
+
+#if ROWSUM
+#if LAYOUT != 3 || !DEQ
+#error "gemm_sm ROWSUM: the 2-bit form's magic dequant"
+#endif
+// row block rb's DPAS(a, ones) sums of group g (k16 steps 0..3 from zero, gemm_sm's A operands): every lane's float8 is
+// the same (the B operand is ones), lane 0 stores it at sums[g ROWS + 8 rb ..]
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(SG, 1, 1)))
+__kernel void gemm_sm_rowsum(__global const ushort* restrict x, __global float* restrict sums) {
+  const uint g = get_group_id(0), rb = get_group_id(1), lane = get_sub_group_local_id();
+  float8 sacc = (float8)0.0f;
+  for (int d = 0; d < 4; ++d) {
+    ushort a8[8];
+    for (int r = 0; r < 8; ++r) {
+      const uint row = rb * 8 + r;
+      a8[r] = row < M ? x[(size_t)row * K + g * 64 + d * SG + lane] : (ushort)0;
+    }
+    const short8 a = (short8)(a8[0], a8[1], a8[2], a8[3], a8[4], a8[5], a8[6], a8[7]);
+    sacc = intel_sub_group_bf16_bf16_matrix_mad_k16(a, (int8)(0x3F803F80), sacc);
+  }
+  if (lane == 0) vstore8(sacc, 0, sums + (size_t)g * ROWS + rb * 8);
+}
+#endif

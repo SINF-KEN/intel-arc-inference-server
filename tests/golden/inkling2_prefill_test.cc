@@ -198,6 +198,6 @@ int main(int argc, char** argv) {
   }
   l0::Context ctx1(ctx, 1);
   ink::TpEngine engine(ctx, ctx1, checkpoint, max_len, true, ink::kPrefillRows, kv8, int8_pass);
-  std::printf("Inkling --parallel tp (cards 0 and 1), %u-row chunks\n", ink::TpEngine::chunk_rows(length));
-  judge(engine, ink::TpEngine::chunk_rows(length));
+  std::printf("Inkling --parallel tp (cards 0 and 1), %u-row chunks\n", engine.chunk_rows(length));
+  judge(engine, engine.chunk_rows(length));
 }

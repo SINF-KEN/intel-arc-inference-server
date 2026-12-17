@@ -129,6 +129,17 @@ uint32_t prefill_chunk_cap_that_fits(const model::ModelDesc& desc, bool mtp, siz
   } catch (const std::invalid_argument&) {
     return PrefillScratchDims::kCDefault;   // a model that refuses 4096-row chunks
   }
+  // The int8 pass requantises its weights once a chunk: 16384-row chunks run Qwen3.8 one card 32k 2,631 -> 2,731 t/s
+  // (8192 rows 2,704) and 64k 2,131 -> 2,206 (2,188) at --max-len 131072, ids equal, with 4 GB left for the resident
+  // slabs. A wider chunk is taken while that much stays free; the bf16 pass has no requant and keeps 4096.
+  if (path.backend == PrefillBackend::L0Int8)
+    for (const uint32_t cap : {PrefillScratchDims::kCHuge, PrefillScratchDims::kCLong}) {
+      wide.chunk_cap = cap;
+      if (plan(desc, max_len, mtp, model_bytes, wide, kv, drafter).total() + reserve_bytes + kWideSlabRoom <=
+          device_bytes)
+        return cap;
+    }
+  wide.chunk_cap = PrefillScratchDims::kCMax;
   return plan(desc, max_len, mtp, model_bytes, wide, kv, drafter).total() + reserve_bytes <= device_bytes
              ? PrefillScratchDims::kCMax
              : PrefillScratchDims::kCDefault;

@@ -1,6 +1,6 @@
 // Qwen3.8-Flash-Next's several requests on the KV page pool (GPU only; label checkpoint;qwen4exp; SKIP 77 without the
 // checkpoint, and under tp with one GPU):
-//   qwen4exp_pool_test <checkpoint> <ids> one|tp [kv8] [seqs:N]
+//   qwen4exp_pool_test <checkpoint> <ids> one|tp [kv8] [seqs:N] [pass|rows|rows-cost [ssd]]
 // on one card or two cards' tp, with the MTP head, N requests (default 4) on the pool. A
 // request's run (its trace): a prompt fed in pieces (prefill calls of kBlock ids, so pieces of several requests
 // interleave page by page), then 12 greedy MTP iterations at K 3 (draft, verify, accept, commit), recording every id
@@ -43,7 +43,8 @@
 //      own drafts): each request's ids the same as alone over the ids both hold, and over the requests no fewer ids
 //      (the drafts accepted at least as often).
 // With `rows-cost` (one card, the expert tier as loaded, no check): after N prompts of 2048 ids, the median of 8 of
-// each request's verify(3) one after another against one verify_rows over all of them, ms.
+// each request's verify(3) one after another against one verify_rows over all of them, ms. `ssd`: the PLE table's
+// rows read from the drive (--n-gram-location ssd, what b70-serve runs) in place of pinned in host memory.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -667,7 +668,7 @@ int run(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: qwen4exp_pool_test <checkpoint> <ids> one|tp [kv8] [seqs:N] [pass|rows]\n");
+    std::fprintf(stderr, "usage: qwen4exp_pool_test <checkpoint> <ids> one|tp [kv8] [seqs:N] [pass|rows|rows-cost [ssd]]\n");
     return 2;
   }
   std::string why;
@@ -678,7 +679,7 @@ int main(int argc, char** argv) {
   }
   const std::string mode = argv[3];
   CHECK(mode == "one" || mode == "tp");
-  bool kv8 = false, pass = false, rows = false, cost = false;
+  bool kv8 = false, pass = false, rows = false, cost = false, ssd = false;
   uint32_t n = 4;
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
@@ -686,6 +687,7 @@ int main(int argc, char** argv) {
     else if (a == "pass") pass = true;
     else if (a == "rows") rows = true;
     else if (a == "rows-cost") cost = rows = true;
+    else if (a == "ssd") ssd = true;
     else if (a.rfind("seqs:", 0) == 0) n = uint32_t(std::atoi(a.c_str() + 5));
     else CHECK(false);
   }
@@ -722,7 +724,9 @@ int main(int argc, char** argv) {
     base.max_len = max_len;
     base.mtp = true;
     const model::Q4Placement pl = model::Q4Placement::one(d);
-    rq::ExpertBudget b = rq::expert_budget(d, pl, max_len, true, true, true, {rig.c0->memory_bytes(), 0}, reserve);
+    model::Qwen4ExpDesc dn = d;   // the budget at the engine's requests and its bf16 head, as b70-serve plans
+    dn.seqs = n;
+    rq::ExpertBudget b = rq::expert_budget(dn, pl, max_len, false, true, true, {rig.c0->memory_bytes(), 0}, reserve);
     if (!cost) b.cache[0] = size_t(d.layers) * (d.experts / 64) * b.expert_bytes;   // 8 of each layer's 512
     const rq::ExpertTier tier = rq::fill_tier(d, b, nullptr);
     const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t)> build = [&](uint32_t seqs) {
@@ -731,6 +735,7 @@ int main(int argc, char** argv) {
           o.tier = &tier;
           o.mtp = true;
           o.kv8 = kv8;
+          o.ple_ssd = ssd;
           o.seqs = seqs;
           o.pool_pages = seqs > 1 ? seqs * runtime::kv_pages(max_len) : 0;
           if (pass) o.pf_rows = rq::kPfCWide;

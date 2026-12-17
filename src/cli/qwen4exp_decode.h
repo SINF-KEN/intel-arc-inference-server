@@ -256,6 +256,13 @@ inline constexpr uint32_t kWholeMinLen = 65536;
 inline constexpr double kWholeAutoSlack = 1.01;
 using runtime::qwen4exp::tier_decode_ms;
 
+// An asked --prefill-chunk's scratch rows (refused past the widest the shape set is built at), and the line that says so.
+inline uint32_t asked_pf_rows(uint32_t chunk, uint32_t widest) {
+  const uint32_t rows = runtime::qwen4exp::pf_asked_rows(chunk, widest);
+  std::print(stderr, "prefill chunk: {:d} rows (--prefill-chunk; the scratch is planned at {:d} rows)\n", chunk, rows);
+  return rows;
+}
+
 // The prefill chunk's line: what the 4096-row chunk's scratch keeps from the experts and the projected decode either way.
 inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
   size_t held = 0, grow = 0;
@@ -263,9 +270,9 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
     held = std::max(held, c.held[i]);
     grow = std::max(grow, c.grow[i]);
   }
-  std::print(stderr, "prefill chunk: {:d} rows (the {:d}-row chunk's scratch takes {:.3f} GB a card from the experts, "
+  std::print(stderr, "prefill chunk: {:d} rows (the {:d}-row chunk's scratch takes {:.3f} GB a card from the experts over the {:d}-row one's, "
              "{:.3f} GB of it while decoding - the rest is lent back between prompts; projected decode {:.2f} -> {:.2f} ms "
-             "a token, {} {:.0f}%{})\n", c.rows, c.wide, grow / 1e9, held / 1e9, c.ms_narrow, c.ms_wide,
+             "a token, {} {:.0f}%{})\n", c.rows, c.wide, grow / 1e9, c.narrow, held / 1e9, c.ms_narrow, c.ms_wide,
              c.ms_wide <= c.ms_narrow * (1.0 + runtime::qwen4exp::kPfWideDecodeBar) ? "within" : "over",
              100 * runtime::qwen4exp::kPfWideDecodeBar, c.grow[1] > 0 ? "; two cards take it whenever both keep an expert cache" : "");
 }
@@ -411,14 +418,21 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     }
     if (pf && (whole || forced) && widest >= rq::kPfCWide) {   // the wide chunk when decode keeps its residents
       // (pf_chunk_choice) and host memory
-      // holds the experts it moves off the cards (kPfCLong, else kPfCWide)
+      // holds the experts it moves off the cards (kPfCMax where every expert stays resident, kPfCLong, else kPfCWide)
       const rq::PfChunkChoice c = rq::tp_chunk_choice(
           d, s.max_len, [&](uint32_t rows) { return budget(s.max_len, rows); },
           [&](const rq::ExpertBudget& bw) {
             return loader::q4_host_fits(ple + tier(bw, 0).host_bytes(card) + tier(bw, 1).host_bytes(card) +
                                         loader::q4_embed_bytes(d) + a.prefix_bytes, avail);
           },
-          prof.empty() ? nullptr : &prof, widest);
+          prof.empty() ? nullptr : &prof, widest,
+          [&](uint32_t rows) {   // the resident mixer and hyper-connection slabs the plan at `rows` keeps
+            std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rows, df, dff);
+            size_t bytes = 0;
+            for (const size_t b : rq::reserve_mixer_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+            for (const size_t b : rq::reserve_hc_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+            return bytes;
+          });
       s.pf_rows = c.rows;
       print_pf_rows(c);
     } else if (pf && widest >= rq::kPfCWide &&
@@ -426,7 +440,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                               a.reserve)) {
       s.pf_rows = rq::kPfCWide;   // every expert resident either way: the wide chunk when its plan fits
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
+    if (a.pp_chunk != 0) s.pf_rows = asked_pf_rows(a.pp_chunk, widest);
     const rq::ExpertBudget b = budget(s.max_len, s.pf_rows);
     if (whole || forced) {
       s.tier = tier(b, 0);
@@ -504,12 +518,22 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       const auto at = [&](uint32_t rows) {
         return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, dev, a.reserve, rows, df, dff);
       };
-      const rq::PfChunkChoice c = rq::pf_chunk_choice(d, at(rq::kPfC), at(rq::kPfCWide), prof.empty() ? nullptr : &prof,
-                                                      false, a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off);
+      // the int8 pass's 8192-row scratch for long prompts, when it leaves the resident slabs; the bf16 pass keeps 4096
+      const auto slabs = [&](uint32_t rows) {
+        std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, rows, df, dff);
+        rq::apply_tier(pl, d, tier_at(s.max_len, nullptr, rows));
+        size_t bytes = 0;
+        for (const size_t b : rq::reserve_mixer_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+        for (const size_t b : rq::reserve_hc_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+        return bytes;
+      };
+      const rq::PfChunkChoice c = rq::one_card_chunk_choice(d, at, prof.empty() ? nullptr : &prof,
+                                                            a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off, widest,
+                                                            a.pf_int8(), slabs);
       s.pf_rows = c.rows;
       print_pf_rows(c);
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
+    if (a.pp_chunk != 0) s.pf_rows = asked_pf_rows(a.pp_chunk, widest);
     s.tier = tier_at(s.max_len, nullptr, s.pf_rows);
     std::print(stderr, "experts: {}{}\n", s.tier->source.c_str(),
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
@@ -550,7 +574,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   // every expert resident (B70_Q4_RESIDENT aside): the 4096-row chunk when its plan fits
   if (pf && widest >= rq::kPfCWide && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve))
     s.pf_rows = rq::kPfCWide;
-  if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
+  if (a.pp_chunk != 0) s.pf_rows = asked_pf_rows(a.pp_chunk, widest);
   std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
   s.max_len = len;
   mixer_slabs(pl, p);

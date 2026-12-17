@@ -28,7 +28,7 @@ static_assert(offsetof(TreeDesc, parent) == TREE_PARENT && offsetof(TreeDesc, de
 // and reads out_token[0] after the fence. Nothing else moves per token.
 // 128 B = two cache lines (64 B is too small: its own
 // fields need 96); 256 B (the wide rows' ids), 768 B
-// (the deep rows' ids), 832 B (the rope shift).
+// (the deep rows' ids), 832 B (the rope shift, the cut rows).
 struct Control {
   uint32_t pos;            // KV slot / position of token 0 of this step
   uint32_t n_active;       // tokens in this step (1 in this plan)
@@ -70,7 +70,11 @@ struct Control {
   // every text request and on the other models. The tokens an image's rows take, and the prompt pass's, have their
   // own positions (runtime::PromptMedia).
   int32_t rope_shift;
-  uint32_t pad[15];
+  // a verify over several requests (Qwen4ExpEngine::verify_rows, the qwen4_exp row lists): bit r set when row r of
+  // the list is no request's pending id or a draft it verifies (a run's rows past its drafts) - q4_moe_plan plans
+  // none of its pairs, so the MoE reads no expert for it. 0 everywhere else: every row.
+  uint32_t cut_rows;
+  uint32_t pad[14];
 };
 static_assert(sizeof(Control) == 832, "control block is thirteen cache lines");
 static_assert(offsetof(Control, rope_shift) == 192 * 4, "src/kernels/CMakeLists.txt's MROPE_DECODE_DEFINES CTRL_SHIFT");

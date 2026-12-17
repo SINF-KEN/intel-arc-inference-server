@@ -439,17 +439,23 @@ void check_chunk_cap() {
     }
     return false;
   };
-  for (uint32_t bad : {0u, 1024u, 3072u, 8192u})
+  for (uint32_t bad : {0u, 1024u, 3072u, 32768u})
     CHECK(throws([&] { D::sizes(16384, q, bad); }, nullptr));
   runtime::check_prefill_chunk_cap(q, 4096);
+  runtime::check_prefill_chunk_cap(q, 8192);
+  runtime::check_prefill_chunk_cap(q, 16384);
   // A --prefill-chunk width to the cap it needs: 0 = none asked; up to 2048 -> 2048; up to
-  // 4096 -> 4096; above, refused.
+  // 4096 -> 4096; up to 8192 -> 8192; up to 16384 -> 16384; above, refused.
   CHECK_EQ(runtime::prefill_chunk_cap_for(0, q), 0u);
   CHECK_EQ(runtime::prefill_chunk_cap_for(16, q), 2048u);
   CHECK_EQ(runtime::prefill_chunk_cap_for(2048, q), 2048u);
   CHECK_EQ(runtime::prefill_chunk_cap_for(2049, q), 4096u);
   CHECK_EQ(runtime::prefill_chunk_cap_for(4096, q), 4096u);
-  CHECK(throws([&] { runtime::prefill_chunk_cap_for(4097, q); }, "4096"));
+  CHECK_EQ(runtime::prefill_chunk_cap_for(4097, q), 8192u);
+  CHECK_EQ(runtime::prefill_chunk_cap_for(8192, q), 8192u);
+  CHECK_EQ(runtime::prefill_chunk_cap_for(8193, q), 16384u);
+  CHECK_EQ(runtime::prefill_chunk_cap_for(16384, q), 16384u);
+  CHECK(throws([&] { runtime::prefill_chunk_cap_for(16385, q); }, "16384"));
   // The engines' default cap: 2048, read from no environment variable;
   // only the test seam moves it (tests/chunk_cap_arg.h), and only to a cap.
   CHECK_EQ(runtime::default_prefill_chunk_cap(), 2048u);
@@ -511,9 +517,22 @@ void check_chunk_cap() {
       CHECK_EQ(cap == 4096u, runtime::plan(*r.d, L, r.mtp, r.w, at, r.kv).total() + kReserve <= kDevice);
       std::printf("chunk cap %-26s %-7s auto max_len %6u -> cap %u\n", r.what,
                   b == PrefillBackend::L0 ? "l0" : "l0-int8", L, cap);
-      // An explicit --max-len well below auto: 4096.
-      CHECK_EQ(runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, 65536, path, r.kv),
-               4096u);
+      // An explicit --max-len well below auto: 4096 on the bf16 pass; the int8 pass takes the widest cap that leaves
+      // kWideSlabRoom beside its plan.
+      const uint32_t below = runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, 65536, path, r.kv);
+      if (b == PrefillBackend::L0) {
+        CHECK_EQ(below, 4096u);
+      } else {
+        uint32_t expected = 4096;
+        for (const uint32_t wide : {16384u, 8192u}) {
+          at.chunk_cap = wide;
+          if (expected == 4096 &&
+              runtime::plan(*r.d, 65536, r.mtp, r.w, at, r.kv).total() + kReserve + runtime::kWideSlabRoom <= kDevice)
+            expected = wide;
+        }
+        CHECK_EQ(below, expected);
+        std::printf("explicit 65536, %s: cap %u\n", r.what, below);
+      }
     }
 
   // The 2026-11-24 decision (cli::planned_chunk_cap): --max-len auto on the bf16 prompt pass plans at 4096 - a shorter

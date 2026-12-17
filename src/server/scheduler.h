@@ -138,6 +138,8 @@ struct SchedulerOptions {
   // under replica: prompt lookup inside a tap drafter per request (server.cc's lookup inside DFlash, one
   // request a card) - the drafter's window (BatchEngineIface::dflash_window); 0 = off. Not beside mtp_lookup or lookup.
   uint32_t dflash_lookup_window = 0;
+  // b70-serve --metrics: kv_usage() kept current after every tick.
+  bool kv_usage = false;
 };
 
 struct Finish {
@@ -147,6 +149,7 @@ struct Finish {
   uint32_t completion_tokens = 0;   // ids passed to on_token
   uint32_t cached_tokens = 0;       // prompt positions the slot grant reused
   int slot = -1;                    // -1: never granted
+  double granted = 0;               // the clock (SchedulerOptions::clock) at its first grant; 0: never granted
   // speculative iterations, drafts asked for, drafts kept (consumed ids only).
   uint32_t spec_iters = 0, spec_drafted = 0, spec_accepted = 0;
   SessionLookupCounts session_lookup;
@@ -319,6 +322,8 @@ class Scheduler {
   std::shared_ptr<Job> submit(SchedRequest r);
   // Thread-safe: a client disconnect. The request ends with Cancelled at the next tick.
   void cancel(const std::shared_ptr<Job>& job);
+  // Thread-safe: cancel() of every request queued or holding a slot (the server stopping).
+  void cancel_all();
 
   // One scheduling round on the calling thread. False when there was nothing to do.
   bool tick();
@@ -328,6 +333,10 @@ class Scheduler {
 
   size_t waiting() const;    // queued, not yet granted
   size_t active() const;     // holding a slot (tick thread's view, read under the lock)
+  // Thread-safe, with SchedulerOptions::kv_usage (else 0): the KV the running requests hold, 0..1 - their pages of
+  // the KV page pools (an idle session's pages count as free: they go to a request that needs them), or without a
+  // pool their positions of their slots' lengths, as of the last tick.
+  double kv_usage() const;
   // The seconds until a held burst is admitted; < 0 when nothing is held.
   double hold_remaining() const;
   // The server's requests received and not yet submitted: +1 on receipt, -1 once submitted or refused. An idle
@@ -360,6 +369,7 @@ class Scheduler {
                     const std::function<std::vector<std::vector<uint32_t>>()>& step);
   bool spec_cards();
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
+  void publish_kv_usage();   // tick thread: kv_usage()'s value
   int pick_slot(const Job& job, int avoid = -1, int only = -1) const;   // -1: no free slot the prompt fits
   // several pairs (BatchEngineIface::pairs): what a slot's request counts against, where a new request queues
   uint32_t pair_of(uint32_t slot) const;

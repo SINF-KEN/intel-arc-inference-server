@@ -41,10 +41,10 @@
 // **RUNS** (with KV_PAGED and QSA_I4H, the decode form at IDX_DIM 128; undefined on every other command line): the list
 // over several requests' runs of at most 4 rows in one launch of the build at the list's rows (M) - q4_qsa_prep,
 // q4_qsa_score, q4_qsa_cand and q4_qsa_select_cand. The segment table is two words after the other arguments: byte z of
-// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, at most 4); row
-// g is the last run's whose first row is at or below it. Its Control and (prep, score) page table are that request's -
-// request 0's the plain arguments, 1.. the three after them (q4_qsa_prep: ctrl1..3, tail1..3, pages1..3; q4_qsa_score:
-// ctrl1..3, pages1..3; the select's: ctrl1..3) - and the row's buffers (idx_f32, idx_q, scores, cand, list, diag) are
+// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4 or 8 of
+// them: src/kernels/runs_table.h); row g is the last run's whose first row is at or below it. Its Control and (prep,
+// score) page table are that request's - request 0's the plain arguments, 1.. the RUNS - 1 after them (q4_qsa_prep:
+// ctrl1.., tail1.., pages1..; q4_qsa_score: ctrl1.., pages1..; the select's: ctrl1..) - and the row's buffers (idx_f32, idx_q, scores, cand, list, diag) are
 // rebased to its run's first row, so a work-group's code is the one-request launch's at its row m = g - first row:
 // every row bitwise its request's own launch. q4_qsa_select is not built under RUNS.
 //
@@ -180,33 +180,16 @@ inline uint n_rows(__global const uint* restrict ctrl) {
   return n > M ? M : n;
 }
 #ifdef RUNS
-// row g's request in the segment table (header, RUNS)
-inline uint run_of(uint g, uint run_r0) {
-  uint z = 0;
-  for (uint i = 1; i < 4; ++i) {
-    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
-    if (r0 != 0 && g >= r0) z = i;
-  }
-  return z;
-}
-#define RUN_BYTE(w, z) (((w) >> (8 * (z))) & 0xFFu)
+#include "runs_table.h"   // row g's request in the segment table (header, RUNS)
 // row g's run z, its first row r0 and its rows' bound (n_active and the run's rows); then each kernel rebases its row
 // buffers by r0 rows and runs as the one-request launch at m = g - r0 (header, RUNS)
 #define RUN_ROW(g)                                                    \
   const uint run_z = run_of(g, run_r0), run_0 = RUN_BYTE(run_r0, run_z); \
-  if (run_z == 1) ctrl = ctrl1;                                       \
-  if (run_z == 2) ctrl = ctrl2;                                       \
-  if (run_z == 3) ctrl = ctrl3;                                       \
+  RUN_PICK(ctrl, ctrl, run_z);                                        \
   const uint run_rows = min(n_rows(ctrl), RUN_BYTE(run_n, run_z))
-#define RUNS_CTRL_ARGS                                                                                          \
-  , __global const uint *restrict ctrl1, __global const uint *restrict ctrl2, __global const uint *restrict ctrl3
-#define RUNS_PAGES_ARGS                                                                                         \
-  , __global const uint *restrict pages1, __global const uint *restrict pages2, __global const uint *restrict pages3
-#define RUNS_TABLE_ARGS , const uint run_r0, const uint run_n
-#define RUN_PAGES()                \
-  if (run_z == 1) pages = pages1;  \
-  if (run_z == 2) pages = pages2;  \
-  if (run_z == 3) pages = pages3
+#define RUNS_CTRL_ARGS RUNS_PTRS(__global const uint* restrict, ctrl)
+#define RUNS_PAGES_ARGS RUNS_PTRS(__global const uint* restrict, pages)
+#define RUN_PAGES() RUN_PICK(pages, pages, run_z)
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -295,8 +278,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
                           , __global const uint* restrict pages
 #endif
 #ifdef RUNS
-                          RUNS_CTRL_ARGS, __global ushort* restrict tail1, __global ushort* restrict tail2,
-                          __global ushort* restrict tail3 RUNS_PAGES_ARGS RUNS_TABLE_ARGS
+                          RUNS_CTRL_ARGS RUNS_PTRS(__global ushort* restrict, tail) RUNS_PAGES_ARGS RUNS_TABLE_ARGS
 #endif
 #ifdef MROPE_ROWS
                           , __global const uint* restrict rpos
@@ -307,9 +289,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #ifdef RUNS
   RUN_ROW(get_group_id(1));
   RUN_PAGES();
-  if (run_z == 1) tail = tail1;
-  if (run_z == 2) tail = tail2;
-  if (run_z == 3) tail = tail3;
+  RUN_PICK(tail, tail, run_z);
   const uint m = get_group_id(1) - run_0;
   if (m >= run_rows) return;   // uniform
   idx_f32 += (size_t)run_0 * IDX_LD;

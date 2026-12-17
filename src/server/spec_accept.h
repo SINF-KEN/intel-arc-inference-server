@@ -74,9 +74,12 @@ void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vec
 // OpenAI's presence and frequency penalties on the host logits row: logit[t] -= presence * (count[t] > 0) + frequency *
 // count[t], count[t] being the occurrences of t among the generated ids `seen` counted (SeenIds::add_output) and `tail`
 // (generated ids not yet added). The prompt is not counted. Ids at or above `vocab_used` are ignored; both 0 returns
-// without touching the row.
+// without touching the row. An exempt penalty (`presence_exempt` / `frequency_exempt`: the server's, with
+// SeenIds::exempt_calls) counts the ids outside a tool-call block only (the markers not counted) and is not applied to
+// a row whose history (`seen`, then `tail`) ends inside a block; a penalty that is not exempt counts every generated id.
 void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
-                              float presence, float frequency);
+                              float presence, float frequency, bool presence_exempt = false,
+                              bool frequency_exempt = false);
 
 // One draw from the filtered distribution (what `sample()` returns).
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng);
