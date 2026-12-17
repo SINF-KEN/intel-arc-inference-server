@@ -71,6 +71,7 @@ DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t h
   if (candidate_head) {
     s.tpart *= 5;   // up to top80 rather than top16 (80 candidates for the 2-bit head)
     s.candidate = R * 80 * 4;
+    if (R > 8) s.rowsum = H / 64 * ((R + 7) / 8 * 8) * 4;
   }
   if (d.dspine()) {
     s.ds_raw = M * H * 2;
@@ -119,7 +120,8 @@ DrafterPlan drafter_plan(const model::DFlashDesc& d, uint32_t target_hidden, uin
 RowsSizes rows_sizes(const DFlashSizes& s, uint32_t seqs) {
   RowsSizes r;
   if (seqs < 2) return r;
-  r.seqs = r.proj_seqs = (size_t(kd::kSeqsRows) + 8 * kd::kSeqs) * 4;   // the widest list's table
+  r.seqs = r.proj_seqs = seqs > kd::kSeqs ? (size_t(kd::kSeqsRowsWide) + 8 * kd::kSeqsWide) * 4
+                                          : (size_t(kd::kSeqsRows) + 8 * kd::kSeqs) * 4;   // the widest list's table
   r.rows_taps = s.taps / kd::kM * DecodeScratchDims::kWideRowsM;   // the 32-row lists' rows
   return r;
 }

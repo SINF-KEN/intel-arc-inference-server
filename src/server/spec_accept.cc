@@ -84,7 +84,8 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
       ids.insert(ids.end(), tail.begin(), tail.end());
       apply_repetition_penalty(penalised.data(), vocab_used, ids, s.repetition_penalty);
     }
-    apply_additive_penalties(penalised.data(), vocab_used, s.seen, tail, s.presence_penalty, s.frequency_penalty);
+    apply_additive_penalties(penalised.data(), vocab_used, s.seen, tail, s.presence_penalty, s.frequency_penalty,
+                             s.presence_exempt, s.frequency_exempt);
     logits = penalised.data();
   }
   const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
@@ -159,20 +160,35 @@ void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vec
 }
 
 void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
-                              float presence, float frequency) {
-  if (presence == 0.0f && frequency == 0.0f) return;
-  std::unordered_map<uint32_t, uint32_t> in_tail;
-  for (uint32_t id : tail) ++in_tail[id];
-  const auto apply = [&](uint32_t id, uint32_t count) {
-    if (id < vocab_used) logits[id] -= presence * (count > 0 ? 1.0f : 0.0f) + frequency * static_cast<float>(count);
+                              float presence, float frequency, bool presence_exempt, bool frequency_exempt) {
+  using Counts = std::unordered_map<uint32_t, uint32_t>;
+  // logit -= p * (count > 0) + f * count over `counts` (null: none) plus the tail's `in_tail`
+  const auto penalise = [&](const Counts* counts, const Counts& in_tail, float p, float f) {
+    if (p == 0.0f && f == 0.0f) return;
+    const auto apply = [&](uint32_t id, uint32_t count) {
+      if (id < vocab_used) logits[id] -= p * (count > 0 ? 1.0f : 0.0f) + f * static_cast<float>(count);
+    };
+    if (counts)
+      for (const auto& [id, count] : *counts) {
+        const auto t = in_tail.find(id);
+        apply(id, count + (t == in_tail.end() ? 0 : t->second));
+      }
+    for (const auto& [id, count] : in_tail)
+      if (!counts || !counts->contains(id)) apply(id, count);
   };
-  if (seen)
-    for (const auto& [id, count] : seen->output_counts()) {
-      const auto t = in_tail.find(id);
-      apply(id, count + (t == in_tail.end() ? 0 : t->second));
-    }
-  for (const auto& [id, count] : in_tail)
-    if (!seen || seen->output_count(id) == 0) apply(id, count);
+  // without the markers (no SeenIds::exempt_calls) the server's penalty is applied everywhere
+  const bool exempt = seen && seen->calls_exempt();
+  const float pe = exempt && presence_exempt ? presence : 0.0f, fe = exempt && frequency_exempt ? frequency : 0.0f;
+  Counts in_tail;
+  for (uint32_t id : tail) ++in_tail[id];
+  penalise(seen ? &seen->output_counts() : nullptr, in_tail, presence - pe, frequency - fe);
+  if (pe == 0.0f && fe == 0.0f) return;
+  // the exempt part: the tail's ids inside a block are not counted, and a row inside one is not penalised
+  Counts outside;
+  bool in_call = seen->in_call();
+  for (uint32_t id : tail)
+    if (!seen->call_step(id, in_call)) ++outside[id];
+  if (!in_call) penalise(&seen->outside_counts(), outside, pe, fe);
 }
 
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng) {

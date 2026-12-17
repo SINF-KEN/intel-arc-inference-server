@@ -127,7 +127,7 @@ inline std::string prep_seqs_variant(unsigned M, bool split, unsigned heads = 0,
 inline std::string select_seqs_variant(unsigned M, bool split) { return name("select_seqs", {M, split}); }
 // the batched draft's block-aware binaries at `M` rows (kM or kSeqsRows; `split` the int4 drafter's
 // FOLD forms) - the prep, the DPAS part and its reduce, the selector walk - at the drafter's shapes `s` (Qwen3.8's, or
-// kQwen4Moe's at kM).
+// kQwen4Moe's).
 inline std::vector<std::string> seqs_variants(unsigned M, bool split, const Shape& s = kQwen38) {
   Shape w = s;
   w.M = M;
@@ -439,8 +439,9 @@ inline std::vector<std::string> qwen4_moe_draft_variants(bool int4 = false) {
   v.push_back(proj_wide_variant(s));
   return v;
 }
-// Several requests' batched draft on one card (the int8 drafter, 8 rows: the blocks packed): its SEQS forms.
-inline std::vector<std::string> qwen4_moe_seqs_variants() { return seqs_variants(kM, false, kQwen4Moe); }
+// Several requests' batched draft (the blocks packed into 8 rows, or the packed int4 drafter's four blocks of kM rows,
+// kSeqsRows): its SEQS forms at `M` rows.
+inline std::vector<std::string> qwen4_moe_seqs_variants(unsigned M = kM) { return seqs_variants(M, false, kQwen4Moe); }
 
 // Several requests' batched draft (the packed int4 drafter): its SEQS forms, Qwen3.8's attention SEQS part and reduce
 // at 32 rows, the int4 linears at 32 rows (the head's 2-bit pass at 31 is kernels::gemm_sm_variant's name).

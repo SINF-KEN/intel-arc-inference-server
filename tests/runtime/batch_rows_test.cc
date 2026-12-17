@@ -15,6 +15,7 @@
 #include "kernels/batch_kernels.h"
 #include "model/model_desc.h"
 #include "runtime/batch_rows.h"
+#include "runtime/memory_plan.h"
 
 namespace {
 using runtime::BatchLayout;
@@ -26,8 +27,8 @@ using runtime::SlotSpec;
 constexpr size_t kLmBf16 = 2542796800ull, kLmInt8 = 1271398400ull + 993280ull;
 constexpr size_t kQwenInt8Weights = 18086971392ull - 4194304ull - kLmBf16 + kLmInt8;   // 16,812,371,968
 constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;               // 849,451,008
-// 32.53 GB, the 1.5 GB reserve.
-constexpr size_t kBudget = 32530000000ull - 1500000000ull;
+// 32.53 GB, the 1 GB reserve.
+constexpr size_t kBudget = 32530000000ull - size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
 
 template <class F>

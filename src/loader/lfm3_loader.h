@@ -8,10 +8,10 @@
 #include "loader/safetensors.h"
 #include "model/lfm3.h"
 
-// LFM3's text weights out of d1-Omni-2B's checkpoint (`model.language_model.*`; the media parts are skipped), as the
-// prompt pass holds them: every linear bf16 untransposed [K][N] (N padded to 256 with zero columns, the shape-free
-// pf_gemm's B), gate||up in 16-column blocks (pf_gemm's SiLU epilogue), the norms' w and the conv taps fp32. Host
-// only: lfm3_plan_test holds the layouts to the checkpoint's [N][K] element for element.
+// LFM3's text weights out of d1-Omni-2B's or d1-2B's checkpoint (`model.language_model.*`; the media parts are
+// skipped), as the prompt pass holds them: every linear bf16 untransposed [K][N] (N padded to 256 with zero
+// columns, the shape-free pf_gemm's B), gate||up in 16-column blocks (pf_gemm's SiLU epilogue), the norms' w and the
+// conv taps fp32. Host only: lfm3_plan_test holds the layouts to the checkpoint's [N][K] element for element.
 namespace loader {
 
 inline constexpr const char* kLfm3Root = "model.language_model.";
@@ -32,13 +32,27 @@ class Lfm3Checkpoint {
   SafetensorsSet set_;
 };
 
-// Our W8A8 export of d1-Omni-2B (urakozz/d1-Omni-2B-W8A8-AutoRound, d1-w8a8.safetensors, format `b70-d1-w8a8` v1):
-// `layers.<i>.<linear>.w8` int8 [Kq / 4][Np][4] (VNNI-4 words of W R_K's int8, one slab over all Np columns) and
-// `.ws` fp32 [Np] (the column scales), Kq / Np = K / N rounded up to 1024. The file's format, version, checkpoint
-// revision and layer types are checked against `d` and the bf16 checkpoint's revision.
+// Our W8A8 export of a d1 model and the bf16 checkpoint it is quantised from (the export header's `model.repo` and
+// `model.revision`, tools/quantize/d1/d1_w8a8.py), one a model.
+struct Lfm3W8a8Source {
+  const char* model;         // model::Lfm3Desc::name
+  const char* export_repo;   // the Hugging Face repo holding d1-w8a8.safetensors
+  const char* repo;          // the checkpoint quantised
+  const char* revision;      // and its commit
+};
+inline constexpr Lfm3W8a8Source kLfm3W8a8Sources[] = {
+    {"d1-Omni-2B", "urakozz/d1-Omni-2B-W8A8-AutoRound", "LiquidAI/d1-Omni-2B",
+     "a0b7ef8eb06a45718a171cf08ac774a5d34432b8"},
+    {"d1-2B", "urakozz/d1-2B-W8A8-AutoRound", "LiquidAI/d1-2B", "8d1a2371d74692795ed438fef5c425f2978c80f0"},
+};
+const Lfm3W8a8Source& lfm3_w8a8_source(const model::Lfm3Desc& d);
+
+// Our W8A8 export (d1-w8a8.safetensors, format `b70-d1-w8a8` v1): `layers.<i>.<linear>.w8` int8 [Kq / 4][Np][4]
+// (VNNI-4 words of W R_K's int8, one slab over all Np columns) and `.ws` fp32 [Np] (the column scales), Kq / Np =
+// K / N rounded up to 1024. The file's format, version, layer types and source checkpoint (repo and revision) are
+// checked against `d` and lfm3_w8a8_source(d): an export of the other d1 model is refused.
 class Lfm3W8a8 {
  public:
-  static constexpr const char* kRevision = "a0b7ef8eb06a45718a171cf08ac774a5d34432b8";   // d1-Omni-2B's, quantised
   Lfm3W8a8(const std::string& path, const model::Lfm3Desc& d);
   struct Linear {
     const void* w8;

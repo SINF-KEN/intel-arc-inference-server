@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""d1-Omni-2B's text model as torch modules AutoRound can tune: tools/oracle/d1_ref.py's `D1Text.forward`, one
-module a layer, its linears `nn.Linear`s.
+"""d1-Omni-2B's and d1-2B's text model as torch modules AutoRound can tune: tools/oracle/d1_ref.py's
+`D1Text.forward`, one module a layer, its linears `nn.Linear`s.
 
     text = d1_ref.D1Text(snapshot, torch.float32)
     m = build(text)                                   # the same weights, fused as D1Text fuses them

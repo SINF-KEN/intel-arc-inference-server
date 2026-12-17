@@ -676,6 +676,20 @@ std::vector<uint32_t> Qwen4ExpTpEngine::read_routes(uint32_t card) {
   return r;
 }
 
+std::vector<uint32_t> Qwen4ExpTpEngine::read_selection(uint32_t card, uint32_t layer) {
+  const model::Qwen4ExpDesc& d = model_.desc;
+  if (layer >= d.layers || !d.is_qsa(layer))
+    throw std::out_of_range("read_selection: layer " + std::to_string(layer) + " is not a QSA layer");
+  Card& c = *q().cards.at(card);
+  std::vector<uint32_t> row(kListRow);
+  c.imm.copy(row.data(), static_cast<const uint8_t*>(c.buffers.list.ptr()) + c.buffers.list_off(d.qsa_before(layer)),
+             size_t(kListRow) * 4);
+  const uint32_t n = std::min(row[kCountWord], kListMax);
+  std::vector<uint32_t> out(row.begin(), row.begin() + n);
+  out.push_back(row[kCountWord]);
+  return out;
+}
+
 uint32_t Qwen4ExpTpEngine::read_step_misses(uint32_t card) {
   return step_misses(q().cards.at(card)->imm, model_.parts[card], model_.desc, read_routes(0));
 }
@@ -926,13 +940,13 @@ void Qwen4ExpTpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
 void Qwen4ExpTpEngine::read_logits_into(float* host, uint32_t rows) {
   // the request's rows of the last verify_rows' lists (the row cards'), else its own cards'
   const uint32_t r0 = q().rows_at != kNoRows ? q().rows_at : 0;
-  if (rows == 0 || r0 + rows > q().cards[0]->buffers.rows)
+  if (rows == 0 || r0 + rows > (q().rows_at != kNoRows ? *row_group(q().rows_g).cards[0] : *q().cards[0]).buffers.rows)
     throw std::out_of_range("read_logits_into: " + std::to_string(rows) + " rows");
   // each card's [rows][its half]; the host rows [rows][vocab], card 0's half first
   const size_t cv = q().cards[0]->desc.vocab;
   std::vector<float> half(rows * cv);
   for (uint32_t c = 0; c < 2; ++c) {
-    const Card& src = q().rows_at != kNoRows ? *groups_[q().rows_g].cards[c] : *q().cards[c];
+    const Card& src = q().rows_at != kNoRows ? *row_group(q().rows_g).cards[c] : *q().cards[c];
     q().cards[c]->imm.copy(half.data(), static_cast<const uint8_t*>(src.buffers.logits.ptr()) + size_t(r0) * cv * 4,
                            half.size() * 4);
     for (uint32_t m = 0; m < rows; ++m)
@@ -958,7 +972,7 @@ void Qwen4ExpTpEngine::read_top_logits_into(uint32_t* ids, float* logits, uint32
   const uint32_t r0 = q().rows_at != kNoRows ? q().rows_at : 0;
   const uint32_t cv = q().cards[0]->desc.vocab;
   for (uint32_t c = 0; c < 2; ++c) {
-    Card& src = q().rows_at != kNoRows ? *groups_[q().rows_g].cards[c] : *q().cards[c];
+    Card& src = q().rows_at != kNoRows ? *row_group(q().rows_g).cards[c] : *q().cards[c];
     if (rows == 0 || r0 + rows > src.buffers.rows ||
         TopLogits::scratch_bytes(cv, rows) > src.buffers.attn_part.size())
       throw std::out_of_range("read_top_logits_into: " + std::to_string(rows) + " rows");
@@ -1068,8 +1082,8 @@ MemoryComponents Qwen4ExpTpEngine::memory_use(uint32_t card) const {
       c.decode_state += r->mtp->bytes(gs::Group::State) + r->mtp->bytes(gs::Group::Scratch);
     }
   }
-  for (const RowGroup& g : groups_)   // beside the drafter: a group's row card (tp_plan's one more a group)
-    if (const Card* k = g.cards[card].get()) {
+  for (const RowGroup* g : {&groups_[0], &groups_[1], &all_})   // beside the drafter: the row cards (tp_plan's)
+    if (const Card* k = g->cards[card].get()) {
       c.kv += k->buffers.bytes(gs::Group::Kv);
       c.decode_state += k->buffers.bytes(gs::Group::State) + k->buffers.bytes(gs::Group::Scratch) + k->own_bytes();
     }
@@ -1416,7 +1430,7 @@ void Qwen4ExpTpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projec
       const size_t row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
       q().cards[0]->imm.copy(drafter_->taps().ptr(),
                              static_cast<const uint8_t*>(drafter_->rows_taps().ptr()) +
-                                 (q().rows_g * kWideRows + q().rows_at) * row,
+                                 ((q().rows_g == kAllRows ? 0 : q().rows_g * kWideRows) + q().rows_at) * row,
                              (j + 1) * row);
     }
     q().df_pending = &drafter_->projection(q().verify_pos, j + 1);
@@ -1483,7 +1497,8 @@ struct Rebind {
 l0::Context& Qwen4ExpTpEngine::context() const { return q().cards[0]->ctx; }
 
 // group g's list on card r over the runs of `order` at `rows` rows each, `wide` (when in the set) at kDfRows (card 0's
-// taps the drafter's layers of every row, the group's 16 rows of the row taps); `prof` a timestamp event a launch
+// taps the drafter's layers of every row, the group's 16 rows of the row taps; kAllRows all 32); `prof` a timestamp
+// event a launch
 CapturedStep Qwen4ExpTpEngine::group_list(uint32_t g, uint32_t r, const std::vector<uint32_t>& order, uint32_t rows,
                                           uint32_t wide, uint32_t M, ProfileEvents* prof) {
   std::vector<RowRun> runs;
@@ -1495,46 +1510,50 @@ CapturedStep Qwen4ExpTpEngine::group_list(uint32_t g, uint32_t r, const std::vec
   ls.prof = prof;
   if (r == 0) {
     const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
-    ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + g * kWideRows * tap_row;
+    ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + (g == kAllRows ? 0 : g * kWideRows) * tap_row;
     ls.df_layers = &drafter_->tap_layers();
   }
-  Card& c = *groups_[g].cards[r];
+  Card& c = *row_group(g).cards[r];
   return build(c.ctx, model_, model_.parts[r], c.buffers, nullptr, nullptr, ls, nullptr, &c.binding_w);
 }
 
 std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const std::vector<Run>& runs,
                                                                            uint32_t replays) {
   if (!rows_built() || runs.size() < 2) throw std::logic_error("profile_rows: no verify over several requests");
-  const uint32_t g = group_of(runs[0].slot);
   std::vector<uint32_t> order, ks;
   for (const Run& r : runs) {
-    if (group_of(r.slot) != g) throw std::invalid_argument("profile_rows: the runs of one group");
     order.push_back(r.slot);
     ks.push_back(r.k);
   }
+  // runs over both groups: the 32-row list (4 rows each, its one list under every request)
+  const uint32_t g = spans(order) ? kAllRows : group_of(runs[0].slot);
+  for (const Run& r : runs)
+    if (g != kAllRows && group_of(r.slot) != g) throw std::invalid_argument("profile_rows: the runs of one group");
   std::sort(order.begin(), order.end());
-  const std::vector<uint32_t> per = verify_row_widths(ks, !groups_[g].lists8[0].empty(), !groups_[g].lists84[0].empty());
+  RowGroup& gr = row_group(g);
+  const std::vector<uint32_t> per = g == kAllRows ? std::vector<uint32_t>(ks.size(), kVerifyRows)
+                                                  : verify_row_widths(ks, !gr.lists8[0].empty(), !gr.lists84[0].empty());
   if (per.empty()) throw std::invalid_argument("profile_rows: drafts no list takes");
   uint32_t wide = ~0u;
   for (size_t i = 0; i < runs.size(); ++i)
     if (per[i] == kDfRows && runs.size() > 2) wide = runs[i].slot;
   if (wide != ~0u) throw std::invalid_argument("profile_rows: a set with one request at 8 rows is not profiled");
-  const bool two8 = runs.size() == 2 && per[0] == kDfRows, two4 = two_short(ks);
-  RowGroup& gr = groups_[g];
+  const bool two8 = g != kAllRows && runs.size() == 2 && per[0] == kDfRows, two4 = g != kAllRows && two_short(ks);
+  const std::vector<uint32_t> key = g == kAllRows ? every_slot() : order;
   std::array<std::unique_ptr<ProfileEvents>, 2> prof;
   std::array<std::optional<CapturedStep>, 2> kept;
   for (uint32_t r = 0; r < 2; ++r) {
     auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
     prof[r] = std::make_unique<ProfileEvents>(gr.cards[r]->ctx);
-    CapturedStep p = group_list(g, r, order, two8 ? kDfRows : kVerifyRows, ~0u, two4 ? kDfRows : kWideRows,
-                                prof[r].get());
-    kept[r].emplace(std::move(lists.at(order)));
-    lists.erase(order);
-    lists.emplace(order, std::move(p));
+    CapturedStep p = group_list(g, r, key, two8 ? kDfRows : kVerifyRows, ~0u,
+                                two4 ? kDfRows : g == kAllRows ? kTpRows : kWideRows, prof[r].get());
+    kept[r].emplace(std::move(lists.at(key)));
+    lists.erase(key);
+    lists.emplace(key, std::move(p));
   }
   std::vector<std::pair<std::string, double>> out;
   for (uint32_t r = 0; r < 2; ++r) {
-    const CapturedStep& l = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(order);
+    const CapturedStep& l = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key);
     for (size_t k = 0; k < l.kernel_count; ++k) out.emplace_back("d" + std::to_string(r) + " " + l.labels[k], 0.0);
   }
   double wall = 0, span[2] = {};   // span: a card's first launch's start to its last one's end
@@ -1555,7 +1574,7 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
     }
     size_t at = 0;
     for (uint32_t r = 0; r < 2; ++r) {
-      const size_t n = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(order).kernel_count;
+      const size_t n = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key).kernel_count;
       for (size_t k = 0; k < n; ++k, ++at) out[at].second += prof[r]->events[k].duration_us() / replays;
       span[r] += prof[r]->events[n - 1].elapsed_us(prof[r]->events[0]) / replays;
     }
@@ -1565,8 +1584,8 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
   for (uint32_t r = 0; r < 2; ++r) out.emplace_back("d" + std::to_string(r) + " span", span[r]);
   for (uint32_t r = 0; r < 2; ++r) {
     auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
-    lists.erase(order);
-    lists.emplace(order, std::move(*kept[r]));
+    lists.erase(key);
+    lists.emplace(key, std::move(*kept[r]));
   }
   return out;
 }
@@ -1580,10 +1599,9 @@ void Qwen4ExpTpEngine::build_rows() {
       !std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(kVerifyRows, 4, sh))).good())
     return;
   group1_ = rows_group1(seqs);
-  for (uint32_t g = 0; g < (group1_ ? 2u : 1u); ++g) {
-    RowGroup& gr = groups_[g];
+  const auto cards = [&](RowGroup& gr, uint32_t rows) {
     for (uint32_t r = 0; r < 2; ++r) {
-      gr.cards[r] = std::make_unique<Card>(seqs_[0]->cards[r]->ctx, d, r, max_len_, true, false);
+      gr.cards[r] = std::make_unique<Card>(seqs_[0]->cards[r]->ctx, d, r, max_len_, true, false, rows);
       // its KV is the pool's, as a request card's (the list's attention reads each run's own pages)
       gr.cards[r]->buffers.pool = pools_[r].get();
       gr.cards[r]->buffers.pages = pools_[r]->table(0);
@@ -1592,6 +1610,10 @@ void Qwen4ExpTpEngine::build_rows() {
     wire(gr.cards, false);
     wire(gr.cards, true);
     for (auto& c : gr.cards) c->zero_own();
+  };
+  for (uint32_t g = 0; g < (group1_ ? 2u : 1u); ++g) {
+    RowGroup& gr = groups_[g];
+    cards(gr, kWideRows);
     const auto rows_list = [&](uint32_t r, const std::vector<uint32_t>& order, uint32_t rows, uint32_t wide = ~0u,
                                uint32_t M = kWideRows) { return group_list(g, r, order, rows, wide, M, nullptr); };
     for (uint32_t set = 1; set < (1u << seqs); ++set) {
@@ -1612,6 +1634,16 @@ void Qwen4ExpTpEngine::build_rows() {
       }
     }
   }
+  // a step over both groups: one 32-row list a card, request q's rows at q x 4 whichever requests step (q4m, where
+  // its RUNS8 GDN step and its row card's MoE are built). 5 / 6 / 7 / 8 requests at K 3 verify in 19.43 / 20.16 /
+  // 20.82 / 21.16 ms against the two groups' lists one after the other's 22.80 / 23.85 / 28.43 / 28.84 (4k int8); up
+  // to 4 requests a group's 16-row list stays (four at K 3 14.25 ms against 18.02 on the 32-row list)
+  if (group1_ && std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(kVerifyRows, seqs, sh))).good() &&
+      std::ifstream(kernels::path(kernels::qwen4exp::tp_rows_moe_variant(kTpRows, false, sh))).good()) {
+    cards(all_, kTpRows);
+    for (uint32_t r = 0; r < 2; ++r)
+      all_.lists[r].emplace(every_slot(), group_list(kAllRows, r, every_slot(), kVerifyRows, ~0u, kTpRows, nullptr));
+  }
 }
 
 void Qwen4ExpTpEngine::verify_rows(const std::vector<Run>& runs) {
@@ -1619,6 +1651,15 @@ void Qwen4ExpTpEngine::verify_rows(const std::vector<Run>& runs) {
   const uint32_t most = (group1_ ? 2 : 1) * (kWideRows / kVerifyRows);
   if (runs.empty() || runs.size() > most)
     throw std::invalid_argument(who + std::to_string(runs.size()) + " requests, 1.." + std::to_string(most));
+  std::vector<uint32_t> slots;
+  for (const Run& r : runs) slots.push_back(r.slot);
+  if (spans(slots)) {   // over both groups: the 32-row list, 4 rows each
+    for (const Run& r : runs)
+      if (r.k > kMaxDraft) throw std::invalid_argument(who + "k " + std::to_string(r.k));
+    verify_group(kAllRows, runs);
+    rows_runs_ = runs;
+    return;
+  }
   std::array<std::vector<Run>, 2> part;
   for (const Run& r : runs) part[group_of(r.slot)].push_back(r);
   for (uint32_t g = 0; g < 2; ++g)   // each group's K by its count of requests (a group's lone run its own verify)
@@ -1640,11 +1681,13 @@ void Qwen4ExpTpEngine::verify_rows(const std::vector<Run>& runs) {
 }
 
 void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
-  RowGroup& gr = groups_[g];
+  RowGroup& gr = row_group(g);
+  const bool all32 = g == kAllRows;   // the 32-row list: every request's 4 rows at its slot x 4
+  const uint32_t width = all32 ? kTpRows : kWideRows;
   const std::string who = "runtime::qwen4exp::Qwen4ExpTpEngine::verify_rows: ";
-  if (runs.empty() || runs.size() * kVerifyRows > kWideRows)
+  if (runs.empty() || runs.size() * kVerifyRows > width)
     throw std::invalid_argument(who + std::to_string(runs.size()) + " requests, 1.." +
-                                std::to_string(kWideRows / kVerifyRows));
+                                std::to_string(width / kVerifyRows));
   for (size_t i = 0; i < runs.size(); ++i) {
     if (runs[i].slot >= seqs_.size()) throw std::out_of_range(who + "no request " + std::to_string(runs[i].slot));
     for (size_t k = 0; k < i; ++k)
@@ -1657,10 +1700,11 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
   };
   rows_ids_.clear();
   // each run's rows (verify_row_widths): two requests with a draft past kMaxDraft 8 rows each, three the one past it 8,
-  // else 4
+  // else 4 (the 32-row list: 4 each)
   std::vector<uint32_t> ks;
   for (const Run& r : runs) ks.push_back(r.k);
-  const std::vector<uint32_t> per = verify_row_widths(ks, !gr.lists8[0].empty(), !gr.lists84[0].empty());
+  const std::vector<uint32_t> per = all32 ? std::vector<uint32_t>(ks.size(), kVerifyRows)
+                                          : verify_row_widths(ks, !gr.lists8[0].empty(), !gr.lists84[0].empty());
   bool one = !gr.cards[0] || runs.size() == 1;   // a group's lone run at any K: its own verify
   if (per.empty() && !one) throw std::invalid_argument(who + "drafts no list of " + std::to_string(runs.size()) + " takes");
   for (size_t i = 0; i < runs.size() && !one; ++i) {
@@ -1676,7 +1720,8 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     }
     return;
   }
-  // the list's runs in slot order (one list a set of requests): run i of the call is the list's run at[i]
+  // the list's runs in slot order (one list a set of requests; the 32-row list's every request, request q at rows
+  // q x 4): run i of the call is the list's run at[i]
   std::vector<uint32_t> order;
   for (const Run& r : runs) order.push_back(r.slot);
   std::sort(order.begin(), order.end());
@@ -1686,13 +1731,34 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
   std::vector<uint32_t> row0(runs.size(), 0);   // each run's first row in the list
   uint32_t wide = ~0u, all = 0;                 // the run at kDfRows among more than two (its list's key), the rows
   for (size_t i = 0; i < runs.size(); ++i) {
+    if (all32) {
+      row0[i] = runs[i].slot * kVerifyRows;
+      all = std::max(all, row0[i] + kVerifyRows);
+      continue;
+    }
     for (size_t j = 0; j < runs.size(); ++j)
       if (at[j] < at[i]) row0[i] += per[j];
     all += per[i];
     if (per[i] == kDfRows && runs.size() > 2) wide = runs[i].slot;
   }
+  const std::vector<uint32_t> key = all32 ? every_slot() : order;
+  std::vector<uint32_t> idle;   // the 32-row list's requests that do not step: no rows (n_active 0), nothing replayed
+  if (all32)
+    for (uint32_t sq : key)
+      if (!std::ranges::binary_search(order, sq)) idle.push_back(sq);
   const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
-  for (auto& rc : gr.cards) rc->ctl->n_active = all;
+  // each run's rows past its drafts, the idle requests' rows below the last run's: the MoE plans none of their pairs
+  // (Control::cut_rows)
+  uint32_t cut = 0;
+  for (size_t i = 0; i < runs.size(); ++i)
+    for (uint32_t r = runs[i].k + 1; r < per[i]; ++r) cut |= 1u << (row0[i] + r);
+  for (uint32_t sq : idle)
+    if (sq * kVerifyRows < all) cut |= ((1u << kVerifyRows) - 1) << (sq * kVerifyRows);
+  for (auto& rc : gr.cards) {
+    rc->ctl->n_active = all;
+    rc->ctl->cut_rows = cut;
+    if (all32) std::fill(std::begin(rc->ctl->deep_cur), std::begin(rc->ctl->deep_cur) + kTpRows, 0u);
+  }
   for (size_t i = 0; i < runs.size(); ++i) {
     use(runs[i].slot);
     flush_projection();   // the verify rewrites the taps
@@ -1710,6 +1776,10 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
         throw std::runtime_error(who + "id " + std::to_string(c->cur_token[r]) + " in row " + std::to_string(r) +
                                  " of request " + std::to_string(runs[i].slot) + " is outside the vocabulary");
       for (auto& rc : gr.cards) {
+        if (all32) {   // the 32-row list embeds from deep_cur
+          rc->ctl->deep_cur[row0[i] + r] = c->cur_token[r];
+          continue;
+        }
         rc->ctl->wide_cur[row0[i] + r] = c->cur_token[r];
         if (all <= kDfRows) rc->ctl->cur_token[row0[i] + r] = c->cur_token[r];   // the 8-row list embeds from cur_token
       }
@@ -1724,11 +1794,36 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     q().verify_pos = p;
   }
   if (pf_lend_) pf_lend_(false);   // no step runs here: the table rows may change
-  const bool two8 = runs.size() == 2 && per[0] == kDfRows, two4 = two_short(ks);
+  const bool two8 = !all32 && runs.size() == 2 && per[0] == kDfRows, two4 = !all32 && two_short(ks);
   std::array<CapturedStep*, 2> list;
   for (uint32_t r = 0; r < 2; ++r)
     list[r] = wide != ~0u ? &gr.lists84[r].at({order, wide})
-                          : &(two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(order);
+                          : &(two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key);
+  // the idle requests' Controls in the list: no rows and no committed rows to replay, as they were afterwards (their
+  // next step replays them); their gathers' wait passes
+  struct Held {
+    uint32_t n_active, gdn_pend;
+  };
+  std::vector<std::array<Held, 2>> held;
+  for (uint32_t sq : idle) {
+    Seq& o = *seqs_[sq];
+    held.push_back({});
+    for (uint32_t r = 0; r < 2; ++r) {
+      Control* c = o.cards[r]->ctl;
+      held.back()[r] = {c->n_active, c->gdn_pend};
+      c->n_active = 0;
+      c->gdn_pend &= ~0xFFu;
+    }
+    if (o.ple) o.ple_ready->host_signal();
+  }
+  const auto restore = [&] {
+    for (size_t i = 0; i < idle.size(); ++i)
+      for (uint32_t r = 0; r < 2; ++r) {
+        Control* c = seqs_[idle[i]]->cards[r]->ctl;
+        c->n_active = held[i][r].n_active;
+        c->gdn_pend = held[i][r].gdn_pend;
+      }
+  };
   // --n-gram-location ssd: each request's rows staged; the lists' gathers wait on each request's event
   for (size_t i = 0; i < runs.size(); ++i) {
     use(runs[i].slot);
@@ -1740,10 +1835,10 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
   const auto run = [&](uint32_t r) {
     Card& rc = *gr.cards[r];
     std::vector<ze_command_list_handle_t> h{rc.ctl_in.handle()};
-    for (uint32_t sq : order) h.push_back(seqs_[sq]->cards[r]->ctl_in.handle());
+    for (uint32_t sq : key) h.push_back(seqs_[sq]->cards[r]->ctl_in.handle());
     h.push_back(list[r]->list.handle());
     h.push_back(rc.ctl_out.handle());
-    for (uint32_t sq : order) h.push_back(seqs_[sq]->cards[r]->ctl_out.handle());
+    for (uint32_t sq : key) h.push_back(seqs_[sq]->cards[r]->ctl_out.handle());
     rc.queue.execute(uint32_t(h.size()), h.data(), &rc.fence);
   };
   side_.start([&] { run(1); });
@@ -1751,6 +1846,7 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     run(0);
   } catch (...) {
     side_.join();
+    restore();
     throw;
   }
   side_.join();
@@ -1771,6 +1867,7 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
       bad = "card " + std::to_string(r) + "'s verify over several requests did not finish within " +
             std::to_string(opt_.timeout_ms) + " ms";
   for (uint32_t r = 0; r < 2 && bad.empty(); ++r) bad = crossing_error(*gr.cards[r], r, "verify over several requests");
+  restore();
   if (!bad.empty()) {
     for (const Run& x : runs) {
       use(x.slot);
@@ -1853,11 +1950,14 @@ void Qwen4ExpTpEngine::draft_tap_rows(const std::vector<DraftRun>& runs) {
   std::stable_sort(ord.begin(), ord.end(), [&](const DraftRun& a, const DraftRun& b) {
     return group_of(a.slot) < group_of(b.slot);
   });
+  std::vector<TapDrafter::DraftRun> all;
+  for (const DraftRun& r : ord) all.push_back({r.slot, r.k, r.temperature, r.seed});
+  const bool one = drafter_->draft_rows_one_pass(all);   // both groups' runs in one pass
   for (size_t i = 0; i < ord.size();) {
     pass.clear();
     uint32_t rows = 0;
-    for (; i < ord.size() && rows + ord[i].k + 1 <= cap &&
-           (pass.empty() || group_of(ord[i].slot) == group_of(pass[0].slot));
+    for (; i < ord.size() && (one || (rows + ord[i].k + 1 <= cap &&
+                                      (pass.empty() || group_of(ord[i].slot) == group_of(pass[0].slot))));
          ++i) {
       pass.push_back({ord[i].slot, ord[i].k, ord[i].temperature, ord[i].seed});
       rows += ord[i].k + 1;

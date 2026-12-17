@@ -91,7 +91,7 @@ inline float murmur3_uniform(uint seed_lo, uint seed_hi, uint pos, uint key) {
 // SEQS (the batched draft): grid (blocks) - block z of the row table (df_prep.cl's `seqs`) walks its own
 // rows: its anchor, pos, K, temperature and seed from the table, its candidates at head rows row0 + j (hid row
 // row0 + j + 1), its drafts into its slot's Control (ctrl<z>) and readback (out<z>). ROWS: the
-// table's and the selector projection's rows (32: four blocks of up to MAXR), MAXR's by default.
+// table's and the selector projection's rows (32: four blocks of up to MAXR, SEQS 4; 64: eight, SEQS 8), MAXR's by default.
 #ifndef ROWS
 #define ROWS MAXR
 #endif
@@ -106,10 +106,19 @@ __attribute__((intel_reqd_sub_group_size(QS)))
 #ifdef SEQS
 __kernel void df_select(__global const uint* restrict seqs, __global uint* restrict ctrl0, __global uint* restrict ctrl1,
                         __global uint* restrict ctrl2, __global uint* restrict ctrl3,
+#if SEQS == 8
+                        __global uint* restrict ctrl4, __global uint* restrict ctrl5, __global uint* restrict ctrl6,
+                        __global uint* restrict ctrl7,
+#endif
                         __global const uint* restrict cand, __global const float* restrict unary,
                         __global const float* restrict hid, __global const ushort* restrict pred,
                         __global const ushort* restrict succ, __global uint* restrict out0, __global uint* restrict out1,
-                        __global uint* restrict out2, __global uint* restrict out3) {
+                        __global uint* restrict out2, __global uint* restrict out3
+#if SEQS == 8
+                        , __global uint* restrict out4, __global uint* restrict out5, __global uint* restrict out6,
+                        __global uint* restrict out7
+#endif
+                        ) {
 #else
 __kernel void df_select(__global uint* restrict ctrl, __global const uint* restrict dctl,
                         __global const uint* restrict cand, __global const float* restrict unary,
@@ -125,8 +134,15 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
 #ifdef SEQS
   const uint z = get_group_id(0), row0 = SQ(z, 0);
   if (SQ(z, 1) == 0) return;   // the slot drafts nothing this step (uniform: the whole group returns)
+#if SEQS == 8
+  __global uint* restrict ctrl = z < 4 ? (z == 0 ? ctrl0 : z == 1 ? ctrl1 : z == 2 ? ctrl2 : ctrl3)
+                                       : (z == 4 ? ctrl4 : z == 5 ? ctrl5 : z == 6 ? ctrl6 : ctrl7);
+  __global uint* restrict out = z < 4 ? (z == 0 ? out0 : z == 1 ? out1 : z == 2 ? out2 : out3)
+                                      : (z == 4 ? out4 : z == 5 ? out5 : z == 6 ? out6 : out7);
+#else
   __global uint* restrict ctrl = z == 0 ? ctrl0 : z == 1 ? ctrl1 : z == 2 ? ctrl2 : ctrl3;
   __global uint* restrict out = z == 0 ? out0 : z == 1 ? out1 : z == 2 ? out2 : out3;
+#endif
   const uint p = SQ(z, 2), anchor = SQ(z, 4);
   uint K = SQ(z, 3);
   if (K > ROWS - 1 - row0) K = ROWS - 1 - row0;

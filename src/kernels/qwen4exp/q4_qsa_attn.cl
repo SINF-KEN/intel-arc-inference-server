@@ -48,9 +48,10 @@
 //
 // **RUNS** (with KV_PAGED; undefined on every other command line): the list over several requests' runs in one launch
 // of the build at the list's rows (M). The segment table is two words after the other arguments: byte z of `run_r0`
-// is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, at most 4); row m is the
-// last run's whose first row is at or below it. Its Control (n_active) and page table are that request's - request 0's
-// the plain arguments, 1.. the three after them (q4_qsa_attn: ctrl1..3 then pages1..3; q4_qsa_reduce: ctrl1..3) - and
+// is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4 or 8 of them:
+// src/kernels/runs_table.h); row m is the last run's whose first row is at or below it. Its Control (n_active) and page
+// table are that request's - request 0's the plain arguments, 1.. the RUNS - 1 after them (q4_qsa_attn: ctrl1.. then
+// pages1..; q4_qsa_reduce: ctrl1..) - and
 // it runs while its row in the run is below the run's rows and its n_active; attn_q, the list, the partials, the gate and
 // attn_out are the list's rows. A work-group's code is the one-request kernel's at that row, so every row is bitwise
 // its request's own launch.
@@ -69,8 +70,8 @@
 #if !defined(TGT) || !defined(LIST_ROW) || !defined(COUNT_W)
 #error "q4_qsa_attn: TGT, LIST_ROW and COUNT_W must be defined (kernels::qwen4exp)"
 #endif
-#if M < 1 || M > 16
-#error "q4_qsa_attn: M is 1..16"
+#if M < 1 || M > 32
+#error "q4_qsa_attn: M is 1..32"
 #endif
 // a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one card's.
 #ifdef Q4_Q_HEADS
@@ -211,16 +212,7 @@ inline uint n_rows(__global const uint* restrict ctrl) {
   return n > M ? M : n;
 }
 #ifdef RUNS
-// row m's request in the segment table (header, RUNS)
-inline uint run_of(uint m, uint run_r0) {
-  uint z = 0;
-  for (uint i = 1; i < 4; ++i) {
-    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
-    if (r0 != 0 && m >= r0) z = i;
-  }
-  return z;
-}
-#define RUN_BYTE(w, z) (((w) >> (8 * (z))) & 0xFFu)
+#include "runs_table.h"   // row m's request in the segment table (header, RUNS)
 #endif
 // List entries per slice: whole waves, at most TGT slices for any count <= LIST_ROW.
 inline uint slice_len(uint c) {
@@ -238,10 +230,8 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
                           , __global const uint* restrict pages
 #endif
 #ifdef RUNS
-                          , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
-                          __global const uint* restrict ctrl3, __global const uint* restrict pages1,
-                          __global const uint* restrict pages2, __global const uint* restrict pages3,
-                          const uint run_r0, const uint run_n
+                          RUNS_PTRS(__global const uint* restrict, ctrl) RUNS_PTRS(__global const uint* restrict, pages)
+                          RUNS_TABLE_ARGS
 #endif
                           ) {
   const uint j = get_group_id(0);
@@ -252,9 +242,8 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   const uint lane = lid % SG;
 #ifdef RUNS
   const uint run_z = run_of(m, run_r0);   // the row's request, uniform (header, RUNS)
-  if (run_z == 1) ctrl = ctrl1, pages = pages1;
-  if (run_z == 2) ctrl = ctrl2, pages = pages2;
-  if (run_z == 3) ctrl = ctrl3, pages = pages3;
+  RUN_PICK(ctrl, ctrl, run_z);
+  RUN_PICK(pages, pages, run_z);
   if (m - RUN_BYTE(run_r0, run_z) >= min(n_rows(ctrl), RUN_BYTE(run_n, run_z))) return;
 #else
   if (m >= n_rows(ctrl)) return;   // uniform
@@ -726,8 +715,7 @@ __kernel void q4_qsa_reduce(__global const uint* restrict ctrl, __global const f
                             __global const float* restrict attn_gate, __global const uint* restrict list,
                             __global ushort* restrict attn_out
 #ifdef RUNS
-                            , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
-                            __global const uint* restrict ctrl3, const uint run_r0, const uint run_n
+                            RUNS_PTRS(__global const uint* restrict, ctrl) RUNS_TABLE_ARGS
 #endif
                             ) {
   const uint h = get_group_id(0);
@@ -735,9 +723,7 @@ __kernel void q4_qsa_reduce(__global const uint* restrict ctrl, __global const f
   const uint d = get_local_id(0);
 #ifdef RUNS
   const uint run_z = run_of(m, run_r0);   // the row's request, uniform (header, RUNS)
-  if (run_z == 1) ctrl = ctrl1;
-  if (run_z == 2) ctrl = ctrl2;
-  if (run_z == 3) ctrl = ctrl3;
+  RUN_PICK(ctrl, ctrl, run_z);
   if (m - RUN_BYTE(run_r0, run_z) >= min(n_rows(ctrl), RUN_BYTE(run_n, run_z))) return;
 #else
   if (m >= n_rows(ctrl)) return;   // uniform

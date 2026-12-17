@@ -28,7 +28,7 @@ static_assert(offsetof(TreeDesc, parent) == TREE_PARENT && offsetof(TreeDesc, de
 // and reads out_token[0] after the fence. Nothing else moves per token.
 // 128 B = two cache lines (64 B is too small: its own
 // fields need 96); 256 B (the wide rows' ids), 768 B
-// (the deep rows' ids).
+// (the deep rows' ids), 772 B (the cut rows).
 struct Control {
   uint32_t pos;            // KV slot / position of token 0 of this step
   uint32_t n_active;       // tokens in this step (1 in this plan)
@@ -64,6 +64,10 @@ struct Control {
     TreeDesc tree;
   };
   uint32_t deep_out[64];
+  // a verify over several requests (Qwen4ExpEngine::verify_rows, the qwen4_exp row lists): bit r set when row r of
+  // the list is no request's pending id or a draft it verifies (a run's rows past its drafts) - q4_moe_plan plans
+  // none of its pairs, so the MoE reads no expert for it. 0 everywhere else: every row.
+  uint32_t cut_rows;
 };
-static_assert(sizeof(Control) == 768, "control block is twelve cache lines");
+static_assert(sizeof(Control) == 772, "control block: the deep rows' ids, then the cut rows");
 }  // namespace runtime

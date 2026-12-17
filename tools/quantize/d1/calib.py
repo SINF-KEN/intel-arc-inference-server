@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Calibration samples for d1-Omni-2B: synthetic decision requests packed as d1 serves them.
+"""Calibration samples for d1-Omni-2B and d1-2B: synthetic decision requests packed as d1 serves them.
 
     data = CalibData(ref, nsamples=128, seqlen=2048, seed=42)   # ref: d1_ref.reader(package)(snapshot, dtype)
     for sample in data: model(**sample)                         # model.py's D1Calib

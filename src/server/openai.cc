@@ -297,6 +297,16 @@ Sampling override_generation(Sampling s, const json& o) {
   return s;
 }
 
+Sampling with_loop_default(const Request& r, float loop_presence, bool override_presence) {
+  Sampling s = r.sampling;
+  if (!r.names_presence) {
+    if (!override_presence && !s.greedy) s.presence_penalty = loop_presence;
+    s.presence_exempt = s.presence_penalty != 0.0f;
+  }
+  if (!r.names_frequency) s.frequency_exempt = s.frequency_penalty != 0.0f;
+  return s;
+}
+
 std::vector<uint32_t> generation_eos_ids(const json& g) {
   if (!g.is_object() || !g.contains("eos_token_id"))
     throw std::invalid_argument("generation_config.json has no eos_token_id");
@@ -408,6 +418,8 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
   out.sampling.top_k = tail.top_k.value_or(out.sampling.top_k);
   if (tail.top_p) out.sampling.top_p = static_cast<float>(*tail.top_p);
   if (tail.repetition_penalty) out.sampling.repetition_penalty = static_cast<float>(*tail.repetition_penalty);
+  out.names_presence = tail.presence_penalty.has_value();
+  out.names_frequency = tail.frequency_penalty.has_value();
   if (tail.presence_penalty) out.sampling.presence_penalty = static_cast<float>(*tail.presence_penalty);
   if (tail.frequency_penalty) out.sampling.frequency_penalty = static_cast<float>(*tail.frequency_penalty);
   if (tail.min_p) out.sampling.min_p = static_cast<float>(*tail.min_p);

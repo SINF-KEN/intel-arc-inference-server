@@ -9,8 +9,8 @@ namespace model {
 namespace {
 
 [[noreturn]] void bad(const std::string& what) {
-  throw std::runtime_error("config.json: " + what + " - the LFM3 engine (model/lfm3.h) is written for d1-Omni-2B's "
-                           "text model");
+  throw std::runtime_error("config.json: " + what + " - the LFM3 engine (model/lfm3.h) is written for the text model "
+                           "of d1-2B and d1-Omni-2B");
 }
 
 double num(const common::json::Value& c, const char* key) {
@@ -32,15 +32,18 @@ uint32_t Lfm3Desc::count(Lfm3Layer k) const {
   return n;
 }
 
-bool is_lfm3_model_type(const std::string& t) { return t == "lfm3_omni" || t == "lfm3"; }
+bool is_lfm3_model_type(const std::string& t) { return t == "lfm3_vl" || t == "lfm3_omni" || t == "lfm3"; }
 
 Lfm3Desc lfm3_desc(const common::json::Value& config) {
   if (!config.is_object()) bad("not a JSON object");
   const common::json::Value* mt = config.find("model_type");
-  if (!mt || !mt->is_string() || !is_lfm3_model_type(mt->str())) bad("'model_type' is not 'lfm3_omni' or 'lfm3'");
-  const common::json::Value& c = mt->str() == "lfm3_omni" ? *config.find("text_config") : config;
-  if (!c.is_object()) bad("'text_config' is not an object");
+  if (!mt || !mt->is_string() || !is_lfm3_model_type(mt->str())) bad("'model_type' is not 'lfm3_vl', 'lfm3_omni' or 'lfm3'");
+  const bool media = mt->str() != "lfm3";
+  const common::json::Value* tc = media ? config.find("text_config") : &config;
+  if (!tc || !tc->is_object()) bad("'text_config' is not an object");
+  const common::json::Value& c = *tc;
   Lfm3Desc d;
+  if (mt->str() == "lfm3_vl") d.name = "d1-2B";
   want(c, "hidden_size", d.hidden);
   want(c, "num_attention_heads", d.q_heads);
   want(c, "num_key_value_heads", d.kv_heads);

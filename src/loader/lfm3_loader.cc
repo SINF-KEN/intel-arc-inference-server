@@ -58,6 +58,12 @@ std::vector<float> Lfm3Checkpoint::f32(const std::string& name, uint64_t n) cons
   return v;
 }
 
+const Lfm3W8a8Source& lfm3_w8a8_source(const model::Lfm3Desc& d) {
+  for (const Lfm3W8a8Source& s : kLfm3W8a8Sources)
+    if (d.name == s.model) return s;
+  throw std::runtime_error("d1: no W8A8 export of " + d.name);
+}
+
 Lfm3W8a8::Lfm3W8a8(const std::string& path, const model::Lfm3Desc& d) : path_(path), file_(path) {
   const auto bad = [&](const std::string& what) { throw std::runtime_error(path + ": " + what); };
   for (auto& [n, t] : SafetensorsSet::parse_header(file_.data(), file_.size())) tensors_.emplace(n, t);
@@ -74,9 +80,14 @@ Lfm3W8a8::Lfm3W8a8(const std::string& path, const model::Lfm3Desc& d) : path_(pa
   const common::json::Value* ver = m.find("version");
   if (!fmt || !fmt->is_string() || fmt->str() != "b70-d1-w8a8" || !ver || !ver->is_number() || ver->num() != 1)
     bad("not format b70-d1-w8a8 version 1");
+  const Lfm3W8a8Source& src = lfm3_w8a8_source(d);
   const common::json::Value* model = m.find("model");
+  const common::json::Value* repo = model ? model->find("repo") : nullptr;
   const common::json::Value* rev = model ? model->find("revision") : nullptr;
-  if (!rev || !rev->is_string() || rev->str() != kRevision) bad("quantised from another revision of d1-Omni-2B");
+  if (!repo || !repo->is_string() || !rev || !rev->is_string() || repo->str() != src.repo || rev->str() != src.revision)
+    bad("quantised from " + (repo && repo->is_string() ? repo->str() : std::string("?")) + " at " +
+        (rev && rev->is_string() ? rev->str() : std::string("?")) + ", not " + d.name + "'s " + src.repo + " at " +
+        src.revision);
   const common::json::Value* types = model->find("layer_types");
   if (!types || !types->is_array() || types->arr().size() != d.layers) bad("its layer types are not the checkpoint's");
   for (uint32_t l = 0; l < d.layers; ++l) {

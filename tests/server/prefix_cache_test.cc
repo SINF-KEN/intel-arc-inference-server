@@ -15,6 +15,7 @@
 
 #include "check.h"
 #include "runtime/prefill_chunks.h"
+#include "server/mock.h"
 #include "server/prefix_cache.h"
 
 namespace {
@@ -584,7 +585,59 @@ void test_pinned_pieces() {
               "%.2f GB) OK\n", kEnd, c.entries(), c.bytes_used() / 1e9, c.budget() / 1e9);
 }
 
+// PrefixSession::begin's `cancelled` (a request whose client hung up, or a server stopping): asked at each snapshot
+// point once it is stored, it stops the prompt pass at the first one where it says so - the mock engine's pos stays
+// there - and begin() throws Cancelled. The same prompt then restores from that point, the deferred prompt-end snapshot of the
+// cancelled begin() left nothing pinned, and the first ids are a cold run's.
+void test_session_cancel() {
+  const auto engine = [] {
+    StateMockEngine e;
+    for (uint32_t i = 0; i < 24; ++i) e.words.push_back(1000 + i);
+    return e;
+  };
+  const Ids prompt = seq(30, 500);
+  StateMockEngine e = engine(), cold = engine();
+  MallocAlloc m;
+  server::PrefixSession s(e, size_t(1) << 20, &m);
+  uint32_t asked = 0;   // the snapshot points it was asked at
+  const std::function<bool()> stop_past_10 = [&] {
+    ++asked;
+    return e.p >= 10;
+  };
+  bool thrown = false;
+  try {
+    (void)s.begin(prompt, false, /*defer_prompt_end=*/true, stop_past_10);
+  } catch (const server::PrefixSession::Cancelled& c) {
+    thrown = true;
+    CHECK_EQ(c.at, 12u);
+    CHECK_EQ(c.restart, 0u);
+  }
+  CHECK(thrown);
+  CHECK_EQ(asked, 3u);   // at 4, 8 and 12
+  CHECK_EQ(e.p, 12u);
+  CHECK_EQ(e.prefilled, size_t(12));
+  s.fail();   // what the server's request path does after any throw: nothing more to drop
+  // not asked at the prompt's end: a predicate that is always true stops nothing there
+  const Ids short_prompt = seq(4, 900);
+  const std::function<bool()> always = [] { return true; };
+  (void)s.begin(short_prompt, false, true, always);
+  (void)s.store_deferred();
+  CHECK_EQ(e.p, 4u);
+  // the cancelled prompt again: a restore from its stored point at 12, then the rest; the ids are a cold run's
+  const server::PrefixSession::Report r = s.begin(prompt, false, true);
+  (void)s.store_deferred();
+  CHECK(r.kind == PrefixCache::Plan::Restore);
+  CHECK_EQ(r.restart, 12u);
+  CHECK_EQ(e.prefilled, size_t(12 + 4 + 18));
+  cold.prefill(prompt);
+  const server::Sampling greedy;
+  for (int i = 0; i < 8; ++i) CHECK_EQ(e.step(greedy), cold.step(greedy));
+  std::printf("session cancel: the prompt pass stopped at the snapshot point 12 of 30, the retry restores there and "
+              "generates the cold run's ids OK\n");
+}
+
 int main() {
+  test_session_cancel();
   test_keep();
   test_pinned_pieces();
   test_tail();

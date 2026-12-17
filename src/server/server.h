@@ -128,6 +128,9 @@ struct Options {
   // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
   // engine's own.
   uint32_t prefill_chunk = 0;
+  // --metrics: GET /metrics, Prometheus text under vLLM's metric names (server/metrics.h). false: no route, nothing
+  // recorded.
+  bool metrics = false;
   // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (server/loop_guard.h) has its reasoning ended, or in the answer
   // is stopped with "length". Not for a request with ignore_eos (a fixed-length run, where the model may write new
   // turns). false: nothing is checked.
@@ -135,6 +138,9 @@ struct Options {
   // --reasoning-budget: the most ids of reasoning a chat request writes before the server ends it; a request's own
   // budget (Request::reasoning_budget) wins. < 0: none, 0: none at all.
   int64_t reasoning_budget = -1;
+  // --override-generation-config names presence_penalty: its value (in sampling_defaults) replaces the built-in loop
+  // default (with_loop_default); false: the model card's, by the prompt's mode (default_presence_penalty).
+  bool override_presence = false;
 };
 
 struct BatchEngineIface;
@@ -167,6 +173,8 @@ class Server {
 
   bool listen();
   bool start();
+  // Cancels every request (each stops at its next decode step or prompt chunk; work already on a card finishes),
+  // stops listening and waits for the request threads. Not for a signal handler: b70-serve calls it from a thread.
   void stop();
   int bound_port() const;
 
@@ -187,6 +195,7 @@ class Server {
     double t_generate = 0, t_rendered = 0, t_encoded = 0, t_stored = 0, t_begun = 0;
     PrefixSession::Report prefix;
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
+    double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0 on the serial path or never granted)
     SessionLookupCounts session_lookup;
     bool cancelled = false;   // the client hung up: generation stopped early
     // What the loop guard and the thinking budget did, in order: logged with the request's id once it has one.
@@ -195,8 +204,9 @@ class Server {
   struct Impl;
   struct TextRouter;
 
-  // `gone` is true once the client has hung up: checked before the prefill (ClientGone) and before every id (the
-  // request then stops as the scheduler's cancel does, its state kept for the prefix cache).
+  // `gone` is the request's cancel signal - its client has hung up, or the server is stopping: checked before the
+  // prefill (ClientGone), at every snapshot point of the prompt pass (PrefixSession::begin's `cancelled`) and before
+  // every id (the request then stops as the scheduler's cancel does, its state kept for the prefix cache).
   Outcome generate(const Request& r, const std::shared_ptr<SessionStore>& store,
                    const std::function<void(const Delta&)>& emit,
                    const std::function<bool()>& gone);
@@ -244,15 +254,23 @@ class Server {
   // the per-step draft choice) - at construction and after a reconfigure.
   void configure_spec();
   void log_request(bool chat, const std::string& body, double t_start, const Outcome& outcome);
+  // --metrics: a finished request into the counters and histograms; meter_failed: one that failed with no outcome (an
+  // engine error, or `gone`: cancelled before its prefill).
+  void meter(const Request& r, double t_start, const Outcome& outcome);
+  void meter_failed(bool gone);
   // The loop guard's and the thinking budget's lines for the request `id`.
   static void log_guard(const std::string& id, const Outcome& outcome);
   // The ids of the model's close-of-reasoning text, tokenised once on first use (GuardTags::close_text).
   const std::vector<uint32_t>& guard_close_ids(const std::string& close_text);
+  // The request's sampling with the server-side penalties (with_loop_default: the model's loop default for the
+  // prompt's mode unless the override names presence_penalty), the tool-call markers set in `seen` for the exemption.
+  Sampling request_sampling(const Request& r, const std::string& prompt, SeenIds& seen);
   // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
   std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
   // --session-record: the request's record on its own thread, after the response (beside log_request).
   void record_session(const Outcome& outcome);
   void finish_request();   // the request-end snapshot, after the last frame
+  bool stopping() const;   // stop() has begun: part of every request's cancel signal
 
   Deps deps_;
   Options opts_;

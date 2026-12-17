@@ -44,6 +44,20 @@ std::vector<uint32_t> Tokenizer::encode_plain(std::string_view text) const {
   return out;
 }
 
+std::vector<uint32_t> Tokenizer::encode_offsets(std::string_view text,
+                                                std::vector<std::pair<uint32_t, uint32_t>>& offsets) const {
+  uint32_t* ids = nullptr;
+  uint32_t* at = nullptr;
+  size_t n = 0;
+  if (b70_tok_encode_offsets(h_, text.data(), text.size(), &ids, &at, &n) != 0) fail("encode_offsets");
+  std::vector<uint32_t> out(ids, ids + n);
+  offsets.resize(n);
+  for (size_t i = 0; i < n; ++i) offsets[i] = {at[2 * i], at[2 * i + 1]};
+  b70_tok_free_buf(ids, n, 1);
+  b70_tok_free_buf(at, 2 * n, 1);
+  return out;
+}
+
 std::vector<uint32_t> Tokenizer::encode_extending(std::string_view text, Memo& memo) const {
   const size_t shared = size_t(std::mismatch(text.begin(), text.end(), memo.text.begin(), memo.text.end()).first -
                                text.begin());

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/dflash_dims.h"      // kM
 #include "loader/dflash_layout.h"     // DraftFormat
 #include "loader/qwen4exp_ple_hash.h"   // Q4PleScale (header-only)
 #include "model/dflash.h"             // DFlashDesc
@@ -267,6 +268,8 @@ uint32_t pf_tiles(const model::Qwen4ExpDesc& d, uint32_t C);
 // The multi-work-group sort's work-item bound (MI = kernels::pf_moe::kItemM rows an item) -
 // the fused GEMMs' grid; 856 at C = 2048.
 uint32_t pf_items(const model::Qwen4ExpDesc& d, uint32_t C);
+// pf_items padded to a multiple of the int8 down's WGM (its item pairs; see pf_items_padded's comment there)
+uint32_t pf_items_padded(const model::Qwen4ExpDesc& d, uint32_t C);
 // The expert weight batches: blocks of [K][N] bf16 (513 a layer: 512 routed + the shared) in kPfBatchBytes regions -
 // gate||up 6,553,600 B a block, 81 a batch, 7 batches; down 3,276,800 B, 163, 4 (derived).
 size_t pf_block_gu_bytes(const model::Qwen4ExpDesc& d);
@@ -473,35 +476,61 @@ inline uint32_t group_max_k(uint32_t n, bool two8, bool one8, bool eight) {
 // rows_group1(seqs).. the second's (0: one group). A step verifies each group's runs on their own list, one group after
 // the other.
 inline uint32_t rows_group1(uint32_t seqs) { return seqs * kVerifyRows > kWideRows ? (seqs + 1) / 2 : 0; }
+// Past 4 requests a step whose requests are in both groups is one kTpRows-row list a card over every request instead
+// (request r's kVerifyRows rows at r x 4, the requests that do not step idle in it): its own row card.
+inline constexpr uint32_t kTpRows = 32;   // kernels::qwen4exp::kTpRows
 // What a step over several requests' rows beside the drafter costs, ms at 4k (int8 KV, Qwen4-35B-A3B; the scheduler's
 // deal reads only their ratios): a row group's drafting runs in the drafter's batched passes (a pass takes runs while
-// their blocks fit the drafter's rows, TapDrafter::draft_rows_max - 8 for this drafter), then the verify list its runs
+// their blocks fit the drafter's rows, TapDrafter::draft_rows_max - 8, or the int4 drafter's 32: up to four blocks of
+// 8 rows), then the verify list its runs
 // take. The commits are left out (each request commits its kept rows whatever the list). Measured with
 // qwen4_dflash_rounds rows (the medians of 32 steps) and stop (one request's verify by rows, the median of 8):
 //   - list16: the 16-row list of two requests at 8 rows each, three at 4, four at 4 - one card 17.33 / 17.37 / 18.69,
 //     tp 14.74 / 14.85 / 15.54; list84: three with one at 8 rows - 18.60, tp 15.46;
 //   - list8: two requests at 4 rows each in their 8-row list - one card 12.95, tp 10.04;
 //   - pass: one batched draft pass, the steps' draft medians over their passes (1 to 4) - one card 1.26, tp 1.34 (a
-//     lone request's own pass is 1.02 / 0.84);
+//     lone request's own pass is 1.02 / 0.84); pass32: one pass past 8 rows (the int4 drafter's four blocks), the
+//     median of the steps of one such pass at 2 / 3 / 4 requests - one card 2.16, tp 2.32;
 //   - own: a group's lone run, its own verify of k drafts at k + 1 rows (own[k]): one card 7.04 at 1 row, 11.74 at
 //     8; tp 5.37 / 9.40.
-// tp past 4 requests verifies one group's list after the other's: 5 / 6 / 7 / 8 requests at K 3 measured 24.13 / 25.53
-// / 30.51 / 31.14 ms against the groups' 24.22 / 25.58 / 30.39 / 31.08 here.
+//   - list32: tp's 32-row list (five to eight requests loaded, a step over both groups) over requests 0 .. n - 1 at
+//     K 3, n two .. eight - 16.37 / 17.46 / 18.02 / 19.43 / 20.16 / 20.82 / 21.16 (a step of few requests with one in
+//     the second group runs more rows than these: n_active reaches its last request's).
+// tp past 4 requests verifies one group's list after the other's where no 32-row list is built: 5 / 6 / 7 / 8 requests
+// at K 3 measured 24.13 / 25.53 / 30.51 / 31.14 ms against the groups' 24.22 / 25.58 / 30.39 / 31.08 here.
 // Qwen3.8-Flash-Next runs on the same engines; its several requests step a request a thread (its drafter has no batched
 // draft), so this table prices no step of it.
 struct RowsPrice {
   std::array<double, 3> list16;   // two, three, four requests
   double list84, list8, pass;
   std::array<double, kDfRows> own;
+  std::array<double, kTpRows / kVerifyRows - 1> list32{};   // two .. eight requests (tp)
+  double pass32 = 0;
 };
 inline constexpr RowsPrice kRowsPriceOneCard{{17.33, 17.37, 18.69}, 18.60, 12.95, 1.26,
-                                             {7.04, 7.98, 8.95, 9.50, 10.14, 10.81, 11.42, 11.74}};
+                                             {7.04, 7.98, 8.95, 9.50, 10.14, 10.81, 11.42, 11.74}, {}, 2.16};
 inline constexpr RowsPrice kRowsPriceTp{
-    {14.74, 14.85, 15.54}, 15.46, 10.04, 1.34, {5.37, 6.75, 8.10, 8.68, 8.04, 8.56, 8.98, 9.40}};
+    {14.74, 14.85, 15.54}, 15.46, 10.04, 1.34, {5.37, 6.75, 8.10, 8.68, 8.04, 8.56, 8.98, 9.40},
+    {16.37, 17.46, 18.02, 19.43, 20.16, 20.82, 21.16}, 2.32};
+// the drafter's batched passes over the runs that draft, packed in call order while their rows fit `cap` (as
+// draft_tap_rows packs them)
+inline double rows_passes_price(const RowsPrice& p, const std::vector<uint32_t>& ks, uint32_t cap) {
+  const auto pass = [&](uint32_t rows) { return rows > kDfRows ? p.pass32 : p.pass; };
+  double ms = 0;
+  uint32_t rows = 0;   // the open pass's
+  for (uint32_t k : ks) {
+    if (k == 0) continue;
+    if (rows + k + 1 > cap) {
+      ms += pass(rows);
+      rows = 0;
+    }
+    rows += k + 1;
+  }
+  return rows > 0 ? ms + pass(rows) : ms;
+}
 // One row group's step over runs of these drafts (call order): a lone run its own verify and draft pass; else the list
-// verify_row_widths gives them (two at 4 rows each their 8-row list where `two8`) and the drafter's passes over the
-// runs that draft, packed in call order while their rows fit `cap` (as draft_tap_rows packs them). Infinity where no
-// list takes them.
+// verify_row_widths gives them (two at 4 rows each their 8-row list where `two8`) and the drafter's passes. Infinity
+// where no list takes them.
 inline double rows_group_price(const RowsPrice& p, const std::vector<uint32_t>& ks, bool two8, bool one8,
                                uint32_t cap) {
   constexpr double none = std::numeric_limits<double>::infinity();
@@ -509,19 +538,18 @@ inline double rows_group_price(const RowsPrice& p, const std::vector<uint32_t>& 
   const std::vector<uint32_t> w = verify_row_widths(ks, two8, one8);
   if (w.empty()) return none;
   const bool wide = std::ranges::any_of(w, [](uint32_t x) { return x > kVerifyRows; });
-  double ms = ks.size() == 2 && two8 && !wide ? p.list8
-              : ks.size() == 3 && wide         ? p.list84
-                                               : p.list16[ks.size() - 2];
-  uint32_t rows = 0;   // the open pass's
-  for (uint32_t k : ks) {
-    if (k == 0) continue;
-    if (rows + k + 1 > cap) {
-      ms += p.pass;
-      rows = 0;
-    }
-    rows += k + 1;
-  }
-  return rows > 0 ? ms + p.pass : ms;
+  return (ks.size() == 2 && two8 && !wide ? p.list8
+          : ks.size() == 3 && wide         ? p.list84
+                                           : p.list16[ks.size() - 2]) +
+         rows_passes_price(p, ks, cap);
+}
+// tp's 32-row list's step (a step over both groups): the list at the count stepping (every run at most kMaxDraft
+// drafts) and the drafter's passes; infinity past them.
+inline double rows_list32_price(const RowsPrice& p, const std::vector<uint32_t>& ks, uint32_t cap) {
+  if (ks.size() < 2 || ks.size() > p.list32.size() + 1 ||
+      std::ranges::any_of(ks, [](uint32_t k) { return k > kMaxDraft; }))
+    return std::numeric_limits<double>::infinity();
+  return p.list32[ks.size() - 2] + rows_passes_price(p, ks, cap);
 }
 // A step over runs in row groups (run i in group[i]; each group's built lists in `two8` / `one8`): each group's price,
 // the groups one after the other.
@@ -765,12 +793,19 @@ size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 // The served form: the drafter's weights, the 2-bit copy of the int8 head its draft list scans (runtime::dflash::
 // drafter_plan's candidate term), its buffers with the candidate rows, and the prompt's tap staging (df_staging_bytes).
 size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
-                         loader::DraftFormat f);   // its weights + buffers
+                         loader::DraftFormat f,
+                         uint32_t rows = kernels::dflash::kM);   // its weights + buffers, the scratch at `rows`
+// Whether several requests' steps draft in the drafter's batched pass: Qwen4-35B-A3B's drafter (Qwen3.8-Flash-Next's
+// requests each draft their own block, a request a thread).
+inline bool rows_drafter(const model::Qwen4ExpDesc& d) { return d.name == "qwen4-35b-a3b"; }
+// The draft scratch's rows: beside several requests of the batched pass its widest list (runtime::dflash::seqs_rows -
+// the int4 drafter's four blocks of 8, 32; eight blocks, 64, beside more than four requests), else the block's 8.
+uint32_t df_draft_rows(const model::Qwen4ExpDesc& d, loader::DraftFormat f);
 // Beside several requests (desc.seqs > 1) the drafter's further sessions: a session a further request (its ring, taps,
 // control and readback: runtime::DrafterPlan::session at max_len) and the buffers' row tables and row taps
-// (runtime::dflash::rows_sizes) - what TapDrafter::add_turn_sessions allocates; the requests take turns, each drafting
-// its own block, so there is no batched pass and the draft scratch stays one block's. 0 with one request. plan() /
-// tp_plan() add it to the drafter's term (under tp on card 0, beside the drafter's layers).
+// (runtime::dflash::rows_sizes) - what TapDrafter::add_turn_sessions allocates. 0 with one request. plan() /
+// tp_plan() add it to the drafter's term (under tp on card 0, beside the drafter's layers); the batched pass's wider
+// draft scratch is dflash_plan_bytes' at df_draft_rows.
 size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f, uint32_t seqs);
 // the prefill's tap staging on the drafter's device: the drafter's window of rows of [taps][hidden] bf16, and 256 rows
@@ -964,8 +999,10 @@ struct TpCardSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<TpCardSizes, SnapTensor>().empty(), gs::sizes_problem<TpCardSizes, SnapTensor>());
-TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ctl);
-size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp = false, bool draft_ctl = false);
+// `rows`: the wide-form crossings' landing rows (kTpRows on the row card of the 32-row list)
+TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ctl, uint32_t rows = kWideRows);
+size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp = false, bool draft_ctl = false,
+                         uint32_t rows = kWideRows);
 // The MoE link's landing layout: the 11 slots' partials (q4_moe_down's chunks), or on a dense model its down's slices
 // in out_proj's layout (the send-folded gemv's chunks: the MLP's crossing keeps its own link, as the MoE's).
 tp::Layout tp_moe_layout(const model::Qwen4ExpDesc& one);
@@ -1053,15 +1090,15 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
 // a split drafter's head side on card 1 (dflash::DFlashDrafter::attach_split): the selector's codebooks and projection
 // moved there and the head card's rows (x, candidates, cand / unary, hid) - its layers' card holds the rest of
 // dflash_plan_bytes less these and the prompt tap staging (card 1's). Beside several requests the head card's rows are
-// every session's (dflash_seqs_bytes is card 0's).
+// every session's (dflash_seqs_bytes is card 0's), at the batched pass's rows (df_draft_rows) on both cards.
 size_t tp_drafter_split_head_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
                                    uint32_t max_len, loader::DraftFormat f);
 // The drafter's target head under tp on card 1: the whole int8 head (both cards' vocabulary halves, rows and scales).
 size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one);
 // The split draft's vocabulary halves on card 1 (dflash::DFlashHeadSide::halves): card 1's rows of the 2-bit candidate
-// copy, its half's logits and tpart, and both halves' top 16 a row.
+// copy, its half's logits and tpart, and both halves' top 16 a row - at the draft scratch's `rows` (df_draft_rows).
 size_t tp_drafter_halves_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
-                               uint32_t max_len, loader::DraftFormat f);
+                               uint32_t max_len, loader::DraftFormat f, uint32_t rows = kernels::dflash::kM);
 // The routed-expert budget under tp: expert_budget's fields with each card's cache over every layer, expert_bytes a
 // half expert (1,305,600 B), routed_total both cards' halves of every expert (f() their mean), and the reads a card's
 // (read_routed R / 2, read_non_routed its D: the hyper-connections, router, indexer and PLE whole, the rest halved).
@@ -1115,7 +1152,8 @@ size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t ro
 // moved experts), taken when host memory holds the experts it moves off the cards, else kPfCWide. Measured on our
 // export (b70-decode, l0, against the 4096-row scratch): tp 32k 4,882 -> 5,247 t/s, 64k 4,932 -> 5,242; Qwen4-35B-A3B
 // (every expert resident either way, max_len 65536) tp 32k 2,743.7 -> 2,414.8 ms. One card's 32k gains nothing from
-// it (Qwen4-35B-A3B --prefill-chunk 8192: 3,613.4 -> 3,601.7 ms), so one card keeps kPfCWide.
+// it on the bf16 pass (Qwen4-35B-A3B --prefill-chunk 8192: 3,613.4 -> 3,601.7 ms), so one card keeps kPfCWide there; the
+// int8 pass takes it on one card (one_card_chunk_choice: 32k 10,895 -> 11,005, 64k 10,404 -> 10,536 t/s, decode +0.3 %).
 inline constexpr uint32_t kPfCLong = 8192;
 // up to this context: at max_len 131072 the 8192-row scratch takes 5.50 GB a tp card from the experts (the score grid
 // grows with max_len; 5.10 at 65536), f 0.691 -> 0.576 at prefill, and tp 32k / 128k measured 5,062 -> 4,911 / 4,802
@@ -1134,11 +1172,12 @@ inline uint32_t pf_long_chunk(size_t n, uint32_t rows) {
 struct PfChunkChoice {
   uint32_t rows = kPfC;
   uint32_t wide = kPfCWide;                      // the wide budget's rows
+  uint32_t narrow = kPfC;                        // the narrow budget's rows
   double ms_narrow = 0, ms_wide = 0;             // the decode projection at kPfC / the wide rows (ms a token)
   std::array<size_t, model::kQ4TpCards> grow{};         // per card: the plan's bytes the wide chunk adds (the prompt pass's cost)
   std::array<size_t, model::kQ4TpCards> held{};         // per card: of those, what decode keeps out of the experts' reach
 };
-// `narrow` / `wide`: the budgets at kPfC / a wide scratch's rows (4096, 8192 or 16384: pf_wide_rows; expert_budget or tp_expert_budget - `tp_one` set - at the same
+// `narrow` / `wide`: the budgets at kPfC (or a wide scratch's rows, to weigh the next one against it) / a wider scratch's rows (4096, 8192 or 16384: pf_wide_rows; expert_budget or tp_expert_budget - `tp_one` set - at the same
 // length and placement form); `counts` the routing profile or null (id order, every expert alike).
 PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& narrow, const ExpertBudget& wide,
                               const std::vector<uint32_t>* counts, bool tp, bool cpu = false);
@@ -1158,12 +1197,28 @@ bool all_resident(const model::Qwen4ExpDesc& d, const ExpertBudget& b, bool tp);
 // the floor does not (Flash-Next: its experts never fit the cards).
 uint32_t auto_resident_len(const model::Qwen4ExpDesc& d, uint32_t floor, uint32_t cap,
                            const std::function<ExpertBudget(uint32_t len)>& at, bool tp);
-// tp's chunk rows: pf_chunk_choice against kPfCLong's budget up to kPfCLongMaxLen when `host_fits`
-// it (host memory holds the experts its tier leaves there) and `widest` (pf_widest_built) reaches it, else against
-// kPfCWide's. `at(rows)`: the budget at the startup's length and placement form (tp_expert_budget).
+// One card's chunk rows: kPfCWide as pf_chunk_choice picks it against kPfC; then, when `long_ok` and `widest`
+// (pf_widest_built) reaches kPfCLong, kPfCLong when pf_chunk_choice takes it against kPfCWide's budget (decode within
+// kPfWideDecodeBar of the 4096-row plan's, an expert cache left, no routed expert pushed off the cards). Prompts of
+// kPfLongFrom ids or more walk it (pf_long_chunk), and no resident mixer / hyper-connection slab is given up for it:
+// `slab_bytes(rows)` the bytes of both the plan at those rows keeps (the slabs take the VRAM the scratch leaves; at
+// --max-len auto's 524288 the 8192-row scratch left none and 4k prompt pass fell 11,718 -> 10,934 t/s).
+// `at(rows)`: the budget at the startup's length (expert_budget).
+PfChunkChoice one_card_chunk_choice(const model::Qwen4ExpDesc& d, const std::function<ExpertBudget(uint32_t rows)>& at,
+                                    const std::vector<uint32_t>* counts, bool cpu, uint32_t widest, bool long_ok,
+                                    const std::function<size_t(uint32_t rows)>& slab_bytes);
+// tp's chunk rows: kPfCMax (16384) when `widest` (pf_widest_built) reaches it, every routed expert stays on the cards
+// at it (all_resident) and host memory holds what its tier leaves there, the projected decode is within kPfWideDecodeBar
+// of the 8192-row scratch's and `slab_bytes(rows)` (the bytes of the resident mixer and hyper-connection slabs the plan
+// keeps; null: not checked) does not fall; else pf_chunk_choice against kPfCLong's budget up to kPfCLongMaxLen when
+// `host_fits` it and `widest` reaches it, else against kPfCWide's. A tp prompt of 65536 ids walks four 16384-row chunks (pf_long_chunk's quarter): Qwen4-35B-A3B
+// b70-decode int8 pass, int8 KV, --max-len 131072, 32k / 64k: 18,225 / 17,483 t/s at 8192, 17,138 / 17,868 at 16384 (a
+// 32768-id prompt is two chunks, no overlap: it keeps its 8192-row walk), decode 178.1 t/s either way. `at(rows)`: the
+// budget at the startup's length and placement form (tp_expert_budget).
 PfChunkChoice tp_chunk_choice(const model::Qwen4ExpDesc& d, uint32_t max_len,
                               const std::function<ExpertBudget(uint32_t rows)>& at,
                               const std::function<bool(const ExpertBudget&)>& host_fits,
-                              const std::vector<uint32_t>* counts, uint32_t widest = kPfCMax);
+                              const std::vector<uint32_t>* counts, uint32_t widest = kPfCMax,
+                              const std::function<size_t(uint32_t rows)>& slab_bytes = nullptr);
 
 }  // namespace runtime::qwen4exp

@@ -145,6 +145,7 @@ inline constexpr std::string_view kTpPrefillMoe = variant(kPrefillVariants, "tp_
 // softcapped SwiGLU in its epilogue; grid (1,152 / its columns a work-group, 4 x the sort's items).
 inline constexpr std::string_view kTpPrefillExpertI8 = variant(kPrefillVariants, "tp_prefill_expert_i8");
 inline constexpr unsigned kTpPrefillExpertI8WgN = 288;
+inline constexpr unsigned kTpPrefillExpertI8Wgr = 2;   // two sub-groups of 32 rows each 32 columns (WGR)
 inline constexpr unsigned kTpSwigluGroup = 48;
 // The drafter's layers under tp: a card's 12 q / 4 kv heads and 4,608 MLP columns (bf16_linear at those widths, the
 // context k / v at 512), their prep and attention; the prompt pass's context store at 4 kv heads.

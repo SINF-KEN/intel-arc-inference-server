@@ -26,10 +26,11 @@ uint32_t checked_max_k(const model::DFlashDesc& d, uint32_t k) {
 }  // namespace
 
 DFlashDrafter::DFlashDrafter(l0::Context& ctx, loader::DFlashWeights w, uint32_t head_rows, uint32_t max_len,
-                             uint32_t max_k, uint32_t seqs)
+                             uint32_t max_k, uint32_t seqs, bool eight)
     : w_(std::move(w)),
       b_(ctx, w_.desc, w_.target_hidden, head_rows, max_len, w_.format, bool(w_.candidate_head), false,
-         seqs > 1 ? seqs_rows(w_.format, bool(w_.candidate_head)) : std::max(w_.desc.block, kernels::dflash::kM),
+         seqs > 1 ? seqs_rows(w_.format, bool(w_.candidate_head), eight && seqs > kernels::dflash::kSeqs)
+                  : std::max(w_.desc.block, kernels::dflash::kM),
          true),
       max_k_(checked_max_k(w_.desc, max_k)),
       project_(build_dflash_project(ctx, w_, b_)) {
@@ -142,14 +143,28 @@ void DFlashDrafter::attach_rows(l0::Context& ctx, const DFlashTarget& target,
           "attach_rows() before attach_sessions, twice, or not a Control a session");
   std::vector<const void*> ctrls;
   for (const l0::Mem* c : controls) ctrls.push_back(c->ptr());
-  // past kSeqs sessions two groups (each of 2..kSeqs), a list each
+  // past kSeqs sessions two groups (each of 2..kSeqs), a list each; the int4 drafter's four blocks a list each too
   group1_ = sessions() > kernels::dflash::kSeqs ? (sessions() + 1) / 2 : 0;
   const uint32_t end0 = group1_ ? group1_ : sessions();
-  seqs_draft_ = std::make_unique<CapturedStep>(
-      build_dflash_draft_seqs(ctx, w_, target, b_, {ctrls.begin(), ctrls.begin() + end0}));
-  if (group1_)
-    seqs_draft1_ = std::make_unique<CapturedStep>(build_dflash_draft_seqs(
-        ctx, w_, target, b_, {ctrls.begin() + group1_, ctrls.end()}, {}, kernels::dflash::kM, group1_));
+  const auto build = [&](uint32_t rows, std::unique_ptr<CapturedStep>& g0, std::unique_ptr<CapturedStep>& g1) {
+    g0 = std::make_unique<CapturedStep>(
+        build_dflash_draft_seqs(ctx, w_, target, b_, {ctrls.begin(), ctrls.begin() + end0}, {}, rows));
+    if (group1_)
+      g1 = std::make_unique<CapturedStep>(build_dflash_draft_seqs(
+          ctx, w_, target, b_, {ctrls.begin() + group1_, ctrls.end()}, {}, rows, group1_));
+  };
+  build(kernels::dflash::kM, seqs_draft_, seqs_draft1_);
+  if (b_.draft_rows > kernels::dflash::kM) build(b_.draft_rows, seqs_draft_w_, seqs_draft1_w_);
+}
+
+CapturedStep& DFlashDrafter::seqs_list(uint32_t g, bool wide, bool head) const {
+  const std::unique_ptr<CapturedStep>& l =
+      head ? (g ? (wide ? seqs_head1_w_ : seqs_head1_) : (wide ? seqs_head_w_ : seqs_head_))
+           : (g ? (wide ? seqs_draft1_w_ : seqs_draft1_) : (wide ? seqs_draft_w_ : seqs_draft_));
+  require(l != nullptr, std::string("no batched ") + (head ? "head" : "draft") + " list of group " + std::to_string(g) +
+                            " at " + std::to_string(wide ? kernels::dflash::kSeqsRows : kernels::dflash::kM) +
+                            " rows");
+  return *l;
 }
 
 std::array<std::vector<DFlashDrafter::DraftRun>, 2> DFlashDrafter::by_group(const std::vector<DraftRun>& runs) const {
@@ -162,16 +177,9 @@ void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, const std
                                     const std::function<void(l0::CmdList&)>& replay) {
   require(seqs_draft_ != nullptr && seqs_head_ == nullptr,
           "draft_rows() before attach() to an engine of several slots (a split draft: its layers and head)");
-  if (group1_ == 0) {
-    replay((rows_table(0, runs, at) ? seqs_draft_w_ : seqs_draft_)->list);
-  } else {   // a replay a group (the kM-row form)
-    const auto g = by_group(runs);
-    for (uint32_t i = 0; i < 2; ++i) {
-      if (g[i].empty()) continue;
-      require(!rows_table(i ? group1_ : 0, g[i], at), "two groups' batched draft is the kM-row form");
-      replay((i ? seqs_draft1_ : seqs_draft_)->list);
-    }
-  }
+  const auto g = by_group(runs);
+  for (uint32_t i = 0; i < 2; ++i)   // a replay a group
+    if (!g[i].empty()) replay(seqs_list(i, rows_table(i ? group1_ : 0, g[i], at), false).list);
   check_rows(runs);
 }
 
@@ -180,14 +188,30 @@ void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, const std
                                     const std::function<void(l0::CmdList&)>& head) {
   require(seqs_head_ != nullptr, "the split batched draft before attach_split_rows");
   const auto g = by_group(runs);
+  if (one_pass(g)) {   // every request's block in one pair of replays
+    rows_table(0, runs, at, true);
+    layers(seqs_draft8_->list);
+    head(seqs_head8_->list);
+    check_rows(runs);
+    return;
+  }
   for (uint32_t i = 0; i < 2; ++i) {   // a pair of replays a group
     if (g[i].empty()) continue;
-    require(!rows_table(i ? group1_ : 0, g[i], at),
-            "the split batched draft is one block of " + std::to_string(kernels::dflash::kM) + " rows");
-    layers((i ? seqs_draft1_ : seqs_draft_)->list);
-    head((i ? seqs_head1_ : seqs_head_)->list);
+    const bool wide = rows_table(i ? group1_ : 0, g[i], at);
+    layers(seqs_list(i, wide, false).list);
+    head(seqs_list(i, wide, true).list);
   }
   check_rows(runs);
+}
+
+bool DFlashDrafter::one_pass(const std::array<std::vector<DraftRun>, 2>& g) const {
+  if (!seqs_draft8_) return false;
+  for (const std::vector<DraftRun>& x : g) {
+    uint32_t need = 0;
+    for (const DraftRun& r : x) need += r.k + 1;
+    if (need <= kernels::dflash::kM) return false;
+  }
+  return true;
 }
 
 void DFlashDrafter::check_rows(const std::vector<DraftRun>& runs) {
@@ -197,24 +221,27 @@ void DFlashDrafter::check_rows(const std::vector<DraftRun>& runs) {
 }
 
 bool DFlashDrafter::rows_table(uint32_t z0, const std::vector<DraftRun>& runs,
-                               const std::function<SlotAt(uint32_t)>& at) {
+                               const std::function<SlotAt(uint32_t)>& at, bool eight) {
   namespace kd = kernels::dflash;
   // the runs packed into the 8-row list while they fit it, else each its own block of the
   // kSeqsRows list (block i at rows kM i ..: every block's rows at the DPAS part's row block).
   uint32_t need = 0;
   for (const DraftRun& r : runs) need += r.k + 1;
   const bool wide = need > kd::kM;
-  require(!wide || (seqs_draft_w_ && runs.size() <= kd::kSeqs),
+  require(!eight || (seqs_draft8_ && wide && runs.size() <= kd::kSeqsWide),
+          "the eight-block draft for " + std::to_string(runs.size()) + " runs of " + std::to_string(need) + " rows");
+  require(eight || !wide || (b_.draft_rows >= kd::kSeqsRows && runs.size() <= kd::kSeqs),
           std::to_string(need) + " draft rows: the batched draft takes " + std::to_string(draft_rows_max()));
-  const uint32_t M = wide ? kd::kSeqsRows : kd::kM;
+  const uint32_t M = eight ? kd::kSeqsRowsWide : wide ? kd::kSeqsRows : kd::kM;
+  const uint32_t slots = eight ? kd::kSeqsWide : kd::kSeqs;
   uint32_t* t = b_.seqs->as<uint32_t>();
-  std::fill(t, t + M + 8 * kd::kSeqs, 0u);
+  std::fill(t, t + M + 8 * slots, 0u);
   std::fill(t, t + M, 0xFFFFFFFFu);
   uint32_t row = 0;
   for (const DraftRun& r : runs) {
     // block z of the group's list is session z0 + z (the table's slots the group's)
     const uint32_t z = r.slot - z0;
-    require(r.slot >= z0 && r.slot < sessions() && z < kd::kSeqs && t[M + 8 * z + 1] == 0,
+    require(r.slot >= z0 && r.slot < sessions() && z < slots && t[M + 8 * z + 1] == 0,
             "a run's slot is outside the engine's (or its group's) or twice");
     const SlotAt v = at(r.slot);
     require(r.k >= 1 && r.k <= max_k_ && v.pos + r.k + 1 <= v.len && row + r.k + 1 <= M,
@@ -234,6 +261,7 @@ bool DFlashDrafter::rows_table(uint32_t z0, const std::vector<DraftRun>& runs,
     f[7] = c.seed_hi;
     row = wide ? row + kd::kM : row + r.k + 1;
   }
+  if (hs_.seqs) std::memcpy(hs_.seqs->ptr(), t, (M + 8 * slots) * sizeof(uint32_t));   // the split head's copy
   return wide;
 }
 
@@ -333,17 +361,33 @@ void DFlashDrafter::attach_split_rows(l0::Context& layers, l0::Context& head, co
   }
   // past kSeqs sessions two groups (each of 2..kSeqs), a pair of lists each
   group1_ = sessions() > kernels::dflash::kSeqs ? (sessions() + 1) / 2 : 0;
+  // the head's df_select reads the row table on its own card: rows_table() writes this copy beside the layers' one
+  head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Shared, b_.seqs->size()));
+  std::memset(head_mem_.back()->ptr(), 0, b_.seqs->size());
+  hs_.seqs = head_mem_.back().get();
   const auto part = [&](const std::vector<const void*>& c, uint32_t i) {
     return i == 0 ? std::vector<const void*>(c.begin(), c.begin() + (group1_ ? group1_ : sessions()))
                   : std::vector<const void*>(c.begin() + group1_, c.end());
   };
-  seqs_draft_ = std::make_unique<CapturedStep>(build_dflash_draft_layers_seqs(layers, w_, target, b_, part(lc, 0), hs_));
-  seqs_head_ = std::make_unique<CapturedStep>(build_dflash_draft_head_seqs(head, w_, target, b_, part(hc, 0), hs_));
-  if (group1_) {
-    seqs_draft1_ = std::make_unique<CapturedStep>(
-        build_dflash_draft_layers_seqs(layers, w_, target, b_, part(lc, 1), hs_, {}, group1_));
-    seqs_head1_ = std::make_unique<CapturedStep>(
-        build_dflash_draft_head_seqs(head, w_, target, b_, part(hc, 1), hs_, {}, group1_));
+  // a pair of lists a group at `rows` (the int4 drafter's four blocks too)
+  const auto build = [&](uint32_t rows, std::array<std::unique_ptr<CapturedStep>*, 2> d,
+                         std::array<std::unique_ptr<CapturedStep>*, 2> h) {
+    for (uint32_t i = 0; i < (group1_ ? 2u : 1u); ++i) {
+      *d[i] = std::make_unique<CapturedStep>(
+          build_dflash_draft_layers_seqs(layers, w_, target, b_, part(lc, i), hs_, {}, i ? group1_ : 0, rows));
+      *h[i] = std::make_unique<CapturedStep>(
+          build_dflash_draft_head_seqs(head, w_, target, b_, part(hc, i), hs_, {}, i ? group1_ : 0, rows));
+    }
+  };
+  build(kernels::dflash::kM, {&seqs_draft_, &seqs_draft1_}, {&seqs_head_, &seqs_head1_});
+  if (b_.draft_rows > kernels::dflash::kM)
+    build(std::min(b_.draft_rows, kernels::dflash::kSeqsRows), {&seqs_draft_w_, &seqs_draft1_w_},
+          {&seqs_head_w_, &seqs_head1_w_});
+  if (b_.draft_rows == kernels::dflash::kSeqsRowsWide) {   // one pair over every session
+    seqs_draft8_ = std::make_unique<CapturedStep>(
+        build_dflash_draft_layers_seqs(layers, w_, target, b_, lc, hs_, {}, 0, b_.draft_rows));
+    seqs_head8_ = std::make_unique<CapturedStep>(
+        build_dflash_draft_head_seqs(head, w_, target, b_, hc, hs_, {}, 0, b_.draft_rows));
   }
 }
 

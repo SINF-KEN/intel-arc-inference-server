@@ -16,7 +16,7 @@ Every `b70-serve` flag is listed below, `b70-decode`'s in [18-development.md](18
   are measured on the golden code, prose and tool-call prompts, 256 generated tokens each, and given as
   `code / prose / tool calls`
 - With several requests at once, the figure is their total.
-- Context lengths are what the memory planner gives per card with the MTP head loaded, at the default 1.5 GB reserve
+- Context lengths are what the memory planner gives per card with the MTP head loaded, at the default 1 GB reserve
   on the 32.53 GB card.
 
 The headline numbers are the same as in the [README](../README.md#performance).
@@ -41,10 +41,11 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
-| `--override-generation-config JSON` | none | vLLM's flag: sampling defaults over the model's `generation_config.json`, e.g. `'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'`; also `min_p`, `repetition_penalty`, `frequency_penalty`, each checked as a request's field. A temperature above 0 samples, `0` is greedy. A request's own fields win. Any penalty, or a `top_k` above 64, reads each token's whole vocabulary row back (slower decode, below) |
+| `--override-generation-config JSON` | none | vLLM's flag: sampling defaults over the model's `generation_config.json`, e.g. `'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'`; also `min_p`, `repetition_penalty`, `frequency_penalty`, each checked as a request's field. A temperature above 0 samples, `0` is greedy. A request's own fields win. Any penalty, or a `top_k` above 64, reads each token's whole vocabulary row back (slower decode, below). Its `presence_penalty` replaces the built-in loop default (below; `0` turns it off) |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--served-model-name NAME` | none | the name `/v1/models` lists the model under (vLLM's flag); without it the model's own - the repo id, or the snapshot directory's name |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
+| `--metrics` | off | `GET /metrics`: Prometheus text under vLLM's metric names, so vLLM's Grafana dashboard reads it as is; see [Metrics](#metrics) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
@@ -52,7 +53,14 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive). The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
-| `--prefill-chunk N` | the planned width | developer, several requests: the most prompt ids one request gets in a prefill call ([18-development.md](18-development.md)) |
+| `--prefill-chunk auto\|4k\|8k\|16k` | `auto` | the prompt pass's chunk width, on every model that takes a prompt pass (below the table) |
+
+`--prefill-chunk` trades memory for prompt speed: a wider chunk reads every weight slab fewer times (the int8 pass
+requantises its weights once a chunk), and its scratch takes the memory of the expert cache, the resident slabs or the
+context. `auto` is the planner's choice for the model, the pass and the context and never shrinks the context
+`--max-len auto` gives; a width (`4k`, `8k`, `16k`, or a number of rows) plans that scratch and is refused at startup, with
+one line saying why, when the model's binaries are not built that wide or the plan does not fit. With several requests
+(`--max-num-seqs` above 1, `--parallel replica`) it is also the most prompt ids one request gets in a prefill call.
 
 `b70-decode` (benchmarks, profiles, decoding from token ids) and the environment variables: [docs/18-development.md](18-development.md).
 
@@ -99,11 +107,20 @@ A request without `temperature`, `top_p` or `top_k` samples with the model's `ge
 takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0. `--override-generation-config` (vLLM's flag)
 puts its fields over the file's; a request's own field still wins.
 
+Between the file and the flag sits a built-in loop default, a presence penalty from the model cards' recommended
+settings: 1.5 on Qwen3.8, Qwen3.8-Flash-Next and Qwen4 with thinking off and 0 with it on, and 0.5 on Kolibri-1 and
+Inkling 2 Mini, whose cards name none. It applies to sampled requests only; a greedy request (`"temperature": 0`)
+never gets it, so its ids stay the same. Each field is layered on its own: the flag's or the request's
+`presence_penalty` (an explicit 0 too) replaces it, and a `repetition_penalty` or `frequency_penalty` does not cancel
+it. The server's presence and frequency penalties (the built-in one and the flag's) skip the ids inside a tool call,
+which legitimately repeats its keys and names; a penalty the request sends applies everywhere, as in vLLM. The startup
+line `loop default:` prints the value and where it came from.
+
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
 vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), or any repetition,
-presence or frequency penalty makes the server read the whole row for every sampled token. The short read is a few
-percent faster on most models, up to 16 % on Qwen4-35B-A3B under `tp`, and up to 1.5 times as fast on Inkling 2 Mini.
-Every model's default top-k qualifies.
+presence or frequency penalty (the loop default too) makes the server read the whole row for every sampled token. The
+short read is a few percent faster on most models, up to 16 % on Qwen4-35B-A3B under `tp`, and up to 1.5 times as fast
+on Inkling 2 Mini. Every model's default top-k qualifies.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
@@ -111,6 +128,43 @@ until then every other route but `GET /version` answers 503. Once the server lis
 release in the background and prints one line when a newer one is out; offline, or on any failure, it prints nothing
 (there is no flag). `POST /tokenize` (a `prompt`, or chat `messages`
 rendered as a chat request's) and `POST /detokenize` (`tokens`) follow vLLM's.
+
+A request stops when its client hangs up, and every request stops when the server is stopped (Ctrl-C or `SIGTERM`):
+at its next decode step, or in the prompt pass at its next chunk end once that chunk is stored in the prefix cache,
+so a retry of the same prompt resumes there. The work already sent to the card finishes first. With the prefix cache
+off (`--prefix-cache-gb 0`) and one request at a time, the prompt pass has no such stop and runs to its end. A second
+Ctrl-C ends the server at once.
+
+### Metrics
+
+`--metrics` serves `GET /metrics` in the Prometheus text format, under vLLM's metric names, labels and histogram
+buckets, so a Prometheus that scrapes vLLM scrapes this server unchanged, and vLLM's Grafana dashboard works as is:
+[grafana.json](https://github.com/vllm-project/vllm/blob/main/examples/observability/prometheus_grafana/grafana.json),
+with the Prometheus config `prometheus.yaml` in the same folder (point its target at this server's port). The startup
+log says where the route is. Every series carries `model_name` (the name `/v1/models` lists, which the dashboard's
+model picker reads) and `engine="0"`. Without the flag there is no route and nothing is recorded.
+
+- Gauges: `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc` - with several
+  requests (`--max-num-seqs` above 1, `--parallel replica`) the share of the KV page pools the running requests hold
+  (an idle session's pages count as free, as vLLM's cached blocks do), or without a pool their positions of their
+  slots; one request at a time, its positions of the context.
+- Counters: `vllm:prompt_tokens_total` (cached ids included, as vLLM's), `vllm:generation_tokens_total`,
+  `vllm:request_success_total{finished_reason}` (`stop`, `length`, `abort` for a client that hung up or a server
+  stopping, `error` for an engine failure, `repetition` for an answer the loop guard stopped), `vllm:prefix_cache_queries_total`
+  and `vllm:prefix_cache_hits_total` (prompt ids asked and restored, while the prefix cache is on),
+  `vllm:spec_decode_num_drafts_total`, `vllm:spec_decode_num_draft_tokens_total`,
+  `vllm:spec_decode_num_accepted_tokens_total` and `vllm:spec_decode_num_accepted_tokens_per_pos_total{position}`
+  (every proposer: the MTP head, DFlash, DSpine, prompt lookup).
+- Histograms: `vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds` (one a decode step: the ids of
+  a speculative step come together), `vllm:request_time_per_output_token_seconds`, `vllm:e2e_request_latency_seconds`,
+  `vllm:request_queue_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds`,
+  `vllm:request_inference_time_seconds`, `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`,
+  `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_params_n`.
+- `b70:info{mode, parallel, version} 1`: the mode as resolved (`1 card`, `tp`, `replica`, `replica-tp`) and the
+  engine's version.
+
+A request refused before it runs (a 400, or a 503 for a full queue) is not counted, as vLLM counts only the requests
+its engine took. d1-Omni-2B and d1-2B serve `/metrics` too: see [d1-Omni-2B](#d1-omni-2b).
 
 ### Switching settings without a reload
 
@@ -469,7 +523,8 @@ bitwise.
 - Inkling 2 Mini is served on one card, as `replica` and as `tp` (two cards, one faster session), from the release's own expert codes, with its own drafter.
 - Kolibri-1 is not served: it ran only with its layers split over two cards, a mode this engine does not have;
   it returns with a tensor-parallel engine. Its kernels stay, and it had no speed rows.
-- d1-Omni-2B is served on one card, one prompt pass a request with no decode, through its own route (below).
+- d1-Omni-2B and d1-2B are served on one card, one prompt pass a sequence with no decode, through their own decision
+  routes (below).
 - Muse-Glimmer and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
   refused by name.
 
@@ -548,8 +603,9 @@ Our export, two cards, at about 1-4k context:
 | decode, MTP (code / prose / tool calls) | 109 / 76 / 98-121 t/s |
 | decode, DFlash 2 (code / prose / tool calls) | 180 / 89 / 109-207 t/s |
 
-`--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids, and a prefix cache hit's output is identical
-to the cold run.
+`--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids. A prefix cache hit on a prompt the prompt pass
+read gives the cold run's output; a hit inside an earlier reply reuses the state decode wrote, so its answer can be
+worded differently from a cold run's (same content).
 
 ### Memory: the expert tier
 
@@ -810,7 +866,8 @@ Q4=urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 | `replica` | 2 to 8: a model copy a card, each with its own pool and engine | as one card |
 
 With `--max-num-seqs` above 1 on one card, name `--parallel 1`. The prefix cache works in every mode, to the full
-1,048,576 positions; a `tp` prefix-cache hit answers as the cold run does.
+1,048,576 positions. A hit on a prompt the prompt pass read answers as the cold run does; a hit inside an earlier
+reply reuses the state decode wrote and can word its answer differently.
 
 ### Speculative decoding
 
@@ -981,8 +1038,9 @@ it returns with a tensor-parallel engine. `b70-serve` and `b70-decode` refuse it
 
 ## d1-Omni-2B
 
-LiquidAI's d1-Omni-2B (`model_type lfm3_omni`) answers questions about a text at slot rows in one pass, with no
-decode. The engine runs its LFM3 text model: 24 layers of short convolutions, full attention and sliding-window
+LiquidAI's d1-Omni-2B (`model_type lfm3_omni`) and d1-2B (`lfm3_vl`) answer questions about a text at slot rows in
+one pass, with no decode. Both carry the same LFM3 text model (other trained weights; d1-2B adds a vision tower where
+d1-Omni-2B has audio), and the engine runs only that: 24 layers of short convolutions, full attention and sliding-window
 attention (256 keys), hidden size 2048, the embedding tied to the head. The vision, audio and decoder parts are not
 read.
 
@@ -993,18 +1051,70 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
 ./build/src/cli/b70-serve LiquidAI/d1-Omni-2B                                  # bf16, 3.54 GB of weights
 ./build/src/cli/b70-serve LiquidAI/d1-Omni-2B --prefill-backend l0-int8        # W8A8, 2.11 GB
 ./build/src/cli/b70-decode LiquidAI/d1-Omni-2B --bench --prefill-length 200,1024,4096
+./build/src/cli/b70-serve LiquidAI/d1-2B                                       # bf16
 ```
 
-- One card, one pass a request (requests queue for it), up to 65,536 tokens a sequence.
+- One card, one pass a sequence (sequences queue for it), up to 65,536 tokens a sequence.
+- `POST /v1/decisions` (also at `POST /v1/systemone`) answers d1's own requests: the engine writes the prompts,
+  packs the questions, reads the answers at their slots and parses the values, as d1's code at the checkpoint's
+  pinned revision does.
+
+  ```sh
+  curl http://localhost:8000/v1/decisions -H 'Content-Type: application/json' -d '{
+    "model": "LiquidAI/d1-Omni-2B",
+    "state": "Order A-58213 arrived broken. I paid 12,50 EUR on 03/04/2026 and want my money back.",
+    "questions": {
+      "refund":  {"type": "noul", "instructions": "Is this a refund request?"},
+      "team":    {"type": "choice", "instructions": "Which team handles it?",
+                  "criteria": {"billing": "Charges and refunds", "shipping": "Delivery and damage"}},
+      "topics":  {"type": "choice", "multiple": true, "instructions": "Which topics come up?",
+                  "criteria": {"damage": null, "payment": null, "login": null}},
+      "urgency": {"type": "score", "instructions": "How urgent is it?", "criteria": ["Can wait", "Today", "Now"]},
+      "items":   {"type": "number", "instructions": "How many items are affected?", "range": [0, 10], "step": 1},
+      "order":   {"type": "text", "instructions": "The order number"},
+      "paid":    {"type": "number", "instructions": "The amount paid"},
+      "date":    {"type": "date", "instructions": "When was it paid?"}
+    }
+  }'
+  ```
+
+  It answers `{"model", "answers": {name: answer}, "usage": {"input_tokens", "output_tokens": 0}}`. The state is a
+  string, any JSON value (written as indented JSON; a text read from it then also names its `path`) or `null`. The
+  types: `noul` (P(yes)), `choice` (one option, its confidence and every option's probability; with `"multiple":
+  true` each option a yes or no of its own), `score` (2 to 10 levels, lowest first: the median level, or
+  `read_kwargs.score_readout` `mean` / `argmax`), `number` with a `range` (and `step`) a distribution on its grid
+  (the median and the central 80 % interval), and `text`, `number` and `date` without one a read from the state
+  (its text, span and found probability; a number parsed with its unit, a date in ISO form). `read_kwargs` takes
+  `set_size` (questions in one sequence after the state, the checkpoint's `d1_set_size`, 16, by default),
+  `score_readout` and `abstain_below` (a choice falls back to its "I don't know" option below that share). A JSON
+  array of requests is answered by an array in the same order.
+- Refused with a 400 naming why: `box` and `boxes` questions and `media` (the engine runs no vision or audio
+  tower), spoken instructions, more than 512 questions a request or 256 options a choice, a sequence past 65,536
+  tokens (a shorter state or a smaller `set_size`), an unknown `read_kwargs` key, and every question d1 itself
+  refuses (a choice without `criteria`, a `step` without a `range`, a range its step does not divide, ...). In a
+  batch the first refused request names its index and none is run.
 - `POST /v1/d1/slots` takes `ids`, `state_len` (the state's tokens come first), `question` (each token's question,
   `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
-  pass on the card. d1's own host code (prompts, packing, pointer reads, calibration) stays in the client.
+  pass on the card, for a client that runs d1's own host code (prompts, packing, pointer reads, calibration).
   `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served.
 - `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
   row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
   embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a
   log-probability needs the vocabulary's logsumexp, so leave `head_ids` out for those.
-- `--prefill-backend l0-int8` loads our W8A8 export (`d1-w8a8.safetensors`, AutoRound INT8 over the rotated model)
-  beside the bf16 checkpoint: every layer linear int8 x int8, the attention, norms, convolution taps and head bf16.
+- `--prefill-backend l0-int8` loads the model's own W8A8 export (`d1-w8a8.safetensors`, AutoRound INT8 over the
+  rotated model) beside the bf16 checkpoint: every layer linear int8 x int8, the attention, norms, convolution taps
+  and head bf16. d1-Omni-2B's is `urakozz/d1-Omni-2B-W8A8-AutoRound`; d1-2B's is `urakozz/d1-2B-W8A8-AutoRound`,
+  not published yet, so d1-2B with `l0-int8` stops with the `hf download` line of its repo. The export's header
+  names the checkpoint and revision it was quantised from, and an export of the other model is refused.
+- `tools/quantize/quantize_d1.sh` makes the export (`MODEL=LiquidAI/d1-2B` for d1-2B), and the reference tools
+  (`tools/oracle/d1_ref.py`, `d1_golden.py`, `d1_serve_check.py`) take either model: each reads the model from the
+  snapshot's `model_type` and runs that checkpoint's own d1 code at its pinned revision.
+  `d1_serve_check.py decide` holds `/v1/decisions` to d1's runner over the same server on the golden set, and
+  `tools/oracle/d1_decide_fixture.py` writes the host test's fixture (`d1_decide_test`: every question type's
+  sequences and answers against d1's code, no card).
+- `--metrics` serves `GET /metrics` as the chat server does ([Metrics](#metrics)): the decision requests'
+  `vllm:e2e_request_latency_seconds`, `vllm:prompt_tokens_total` (the tokens read) and
+  `vllm:request_success_total` (`stop` when answered, `error` when the card failed), `b70:d1_questions_total`, and
+  `b70:d1_requests_total{route, status}` for each of the three routes (a refused request is counted there only).
 - `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes.

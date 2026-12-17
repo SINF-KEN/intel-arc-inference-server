@@ -15,7 +15,8 @@
 //       judge's to hold (force:, below); this gate catches a crossing that delivers wrong data.
 //   (b) tp: `steps` greedy steps from position 0 with no crossing failure (submit throws on a timeout or stale word)
 //   (c) decode at the ids' length (4096 for q4exp_4k.ids): the prompt fed, a warm-up of 64, then `bench` runs of 64
-//       generated tokens; each run's t/s and the median
+//       generated tokens; each run's t/s and the median; tp: then both cards' selection of every QSA layer in the last
+//       step bitwise equal (each card selects on its own; past 2051 positions a real top-512 cut)
 //   (d) tp, with [profile replays]: card 0's list's device time a launch, summed by kernel
 //   with force:<ids> in that place instead: only the f32 judge's rows (below), no (a) - (d); forcepf:<ids> the same with
 //   the 4500 ids prefilled
@@ -89,7 +90,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<rq::Qwen4ExpEngine> one;
   std::unique_ptr<rq::Qwen4ExpTpEngine> tp;
   // The whole model: each engine's expert tier as the CLI plans it (the routing profile's most-routed experts, the
-  // budget with the prefill scratch planned, 32.53 GB cards less the 1.5 GB reserve); --layers N: every expert resident.
+  // budget with the prefill scratch planned, 32.53 GB cards less the 1 GB reserve); --layers N: every expert resident.
   const bool whole = layers == loader::qwen4exp_checkpoint_desc(snap).layers;
   const std::array<size_t, model::kTpSize> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
@@ -240,6 +241,19 @@ int main(int argc, char** argv) {
   for (uint32_t p = 0; p < pairs; ++p) {
     ts.push_back(gen());
     std::printf("tp: (c) %s run %u at pos ~%u: %.2f t/s\n", mode.c_str(), p, one ? one->pos() : tp->pos(), ts.back());
+  }
+  if (tp) {   // H equal on both cards does not show it: each card attends its own heads over its own list
+    uint32_t qsa = 0, count = 0;
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      if (!d.is_qsa(l)) continue;
+      const std::vector<uint32_t> s0 = tp->read_selection(0, l), s1 = tp->read_selection(1, l);
+      CHECK(s0 == s1);
+      count = s0.back();
+      ++qsa;
+    }
+    CHECK(qsa > 0 && count < tp->pos());   // a sparse selection, not every position
+    std::printf("tp: (c) both cards' selections bitwise equal in %u QSA layers at pos ~%u (%u positions a list)\n", qsa,
+                tp->pos(), count);
   }
   const double m = median(ts);
   std::printf("tp: (c) %s decode at %zu ids, %u layers, every expert resident: %.2f t/s (%.3f ms a token)\n",

@@ -71,6 +71,10 @@ Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, u
                                   : sizes(desc_, weights_, max_len, draft, prefill_rows, kv8, int8_pass, tp),
                weights_),
       ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx), kv_rows_(max_len) {
+  if (draft && weights_.draft_format == loader::DraftFormat::Int4G64 && prefill_rows > kPrefillRows)
+    throw std::invalid_argument("--prefill-chunk above " + std::to_string(kPrefillRows) +
+                                " rows: the packed int4 drafter's prompt pass holds " + std::to_string(kPrefillRows) +
+                                "-row chunks at most");
   if (pool.seqs > 1) {
     const uint32_t n = pool.seqs;
     const auto& p = buffers_.persistent;
@@ -1243,7 +1247,8 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
     auto* cpart = at(*buffers_.scratch.head_candidates);
     auto* ids = at(*buffers_.scratch.head_candidates, kCandidateParts);
     launch(list, kernels::gemm_sm_variant(m - 1, t2), "gemm_sm", kernels::gemm_sm_wg_size(t2),
-           k::kTpHeadHalf / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), half2, half2, rows,
+           k::kTpHeadHalf / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), half2,
+           head_scales(list, m - 1, t2, half2, rows, cpart), rows,
            d.draft_logits->ptr());
     const std::string cands = kd::inkling_tp_candidate_variant(tp_.rank);
     launch(list, cands, "df_candidate_select1", 256, (k::kTpHeadHalf + kCandidateChunk - 1) / kCandidateChunk, m - 1,
@@ -1269,7 +1274,7 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
     auto* ids = at(*buffers_.scratch.head_candidates, kCandidateParts);
     launch(list, kernels::gemm_sm_variant(m - 1, t2), "gemm_sm", kernels::gemm_sm_wg_size(t2),
            D::head_rows / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), buffers_.weights.candidate_head->ptr(),
-           buffers_.weights.candidate_head->ptr(), rows, d.draft_logits->ptr());
+           head_scales(list, m - 1, t2, buffers_.weights.candidate_head->ptr(), rows, part), rows, d.draft_logits->ptr());
     launch(list, std::string(k::kHeadCandidates), "df_candidate_select1", 256, uint32_t(kCandidateChunks), m - 1,
            d.draft_logits->ptr(), part);
     // the chunks' lists merged by the radix select (df_rerank does not read their order)
@@ -1285,6 +1290,13 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
          weight("candidate_selector.predecessor_codebook"), weight("candidate_selector.successor_codebook"),
          static_cast<std::byte*>(dctl) + sizeof(dflash::DFlashCtl));
   profile_stage_.clear();
+}
+
+const void* Engine::head_scales(l0::CmdList& list, uint32_t rows, const kernels::SmallMTuning& t, const void* head,
+                                const void* x, void* table) {
+  if (!kernels::gemm_sm_rowsum(rows, t)) return head;
+  launch(list, kernels::gemm_sm_variant(rows, t), "gemm_sm_rowsum", 16, D::hidden / 64, (rows + 7) / 8, x, table);
+  return table;
 }
 
 void Engine::record_dflash_context(l0::CmdList& list, uint32_t rows) {
@@ -1720,7 +1732,8 @@ void Engine::record_dflash_draft_seqs(l0::CmdList& list) {
     auto* cpart = at(*buffers_.scratch.head_candidates);
     auto* ids = at(*buffers_.scratch.head_candidates, kCandidateParts / kRows * m);
     launch(list, kernels::gemm_sm_variant(m - 1, t2), "gemm_sm", kernels::gemm_sm_wg_size(t2),
-           k::kTpHeadHalf / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), half2, half2, rows,
+           k::kTpHeadHalf / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), half2,
+           head_scales(list, m - 1, t2, half2, rows, cpart), rows,
            d.draft_logits->ptr());
     const std::string cands = kd::inkling_tp_candidate_variant(tp_.rank);
     launch(list, cands, "df_candidate_select1", 256, (k::kTpHeadHalf + kCandidateChunk - 1) / kCandidateChunk, m - 1,
@@ -1751,7 +1764,7 @@ void Engine::record_dflash_draft_seqs(l0::CmdList& list) {
   auto* ids = at(*buffers_.scratch.head_candidates, kCandidateParts / kRows * m);
   launch(list, kernels::gemm_sm_variant(m - 1, t2), "gemm_sm", kernels::gemm_sm_wg_size(t2),
          D::head_rows / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), buffers_.weights.candidate_head->ptr(),
-         buffers_.weights.candidate_head->ptr(), rows, d.draft_logits->ptr());
+         head_scales(list, m - 1, t2, buffers_.weights.candidate_head->ptr(), rows, part), rows, d.draft_logits->ptr());
   launch(list, std::string(k::kHeadCandidates), "df_candidate_select1", 256, uint32_t(kCandidateChunks), m - 1,
          d.draft_logits->ptr(), part);
   launch(list, std::string(k::kHeadCandidates), "df_candidate_select2", 256, m - 1, 1, part, ids);

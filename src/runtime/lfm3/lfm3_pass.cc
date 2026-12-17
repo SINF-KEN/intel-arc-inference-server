@@ -85,7 +85,8 @@ Pass::Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8)
   std::unique_ptr<loader::Lfm3W8a8> q8;
   if (w8a8) {
     const std::string file = "d1-w8a8.safetensors";
-    q8 = std::make_unique<loader::Lfm3W8a8>(loader::resolve_snapshot(kW8a8Repo, file) + file, d_);
+    q8 = std::make_unique<loader::Lfm3W8a8>(
+        loader::resolve_snapshot(loader::lfm3_w8a8_source(d_).export_repo, file) + file, d_);
   }
   // a layer linear: the W8A8 file's (named `q8name`) or the checkpoint's bf16 [N][K] built by `rows`
   auto lin = [&](const std::string& q8name, uint32_t N, uint32_t K,

@@ -120,8 +120,9 @@ uint32_t tp_max_len_that_fits(const model::ModelDesc& card, model::TpCrossing c,
                               size_t reserve_bytes, uint32_t cap, KvCache kv = default_kv_cache(),
                               const PrefillPath& path = PrefillPath{false}, bool mtp = false,
                               const DrafterPlan& drafter = {});
-// The prefill chunk a card for one request at an explicit max_len: 4096 rows (PrefillScratchDims::kCMax) when both
-// cards' plans hold its scratch beside max_len, else 2048 (kCDefault); `path.chunk_cap` is not read. --max-len auto
+// The prefill chunk a card for one request at an explicit max_len: on the int8 pass 16384 or 8192 rows when both
+// cards' plans hold the scratch beside max_len with kWideSlabRoom to spare; else 4096 rows (PrefillScratchDims::kCMax)
+// when both hold its scratch beside max_len, else 2048 (kCDefault); `path.chunk_cap` is not read. --max-len auto
 // plans its context at 4096 instead (b70-serve's serve_tp), as one card's auto does.
 uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing c, uint32_t max_len,
                                 const std::array<size_t, 2>& model_bytes, const std::array<size_t, 2>& device_bytes,

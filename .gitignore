@@ -16,6 +16,9 @@ compile_commands.json
 .ninja_log
 build.ninja
 
+# Extra kernel forms (src/kernels/CMakeLists.txt, the end): their own repository, placed here by the build host
+/kernels-extra/
+
 # ---- Compiled artefacts ----------------------------------------------------
 *.o
 *.obj

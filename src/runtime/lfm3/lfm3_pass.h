@@ -8,42 +8,24 @@
 #include "l0/context.h"
 #include "l0/memory.h"
 #include "model/lfm3.h"
+#include "runtime/lfm3/sequence.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 
-// d1-Omni-2B's one pass on one card, bf16: a sequence's state and questions through LFM3's 24 layers at once (no
-// cache, no decode - d1 answers at slot rows), the `set` mask on the full layers (a state row sees every row, every
-// row the state, a question row its own question), the window of 256 on the sliding ones. Returns the final-normed
-// hidden of the rows asked and the tied head's logits at the code slots: over the whole vocabulary, or only at the ids
-// each slot asks (an option's softmax reads nothing else; the vocabulary's logsumexp cancels in it).
+// d1-Omni-2B's or d1-2B's one pass on one card, bf16: a sequence's state and questions through LFM3's 24 layers at
+// once (no cache, no decode - d1 answers at slot rows), the `set` mask on the full layers (a state row sees every row,
+// every row the state, a question row its own question), the window of 256 on the sliding ones. Returns the
+// final-normed hidden of the rows asked and the tied head's logits at the code slots: over the whole vocabulary, or
+// only at the ids each slot asks (an option's softmax reads nothing else; the vocabulary's logsumexp cancels in it).
 //
-// W8A8 (`w8a8`): every layer linear int8 x int8 from our AutoRound export (urakozz/d1-Omni-2B-W8A8-AutoRound,
-// d1-w8a8.safetensors: the int8 of W R_K per output channel, VNNI-4, one slab over all its padded columns), the
-// linear's bf16 input rotated by R_K and quantised a row (pf_quant_had), y = acc x row scale x column scale
-// (pf_gemm_i8); the norm before in_proj, q||k||v||gate and gate||up writes their rows rotated and quantised itself, the
-// sandwich and that norm in one launch (pf_sandwich_norm_quant), and so does the conv before out_proj
-// (lfm3_short_conv_quant). The attention, the norms, the conv taps and the head stay bf16.
+// W8A8 (`w8a8`): every layer linear int8 x int8 from our AutoRound export of the model (loader::lfm3_w8a8_source:
+// urakozz/d1-Omni-2B-W8A8-AutoRound or urakozz/d1-2B-W8A8-AutoRound, d1-w8a8.safetensors: the int8 of W R_K per
+// output channel, VNNI-4, one slab over all its padded columns), the linear's bf16 input rotated by R_K and quantised
+// a row (pf_quant_had), y = acc x row scale x column scale (pf_gemm_i8); the norm before in_proj, q||k||v||gate and
+// gate||up writes their rows rotated and quantised itself, the sandwich and that norm in one launch
+// (pf_sandwich_norm_quant), and so does the conv before out_proj (lfm3_short_conv_quant). The attention, the norms,
+// the conv taps and the head stay bf16.
 namespace runtime::lfm3 {
-
-struct Sequence {
-  std::vector<uint32_t> ids;
-  uint32_t state_len = 0;
-  std::vector<int32_t> question;      // each token's question, -1 on the state; a question's tokens contiguous
-  std::vector<uint32_t> slot_rows;    // rows whose hidden is returned
-  std::vector<uint32_t> head_rows;    // rows projected through the head (bf16 logits over the vocabulary)
-  std::vector<std::vector<uint32_t>> head_ids;   // each head row's asked ids (only their logits), or none: the vocabulary
-  uint32_t state_rows = 0;            // rows [0, state_rows) returned as well (pointer reads)
-};
-
-struct Answer {
-  std::vector<uint16_t> slot_hidden;    // [slot_rows][2048] bf16
-  std::vector<uint16_t> logits;         // [head_rows][vocab] bf16, or each head row's head_ids in order
-  std::vector<uint16_t> state_hidden;   // [state_rows][2048] bf16
-  double ms = 0;                        // the pass on the card, the head included
-  // B70_PREFILL_PROFILE=2: (stage, entry) -> launches, device ms, the pass's launches by the stage they ran in
-  // (embed, norm, conv_in, conv, qkvg, attn_prep, flash_full, flash_sliding, conv_out, o_proj, sandwich, w13, w2, head)
-  std::map<std::pair<std::string, std::string>, std::pair<size_t, double>> profile;
-};
 
 // The rows of a full layer each row sees past the state: [first, end) of its question (rows past the state);
 // throws when a question's tokens are not one run.
@@ -51,8 +33,7 @@ std::vector<uint32_t> question_spans(const Sequence& s);
 
 class Pass {
  public:
-  static constexpr uint32_t kMaxRows = 65536;   // the norms' compiled row stride (kernels::lfm3::kRows)
-  static constexpr const char* kW8a8Repo = "urakozz/d1-Omni-2B-W8A8-AutoRound";
+  static constexpr uint32_t kMaxRows = kPassRows;   // the norms' compiled row stride (kernels::lfm3::kRows)
   Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8 = false);
   bool w8a8() const { return w8a8_; }
   ~Pass();

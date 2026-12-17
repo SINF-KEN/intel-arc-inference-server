@@ -33,6 +33,21 @@ int main(int argc, char** argv) {
       std::printf("one card, drafter %s, %s cache: %u positions\n", draft ? "on" : "off", kv8 ? "int8" : "bf16", len);
     }
   }
+  // --prefill-chunk widths: the scratch grows with the rows, the context auto gives shrinks with it and every plan holds
+  for (const bool draft : {true, false})
+    for (const bool kv8 : {false, true}) {
+      uint32_t before = ~0u;
+      for (const uint32_t rows : {chunk, 8192u, ink::kPrefillRowsMax}) {
+        const uint32_t len = ink::max_len_that_fits(d, w, capacity, reserve, draft, rows, kv8);
+        CHECK(len != 0 && len <= before);
+        CHECK(ink::sizes(d, w, len, draft, rows, kv8).memory().total() <= capacity - reserve);
+        CHECK(ink::sizes(d, w, 65536, draft, rows, kv8).memory().total() >=
+              ink::sizes(d, w, 65536, draft, chunk, kv8).memory().total());
+        before = len;
+        std::printf("one card, drafter %s, %s cache, %u-row chunks: %u positions\n", draft ? "on" : "off",
+                    kv8 ? "int8" : "bf16", rows, len);
+      }
+    }
   CHECK_EQ(got[1][0], 238592u);
   CHECK_EQ(got[1][1], 419584u);
   CHECK_EQ(got[0][0], 298752u);

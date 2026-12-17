@@ -52,6 +52,7 @@ DFlashBuffers::DFlashBuffers(l0::Context& ctx, const model::DFlashDesc& d, uint3
       unary(dev(ctx, sz.unary)) {
   if (sz.co) co = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.co);
   if (sz.candidate) candidate = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.candidate);
+  if (sz.rowsum) rowsum = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.rowsum);
   if (sz.hid) hid = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sz.hid);
   for (auto [m, n] : {std::pair{&ds_raw, sz.ds_raw}, {&ds_packed, sz.ds_packed}, {&ds_rms, sz.ds_rms}, {&ds_base, sz.ds_base},
                       {&ds_tree, sz.ds_tree}})

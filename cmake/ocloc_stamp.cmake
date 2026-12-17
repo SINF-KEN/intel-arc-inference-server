@@ -14,6 +14,12 @@ foreach(lib libigc.so.2 libigdfcl.so.2)
     file(REAL_PATH "${p}" p)
   endif()
   string(APPEND id "\n${lib}: ${p}")
+  # The oldest IGC supported is 2.43 (the one compute-runtime 26.44.40734 is built with): its real path carries
+  # the version (libigc.so.2.43.9+...).
+  if(lib STREQUAL "libigc.so.2" AND p MATCHES "libigc\\.so\\.2\\.([0-9]+)\\.([0-9]+)" AND CMAKE_MATCH_1 LESS 43)
+    message(WARNING "IGC 2.${CMAKE_MATCH_1}.${CMAKE_MATCH_2} (${p}) is older than 2.43: older compilers are not "
+                    "supported - install compute-runtime 26.44.40734 or newer with its IGC (tools/install_intel_compute.sh)")
+  endif()
 endforeach()
 string(APPEND id "\nB70_OCLOC_DEVICE=${CMAKE_ARGV5}\n")
 set(old "")

@@ -85,17 +85,45 @@ class SeenIds {
   void add_output(uint32_t id) {
     add(id);
     ++counts_[id];
+    if (calls_exempt_ && !call_step(id, in_call_)) ++outside_[id];
+  }
+  // The server-side penalties (Sampling::presence_exempt / frequency_exempt): they count the ids outside a tool-call
+  // block (`open` .. `close`, the markers included) and leave a row inside one alone - a call's JSON or XML
+  // legitimately repeats its keys and names. output_counts() still counts every generated id (a client's penalty).
+  void exempt_calls(uint32_t open, uint32_t close) {
+    calls_exempt_ = true;
+    call_open_ = open;
+    call_close_ = close;
+  }
+  bool calls_exempt() const { return calls_exempt_; }
+  bool in_call() const { return in_call_; }
+  // One id after the ones before it (`in_call`: inside a block before it, updated): true when the id is exempt - a
+  // marker or inside a block.
+  bool call_step(uint32_t id, bool& in_call) const {
+    if (id == call_open_) {
+      in_call = true;
+      return true;
+    }
+    if (id == call_close_) {
+      in_call = false;
+      return true;
+    }
+    return in_call;
   }
   uint32_t output_count(uint32_t id) const {
     const auto it = counts_.find(id);
     return it == counts_.end() ? 0 : it->second;
   }
   const std::unordered_map<uint32_t, uint32_t>& output_counts() const { return counts_; }
+  // With exempt_calls: the generated ids outside a tool-call block.
+  const std::unordered_map<uint32_t, uint32_t>& outside_counts() const { return outside_; }
 
  private:
   std::vector<uint64_t> bits_;
   std::vector<uint32_t> list_;
-  std::unordered_map<uint32_t, uint32_t> counts_;
+  std::unordered_map<uint32_t, uint32_t> counts_, outside_;
+  bool calls_exempt_ = false, in_call_ = false;
+  uint32_t call_open_ = 0, call_close_ = 0;
 };
 
 struct Sampling {
@@ -124,6 +152,10 @@ struct Sampling {
   // vLLM's min_p (0: off): after temperature, a candidate whose probability is below min_p x the top candidate's is
   // dropped, before top-p. It never drops the top candidate, so it does not make a greedy request sampled.
   float min_p = 0.0f;
+  // The presence / frequency penalty is the server's (the built-in loop default or --override-generation-config, the
+  // request naming none: server::with_loop_default): ids inside a tool-call block are exempt from it
+  // (SeenIds::exempt_calls). A penalty the request sends is applied everywhere, as vLLM does.
+  bool presence_exempt = false, frequency_exempt = false;
   const SeenIds* seen = nullptr;
   bool penalised() const { return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f; }
   // A request with a penalty: `ids` are its seen ids, and a greedy one becomes the same choice taken on the host - top-k

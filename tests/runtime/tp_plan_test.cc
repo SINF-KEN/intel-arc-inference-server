@@ -40,7 +40,7 @@
 
 namespace {
 constexpr std::array<size_t, 2> kWeights{size_t(10.56e9), size_t(10.56e9)}, kDevice{size_t(32.53e9), size_t(32.53e9)};
-constexpr size_t kReserve = size_t(1.5e9);
+constexpr size_t kReserve = size_t(runtime::kDefaultReserveGb * 1e9);
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -125,6 +125,12 @@ int main(int argc, char** argv) {
         for (uint32_t r = 0; r < 2; ++r)
           CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve <=
                 kDevice[r]);
+        // the wide caps are the int8 pass's, and keep kWideSlabRoom free on both cards
+        if (backend != runtime::PrefillBackend::L0Int8) CHECK(cap <= runtime::PrefillScratchDims::kCMax);
+        if (cap > runtime::PrefillScratchDims::kCMax)
+          for (uint32_t r = 0; r < 2; ++r)
+            CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve +
+                      runtime::kWideSlabRoom <= kDevice[r]);
       }
       if (limit == 262144 && show)
         std::printf("tp one request %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",

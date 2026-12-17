@@ -457,6 +457,15 @@ speculative iteration row i is filtered with the counts of the ids consumed befo
 position, so every acceptance path stays exact. The DFlash drafter's walk samples at the request's temperature
 without the penalties or `min_p`: the accept rule corrects it to the filtered target row.
 
+The server's penalties are layered field by field: the model's `generation_config.json`, then the built-in loop
+default (a presence penalty from the model cards, by whether the prompt opens the reasoning:
+`default_presence_penalty`; sampled requests only), then `--override-generation-config`, then the request
+(`with_loop_default`). A presence or frequency penalty the request does not name is the server's, and under it the
+ids inside a tool-call block, its two markers included, are neither counted nor penalised: a row whose history ends
+inside a block gets no server penalty. The block is tracked by the markers' ids (`SeenIds::exempt_calls`) over the
+counted ids and then the row's tail, so the acceptance rows stay exact. A penalty the request sends counts every
+generated id. A greedy request never gets the loop default, so its ids stay the device argmax's.
+
 With one request at a time (`--max-num-seqs 1`, the default; one card or `tp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every
 prompt. `golden_server_test` proves the server reproduces the exact ids of `b70-decode --ids --prefill` on the three

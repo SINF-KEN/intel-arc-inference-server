@@ -35,12 +35,12 @@ ref = M.ref
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):
     torch.set_num_threads(8)
-    try:
-        package = ref.d1_package()
-    except (SystemExit, OSError) as e:
-        pytest.skip(f"the pinned d1 package is not available: {e}")
     path = tmp_path_factory.mktemp("d1")
     make_tiny(path)
+    try:
+        package = ref.d1_package(ref.model_of(path))
+    except (SystemExit, OSError) as e:
+        pytest.skip(f"the pinned d1 package is not available: {e}")
     return path, package
 
 

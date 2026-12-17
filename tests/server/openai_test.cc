@@ -400,6 +400,65 @@ int main() {
       CHECK(threw);
     }
   }
+  {
+    // The layers, field by field: generation_config.json -> the built-in loop default (sampled requests) ->
+    // --override-generation-config -> the request. The server's presence / frequency penalties exempt tool calls; a
+    // request's own does not.
+    using json = nlohmann::json;
+    server::Sampling sampled;
+    sampled.greedy = false;
+    const auto loop = [&](const std::string& body, const server::Sampling& defaults, bool override_presence) {
+      return server::with_loop_default(server::parse_request(body, false, defaults), 1.5f, override_presence);
+    };
+    const server::Sampling got = loop(R"({"prompt":"p"})", sampled, false);
+    CHECK(got.presence_penalty == 1.5f && got.presence_exempt && !got.frequency_exempt && !got.greedy);
+    // the request's presence_penalty, an explicit 0 too, replaces it and is its own (not exempt); null is absent
+    for (const char* own : {R"({"prompt":"p","presence_penalty":0})", R"({"prompt":"p","presence_penalty":0.25})"}) {
+      const server::Sampling r = loop(own, sampled, false);
+      CHECK(r.presence_penalty != 1.5f && !r.presence_exempt);
+    }
+    CHECK(loop(R"({"prompt":"p","presence_penalty":null})", sampled, false).presence_penalty == 1.5f);
+    // a repetition or frequency penalty does not cancel it; the request's frequency penalty is its own
+    const server::Sampling freq = loop(R"({"prompt":"p","frequency_penalty":0.5,"repetition_penalty":1.1})", sampled,
+                                       false);
+    CHECK(freq.presence_penalty == 1.5f && freq.presence_exempt && freq.frequency_penalty == 0.5f &&
+          !freq.frequency_exempt);
+    // greedy: no loop default (the request's temperature 0, or a model whose file does not sample)
+    CHECK(!loop(R"({"prompt":"p","temperature":0})", sampled, false).penalised());
+    CHECK(!loop(R"({"prompt":"p"})", server::Sampling{}, false).penalised());
+    CHECK(loop(R"({"prompt":"p","temperature":0.6})", server::Sampling{}, false).presence_penalty == 1.5f);
+    // the override's presence_penalty replaces it (0: off); its penalties are the server's, exempt
+    const server::Sampling over = server::override_generation(
+        sampled, json::parse(R"({"presence_penalty":0.8,"frequency_penalty":0.2})"));
+    const server::Sampling o = loop(R"({"prompt":"p"})", over, true);
+    CHECK(o.presence_penalty == 0.8f && o.presence_exempt && o.frequency_penalty == 0.2f && o.frequency_exempt);
+    const server::Sampling o_own = loop(R"({"prompt":"p","presence_penalty":1,"frequency_penalty":0})", over, true);
+    CHECK(o_own.presence_penalty == 1.0f && !o_own.presence_exempt && !o_own.frequency_exempt && o_own.penalised());
+    const server::Sampling off = loop(R"({"prompt":"p"})",
+                                      server::override_generation(sampled, json::parse(R"({"presence_penalty":0})")), true);
+    CHECK(off.presence_penalty == 0.0f && !off.presence_exempt && !off.penalised());
+    // an override without presence_penalty leaves the loop default
+    const server::Sampling kept = loop(R"({"prompt":"p"})",
+                                       server::override_generation(sampled, json::parse(R"({"repetition_penalty":1.1})")),
+                                       false);
+    CHECK(kept.presence_penalty == 1.5f && kept.repetition_penalty == 1.1f);
+    // the model cards' values: Qwen formats 1.5 with thinking off, 0 with it on; Kolibri-1 and Inkling 0.5
+    CHECK(server::default_presence_penalty(server::ChatFormat{}, false) == 1.5f);
+    CHECK(server::default_presence_penalty(server::ChatFormat{}, true) == 0.0f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::qwen4(), false) == 1.5f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::qwen4(), true) == 0.0f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::kolibri(), true) == 0.5f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::inkling(), false) == 0.5f);
+    // the startup line: the value and its source
+    const std::string card = server::loop_default_line(server::ChatFormat{}, false, 0.0f);
+    CHECK(card.find("1.50 with thinking off, 0.00 with it on") != std::string::npos &&
+          card.find("the model card's") != std::string::npos);
+    CHECK(server::loop_default_line(server::ChatFormat::kolibri(), false, 0.0f).find("presence penalty 0.50 (built in")
+          != std::string::npos);
+    CHECK(server::loop_default_line(server::ChatFormat{}, true, 0.8f).find("0.80 (--override-generation-config)") !=
+          std::string::npos);
+    CHECK(server::loop_default_line(server::ChatFormat{}, true, 0.0f).find("off") != std::string::npos);
+  }
 
   // The bytes of every body and chunk (keys sorted: nlohmann::json's object order).
   {

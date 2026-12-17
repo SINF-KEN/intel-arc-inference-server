@@ -208,6 +208,19 @@ uint32_t Context::ip_version() const { return device_ip_version(dev_); }
 
 std::vector<CopyEngine> Context::copy_engines() const { return copy_engines_of(dev_); }
 
+uint32_t Context::driver_build() {
+  visible_gpus();   // zeInit, or the plain sentence when the driver is missing
+  uint32_t n_drivers = 0;
+  ZE_CHECK(zeDriverGet(&n_drivers, nullptr));
+  std::vector<ze_driver_handle_t> drivers(n_drivers);
+  ZE_CHECK(zeDriverGet(&n_drivers, drivers.data()));
+  ze_driver_properties_t p{};
+  p.stype = ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES;
+  ZE_CHECK(zeDriverGetProperties(drivers[0], &p));
+  constexpr uint32_t kBase = 0x01030000;   // compute-runtime's driverVersion = kBase + its build number
+  return p.driverVersion > kBase && p.driverVersion - kBase < 0x10000 ? p.driverVersion - kBase : 0;
+}
+
 std::vector<GpuInfo> Context::gpu_infos() {
   std::vector<GpuInfo> out;
   for (ze_device_handle_t d : visible_gpus()) {

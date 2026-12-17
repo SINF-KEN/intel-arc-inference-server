@@ -387,20 +387,21 @@ size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap
 }
 
 void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap) {
-  if (chunk_cap != PrefillScratchDims::kCDefault && chunk_cap != PrefillScratchDims::kCMax)
-    throw std::invalid_argument("prefill chunk cap " + std::to_string(chunk_cap) + " is neither " +
-                                std::to_string(PrefillScratchDims::kCDefault) + " nor " +
-                                std::to_string(PrefillScratchDims::kCMax));
-  (void)desc;   // every model takes either cap
+  if (chunk_cap != PrefillScratchDims::kCDefault && chunk_cap != PrefillScratchDims::kCMax &&
+      chunk_cap != PrefillScratchDims::kCLong && chunk_cap != PrefillScratchDims::kCHuge)
+    throw std::invalid_argument("prefill chunk cap " + std::to_string(chunk_cap) + " is not 2048, 4096, 8192 or 16384");
+  (void)desc;   // every model takes every cap
 }
 
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc) {
   if (chunk == 0) return 0;
-  if (chunk > PrefillScratchDims::kCMax)
+  if (chunk > PrefillScratchDims::kCHuge)
     throw std::invalid_argument("--prefill-chunk " + std::to_string(chunk) + " exceeds the widest chunk, " +
-                                std::to_string(PrefillScratchDims::kCMax));
-  const uint32_t cap = chunk > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax
-                                                             : PrefillScratchDims::kCDefault;
+                                std::to_string(PrefillScratchDims::kCHuge));
+  const uint32_t cap = chunk > PrefillScratchDims::kCLong   ? PrefillScratchDims::kCHuge
+                       : chunk > PrefillScratchDims::kCMax  ? PrefillScratchDims::kCLong
+                       : chunk > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax
+                                                               : PrefillScratchDims::kCDefault;
   check_prefill_chunk_cap(desc, cap);
   return cap;
 }

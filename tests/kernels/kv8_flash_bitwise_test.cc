@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
   fast.group_size(props.requiredGroupSizeX);
   std::printf("kernel: HPW %u, private %u B, spill %u B\n", hpw, props.privateMemSize, props.spillMemSize);
   control.group_size(96);
-  gate.group_size(256);
+  gate.group_size(kernels::kPfGateWg);
   for (const auto& shape : {std::pair{0u, 1u}, {0u, 9u}, {0u, 64u}, {777u, 300u},
                             {2000u, 2048u}, {13209u, 2048u}, {30963u, 37u},
                             {64991u, 9u}, {127743u, 257u}, {28952u, 2048u},

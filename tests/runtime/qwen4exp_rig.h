@@ -37,6 +37,7 @@ struct Options {
   const runtime::qwen4exp::ExpertTier* tier = nullptr;   // the expert tier (null: every expert resident)
   bool pf_int8 = false; // the l0-int8 prompt pass (--prefill-backend l0-int8, Qwen4ExpDesc::pf_int8)
   bool hc_slabs = false;   // the hyper-connection slabs made at load (Q4LoadedModel::hc_slab_bytes at hc_slab_plan)
+  bool ple_ssd = false;    // --n-gram-location ssd: the PLE table's q rows read from the drive (Q4LoadedModel::ple_reader)
 };
 
 struct Rig {
@@ -78,7 +79,7 @@ inline void build(Rig& r, const std::string& snap, const Options& o) {
   const model::Q4Placement p = model::Q4Placement::one(d);
   loader::Q4LoadedModel m = loader::load_qwen4exp(r.ctx, snap, o.max_len, p,
                                                   o.int8_head ? loader::LmHeadForm::Int8 : loader::LmHeadForm::Checkpoint,
-                                                  o.layers, o.mtp, o.tier, nullptr, o.pf_rows, o.kv8, false, o.pf_int8);
+                                                  o.layers, o.mtp, o.tier, nullptr, o.pf_rows, o.kv8, o.ple_ssd, o.pf_int8);
   runtime::PipelineOptions po;
   po.timeout_ms = o.timeout_ms;
   po.prefill_timeout_ms = o.prefill_timeout_ms;

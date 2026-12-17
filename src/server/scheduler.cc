@@ -212,6 +212,7 @@ struct Scheduler::Impl {
   uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
   int incoming = 0;                           // mu: requests received and not yet submitted (incoming())
   bool stopping = false;                      // mu
+  bool cancel_all = false;                    // mu: cancel_all() asked, the next tick cancels every request
   std::thread thread;
   // Tick thread only.
   std::vector<std::shared_ptr<Job>> slots;
@@ -249,6 +250,7 @@ struct Scheduler::Impl {
   };
   std::vector<CardStep> steps;
   size_t steps_inflight = 0;
+  std::atomic<double> kv_usage{0};            // SchedulerOptions::kv_usage: written by the tick thread
 };
 
 struct Scheduler::PrefillCall {
@@ -388,6 +390,15 @@ void Scheduler::cancel(const std::shared_ptr<Job>& job) {
   impl_->cv.notify_all();
 }
 
+void Scheduler::cancel_all() {
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->cancel_all = true;
+    ++impl_->wake;
+  }
+  impl_->cv.notify_all();
+}
+
 size_t Scheduler::waiting() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->queued();
@@ -396,6 +407,25 @@ size_t Scheduler::waiting() const {
 size_t Scheduler::active() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->active;
+}
+
+double Scheduler::kv_usage() const { return impl_->kv_usage.load(std::memory_order_relaxed); }
+
+void Scheduler::publish_kv_usage() {
+  double used = 0, total = 0;
+  if (impl_->pool) {
+    std::set<uint32_t> groups;   // a pool shared by several cards counted once
+    for (uint32_t c = 0; c < impl_->n_cards; ++c)
+      if (impl_->card_pool[c] && groups.insert(impl_->pool_group[c]).second) total += engine_.card_pool_pages(c);
+    for (uint32_t s = 0; s < impl_->n_slots; ++s)
+      if (impl_->slots[s] && pooled(s)) used += engine_.pages_held(s);
+  } else {
+    for (uint32_t s = 0; s < impl_->n_slots; ++s) {
+      total += impl_->slot_len[s];
+      if (impl_->slots[s]) used += engine_.pos(s);
+    }
+  }
+  impl_->kv_usage.store(total > 0 ? std::min(used / total, 1.0) : 0.0, std::memory_order_relaxed);
 }
 
 // Batched admission holds a burst up to burst_hold_s. An engine with prompt passes, while no request holds a slot,
@@ -502,6 +532,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
   impl_->slots[slot] = job;
   job->slot = static_cast<int>(slot);
   job->fin.slot = job->slot;
+  if (job->fin.granted == 0) job->fin.granted = now();   // a paused request's grant again: its first one stands
   job->state = Job::State::Prefilling;
   // a resumed request's prompt holds the ids it kept: the steps it took count against its room as before
   job->max_tokens = std::min(job->max_tokens,
@@ -1630,6 +1661,13 @@ bool Scheduler::tick() {
   std::vector<std::shared_ptr<Job>> dropped;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    if (std::exchange(impl_->cancel_all, false)) {
+      impl_->each_queue([](auto& q) {
+        for (const auto& j : q) j->cancelled_ = true;
+      });
+      for (const auto& j : impl_->slots)
+        if (j) j->cancelled_ = true;
+    }
     impl_->each_queue([&](auto& q) {
       for (auto it = q.begin(); it != q.end();) {
         if ((*it)->cancelled_) {
@@ -1727,6 +1765,7 @@ bool Scheduler::tick() {
     }
     if (decode_round()) did = true;
   }
+  if (opts_.kv_usage) publish_kv_usage();
   return did;
 }
 

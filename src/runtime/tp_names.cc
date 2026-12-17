@@ -69,11 +69,12 @@ void attention(Names& out, uint32_t M, bool kv8, uint32_t q, uint32_t kv, bool p
   }
 }
 
-// capture.cc's TP walk at M rows on card `rank` (Mode::Tp, TpVerify, TpVerifyTaps): `slots` 0 binds gdn_step, else
-// gdn_step_slots over that many state slots. `paged`: a sequence slot's list over the KV pages; `rows`: the row
-// lists' walk (Mode::TpRows: gdn_step's row build, the KV writer and attention row builds, paged). `wide_taps`: the
-// 16-row tap list of a block of 16 (bf16 KV, the deferred step, the attention in the one form at the pool's blocks).
-void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool folded, uint32_t rank, uint32_t slots,
+// capture.cc's TP walk at M rows on card `rank` (Mode::Tp, TpVerify, TpVerifyTaps): `defer` false binds gdn_step, true
+// (a verify list, whose rows stay pending: no state slot a row) gdn_step_defer. `paged`: a sequence slot's list over the
+// KV pages; `rows`: the row lists' walk (Mode::TpRows: gdn_step's row build, the KV writer and attention row builds,
+// paged). `wide_taps`: the 16-row tap list of a block of 16 (bf16 KV, the deferred step, the attention in the one form
+// at the pool's blocks).
+void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool folded, uint32_t rank, bool defer,
           bool paged = false, bool rows = false, bool wide_taps = false) {
   const uint32_t H = d.hidden, k = d.gdn_k_heads, v = d.gdn_v_heads, q = d.fa_q_heads, kv = d.fa_kv_heads;
   out.insert(kernels::embed_gather_variant(M, H));
@@ -107,7 +108,7 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
   out.insert(rows && wide(M) ? kernels::gdn_step_rows_wide_variant(d.gdn_layers, k, v)
              : rows    ? kernels::gdn_step_rows_variant(M, d.gdn_layers, k, v)
              : wide_taps ? kernels::gdn_step_defer_variant(M, d.gdn_layers, k, v)
-             : slots ? kernels::gdn_step_slots_variant(M, d.gdn_layers, k, v, slots)
+             : defer ? kernels::gdn_step_defer_variant(M, d.gdn_layers, k, v)
                      : kernels::gdn_step_variant(M, k, v));
   out.insert(kernels::prep_gated_head_variant(M, k, v));
   out.insert(rows  ? kernels::kv_paged(kernels::attn_prep_rows_variant(M, false, kv8, q, kv))
@@ -176,28 +177,28 @@ const std::set<std::string>& tp_decode_names() {
     const model::ModelDesc& folded = model::tp_card_desc(h, model::TpCrossing::Folded);
     for (bool kv8 : {false, true})
       for (uint32_t rank = 0; rank < model::kTpSize; ++rank) {
-        walk(out, slices, 1, kv8, false, rank, 0);
-        walk(out, folded, 1, kv8, true, rank, 0);
+        walk(out, slices, 1, kv8, false, rank, false);
+        walk(out, folded, 1, kv8, true, rank, false);
         for (uint32_t M = 1; M <= MtpDims::kSlots; ++M) {
-          walk(out, folded, M, kv8, true, rank, MtpDims::kSlots);
+          walk(out, folded, M, kv8, true, rank, true);
           head_front(out, h, M, kv8);
         }
         draft(out, folded, h, kv8, rank);
-        for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M) walk(out, folded, M, kv8, true, rank, TapVerifyDims::kSlots);
+        for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M) walk(out, folded, M, kv8, true, rank, true);
         if (!kv8)   // a block of 16's tap list (TpEngine::verify at k 8..15)
-          walk(out, folded, DecodeScratchDims::kWideM, kv8, true, rank, 0, false, false, true);
+          walk(out, folded, DecodeScratchDims::kWideM, kv8, true, rank, false, false, false, true);
         // a TpEngine with sequence slots (its KV page pool): every slot's own lists above over its pages, the row
         // lists across slots with the head's KV fill (its gather is head_front's embed_gather), the row draft lists.
-        walk(out, folded, 1, kv8, true, rank, 0, true);
+        walk(out, folded, 1, kv8, true, rank, false, true);
         for (uint32_t M = 1; M <= MtpDims::kSlots; ++M) {
-          walk(out, folded, M, kv8, true, rank, MtpDims::kSlots, true);
+          walk(out, folded, M, kv8, true, rank, true, true);
           head_front(out, h, M, kv8, true);
         }
         draft(out, folded, h, kv8, rank, 1, true);
         for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M)
-          walk(out, folded, M, kv8, true, rank, TapVerifyDims::kSlots, true);
+          walk(out, folded, M, kv8, true, rank, true, true);
         for (uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, DecodeScratchDims::kWideRowsM}) {
-          walk(out, folded, M, kv8, true, rank, 0, true, true);
+          walk(out, folded, M, kv8, true, rank, false, true, true);
           head_front(out, h, M, kv8, true, true);
           // beside the MTP head the 2..8-row lists defer their delta-net rows too (the wide lists' pending rows)
           if (M <= DecodeScratchDims::kM)

@@ -58,7 +58,7 @@ void check_decided_layout() {
   // one sequence's hh rows (65) now outnumber four slots' (60)
   const int64_t hh = (int64_t(runtime::MtpDims::hh_rows(4)) - runtime::MtpDims::hh_rows(1)) * q.hidden * 2;
   const size_t ctl = runtime::SlotDims::sizes(q, 4, true).controls;
-  CHECK_EQ(ctl, size_t{10} * 768 + 3 * 1024);   // Control 768 B, a row table 32 rows
+  CHECK_EQ(ctl, size_t{10} * 772 + 3 * 1024);   // Control 772 B, a row table 32 rows
   // the decode scratch at the 32-row lists' rows, not the 16 one sequence's int8 plan has
   const size_t wide = runtime::DecodeScratchDims::sizes(229376, q, 32).total() - runtime::DecodeScratchDims::sizes(229376, q).total();
   const size_t pages = size_t(runtime::pool_table_pages(s)) * 4;   // the page table, 4 x 64 entries

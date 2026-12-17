@@ -56,8 +56,9 @@ inline uint32_t prefill_chunk_rows(uint32_t pos, size_t remaining, uint32_t chun
 // end gets a snapshot point. A follow-up turn usually leaves the previous prompt a few ids before its end (the
 // template's "<think>\n" becomes "<think>\n\n</think>"); 6144 also keeps a near restart when a client rewrites up
 // to ~6k ids at the end (the last tool result or user message). Qwen3.8 runs its wide chunks to the
-// prompt's end (tail 0) on both prompt passes, so a follow-up turn restarts at most 4095 rows back: at 2048 rows a
-// 4k prompt pays the bf16 pass's per-chunk costs and the int8 pass's requant twice - Qwen3.8 one card, int8 4k:
+// prompt's end (tail 0) on both prompt passes, so on one card a follow-up turn restarts at most one chunk back (4095
+// rows at 4096-row chunks, 16383 at 16384; TP's tp_prefill_chunks passes tail 1, a point at the last block start):
+// at 2048 rows a 4k prompt pays the bf16 pass's per-chunk costs and the int8 pass's requant twice - Qwen3.8 one card, int8 4k:
 // 1,408 ms of kernels with the requant 272 at 2048 rows, 1,279 / 139 at 4096.
 inline constexpr uint32_t kPrefillTail = 6144;
 

@@ -114,6 +114,9 @@ struct DFlashHeadSide {
   l0::Mem *logits = nullptr, *tpart = nullptr, *cand0 = nullptr, *unary0 = nullptr, *cand1 = nullptr,
           *unary1 = nullptr;
   ze_event_handle_t x_ready = nullptr, c_ready = nullptr;
+  // the batched draft's row table on the head's card: DFlashBuffers::seqs is a Shared allocation of the layers' card,
+  // which the head's card does not map (its df_select read zeros and drafted 0 ids, or faulted)
+  l0::Mem* seqs = nullptr;
   bool halves() const { return heads[0] != nullptr; }
 };
 CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
@@ -124,13 +127,16 @@ CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeigh
                                      uint32_t session = 0, const CaptureOptions& opt = {});
 // the split draft's batched form (several requests: their blocks in the row table, DFlashBuffers::seqs): the layers'
 // list over the slots' Controls on the layers' card, the head's over theirs on the head's card. `z0`: the first session
-// (past kSeqs sessions a list a group of kSeqs: block z is session z0 + z)
+// (past kSeqs sessions a list a group of kSeqs: block z is session z0 + z); `rows` build_dflash_draft_seqs' (both
+// lists at the same rows)
 CapturedStep build_dflash_draft_layers_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                             DFlashBuffers& b, const std::vector<const void*>& controls,
-                                            const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0);
+                                            const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0,
+                                            uint32_t rows = kernels::dflash::kM);
 CapturedStep build_dflash_draft_head_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                           DFlashBuffers& b, const std::vector<const void*>& controls,
-                                          const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0);
+                                          const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0,
+                                          uint32_t rows = kernels::dflash::kM);
 
 // a `--parallel tp` card's half of the drafter (runtime::dflash::TpDFlashDrafter; `w` loaded with
 // load_drafter's tp_rank, `b` at its descriptor with host candidates, `t` the card's target: the whole embedding, its
