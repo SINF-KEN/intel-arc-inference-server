@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
-"""the Qwen4-35B-A3B vision tower on the CPU, as transformers' Qwen4MoeVisionModel runs it: the reference the
-card's vision tower (src/runtime/vision, tests/runtime/qwen4_vision_test.cc) is held to.
+"""the Qwen vision tower on the CPU, as transformers runs it for the checkpoint: the reference the card's vision tower
+(src/runtime/vision, tests/runtime/qwen4_vision_test.cc) is held to. Qwen3.8-27B, Qwen3.8-Flash-Next and
+Qwen4-35B-A3B ship this tower; only the merger's output width differs (5,120, 2,560 and 2,048).
 
     qwen4_vision_ref.py --weights <snapshot dir | visual.safetensors> --config <snapshot dir | config.json>
                         [--out DIR] [--cases small,screen,wide,tall] [--image FILE ...] [--threads N]
 
-Needs torch, torchvision, transformers >= 5.26 (qwen4_moe), pillow, safetensors, numpy (the b70-vis venv); no card.
-`--weights` is a snapshot directory (its model.safetensors.index.json names the shards holding model.visual.*; only
-those tensors are read) or one safetensors file holding them. `--config` is the snapshot directory (or its
-config.json): its vision_config builds the model.
+Needs torch, torchvision, transformers >= 5.26 (qwen3_5, qwen4_exp, qwen4_moe), pillow, safetensors, numpy (the
+b70-vis venv or the b70:vref image); no card. `--weights` is a snapshot directory (its model.safetensors.index.json
+names the shards holding model.visual.*; only those tensors are read) or one safetensors file holding them.
+`--config` is the snapshot directory (or its config.json). The model is the one the checkpoint's own code builds:
+AutoConfig reads config.json into the checkpoint's config class, and AutoModel.from_config(config.vision_config) is
+the line each of those models runs for its `visual` (transformers 5.26: modeling_qwen3_5.py:1383 builds
+Qwen3_5VisionModel for Qwen3.8-27B, modeling_qwen4_exp.py:2220 Qwen4ExpVisionModel for Qwen3.8-Flash-Next,
+modeling_qwen4_moe.py:2047 Qwen4MoeVisionModel for Qwen4-35B-A3B; the three classes are the same code under three
+names). The script prints the class it built.
 
 Each case is an image (a synthetic screenshot-like picture of the given size, or --image FILE) run through the
 checkpoint's own image processor (Qwen2VLImageProcessor with the checkpoint's patch / merge / mean / std; the size
 limits are lowered so the small cases are not scaled up to 65,536 pixels) and then the vision tower twice: in bf16, as
-the served model runs it (weights and activations bf16, sdpa attention), and in fp32 (the same weights, bf16 values
-widened; the processor's fp32 pixels). Per case, under <OUT>/<case>/ ($B70_DATA/oracle-out/qwen4-vision by default):
+the served model runs it (built in bf16 as from_pretrained builds it, so the rotary table stays fp32 as it does there;
+weights and activations bf16, sdpa attention), and in fp32 (the same weights, bf16 values widened; the processor's
+fp32 pixels). Per case, under <OUT>/<case>/ ($B70_DATA/oracle-out/qwen4-vision by default):
 
-    case.json        name, grid [t, h, w], patches (t*h*w), merged (patches / 4), the file list
+    case.json        name, grid [t, h, w], patches (t*h*w), merged (patches / 4), out_hidden, reference (the class),
+                     the file list
     patches.bf16     the processor's pixels as the tower takes them, [patches][1536] bf16
     embed.bf16       the bf16 run's block-0 input (patch embed + position embed), [patches][1152]
-    block0.bf16      after block 0, same shape        last.bf16   after block 26, same shape
-    out.bf16         the bf16 run's merged features, [patches / 4][2048]
+    block0.bf16      after block 0, same shape        last.bf16   after the last block, same shape
+    out.bf16         the bf16 run's merged features, [patches / 4][out_hidden_size]
     embed.f32 block0.f32 last.f32 out.f32   the fp32 run's, the same points
 
 Raw little-endian arrays, bf16 as the high half of an fp32 (uint16), no header. The rounding steps of the bf16 run
@@ -99,7 +107,7 @@ def load_visual_state(weights):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="the Qwen4 vision tower on the CPU (transformers), as the card test reference")
+    ap = argparse.ArgumentParser(description="the Qwen vision tower on the CPU (transformers), the card's reference")
     ap.add_argument("--weights", required=True)
     ap.add_argument("--config", required=True)
     ap.add_argument("--out", default=os.path.join(os.environ.get("B70_DATA", "."), "oracle-out", "qwen4-vision"))
@@ -109,31 +117,31 @@ def main():
     args = ap.parse_args()
 
     import torch
-    from transformers import Qwen2VLImageProcessor
-    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeVisionConfig
-    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
+    import transformers
+    from transformers import AutoConfig, AutoModel, Qwen2VLImageProcessor
     from PIL import Image
     if args.threads:
         torch.set_num_threads(args.threads)
 
     cfg_path = args.config if args.config.endswith(".json") else os.path.join(args.config, "config.json")
-    cfg = json.load(open(cfg_path))
     pre_path = os.path.join(os.path.dirname(cfg_path), "preprocessor_config.json")
     pre = json.load(open(pre_path)) if os.path.exists(pre_path) else {}
-    vcfg = Qwen4MoeVisionConfig(**cfg["vision_config"])
-    vcfg._attn_implementation = "sdpa"
+    top = AutoConfig.from_pretrained(cfg_path)
+    vcfg = top.vision_config
     proc = Qwen2VLImageProcessor(
         patch_size=vcfg.patch_size, temporal_patch_size=vcfg.temporal_patch_size, merge_size=vcfg.spatial_merge_size,
         image_mean=pre.get("image_mean", [0.5] * 3), image_std=pre.get("image_std", [0.5] * 3),
         size={"shortest_edge": 32 * 32, "longest_edge": pre.get("size", {}).get("longest_edge", 16777216)})
 
     state = load_visual_state(args.weights)
-    model32 = Qwen4MoeVisionModel(vcfg).float().eval()
-    missing = model32.load_state_dict({k: v.float() for k, v in state.items()}, strict=True)
-    model16 = Qwen4MoeVisionModel(vcfg).eval()
-    model16.load_state_dict({k: v.float() for k, v in state.items()}, strict=True)
-    model16 = model16.to(torch.bfloat16)
-    del missing
+    model32 = AutoModel.from_config(vcfg, dtype=torch.float32, attn_implementation="sdpa").eval()
+    model32.load_state_dict({k: v.float() for k, v in state.items()}, strict=True)
+    model16 = AutoModel.from_config(vcfg, dtype=torch.bfloat16, attn_implementation="sdpa").eval()
+    model16.load_state_dict({k: v.to(torch.bfloat16) for k, v in state.items()}, strict=True)
+    reference = f"{type(model16).__module__}.{type(model16).__name__}"
+    print(f"reference: transformers {transformers.__version__} {reference} ({type(top).__name__}.vision_config, "
+          f"model_type {vcfg.model_type}), merger out {vcfg.out_hidden_size}, rotary table "
+          f"{str(model16.rotary_emb.inv_freq.dtype).replace('torch.', '')} in the bf16 run", flush=True)
 
     def run(model, pixels, grid):
         got = {}
@@ -167,7 +175,8 @@ def main():
         for fn, data in files.items():
             with open(os.path.join(d, fn), "wb") as f:
                 f.write(data)
-        json.dump({"name": name, "grid": [t, h, w], "patches": n, "merged": n // 4, "files": sorted(files)},
+        json.dump({"name": name, "grid": [t, h, w], "patches": n, "merged": n // 4,
+                   "out_hidden": vcfg.out_hidden_size, "reference": reference, "files": sorted(files)},
                   open(os.path.join(d, "case.json"), "w"), indent=1)
         a, b = r16["out"].float(), r32["out"].float()
         cos = torch.nn.functional.cosine_similarity(a, b, dim=1)

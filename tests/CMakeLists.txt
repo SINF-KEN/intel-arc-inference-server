@@ -5855,3 +5855,14 @@ target_link_libraries(vision_kernel_shapes_test PRIVATE b70_vision_tower b70_l0)
 add_test(NAME vision_kernel_shapes_test COMMAND vision_kernel_shapes_test ${CMAKE_SOURCE_DIR}/src/kernels)
 set_tests_properties(vision_kernel_shapes_test PROPERTIES LABELS "vision;host")
 add_dependencies(host_tests vision_kernel_shapes_test)   # defined after B70_HOST_TESTS: host_tests is made above
+
+# ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next (label vision) ==== (begin) ====
+# qwen4_vision_test on the two other checkpoints that ship the tower (merger widths 5,120 and 2,560, read from their
+# config.json) against transformers' own vision model of each (Qwen3_5VisionModel, Qwen4ExpVisionModel), the cases
+# tools/oracle/qwen4_vision_ref.py writes under $B70_DATA/oracle-out/<qwen38|flash-next>-vision. SKIP 77 without the
+# snapshot, the cases or a card.
+add_test(NAME qwen38_vision_test COMMAND qwen4_vision_test "${B70_TEST_SNAPSHOT}" ${B70_ORACLE}/qwen38-vision)
+add_test(NAME flash_next_vision_test COMMAND qwen4_vision_test "${B70_Q4EXP_SNAPSHOT}" ${B70_ORACLE}/flash-next-vision)
+set_tests_properties(qwen38_vision_test flash_next_vision_test PROPERTIES LABELS "vision;checkpoint"
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next ==== (end) ====

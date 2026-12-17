@@ -1,18 +1,25 @@
-// qwen4_vision_test - Qwen4-35B-A3B's vision tower on the card (runtime::vision::VisionTower) against transformers'
-// Qwen4MoeVisionModel, which tools/oracle/qwen4_vision_ref.py ran on the CPU in bf16 (as served) and in fp32:
+// qwen4_vision_test - the Qwen vision tower on the card (runtime::vision::VisionTower) against the checkpoint's own
+// vision model in transformers, which tools/oracle/qwen4_vision_ref.py ran on the CPU in bf16 (as served) and in fp32.
+// Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B ship this tower; the merger's width (5,120, 2,560, 2,048) comes
+// from the snapshot's config.json, as b70-serve reads it:
 //
 //   qwen4_vision_test <snapshot dir | repo id> <oracle dir> [case ...]
 //
 // <oracle dir> holds one directory a case (patches.bf16, the bf16 run's last.bf16 / out.bf16, the fp32 run's
-// last.f32 / out.f32, case.json). Every case is encoded twice on one tower built for the largest of them.
+// last.f32 / out.f32, case.json), made from the same checkpoint: a case whose out.bf16 is not [patches / 4][the
+// snapshot's merger width] fails before the card is touched. Every case is encoded twice on one tower built for the
+// largest of them.
 //
 //   1. bytes: the tower's two allocations are weight_bytes + scratch_bytes
 //   2. refusals: a grid whose side is not a multiple of 2 and an image over max_patches throw
-//   3. the features: the merged features [patches / 4][2048] and the final block output [patches][1152], held to the
-//      oracle by the gap bf16 itself has to the fp32 run. With e = 1 - mean row cosine of the bf16 oracle to the fp32
-//      run (its own rounding noise, 0.0063 on the 8 x 12 grid, 0.0022 on 44 x 10 - tools/probe/vision_pocl.py `tower`
-//      ran this plan on the CPU with fp32 sums standing in for pf_gemm: ours was 0.0004 and 0.0013 from the fp32 run
-//      there, closer than the bf16 oracle, since it rounds once per Linear and keeps its softmax weights in fp32):
+//   3. the features: the merged features [patches / 4][out_hidden] and the final block output [patches][1152], held to
+//      the oracle by the gap bf16 itself has to the fp32 run. With e = 1 - mean row cosine of the bf16 oracle to the
+//      fp32 run (its own rounding noise; on the 8 x 12 grid, a 56 x 90 screenshot and a 68 x 120 page: Qwen4-35B-A3B
+//      0.0022, 0.0027 and 0.0034, Qwen3.8-Flash-Next 0.00016, 0.0022 and 0.0042, Qwen3.8-27B 0.00004, 0.00025 and
+//      0.00057, where the 1e-4 terms below are most of the bar. tools/probe/vision_pocl.py `tower` ran this plan on
+//      the CPU with fp32 sums standing in for pf_gemm: on 8 x 12 ours was 0.0004, 0.00017 and 0.00003 from the fp32
+//      run, as close as the bf16 oracle or closer, since it rounds once per Linear and keeps its softmax weights in
+//      fp32):
 //        1 - mean cos(ours, fp32)  <= 1.5 e + 1e-4   (no worse than the bf16 run, with margin)
 //        1 - mean cos(ours, bf16)  <= 3 e + 1e-4     (the oracle's noise e, ours, and margin)
 //        max |ours - fp32|         <= 3 max |bf16 - fp32| + 1e-3
@@ -123,15 +130,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: %s <snapshot dir | repo id> <oracle dir> [case ...]\n", argv[0]);
     return 2;
   }
-  uint32_t gpus = 0;
-  try {
-    gpus = l0::Context::gpu_count();
-  } catch (const std::exception&) {   // no Level Zero driver at all
-  }
-  if (gpus == 0) {
-    std::printf("SKIP: no Level Zero GPU\n");
-    return 77;
-  }
   std::string snap;
   try {
     snap = loader::resolve_snapshot(argv[1]);
@@ -140,13 +138,20 @@ int main(int argc, char** argv) {
     return 77;
   }
   if (!rv::has_vision(snap)) {
-    std::printf("SKIP: %s holds no model.visual.* (Qwen4-35B-A3B's checkpoint does)\n", snap.c_str());
+    std::printf("SKIP: %s holds no model.visual.* (Qwen3.8-27B's, Qwen3.8-Flash-Next's and Qwen4-35B-A3B's do)\n",
+                snap.c_str());
     return 77;
   }
   const fs::path root = argv[2];
   std::vector<Case> cases;
   if (argc > 3) {
-    for (int i = 3; i < argc; ++i) cases.push_back(load_case(root / argv[i]));
+    for (int i = 3; i < argc; ++i) {
+      if (!fs::exists(root / argv[i] / "case.json")) {
+        std::printf("SKIP: no oracle case %s (tools/oracle/qwen4_vision_ref.py writes it)\n", (root / argv[i]).c_str());
+        return 77;
+      }
+      cases.push_back(load_case(root / argv[i]));
+    }
   } else if (fs::is_directory(root)) {
     std::vector<fs::path> dirs;
     for (const auto& e : fs::directory_iterator(root))
@@ -160,11 +165,28 @@ int main(int argc, char** argv) {
   }
 
   const rv::VisionDesc d = rv::vision_desc(snap);
+  for (const Case& c : cases) {
+    const uintmax_t want = uintmax_t(c.patches()) / 4 * d.out_hidden * 2;
+    if (fs::file_size(c.dir / "out.bf16") != want) {
+      std::printf("FAIL: %s/out.bf16 is not [%u][%u] bf16 (the merger width of %s): the oracle ran on another "
+                  "checkpoint\n", c.dir.c_str(), c.patches() / 4, d.out_hidden, snap.c_str());
+      return 1;
+    }
+  }
+  uint32_t gpus = 0;
+  try {
+    gpus = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no Level Zero driver at all
+  }
+  if (gpus == 0) {
+    std::printf("SKIP: no Level Zero GPU\n");
+    return 77;
+  }
   uint32_t max_patches = 0;
   for (const Case& c : cases) max_patches = std::max(max_patches, c.patches());
   l0::Context ctx(0);
-  std::printf("vision tower: weights %zu B, scratch %zu B for %u patches\n", rv::weight_bytes(d), rv::scratch_bytes(d, max_patches),
-              max_patches);
+  std::printf("vision tower: merger out %u, weights %zu B, scratch %zu B for %u patches\n", d.out_hidden,
+              rv::weight_bytes(d), rv::scratch_bytes(d, max_patches), max_patches);
   rv::VisionTower tower(ctx, snap, d, max_patches);
   CHECK_EQ(tower.device_bytes(), rv::weight_bytes(d) + rv::scratch_bytes(d, max_patches));
 
