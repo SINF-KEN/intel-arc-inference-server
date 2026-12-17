@@ -2388,7 +2388,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
     --layers --kv-cache
-    --prefill-backend --vision --vision-max-pixels --vision-min-pixels)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -5879,3 +5879,18 @@ add_test(NAME flash_next_vision_test COMMAND qwen4_vision_test "${B70_Q4EXP_SNAP
 set_tests_properties(qwen38_vision_test flash_next_vision_test PROPERTIES LABELS "vision;checkpoint"
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next ==== (end) ====
+
+# ==== --limit-mm-per-prompt (vLLM's flag) ==== (begin) ====
+if(TARGET b70-serve AND COMMAND b70_serve_reject)
+  # the tower off, a kind of input the server does not read, and a value that is no number of images
+  b70_serve_reject(cli_reject_serve_limit_mm_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
+    --limit-mm-per-prompt "{\"image\": 4}"
+    EXPECT "--limit-mm-per-prompt caps a request's images, and the vision tower is off: add --vision on")
+  b70_serve_reject(cli_reject_serve_limit_mm_video ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
+    --vision on --limit-mm-per-prompt "{\"image\": 4, \"video\": 1}"
+    EXPECT "--limit-mm-per-prompt: this server reads images only, not video")
+  b70_serve_reject(cli_reject_serve_limit_mm_count ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
+    --vision on --limit-mm-per-prompt "{\"image\": -1}"
+    EXPECT "--limit-mm-per-prompt: \"image\" expects a whole number of images, got -1")
+endif()
+# ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====

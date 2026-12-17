@@ -54,6 +54,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--vision off\|on\|P` | `off` | image input: the model's vision tower on card 0 (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini has its own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
 | `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). The tower's scratch on card 0 grows with it |
 | `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `--mm-processor-kwargs '{"min_pixels": 524288}'`: a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`, so the tower's scratch and the plan do not change. Inkling 2 Mini's processor never rescales, so it refuses the flag |
+| `--limit-mm-per-prompt JSON` | `{"image": 64}` | vLLM's flag: the most images one request may hold, `'{"image": N}'` (images are the only kind this server reads; any other key is refused). A request of more is refused (400) before any of its images is read. 64: about the 60 screenshots of 1,920 x 1,080 whose features the server keeps (an agent sends every earlier screenshot each turn) and the 71 a one-card Qwen3.8-27B context holds with the tower; 64 fresh images at the decoder's worst (a 100 MP progressive JPEG of 99 scans decodes for ~6.5 s) are ~7 minutes of decode for that request, outside the tower's lock and stopped when its client goes. See [images](#images) |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
 | `--prefill-chunk auto\|4k\|8k\|16k` | `auto` | the prompt pass's chunk width, on every model that takes a prompt pass (below the table) |
@@ -247,12 +248,19 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   `--mm-processor-kwargs '{"min_pixels": N}'` does (524288 for a 512 x 208 picture of digits: 540 image tokens, 96 at
   the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
   `--vision-max-pixels` when the two are close; that picture is refused (400).
-- **Limits.** A request's images count against the context as they are encoded: the request is refused (400) at the
-  image that takes the prompt past the context, before the rest are encoded. A JPEG of more than 100 scans is refused:
-  stb_image and libjpeg-turbo put no limit on a progressive file's scans and each one walks every block (a 485 KB file
-  of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's progressive file has about 10.
-- **Other requests.** An image is decoded and encoded on its request's own thread, one image at a time across the
-  server: a large image delays other requests' images, not their text.
+- **Limits.** A request is refused (400) before any of its images is decoded when it holds more than
+  `--limit-mm-per-prompt` images (64 by default), when an image's header is refused (its format, size, a JPEG of more
+  than 100 scans, more tiles than Inkling's limit), or when the images' tokens, counted from their headers, take the
+  prompt past the context; `/tokenize` counts them from the headers alone, with nothing decoded and no tower run. A JPEG
+  of more than 100 scans is refused because stb_image and libjpeg-turbo put no limit on a progressive file's scans and
+  each one walks every block (a 485 KB file of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's
+  progressive file has about 10. An image's own fault, including a host allocation its size asks for, is a 400 that
+  names the image; a tower failure is a 500.
+- **Other requests.** A request's images are decoded and preprocessed on its own thread once the server has admitted
+  it (a full queue answers 503 before any image is decoded), and only the tower run itself is one at a time across the
+  server: a large image delays other requests' tower runs by its own run, not by its decode. The decodes in flight
+  hold at most 400 MP of decoded pixels (~2.4 GB of host memory: four of the largest, 100 MP, at once), and a request
+  whose client has gone stops before its next image and before each tower run.
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
   pixels: 1.248 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
   (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
@@ -283,8 +291,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
-  Each token's key is a 31-bit word of that digest: an image of 8 tokens or more carries 248 bits of it, a smaller one
-  31 bits a token.
+  Each token's key is a 31-bit word of that digest, and the 8 keys before the image take 31 bits each of a sha256 of
+  it: a restore past an image's first token compares 248 bits of it whatever its token count (a one-token image too),
+  in RAM, on disk and in a slot's own session. Another image in its place restores no further than 8 tokens before it.
 - **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images (digits, a
   colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
   image token count.
@@ -1142,11 +1151,12 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   only the anchor (a generated token). transformers has no drafter or MTP head for Inkling, so there is nothing else to
   match. A step (verify, append, the `--prefix-split-last` ingest) takes the table's row: only a prompt pass reads
   image rows, and a chat prompt ends in text.
-- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's), so a turn restores past an
-  unchanged image and no further than the start of another.
-- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images count against the
-  context as they are encoded, a JPEG of more than 100 scans is refused, and images are decoded and encoded on their
-  requests' threads one at a time across the server.
+- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's, the 8 keys before it included),
+  so a turn restores past an unchanged image and no further than 8 tokens before another.
+- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images are counted against
+  the context and `--limit-mm-per-prompt` from their headers before any is decoded (an image of more tiles than the
+  limit is refused from its header too), a JPEG of more than 100 scans is refused, and images are decoded on their
+  requests' threads after admission, with only the tower run one at a time across the server.
 - **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
   for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on
   the CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33

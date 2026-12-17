@@ -3,25 +3,30 @@
 // prompts with no image, one, a tall one, two, one first and a screenshot-sized one) give the expanded ids, the three
 // positions of every token and the rope delta; the axis each of the 32 rotary frequencies takes is the fixture's too
 // (checked here against the rule the kernels follow: H at i % 3 == 1 below 33, W at i % 3 == 2 below 30, else T).
-// Then: the keys (each image's tokens ids from its digest, bit 31 set; the text as it is), the rows (each image's
-// features at its first token), two images of the same digest keyed alike, two whose digests differ only in the last
-// byte keyed apart, and a prompt whose pads are not one an image refused; then Inkling 2 Mini's expansion
-// (expand_inkling_images: the grid's merged tokens in the ordinary positions, rows and keys, no positions).
+// Then: the keys (each image's tokens ids from its digest, bit 31 set; the text as it is; the 8 keys before each image
+// XORed with 31 bits each of the sha256 of its digest), the rows (each image's features at its first token), the same
+// image in the same place keyed alike and another apart from 8 positions before it, two one-token images whose digests
+// differ only in the last byte keyed apart at each of those 8 positions, and a prompt whose pads are not one an image
+// refused; then Inkling 2 Mini's expansion (expand_inkling_images: the grid's merged tokens in the ordinary positions,
+// rows and keys, no positions).
 //
 // usage: images_test <repo root>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "check.h"
 #include "server/images.h"
+#include "server/sha256.h"
 
 namespace {
 
@@ -36,6 +41,22 @@ server::VisionIface::Image image(uint32_t t, uint32_t h, uint32_t w, uint8_t n) 
   im.digest.fill(n);
   im.features = std::make_shared<const std::vector<uint16_t>>(size_t(t) * h * w / 4 * 4, uint16_t(n));
   return im;
+}
+
+// `keys` with the window of each image (its first token, its digest) applied: the 8 keys before it (the first 8 when
+// it starts sooner) XORed with the words of the sha256 of its digest, bit 31 set
+std::vector<uint32_t> windowed(std::vector<uint32_t> keys,
+                               const std::vector<std::pair<uint32_t, std::array<uint8_t, 32>>>& images) {
+  for (const auto& [at, digest] : images) {
+    const std::array<uint8_t, 32> m = server::sha256(digest.data(), digest.size());
+    const size_t from = at >= 8 ? at - 8 : 0;
+    for (size_t p = from; p < std::min(keys.size(), from + 8); ++p) {
+      const uint8_t* w = m.data() + 4 * (p - from);
+      const uint32_t word = uint32_t(w[0]) << 24 | uint32_t(w[1]) << 16 | uint32_t(w[2]) << 8 | w[3];
+      keys[p] ^= 0x80000000u | (word & 0x7fffffffu);
+    }
+  }
+  return keys;
 }
 
 }  // namespace
@@ -81,43 +102,49 @@ int main(int argc, char** argv) {
         }
     CHECK_EQ(p.media->shift, c.at("delta").get<int32_t>());
     // keys and rows
-    CHECK_EQ(p.keys.size(), p.ids.size());
     CHECK_EQ(p.media->rows.size(), images.size());
-    size_t k = 0;
+    std::vector<uint32_t> keys;
+    std::vector<std::pair<uint32_t, std::array<uint8_t, 32>>> at;
     for (size_t i = 0; i < p.ids.size(); ++i) {
       if (p.ids[i] != kPad) {
-        CHECK_EQ(p.keys[i], p.ids[i]);
+        keys.push_back(p.ids[i]);
         continue;
       }
       if (i == 0 || p.ids[i - 1] != kPad) {
+        const size_t k = at.size();
         CHECK_EQ(p.media->rows[k].at, uint32_t(i));
         CHECK(p.media->rows[k].bf16 == *images[k].features);
-        ++k;
+        at.push_back({uint32_t(i), images[k].digest});
       }
-      const uint32_t n = uint32_t(k);   // the image's number fills its digest
-      CHECK_EQ(p.keys[i], 0x80000000u | (n << 24 | n << 16 | n << 8 | n));
+      const uint32_t n = uint32_t(at.size());   // the image's number fills its digest
+      keys.push_back(0x80000000u | (n << 24 | n << 16 | n << 8 | n));
     }
-    CHECK_EQ(k, images.size());
+    CHECK_EQ(at.size(), images.size());
+    CHECK(p.keys == windowed(keys, at));
     ++checked;
   }
 
-  // the same image twice: both keyed alike; a different one apart
+  // the same image in the same place: keyed alike; another one apart from the 8 positions before it on
   {
-    const std::vector<uint32_t> ids = {1, kStart, kPad, kEnd, 2, kStart, kPad, kEnd, 3, kStart, kPad, kEnd};
-    const server::ImagePrompt p =
-        server::expand_images(ids, {image(1, 4, 4, 7), image(1, 4, 4, 7), image(1, 4, 4, 9)}, kPad, merge);
-    CHECK_EQ(p.keys[2], p.keys[2 + 4 + 3]);
-    CHECK(p.keys[2] != p.keys[2 + 2 * (4 + 3)]);
+    const std::vector<uint32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, kStart, kPad, kEnd, 11};
+    const server::ImagePrompt a = server::expand_images(ids, {image(1, 4, 4, 7)}, kPad, merge);
+    const server::ImagePrompt same = server::expand_images(ids, {image(1, 4, 4, 7)}, kPad, merge);
+    const server::ImagePrompt other = server::expand_images(ids, {image(1, 4, 4, 9)}, kPad, merge);
+    CHECK(a.keys == same.keys);
+    CHECK(std::equal(a.keys.begin(), a.keys.begin() + 3, other.keys.begin()));
+    for (size_t i = 3; i < a.keys.size() - 2; ++i) CHECK(a.keys[i] != other.keys[i]);
   }
-  // digests equal but for their last byte: the image's eighth token tells them apart
+  // one-token images whose digests are equal but for their last byte: the image's own key (its digest's first word)
+  // is the same, and each of the 8 keys before it tells them apart
   {
-    server::VisionIface::Image b = image(1, 6, 6, 7);
+    server::VisionIface::Image b = image(1, 2, 2, 7);
     b.digest[31] = 8;
-    const std::vector<uint32_t> ids = {1, kStart, kPad, kEnd};
-    const server::ImagePrompt pa = server::expand_images(ids, {image(1, 6, 6, 7)}, kPad, merge);
+    const std::vector<uint32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, kStart, kPad, kEnd, 11};
+    const server::ImagePrompt pa = server::expand_images(ids, {image(1, 2, 2, 7)}, kPad, merge);
     const server::ImagePrompt pb = server::expand_images(ids, {b}, kPad, merge);
-    CHECK(std::equal(pa.keys.begin(), pa.keys.begin() + 2 + 7, pb.keys.begin()));
-    CHECK(pa.keys[2 + 7] != pb.keys[2 + 7]);
+    CHECK(std::equal(pa.keys.begin(), pa.keys.begin() + 3, pb.keys.begin()));
+    for (size_t i = 3; i < 11; ++i) CHECK(pa.keys[i] != pb.keys[i] && (pa.keys[i] & 0x80000000u) != 0);
+    CHECK(pa.keys[11] == pb.keys[11] && pa.keys[12] == pb.keys[12]);
   }
   // pads and images that do not pair up
   for (const size_t n : {size_t(0), size_t(2)}) {
@@ -146,30 +173,31 @@ int main(int argc, char** argv) {
     CHECK_EQ(p.media->rows[0].at, 3u);
     CHECK_EQ(p.media->rows[1].at, 13u);   // after the first image's tokens, its end, text, a user token, the marker
     CHECK(p.media->rows[0].bf16 == *image(1, 6, 4, 3).features);
+    std::vector<uint32_t> keys;
     for (size_t i = 0; i < p.ids.size(); ++i) {
-      if (p.ids[i] != kInkPad) {
-        CHECK_EQ(p.keys[i], p.ids[i]);
-        continue;
-      }
       const uint32_t n = i < 3 + 6 ? 3 : 5;   // the image's number fills its digest
-      CHECK_EQ(p.keys[i], 0x80000000u | (n << 24 | n << 16 | n << 8 | n));
+      keys.push_back(p.ids[i] != kInkPad ? p.ids[i] : 0x80000000u | (n << 24 | n << 16 | n << 8 | n));
     }
+    CHECK(p.keys == windowed(keys, {{3, image(1, 6, 4, 3).digest}, {13, image(1, 4, 4, 5).digest}}));
     CHECK(p.ids[3 + 6] == kInkEnd && p.ids[p.media->rows[1].at - 1] == kInkImage);
-    // the same digest keys alike (a cache restore past an unchanged image); another digest apart; text as it is
-    const server::ImagePrompt same =
-        server::expand_inkling_images({7, kInkPad, 9}, {image(1, 4, 4, 3)}, kInkPad, merge);
-    const server::ImagePrompt other =
-        server::expand_inkling_images({7, kInkPad, 9}, {image(1, 4, 4, 4)}, kInkPad, merge);
-    CHECK(std::equal(same.keys.begin() + 1, same.keys.begin() + 5, p.keys.begin() + 3));
-    CHECK(same.keys[1] != other.keys[1] && same.keys[0] == other.keys[0] && same.keys.back() == other.keys.back());
-    // an image of 8 tokens or more carries every word of its digest: eight tokens' keys are the eight words
+    // the same digest keys alike (a cache restore past an unchanged image); another digest apart
+    const std::vector<uint32_t> text = {1, 2, 3, 4, 5, 6, 7, 8, 9, kInkPad, 10};
+    const server::ImagePrompt same = server::expand_inkling_images(text, {image(1, 4, 4, 3)}, kInkPad, merge);
+    const server::ImagePrompt again = server::expand_inkling_images(text, {image(1, 4, 4, 3)}, kInkPad, merge);
+    const server::ImagePrompt other = server::expand_inkling_images(text, {image(1, 4, 4, 4)}, kInkPad, merge);
+    CHECK(same.keys == again.keys);
+    CHECK(same.keys[0] == other.keys[0] && same.keys[1] != other.keys[1] && same.keys.back() == other.keys.back());
+    // an image of 8 tokens or more carries every word of its digest: token j's key is the word j % 8 (tokens 8 to 15,
+    // past the window over the prompt's first 8)
     server::VisionIface::Image wide = image(1, 8, 8, 1);
     for (uint8_t i = 0; i < 32; ++i) wide.digest[i] = i;
     const server::ImagePrompt w = server::expand_inkling_images({kInkPad}, {wide}, kInkPad, merge);
     CHECK_EQ(w.ids.size(), size_t(16));
-    CHECK_EQ(w.keys[0], 0x80000000u | 0x00010203u);
-    CHECK_EQ(w.keys[7], 0x80000000u | 0x1c1d1e1fu);
-    CHECK_EQ(w.keys[8], w.keys[0]);   // token j takes the word j % 8
+    CHECK_EQ(w.keys[8], 0x80000000u | 0x00010203u);
+    CHECK_EQ(w.keys[15], 0x80000000u | 0x1c1d1e1fu);
+    std::vector<uint32_t> words;
+    for (uint32_t j = 0; j < 16; ++j) words.push_back(w.keys[8 + j % 8]);
+    CHECK(w.keys == windowed(words, {{0, wide.digest}}));
     for (const size_t n : {size_t(0), size_t(2)}) {
       bool refused = false;
       try {

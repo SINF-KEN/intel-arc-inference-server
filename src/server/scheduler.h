@@ -140,6 +140,10 @@ struct SchedulerOptions {
   uint32_t dflash_lookup_window = 0;
   // b70-serve --metrics: kv_usage() kept current after every tick.
   bool kv_usage = false;
+  // The engine's slots may hold an earlier scheduler's images (BatchEngineIface::set_media; the engine keeps them
+  // across reset_to_load): each slot's first request sets its own, null for a text one. The server's restart after a
+  // control route, with a vision side.
+  bool media_held = false;
 };
 
 struct Finish {
@@ -318,8 +322,14 @@ class Scheduler {
 
   // Thread-safe. nullptr when the queue is full (the server's 503: more than queue_depth
   // requests would wait beyond the free slots). Throws std::invalid_argument for an empty
-  // prompt or one that leaves no room to generate.
-  std::shared_ptr<Job> submit(SchedRequest r);
+  // prompt or one that leaves no room to generate. `placed`: the request holds a place (take_place), which the
+  // submit takes - never nullptr then.
+  std::shared_ptr<Job> submit(SchedRequest r, bool placed = false);
+  // Thread-safe: a place in the queue for a request whose prompt is not ready yet (its images still to be decoded and
+  // encoded), so a full queue refuses it before that work. False when submit() would refuse a request now. The place
+  // counts as a queued request until the request's submit(r, true) takes it or give_place() gives it back.
+  bool take_place();
+  void give_place();
   // Thread-safe: a client disconnect. The request ends with Cancelled at the next tick.
   void cancel(const std::shared_ptr<Job>& job);
   // Thread-safe: cancel() of every request queued or holding a slot (the server stopping).
@@ -331,7 +341,7 @@ class Scheduler {
   void start();
   void stop();
 
-  size_t waiting() const;    // queued, not yet granted
+  size_t waiting() const;    // queued, not yet granted (a place held counts)
   size_t active() const;     // holding a slot (tick thread's view, read under the lock)
   // Thread-safe, with SchedulerOptions::kv_usage (else 0): the KV the running requests hold, 0..1 - their pages of
   // the KV page pools (an idle session's pages count as free: they go to a request that needs them), or without a

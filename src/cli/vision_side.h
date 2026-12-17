@@ -1,19 +1,15 @@
 #pragma once
 
 // b70-serve's vision side (server::VisionIface) for the Qwen family (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B):
-// an image part's data URL decoded and preprocessed on the host (src/vision: transformers'
-// Qwen2VLImageProcessorFast), its patches encoded by the vision tower on card 0 (runtime::vision::VisionTower), and the
-// features of the last images kept by the sha256 of their URL - a chat client sends the whole history every turn, and
-// an image already seen is neither decoded nor encoded again.
+// an image part's data URL read as far as its header for its tokens (vision::probe_image, vision::patch_grid), then
+// decoded and preprocessed on the host (src/vision: transformers' Qwen2VLImageProcessorFast), its patches encoded by
+// the vision tower on card 0 (runtime::vision::VisionTower). server::VisionIface keeps the features and holds the
+// tower's lock around the encode only.
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <format>
-#include <list>
-#include <memory>
-#include <mutex>
 #include <print>
 #include <stdexcept>
 #include <string>
@@ -25,7 +21,6 @@
 #include "runtime/vision/vision_tower.h"
 #include "server/images.h"
 #include "server/prefix_disk.h"
-#include "server/sha256.h"
 #include "vision/image.h"
 
 namespace cli {
@@ -41,15 +36,12 @@ inline void check_tower_width(const std::string& flag, uint32_t tower_width, uin
 
 class VisionSide : public server::VisionIface {
  public:
-  // the features kept: about 60 images of 1,920 x 1,080 (2,040 tokens, 8.4 MB each)
-  static constexpr size_t kKeptBytes = size_t(512) << 20;
-
   // `max_pixels`: the largest image the processor sizes to (--vision-max-pixels; it lowers preprocessor_config.json's
   // longest_edge); the tower's scratch holds that many pixels' patches. `min_pixels`: the smallest image
   // (--vision-min-pixels; a smaller one is scaled up to it, as transformers' min_pixels does), 0: the checkpoint's
   // shortest_edge.
   // The scale-up rounds each side up to the patch grid, so an image may come out a little over max_pixels when the two
-  // are close; encode() refuses it.
+  // are close; header() refuses it.
   static vision::ProcessorConfig config(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0) {
     vision::ProcessorConfig c = vision::processor_config(snapshot);
     const uint32_t token = c.patch * c.merge * c.patch * c.merge;
@@ -109,45 +101,41 @@ class VisionSide : public server::VisionIface {
         tower_(ctx, snapshot, desc_, max_patches(cfg_)),
         pad_(image_token_id) {}
 
-  Image encode(const std::string& url) override {
-    const std::array<uint8_t, 32> key = server::sha256(url.data(), url.size());
-    const std::lock_guard<std::mutex> lock(mu_);   // one tower; the scheduler's requests encode on their own threads
-    for (auto it = kept_.begin(); it != kept_.end(); ++it)
-      if (it->first == key) {
-        kept_.splice(kept_.begin(), kept_, it);
-        return it->second;
-      }
-    const vision::Patches p = vision::preprocess(vision::decode_image(vision::decode_data_url(url)), cfg_);
-    if (uint64_t(p.grid_t) * p.grid_h * p.grid_w > max_patches(cfg_))
-      throw std::invalid_argument("the image is sized to " + std::to_string(p.grid_h * cfg_.patch) + " x " +
-                                  std::to_string(p.grid_w * cfg_.patch) + " pixels, over --vision-max-pixels " +
-                                  std::to_string(cfg_.max_pixels) + ": send a smaller image or lower " +
-                                  "--vision-min-pixels");
-    auto features = std::make_shared<std::vector<uint16_t>>(size_t(p.tokens(cfg_.merge)) * desc_.out_hidden);
-    tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
-    std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", p.grid_h,
-               p.grid_w, p.tokens(cfg_.merge), tower_.last_ms());
-    kept_.emplace_front(key, Image{p.grid_t, p.grid_h, p.grid_w, p.digest, std::move(features)});
-    bytes_ += kept_.front().second.features->size() * 2;
-    while (bytes_ > kKeptBytes && kept_.size() > 1) {
-      bytes_ -= kept_.back().second.features->size() * 2;
-      kept_.pop_back();
-    }
-    return kept_.front().second;
-  }
   uint32_t pad_id() const override { return pad_; }
   uint32_t merge() const override { return cfg_.merge; }
   const vision::ProcessorConfig& processor() const { return cfg_; }
   size_t device_bytes() const { return tower_.device_bytes(); }
+
+ protected:
+  Header header(const std::string& url) override {
+    const vision::ImageInfo info = vision::probe_image(vision::decode_data_url(url));
+    const vision::PatchGrid g = vision::patch_grid(info.height, info.width, cfg_);
+    if (uint64_t(g.t) * g.h * g.w > max_patches(cfg_))
+      throw std::invalid_argument("the image is sized to " + std::to_string(g.h * cfg_.patch) + " x " +
+                                  std::to_string(g.w * cfg_.patch) + " pixels, over --vision-max-pixels " +
+                                  std::to_string(cfg_.max_pixels) + ": send a smaller image or lower " +
+                                  "--vision-min-pixels");
+    return {g.tokens(cfg_.merge), uint64_t(info.width) * info.height};
+  }
+  Decoded decode(const std::string& url) override {
+    vision::Patches p = vision::preprocess(vision::decode_image(vision::decode_data_url(url)), cfg_);
+    return {{p.grid_t, p.grid_h, p.grid_w, p.digest, nullptr}, std::move(p.bf16)};
+  }
+  std::vector<uint16_t> run(const Decoded& d) override {
+    const Image& im = d.image;
+    const uint32_t tokens = im.grid_t * im.grid_h * im.grid_w / (cfg_.merge * cfg_.merge);
+    std::vector<uint16_t> features(size_t(tokens) * desc_.out_hidden);
+    tower_.encode(d.patches.data(), im.grid_t, im.grid_h, im.grid_w, features.data());
+    std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", im.grid_h,
+               im.grid_w, tokens, tower_.last_ms());
+    return features;
+  }
 
  private:
   vision::ProcessorConfig cfg_;
   runtime::vision::VisionDesc desc_;
   runtime::vision::VisionTower tower_;
   uint32_t pad_;
-  std::mutex mu_;
-  std::list<std::pair<std::array<uint8_t, 32>, Image>> kept_;   // most recently used first
-  size_t bytes_ = 0;
 };
 
 }  // namespace cli

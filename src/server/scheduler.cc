@@ -211,6 +211,7 @@ struct Scheduler::Impl {
   uint64_t next_order = 0;                    // mu
   uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
   int incoming = 0;                           // mu: requests received and not yet submitted (incoming())
+  size_t placed = 0;                          // mu: places held for requests not yet submitted (take_place())
   bool stopping = false;                      // mu
   bool cancel_all = false;                    // mu: cancel_all() asked, the next tick cancels every request
   std::thread thread;
@@ -281,7 +282,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     impl_->pool_group.push_back(engine_.pool_group(c));
   }
   impl_->ended.assign(impl_->n_slots, 0);
-  impl_->media.assign(impl_->n_slots, false);
+  impl_->media.assign(impl_->n_slots, opts_.media_held);
   impl_->n_pairs = std::max<uint32_t>(engine_.pairs(), 1);
   if (impl_->n_pairs > 1) {
     impl_->pair_waiting.resize(impl_->n_pairs);
@@ -348,7 +349,7 @@ double Scheduler::now() const {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
+std::shared_ptr<Job> Scheduler::submit(SchedRequest r, bool placed) {
   if (r.prompt.empty()) throw std::invalid_argument("prompt encodes to zero tokens");
   if (r.prompt.size() + 1 > impl_->max_len) {
     throw std::invalid_argument("prompt is " + std::to_string(r.prompt.size()) +
@@ -363,7 +364,8 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const size_t free = impl_->n_slots - impl_->active;
-    if (impl_->queued() >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
+    if (placed) --impl_->placed;
+    else if (impl_->queued() + impl_->placed >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
     job->arrived = now();
     job->order = impl_->next_order++;
     impl_->waiting.push_back(job);
@@ -371,6 +373,19 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   }
   impl_->cv.notify_all();
   return job;
+}
+
+bool Scheduler::take_place() {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  const size_t free = impl_->n_slots - impl_->active;
+  if (impl_->queued() + impl_->placed >= free + opts_.queue_depth * impl_->n_pairs) return false;
+  ++impl_->placed;
+  return true;
+}
+
+void Scheduler::give_place() {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  --impl_->placed;
 }
 
 void Scheduler::incoming(int delta) {
@@ -403,7 +418,7 @@ void Scheduler::cancel_all() {
 
 size_t Scheduler::waiting() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->queued();
+  return impl_->queued() + impl_->placed;
 }
 
 size_t Scheduler::active() const {
