@@ -26,7 +26,8 @@ ProcessorConfig processor_config(const std::string& snapshot_dir);
 
 // A data URL (data:image/<fmt>;base64,<b64>) or bare base64 -> the encoded bytes. Like transformers' load_image, the
 // payload is whatever follows the first comma of a "data:image/" URL; base64.decodebytes ignores characters outside the
-// alphabet, so whitespace and line breaks are accepted. Throws std::invalid_argument naming what is wrong.
+// alphabet, so whitespace and line breaks are accepted, and reads nothing after a pad that completes a group. An
+// http(s) URL, in any case, is refused: images are not fetched. Throws std::invalid_argument naming what is wrong.
 std::vector<uint8_t> decode_data_url(std::string_view url);
 
 // RGB8, row-major, 3 bytes per pixel.

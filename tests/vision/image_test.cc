@@ -213,6 +213,13 @@ void data_url_cases() {
   CHECK((vision::decode_data_url("QQ==") == std::vector<uint8_t>{'A'}));
   CHECK((vision::decode_data_url("QUI=") == std::vector<uint8_t>{'A', 'B'}));
   CHECK((vision::decode_data_url("QUJD") == std::vector<uint8_t>{'A', 'B', 'C'}));
+  // a pad that completes a group ends the payload, as base64.decodebytes stops there; a pad that does not is skipped
+  CHECK((vision::decode_data_url("QQ==QUJD") == std::vector<uint8_t>{'A'}));
+  CHECK((vision::decode_data_url("QUI=QUJD") == std::vector<uint8_t>{'A', 'B'}));
+  CHECK((vision::decode_data_url("QUJDQQ=\n=QUJD") == std::vector<uint8_t>{'A', 'B', 'C', 'A'}));
+  CHECK((vision::decode_data_url("=QUJD") == std::vector<uint8_t>{'A', 'B', 'C'}));
+  CHECK(b64.ends_with("=="));   // rgb_noise.png's 10,618 bytes: what follows its padding is not read
+  CHECK(vision::decode_data_url("data:image/png;base64," + b64 + "QUJD") == png);
 
   expect_refusal([] { vision::decode_data_url("data:text/plain;base64,QUJD"); }, "data:image/");
   expect_refusal([] { vision::decode_data_url("data:application/octet-stream;base64,QUJD"); }, "data:image/");
@@ -223,6 +230,9 @@ void data_url_cases() {
   expect_refusal([] { vision::decode_data_url("data:image/png;base64,QUJDR"); }, "truncated");
   expect_refusal([] { vision::decode_data_url("data:image/png;base64,!!!!"); }, "empty");
   expect_refusal([] { vision::decode_data_url("https://example.com/cat.png"); }, "not fetched");
+  // the scheme in any case: refused as a URL, not decoded as base64 into an unrecognised format
+  expect_refusal([] { vision::decode_data_url("HTTP://example.com/cat.png"); }, "not fetched");
+  expect_refusal([] { vision::decode_data_url("Https://example.com/cat.png"); }, "not fetched");
   // the refusal's quote of the URL (24 bytes) ends before a character, not inside one: "data:" and nine of ten "é"
   std::string accents = "data:";
   for (int i = 0; i < 10; ++i) accents += "\xc3\xa9";
@@ -400,7 +410,8 @@ void refusal_cases() {
 
   // formats named in the refusal
   header_refusal(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}, "TIFF");
-  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}); }, "PNG or JPEG");
+  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}); },
+                 "send the image as PNG, JPEG, WebP, GIF or BMP");
   header_refusal(std::vector<uint8_t>{0, 0, 0, 0x20, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f'}, "AVIF");
   header_refusal(std::vector<uint8_t>{'h', 'e', 'l', 'l', 'o'}, "unrecognised");
   header_refusal(std::vector<uint8_t>{}, "unrecognised");

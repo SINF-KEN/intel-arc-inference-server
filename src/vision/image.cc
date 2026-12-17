@@ -1,6 +1,7 @@
 #include "vision/image.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -85,7 +86,8 @@ Format sniff(std::span<const uint8_t> b) {
   else if (starts_with(b, "%PDF")) name = "PDF";
   else if (starts_with(b, std::string_view("\0\0\1\0", 4))) name = "ICO";
   else if (starts_with(b, "<svg") || starts_with(b, "<?xml")) name = "SVG";
-  refuse(std::string("image format is ") + name + ", which this server cannot decode: send the image as PNG or JPEG");
+  refuse(std::string("image format is ") + name +
+         ", which this server cannot decode: send the image as PNG, JPEG, WebP, GIF or BMP");
 }
 
 // A file cannot hold more pixels per byte than its format's densest coding: deflate's 1032:1 on a 1-bit pixel for PNG,
@@ -357,7 +359,12 @@ ProcessorConfig processor_config(const std::string& snapshot_dir) {
 
 std::vector<uint8_t> decode_data_url(std::string_view url) {
   std::string_view payload = url;
-  if (url.starts_with("http://") || url.starts_with("https://"))
+  // a URL's scheme is case-insensitive (RFC 3986): HTTP://... is a URL as well
+  const auto scheme = [&](std::string_view s) {
+    return url.size() >= s.size() &&
+           std::equal(s.begin(), s.end(), url.begin(), [](char a, char b) { return a == std::tolower(uint8_t(b)); });
+  };
+  if (scheme("http://") || scheme("https://"))
     refuse("image URLs are not fetched: send the image as a base64 data URL (\"data:image/png;base64,...\")");
   if (url.starts_with("data:")) {
     if (!url.starts_with("data:image/")) {
@@ -376,10 +383,13 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
   std::vector<uint8_t> out;
   out.reserve(payload.size() / 4 * 3 + 3);
   uint32_t acc = 0;
-  int sextets = 0;
+  int sextets = 0, pads = 0;
   for (char c : payload) {
+    // a pad that completes a group ends the payload: base64.decodebytes (binascii.a2b_base64) reads no further
+    if (c == '=' && sextets >= 2 && sextets + ++pads >= 4) break;
     const int v = base64_value(c);
     if (v < 0) continue;  // padding, white space and anything else outside the alphabet
+    pads = 0;
     acc = acc << 6 | uint32_t(v);
     if (++sextets == 4) {
       out.push_back(uint8_t(acc >> 16));
