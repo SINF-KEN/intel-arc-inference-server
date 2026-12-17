@@ -94,7 +94,9 @@ Plan tp_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32_
     if (n == 1) {
       const uint32_t fits =
           ri::tp_max_len_that_fits(c.desc(), c.layout(), kCapacity, kReserve, draft, kChunk, kv8, int8_pass, vision);
-      if (fits == 0 || (!length.is_auto && fits < length.value)) throw std::runtime_error("tp N 1 does not fit");
+      if (fits == 0 || (!length.is_auto && fits < length.value))   // b70-serve's refusal names the tower's share
+        throw std::runtime_error("tp N 1 holds " + std::to_string(fits) + " positions." +
+                                 cli::inkling2::tower_note(vision));
       p.len = length.is_auto ? fits : length.value;
       for (uint32_t r = 0; r < 2; ++r)
         CHECK(ri::sizes(c.desc(), ri::tp_weights(c.desc(), c.layout(), r).layout, p.len, draft, kChunk, kv8, int8_pass,
