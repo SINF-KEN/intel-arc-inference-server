@@ -2288,11 +2288,12 @@ int run(int argc, char** argv) {
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_cache_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
-  // d1-Omni-2B's route (cli/d1_serve.h) reads text ids in one pass: the image flags would do nothing there, so they
-  // are refused before anything is set up.
+  // the d1 route (cli/d1_serve.h: d1-Omni-2B, d1-2B) reads text ids in one pass: the image flags would do nothing
+  // there, so they are refused before anything is set up.
   const bool d1 = cli::d1::is_d1(path);
   if (d1 && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
-    throw std::runtime_error("--vision: d1-Omni-2B answers on text ids and reads no images; drop the --vision flags");
+    throw std::runtime_error("--vision: d1-Omni-2B and d1-2B answer on text ids and read no images; drop the --vision "
+                             "flags");
   // --prefix-cache-disk: the directory and its cap are checked before the model loads.
   if (f.prefix_cache_disk.empty() && f.prefix_cache_disk_gb != "auto")
     throw std::runtime_error("--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk; "

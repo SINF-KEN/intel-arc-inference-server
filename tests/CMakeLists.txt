@@ -2357,9 +2357,9 @@ fi
     --prefix-cache-disk-gb 0 EXPECT "--prefix-cache-disk-gb 0 would store nothing")
   b70_serve_reject(cli_reject_serve_flag_disk_gb_alone ${B70_NO_MODEL} --prefix-cache-disk-gb x
     EXPECT "--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk")
-  # d1-Omni-2B's one-pass route reads no images (tests/model/d1: its model_type stub)
+  # the d1 models' one-pass route reads no images (tests/model/d1: its model_type stub)
   b70_serve_reject(cli_reject_serve_d1_vision ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --vision on
-    EXPECT "--vision: d1-Omni-2B answers on text ids and reads no images")
+    EXPECT "--vision: d1-Omni-2B and d1-2B answer on text ids and read no images")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
