@@ -1059,16 +1059,17 @@ and with no media, both through the `_MR` builds, and requires the same logits r
 
 **What a start without `--vision` runs.** The engines of Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B bind the
 `_MR` builds for the target's attention and indexer preps whether `--vision` is on or not, and a text request stages
-index positions: its three positions are the token's index and its shift is 0, so the `_MR` build reads the rotary
-table row the plain build reads. `runtime::Control` grew from 768 to 832 bytes for the shift word (`rope_shift`, word
-192). A start without `--vision` therefore plans the same memory and context as before, loads no tower, and its
-attention preps read the same table rows; it does not run release 1.9.1's binaries unchanged. Compared with 1.9.1 (both
-trees configured, their `build.ninja` read): 7,338 kernel binaries before, 7,566 after. 355 are added: 340 `_MR` builds
-of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, and 15 `vis_*`. 127 plain builds are no
-longer built, because their `_MR` build takes their place in the kernel tables (101 `attn_prep` forms, 74 of them
-paged; 11 of `pf_attn_prep_kv8`, 4 of `pf_attn_prep_q16`, 11 of `q4_qsa`). Every binary built under an unchanged name
-has the same command line, and the same preprocessed source token for token except one redundant pair of parentheses,
-`(size_t)(pm)`, in 86 `_ROWS` builds.
+index positions: its three positions are the token's index and its shift is 0, so the `_MR` build reads the rotary table
+row the plain build reads. `runtime::Control` grew from 772 to 832 bytes for the shift word (`rope_shift`, word 192; the
+cut rows' word follows it). A start without `--vision` therefore plans the same memory and context as before, loads no
+tower, and its attention preps read the same table rows; it does not run release 1.9.2's binaries unchanged. Compared
+with 1.9.2 (both trees configured, their `build.ninja` read): 7,505 kernel binaries before, 7,749 after. 381 are added:
+345 `_MR` builds of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, the 21 work-group twins
+(`_SG0`) of `_MR` prompt-pass writers that `pf_attn_prep_sg_test` builds, and 15 `vis_*`. 137 plain builds are no longer
+built, because their `_MR` build takes their place in the kernel tables (105 `attn_prep` forms, 76 of them paged; 11 of
+`pf_attn_prep_kv8`, 4 of `pf_attn_prep_q16`, 12 of `q4_qsa`) or in that test (5 `_SG0` twins). Every binary built under
+an unchanged name has the same command line, and the same preprocessed source token for token except one redundant pair
+of parentheses, `(size_t)(pm)`, in 86 `_ROWS` builds.
 
 ### What the tests assert
 

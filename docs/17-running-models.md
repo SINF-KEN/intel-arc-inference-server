@@ -263,14 +263,14 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   the tower's bytes kept off card 0, and leaves those bytes free. Under `replica-tp` Qwen3.8-27B's second pair plans the
   text alone; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's two pairs load one plan, made with the tower's bytes kept off
   each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, the planner's 32.53 GB
-  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 155,904 positions become 137,984; the full 262,144
-  fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP: 253,440 positions with the
-  tower, 250,368 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
-  positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
-  (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
-  see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where Qwen3.8-27B's prompt
-  pass keeps its linears' slabs for the session, is counted after the tower on card 0: with `--vision on` it may keep
-  fewer of them there and make the rest again each chunk, with the same bytes out.
+  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 163,072 positions become 145,152; the full 262,144
+  fits today only with `--kv-cache int8`, and still does with it and no proposer or MTP (with the DFlash drafter:
+  239,104 positions with the tower, 236,032 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool
+  (198,656 to 178,176 positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its
+  context on one card (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the
+  host tier instead; see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where
+  Qwen3.8-27B's prompt pass keeps its linears' slabs for the session, is counted after the tower on card 0: with
+  `--vision on` it may keep fewer of them there and make the rest again each chunk, with the same bytes out.
 - **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
   without image input. The attention preps of the three Qwen models (and the indexer preps of Qwen4-35B-A3B and
   Qwen3.8-Flash-Next) are the M-RoPE builds either way: a text request's three positions are its index, so they read
@@ -708,7 +708,7 @@ whole (no `--layers`):
   first, so card 0 keeps fewer experts (and, on one card with `--layers`, fewer layers or less context). Planned
   (qwen4exp_plan_test, over `l0` / `l0-int8`, both KV caches, 1 to 4 requests, MTP and DFlash, at 65,536 and the longest
   context): under `tp` card 0 keeps 21 experts a layer fewer and card 1 none. For `l0`, bf16 KV, one request and MTP at
-  65,536 that is 413 -> 393 experts a layer resident on card 0 (projected decode 16.40 -> 18.53 ms a token).
+  65,536 that is 422 -> 401 experts a layer resident on card 0 (projected decode 15.44 -> 17.68 ms a token).
   `--max-len auto` picks the same context with the tower as without in all 24 combinations. Without `--vision on` none
   of this is held.
 - `--host-experts auto` (the default) computes the experts in host memory on the CPU wherever a startup measurement
@@ -731,9 +731,9 @@ takes the planner's N for the cards and `--max-len`.
 
 The prefill scratch is about 1.5 GB per card (the 512 MiB expert weight batch and score rows that grow with
 `--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills. With `--vision on` the vision
-tower's 1.21 GB comes off card 0 before either is sized: `--layers auto` at the smallest context takes the same N in
-half of the combinations and one layer fewer in the rest, and `--max-len auto` for those layers falls (`l0`, bf16 KV,
-MTP: 109,056 -> 13,568 positions).
+tower's 1.21 GB comes off card 0 before either is sized: `--layers auto` at the smallest context takes one layer fewer
+in every combination, and `--max-len auto` for those layers does not fall (`l0`, bf16 KV, MTP: 32,512 positions at 20
+layers without it, 52,992 at 19 with it).
 
 Launch counts (computed): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
 up to 2048 (`--prefill-chunk C`) on the `l0` backend: flash attention for positions that see at most 2051 others,
@@ -1152,10 +1152,10 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names it). Under `replica` card
   1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
   each pair's first card. Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
-  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 96,256; the tower stops 1,048,576
-  under `tp` only for 5 or 6 requests with the int8 prompt pass and the DFlash 2 drafter, whose pool holds one request
-  up to 1,042,432 / 995,328 with it (7 and 8 requests stop there without the tower too; without `--vision on` none of
-  it is held).
+  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 83,968; the tower stops 1,048,576
+  under `tp` only with the int8 prompt pass: for 7 or 8 requests with the DFlash 2 drafter, whose pool holds one
+  request up to 1,009,664 / 964,608 with it, and for one request with the DSpark drafter, up to 1,005,824 (without
+  `--vision on` none of it is held).
 
 ```sh
 ./build/src/cli/b70-serve $I --vision on           # the tower on card 0
