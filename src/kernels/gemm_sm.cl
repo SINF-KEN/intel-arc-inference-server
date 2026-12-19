@@ -66,8 +66,16 @@
 #ifndef INK_REL_N
 #define INK_REL_N 384
 #endif
-#if INK_ATTN_POST && (M != 1 || LAYOUT != 2 || SPLITK != 1 || QKV_NKV)
-#error "gemm_sm INK_ATTN_POST: one row of the int8 in-work-group split"
+// BATCH_ROWS (with INK_ATTN_POST: Inkling's row steps; undefined elsewhere): rows of several requests - the row table
+// `rows` (runtime::BatchRowTable, BROW_* words; a request's rows one run) and the requests' history stride after
+// `next`. A row's convolution reads its run's earlier rows - their values summed again from the work-group's slices, in
+// the order `out` got them - then its request's history (history + request x hist_stride): ink_post_conv's row form on
+// o_proj's own columns, each row's values the one-row build's.
+#if INK_ATTN_POST && (LAYOUT != 2 || SPLITK != 1 || QKV_NKV || (M != 1 && !defined(BATCH_ROWS)))
+#error "gemm_sm INK_ATTN_POST: the int8 in-work-group split, one row or a row step's (BATCH_ROWS)"
+#endif
+#if defined(BATCH_ROWS) && (!INK_ATTN_POST || !defined(BROW_WORDS) || !defined(BROW_SLOT))
+#error "gemm_sm BATCH_ROWS: INK_ATTN_POST's row form, with the row table's BROW_* words"
 #endif
 #ifndef LAYOUT
 #define LAYOUT 0
@@ -367,6 +375,9 @@ __kernel void gemm_sm_i8w(__global const uchar* restrict w,
 #if INK_ATTN_POST
                           , __global const float* history, __global const float* taps,
                             __global const float* residual, __global float* next
+#ifdef BATCH_ROWS
+                          , __global const uint* rows, uint hist_stride
+#endif
 #endif
 #if QKV_NKV
                           , __global const uchar* wk, __global const float* sk, __global const ushort* xk, __global float* ok
@@ -713,9 +724,33 @@ __kernel void gemm_sm(__global const uint* restrict w,
       // sum, on this column's value.
 #pragma OPENCL FP_CONTRACT OFF
       float sum = 0.f;
+#ifdef BATCH_ROWS
+      // row e's run's rows before it, up to the convolution's 3 (ink_glue.cl run_back); the taps before them its
+      // request's history, chronological
+      const uint req = rows[e * BROW_WORDS + BROW_SLOT];
+      uint back = 0;
+      while (back < min(e, 3u) && rows[(e - back - 1u) * BROW_WORDS + BROW_SLOT] == req) ++back;
+      __global const float* hist = history + (size_t)req * hist_stride;
+      for (uint tap = 0; tap < 3; ++tap) {
+        float prev;
+        if (tap + back < 3u) {
+          prev = hist[(tap + back) * N + n];
+        } else {   // row e + tap - 3's value of this column: the slices in `out`'s order, then the column's scale
+          const uint r = e + tap - 3u;
+          prev = red[0][col_sg * NT + t][r][lane];
+          for (uint j = 1; j < KSL; ++j) prev += red[j][col_sg * NT + t][r][lane];
+          prev *= scales[n];
+        }
+        sum += taps[n * 4 + tap] * prev;
+      }
+      sum += taps[n * 4 + 3] * v;
+      const size_t o = (size_t)e * N + n;
+      next[o] = (v + sum) / sqrt(5.f) + (residual ? residual[o] : 0.f);
+#else
       for (uint tap = 0; tap < 3; ++tap) sum += taps[n * 4 + tap] * history[tap * N + n];
       sum += taps[n * 4 + 3] * v;
       next[n] = (v + sum) / sqrt(5.f) + (residual ? residual[n] : 0.f);
+#endif
     }
 #endif
   }

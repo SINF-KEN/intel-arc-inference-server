@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mdspan>
 #include <vector>
 
 #include "common/bf16.h"
@@ -60,12 +61,13 @@ struct Sorted {
 // expert clamp to it, as the kernel's byte staging does).
 inline Sorted sort(const uint32_t* route, uint32_t C, const Shape& s) {
   const uint32_t E = s.experts, K = s.top_k, T = tmax(s, C);
-  std::vector<uint32_t> id(size_t(C) * K);
+  const std::mdspan rt(route, C, moe_ref::kWords);
+  std::vector<uint32_t> id_data(size_t(C) * K);
+  const std::mdspan id(id_data.data(), C, K);
   for (uint32_t t = 0; t < C; ++t)
-    for (uint32_t j = 0; j < K; ++j)
-      id[size_t(t) * K + j] = std::min(route[size_t(t) * moe_ref::kWords + moe_ref::kIds + j], E - 1);
+    for (uint32_t j = 0; j < K; ++j) id[t, j] = std::min(rt[t, moe_ref::kIds + j], E - 1);
   std::vector<uint32_t> cnt(E, 0), toff(E + 1, 0);
-  for (uint32_t v : id) ++cnt[v];
+  for (uint32_t v : id_data) ++cnt[v];
   for (uint32_t e = 0; e < E; ++e) toff[e + 1] = toff[e] + (cnt[e] + kTm - 1) / kTm;
   const uint32_t ts = toff[E], st = (C + kTm - 1) / kTm, ntiles = ts + st, rs = ts * kTm;
   Sorted o;
@@ -74,6 +76,7 @@ inline Sorted sort(const uint32_t* route, uint32_t C, const Shape& s) {
   o.row_tok.assign(size_t(T) * kTm, kNone);
   o.pair_row.assign(size_t(C) * K, kNone);
   for (uint32_t t = 0; t < T; ++t) o.tiles[2 * t] = kNone;
+  const std::mdspan pair_row(o.pair_row.data(), C, K);
   for (uint32_t e = 0; e < E; ++e) {
     const uint32_t t0 = toff[e], r0 = t0 * kTm;
     for (uint32_t i = 0; i < toff[e + 1] - t0; ++i) {
@@ -83,9 +86,9 @@ inline Sorted sort(const uint32_t* route, uint32_t C, const Shape& s) {
     uint32_t p = 0;
     for (uint32_t t = 0; t < C; ++t)
       for (uint32_t j = 0; j < K; ++j)
-        if (id[size_t(t) * K + j] == e) {
+        if (id[t, j] == e) {
           o.row_tok[r0 + p] = t;
-          o.pair_row[size_t(t) * K + j] = r0 + p;
+          pair_row[t, j] = r0 + p;
           ++p;
         }
   }
@@ -126,32 +129,33 @@ inline std::vector<uint32_t> items(const Sorted& st, const Shape& s, uint32_t C,
 // slot) order. pf_moe_ref_test holds it equal to sort() - the reason the kernel is bitwise the one-work-group sort.
 inline Sorted sort_blocked(const uint32_t* route, uint32_t C, const Shape& s, uint32_t tb = 64) {
   const uint32_t E = s.experts, K = s.top_k, nblk = (C + tb - 1) / tb;
-  auto id = [&](uint32_t t, uint32_t j) {
-    return std::min(route[size_t(t) * moe_ref::kWords + moe_ref::kIds + j], E - 1);
-  };
-  std::vector<uint32_t> cnt(size_t(nblk) * E, 0), tot(E, 0), toff(E + 1, 0);
+  const std::mdspan rt(route, C, moe_ref::kWords);
+  auto id = [&](uint32_t t, uint32_t j) { return std::min(rt[t, moe_ref::kIds + j], E - 1); };
+  std::vector<uint32_t> cnt_data(size_t(nblk) * E, 0), tot(E, 0), toff(E + 1, 0);
+  const std::mdspan cnt(cnt_data.data(), nblk, E);
   for (uint32_t t = 0; t < C; ++t)
-    for (uint32_t j = 0; j < K; ++j) ++cnt[size_t(t / tb) * E + id(t, j)];
+    for (uint32_t j = 0; j < K; ++j) ++cnt[t / tb, id(t, j)];
   for (uint32_t b = 0; b < nblk; ++b)
-    for (uint32_t e = 0; e < E; ++e) tot[e] += cnt[size_t(b) * E + e];
+    for (uint32_t e = 0; e < E; ++e) tot[e] += cnt[b, e];
   for (uint32_t e = 0; e < E; ++e) toff[e + 1] = toff[e] + (tot[e] + kTm - 1) / kTm;
   Sorted o = sort(route, C, s);   // the tiles, padding rows, shared rows and header: the same formulas
   std::fill(o.row_tok.begin(), o.row_tok.begin() + toff[E] * kTm, kNone);
   std::fill(o.pair_row.begin(), o.pair_row.end(), kNone);
+  const std::mdspan pair_row(o.pair_row.data(), C, K);
   for (uint32_t e = 0; e < E; ++e) {
     uint32_t run = toff[e] * kTm;
     for (uint32_t b = 0; b < nblk; ++b) {
-      const uint32_t v = cnt[size_t(b) * E + e];
-      cnt[size_t(b) * E + e] = run;
+      const uint32_t v = cnt[b, e];
+      cnt[b, e] = run;
       run += v;
     }
   }
   for (uint32_t b = 0; b < nblk; ++b)
     for (uint32_t t = b * tb; t < std::min(C, (b + 1) * tb); ++t)
       for (uint32_t j = 0; j < K; ++j) {
-        const uint32_t row = cnt[size_t(b) * E + id(t, j)]++;
+        const uint32_t row = cnt[b, id(t, j)]++;
         o.row_tok[row] = t;
-        o.pair_row[size_t(t) * K + j] = row;
+        pair_row[t, j] = row;
       }
   return o;
 }
@@ -161,17 +165,17 @@ inline Sorted sort_blocked(const uint32_t* route, uint32_t C, const Shape& s, ui
 template <class T>
 std::vector<T> gather(const Sorted& st, const T* x, uint32_t width) {
   std::vector<T> g(size_t(st.rows_used()) * width, T(0));
+  const std::mdspan xs(x, st.hdr[k::kHdrC], width), gs(g.data(), st.rows_used(), width);
   for (uint32_t r = 0; r < st.rows_used(); ++r)
-    if (st.row_tok[r] != kNone)
-      std::copy(x + size_t(st.row_tok[r]) * width, x + size_t(st.row_tok[r] + 1) * width,
-                g.begin() + size_t(r) * width);
+    if (st.row_tok[r] != kNone) std::copy_n(&xs[st.row_tok[r], 0], width, &gs[r, 0]);
   return g;
 }
 
 // One layout-1 int4 block (K x N, the loader's expert layout) as bf16 [K][N]: pf_dequant_slab's
 // rne((q - 8) x scale).
 inline std::vector<uint16_t> dequant_block(const uint32_t* blk, uint32_t K, uint32_t N) {
-  std::vector<uint16_t> out(size_t(K) * N);
+  std::vector<uint16_t> out_data(size_t(K) * N);
+  const std::mdspan out(out_data.data(), K, N);
   const uint32_t G = K / 64;
   for (uint32_t n = 0; n < N; ++n)
     for (uint32_t g = 0; g < G; ++g) {
@@ -182,21 +186,22 @@ inline std::vector<uint16_t> dequant_block(const uint32_t* blk, uint32_t K, uint
         const uint32_t word = tile[j * 16 + n % 16];
         for (uint32_t i = 0; i < 8; ++i) {
           const int q = int((word >> (4 * i)) & 0xFu) - 8;
-          out[size_t(g * 64 + j * 8 + i) * N + n] = rne(float(q) * scale);
+          out[g * 64 + j * 8 + i, n] = rne(float(q) * scale);
         }
       }
     }
-  return out;
+  return out_data;
 }
 
 // One row a [K] (bf16) against a bf16 [K][N] block: fp32 sums in ascending k (each
 // bf16 x bf16 product is exact in fp32).
 inline std::vector<float> gemm_rows(const uint16_t* a, const uint16_t* b, uint32_t K, uint32_t N) {
   std::vector<float> o(N, 0.0f);
+  const std::mdspan bm(b, K, N);
   for (uint32_t kk = 0; kk < K; ++kk) {
     const float av = f32(a[kk]);
     if (av == 0.0f) continue;
-    for (uint32_t n = 0; n < N; ++n) o[n] += av * f32(b[size_t(kk) * N + n]);
+    for (uint32_t n = 0; n < N; ++n) o[n] += av * f32(bm[kk, n]);
   }
   return o;
 }
@@ -227,17 +232,19 @@ void grouped(const Sorted& st, uint32_t b0, uint32_t b1, F f) {
 inline uint16_t combine_token(const Sorted& st, const uint32_t* route_row, const uint16_t* y,
                               uint32_t hidden, const Shape& s, uint32_t t, uint32_t n,
                               uint16_t resid) {
+  const std::mdspan ys(y, st.rows_used(), hidden);
+  const std::mdspan pair_row(st.pair_row.data(), st.pair_row.size() / s.top_k, s.top_k);
   float sum = 0.0f;
   for (uint32_t j = 0; j < s.top_k; ++j) {
     float w;
     std::memcpy(&w, &route_row[moe_ref::kWeights + j], 4);
-    const uint16_t d_b = y[size_t(st.pair_row[size_t(t) * s.top_k + j]) * hidden + n];
+    const uint16_t d_b = ys[pair_row[t, j], n];
     sum += f32(rne(f32(d_b) * w));
   }
   float sg;
   std::memcpy(&sg, &route_row[moe_ref::kSharedGate], 4);
   const uint16_t r_b = rne(sum);
-  const uint16_t ds_b = y[size_t(st.shared_row() + t) * hidden + n];
+  const uint16_t ds_b = ys[st.shared_row() + t, n];
   const uint16_t sh_b = rne(f32(ds_b) * sg);
   const uint16_t o_b = rne(f32(r_b) + f32(sh_b));
   return rne(f32(resid) + f32(o_b));

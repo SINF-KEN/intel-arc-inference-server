@@ -284,6 +284,7 @@ bool PrefixDisk::read_header(int fd, uint64_t file_bytes, DiskMeta& m, uint64_t&
   m.state_bytes = h.state_bytes;
   m.kv_bytes = h.kv_bytes;
   m.head = (h.flags & 1) != 0;
+  m.anywhere = (h.flags & 2) != 0;
   payload_sum = h.payload_sum;
   payload_at = at;
   return true;
@@ -369,7 +370,7 @@ bool PrefixDisk::write_file(const Task& t) {
   h.begin = m.begin;
   h.end = m.end;
   h.n_ids = uint32_t(m.ids.size());
-  h.flags = m.head ? 1 : 0;
+  h.flags = (m.head ? 1 : 0) | (m.anywhere ? 2 : 0);
   h.state_bytes = m.state_bytes;
   h.kv_bytes = m.kv_bytes;
   h.payload_sum = disk_checksum(t.kv, m.kv_bytes, disk_checksum(t.state, m.state_bytes));
@@ -537,7 +538,8 @@ PrefixDisk::Read PrefixDisk::read(const std::string& name, const DiskMeta& want,
   // collision, a moved file) is a miss, never another prompt's KV.
   ok = ok && got.is_block == want.is_block && got.begin == want.begin && got.end == want.end &&
        got.id == want.id && got.parent_id == want.parent_id && got.state_bytes == want.state_bytes &&
-       got.kv_bytes == want.kv_bytes && got.head == want.head && got.ids == want.ids;
+       got.kv_bytes == want.kv_bytes && got.head == want.head && got.anywhere == want.anywhere &&
+       got.ids == want.ids;
   ok = ok && (want.state_bytes == 0 || pread_all(fd, state, want.state_bytes, at)) &&
        (want.kv_bytes == 0 || pread_all(fd, kv, want.kv_bytes, at + want.state_bytes));
   ok = ok && disk_checksum(kv, want.kv_bytes, disk_checksum(state, want.state_bytes)) == sum;

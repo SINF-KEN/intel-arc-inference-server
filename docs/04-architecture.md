@@ -68,7 +68,7 @@ Per-model status and commands are in [17-running-models.md](17-running-models.md
   when `--max-num-seqs` is above 1.
 - Any other model, or Qwen3.8 outside those conditions, runs on one card when the model and the asked context fit
   it, and otherwise as `tp`. Qwen3.8-Flash-Next and Qwen4-35B-A3B run `tp` on two cards, and `replica-tp` on four
-  cards with several requests.
+  cards with several requests; Qwen3.8-Flash-Next runs on two cards only, and one visible card refuses it.
 
 The modes:
 
@@ -99,7 +99,7 @@ pages before a step writes them and takes them back, zeroing only the rows that 
 evicted. One card takes up to 4 sequences; two cards run `replica`, a pool per card, up to 8. `tp` takes up to 8 (Qwen3.8,
 one model copy and one pool split by heads over both cards, about twice `replica`'s KV room, while `replica` stays
 the default for N above 1). For
-Qwen3.8-Flash-Next and Qwen4-35B-A3B up to 4 requests run on one card or `tp`, each with its own state for
+Qwen4-35B-A3B up to 4 requests run on one card or `tp` (Qwen3.8-Flash-Next 2 to 4, on `tp` only), each with its own state for
 the whole context and its own thread (a prompt holds the other requests back while it is read); `replica` runs up to
 8 of Qwen4-35B-A3B. Inkling 2 Mini runs up to 4 on one card, 8 under `replica`, and 8 under `tp` (4 beside its DFlash 2
 drafter).
@@ -442,7 +442,9 @@ and to the engine its run mode needs. d1-Omni-2B takes none of these routes: its
 logits, one pass a request, and leaves d1's own prompt packing and readouts to the client. The one intentional parsing deviation is that an absent `temperature` means
 greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
 `stream_options.include_usage` and, for the thinking budget, `reasoning_budget_tokens` (alias `thinking_budget_tokens`; vLLM's
-`thinking_token_budget` too).
+`thinking_token_budget` too). A `thinking` object as other OpenAI-shaped APIs take it (`{"type": "disabled"}` or
+`{"type": "enabled", "budget_tokens": N}`) turns thinking off or on and sets the budget, where
+`chat_template_kwargs.enable_thinking` and the budget fields do not say.
 
 The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the penalties and filters below, all applied on the
 host to the logits row in vLLM's order: `repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is
@@ -512,12 +514,21 @@ finished chunk is also written (`--prefix-cache-gb`, default `auto`: at most 32 
 
 The attention layers' KV cache can be cut at any position, but the delta-net layers keep a running state that cannot
 be rewound, so reuse needs snapshots of that state. The store (`src/server/prefix_cache.{h,cc}`) keeps KV blocks of
-2048 positions and state snapshots (at the end of every block, of every prompt and of every request) in a tree keyed
-by exact token ids, and evicts the leaves unused for longest.
+2048 positions and state snapshots (at the end of every block, of every prompt and of every request, and - on
+Qwen3.8 only under `--deterministic` - at the last multiple of 64 at least 8 ids before every prompt's end, so a chat
+follow-up that drops the generation prompt still shares it) in a tree keyed by exact token ids, and evicts the leaves unused for longest.
 
 If a request's token ids extend the resident session, it simply continues it. Otherwise it gets a prefix cache hit
 from the deepest snapshot that is a prefix of its prompt: the state and the KV the card does not already hold are
-copied back, and only the tail of the prompt is read. `usage.prompt_tokens_details.cached_tokens` reports where it
+copied back, and only the tail of the prompt is read. A snapshot the prompt pass wrote is restored for a longer
+prompt only at a multiple of 64, where the delta-net layers' 64-position sub-chunks of the tail fall as in a cold run,
+so such a hit answers as a cold run does (Qwen3.8's attention adds a row's keys in fixed absolute spans in every chunk,
+so a short chunk deep in the cache rounds as a longer one; on `l0-int8` a short chunk's linears run in bf16, so there
+its prompt pass keeps the block ends only, unless `--deterministic` keeps the int8 linears at every chunk size); a
+prompt's own end serves the same prompt
+again whole. A request's end, written by decode, is restored wherever it sits - except under `--deterministic`, where
+the request end is not stored and a session decode wrote into is not continued: a follow-up turn restores the prompt
+pass's snapshot before the earlier answer and the prompt pass computes the answer again. `usage.prompt_tokens_details.cached_tokens` reports where it
 restarted. An agent's side requests (titles, subagents) replace the session on the card, not the store.
 
 With several slots, each slot is its own resident session over the one shared store. Under `replica` a snapshot

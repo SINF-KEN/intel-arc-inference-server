@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/parallel_for.h"
+
 namespace vision {
 
 // preprocessor_config.json's numbers. min_pixels / max_pixels are size.shortest_edge / size.longest_edge.
@@ -46,20 +48,32 @@ struct Picture {
 // load_image returns: PIL's Image.open, ImageOps.exif_transpose (JPEG APP1, PNG eXIf and WebP EXIF orientation) and
 // convert("RGB") - which drops an alpha channel without compositing it - and then the processor's convert_to_rgb,
 // which paints white every pixel of the picture's transparency key (a PNG gray or RGB tRNS colour, a palette whose
-// tRNS is one 0 among 255s, a GIF's transparent index). 16-bit samples keep their high byte.
+// tRNS is one 0 among 255s, a GIF's transparent index). A picture PIL opens as RGBA (a PNG of colour and alpha, 16-bit
+// gray and alpha, a WebP with alpha) is composited onto white instead, as vLLM's loader does before the processor (a
+// transparent screenshot's background would otherwise reach the model as whatever its hidden colour is). 16-bit
+// samples keep their high byte.
 // PNG, WebP (libwebp, PIL's own decoder), GIF and BMP are bit-exact against PIL, with one exception: PIL opens a 16-bit
 // gray PNG as I;16 and clips it at 255 on the way to RGB, a white page for any picture brighter than 255 of 65,535;
 // here it keeps its high byte like every other 16-bit PNG. JPEG differs from libjpeg-turbo's decode by at most 3 levels
 // on the test fixtures (IDCT and chroma upsampling rounding; tests/vision/image_test.cc).
 // Throws std::invalid_argument naming the format when it is not supported (animated WebP, TIFF, AVIF/HEIC, ...), when
-// the data is corrupt or truncated, when the decoded picture would exceed max_decoded_pixels, when a JPEG holds more
-// than max_jpeg_scans start-of-scan markers, or when the host memory the picture needs cannot be allocated.
+// the data is corrupt or truncated, when the decoded picture would exceed max_decoded_pixels or when a JPEG holds more
+// than max_jpeg_scans start-of-scan markers; std::bad_alloc when the host memory the picture needs cannot be allocated
+// now (the server's state, not the image's fault: its peak is charged from the header, within max_decoded_pixels).
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;
 // stb_image puts no limit on a progressive JPEG's scans and each scan walks every block: a 485 KB file of 10,000 x
 // 10,000 gray pixels with 2,000 refinement scans decoded for 112 s (56 ms a scan, 100 scans 6.5 s; Pillow with
 // libjpeg-turbo 121 s). An encoder's progressive JPEG has about 10.
 inline constexpr uint32_t max_jpeg_scans = 100;
 Image decode_image(std::span<const uint8_t> bytes);
+// WebP decodes through libwebp 1.x (libwebp.so.7), opened at run time: without it a WebP image is refused (the
+// request's 400, saying so) and every other format decodes. Whether it was found.
+bool webp_available();
+// The helper threads every request's image work shares (decode_image's and the preprocesses' parallel loops), on top of
+// each request's own thread: 8, so the host's other cores stay with the engine (Flash-Next's host experts) however many
+// requests send images at once.
+inline constexpr unsigned image_helper_threads = 8;
+common::ThreadBudget& image_threads();
 // The same bytes decoded as decode_image does, but the transparency key is returned instead of painted white: for a
 // processor that fills the key's pixels with something else (Inkling2ImageProcessor's checkerboard). The same refusals.
 Picture decode_picture(std::span<const uint8_t> bytes);
@@ -70,6 +84,11 @@ Picture decode_picture(std::span<const uint8_t> bytes);
 struct ImageInfo {
   const char* format = "";   // "PNG", "JPEG", "GIF", "BMP" or "WebP"
   uint32_t width = 0, height = 0;
+  // The host memory decode_image and decode_picture hold at their peak, read from the header: the decoder's own
+  // buffers (a 16-bit RGBA PNG's inflated stream and unfiltered picture, 16 bytes a pixel; a progressive 4:4:4 JPEG's
+  // planes, coefficients and output, 12; stb's picture beside its copy, 6; a lossless WebP's, 7), the returned picture
+  // included. tests/vision/hostile_image_test.cc reads every decode path's peak heap against it.
+  uint64_t peak_bytes = 0;
 };
 // Throws decode_image's refusals that need no decode: the format, a truncated or corrupt header, max_decoded_pixels,
 // more pixels than the file's bytes can code, an animated WebP, and a JPEG of more than max_jpeg_scans scans or cut
@@ -107,8 +126,11 @@ struct Patches {
 std::array<uint8_t, 32> patches_digest(uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, std::span<const uint16_t> bf16);
 // Resizes with torch's uint8 antialiased bicubic (PIL's separable fixed-point resample) to patch_grid's size,
 // normalises as the processor does (rescale folded into mean and std in float32) and cuts patches. Throws
-// std::invalid_argument on an aspect ratio over 200, and when the host memory the resize or the patches need cannot
-// be allocated.
+// std::invalid_argument on an aspect ratio over 200, and std::bad_alloc when the host memory the resize or the patches
+// need cannot be allocated.
 Patches preprocess(const Image& image, const ProcessorConfig& cfg);
+// The host memory preprocess holds at its peak for a height x width picture, the picture included: the horizontal
+// pass's rows beside the resized picture, then the resized picture beside the patches (2 bytes a value).
+uint64_t preprocess_peak_bytes(uint32_t height, uint32_t width, const ProcessorConfig& cfg);
 
 }  // namespace vision

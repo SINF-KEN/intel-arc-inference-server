@@ -21,8 +21,8 @@ class CmdList {
   static CmdList immediate_copy(Context& ctx);
   ~CmdList();
   CmdList(CmdList&& o) noexcept;
-  CmdList(const CmdList&) = delete;
-  CmdList& operator=(const CmdList&) = delete;
+  CmdList(const CmdList&) = delete("owns a Level Zero handle it destroys; move it");
+  CmdList& operator=(const CmdList&) = delete("owns a Level Zero handle it destroys; move it");
 
   void copy(void* dst, const void* src, size_t bytes);
   void fill(void* dst, uint32_t pattern, size_t bytes);
@@ -43,7 +43,6 @@ class CmdList {
   // list waits on is reset by the list itself before the step that hands off to the host.
   void reset_event(ze_event_handle_t e);
   void close();
-  void reset();
   void host_synchronize();
   // An immediate list's wait with a bound: true once every appended command completed, false when `timeout_ns`
   // passed first.

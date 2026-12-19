@@ -3,6 +3,7 @@
 #include "loader/inkling2_loader.h"
 #include "runtime/gpu_state.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill/fp32_operands.h"
 
 namespace runtime::inkling2 {
 
@@ -56,6 +57,10 @@ struct Tp {
   constexpr uint32_t inter() const { return model::Inkling2Desc::inter / size; }
 };
 inline constexpr uint32_t kTpFoldG = 9;   // the all-reduce's chunks a row (tp.cl FOLD_G, kernels::inkling2::kTpFoldG)
+// Inkling's int8 prompt-pass operands from fp32 (ink_mix, ink_ctrl, ink_wo; runtime/prefill/fp32_operands.h): on by
+// default on one card, off under tp. Served f32 judge, rejected ids against the bf16 rows': one card the three 33 / 33;
+// tp ink_mix 31 / 29, ink_ctrl 22 / 17, ink_wo 44 / 31.
+inline bool fp32_op(prefill::Fp32Op op, const Tp& tp) { return prefill::fp32_op(op, !tp.on()); }
 
 enum class SnapTensor { FullK, FullV, FullKScale, FullVScale, RingK, RingV, ConvK, ConvV, ConvAttn, ConvMlp,
                         DraftFullK, DraftFullV, DraftRingK, DraftRingV, DraftTap };
@@ -149,7 +154,6 @@ struct PrefillSizes {
   [[=gs::scratch]] size_t conv = 0;
   [[=gs::scratch]] size_t full_taps = 0;
   [[=gs::scratch]] size_t attention = 0;
-  [[=gs::scratch]] size_t split_parts = 0;   // a short chunk's attention partials, a key span each
   [[=gs::scratch]] size_t linear_slab = 0;
   [[=gs::scratch]] size_t linear_tail_input = 0;
   [[=gs::scratch]] size_t linear_tail_output = 0;
@@ -167,9 +171,12 @@ struct PrefillSizes {
   [[=gs::scratch]] size_t draft_projection = 0;
   [[=gs::scratch]] size_t prelude_trace = 0;
   // The int8 prompt pass: a linear's input rows rotated and quantised (int8 [rows][K]), their scales (on two cards
-  // a row's 64-k groups': the experts' rows).
+  // a row's 64-k groups': the experts' rows). Under ink_mix / ink_ctrl (runtime/prefill/fp32_operands.h) the glue's
+  // three streams' rows [3][rows][hidden] and their scales [3][rows] (tp: a row's 64-k groups' for the experts).
   [[=gs::scratch]] size_t int8_rows = 0;
   [[=gs::scratch]] size_t int8_scales = 0;
+  // l0-int8 under ink_wo: the flash's gated output as fp32 rows, [rows][q_n], the quantiser before wo reads them
+  [[=gs::scratch]] size_t int8_f32 = 0;
   // `--parallel tp`: the chunk's part of an all-reduce (fp32 [rows][hidden], then its bf16 copy - what crosses and is
   // summed) and the landing of the other card's bf16 rows, two slots (an all-reduce uses slot n % 2), written by that
   // card's copy engine.

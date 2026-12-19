@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mdspan>
 #include <vector>
 
 #include "kernels/moe_ref.h"   // f32 / rne / rf
@@ -32,8 +33,9 @@ constexpr uint32_t kQkvN = (kQHeads + 2 * kKvHeads) * kHd + kQHeads;   // q||k||
 constexpr uint32_t kQkvLd = 3328;                                       // its partials' pitch (pad 256)
 
 inline float rstd_of(const float* sumsq, uint32_t M, uint32_t m, uint32_t K, uint32_t G) {
+  const std::mdspan sq(sumsq, G, M);
   float total = 0.f;
-  for (uint32_t g = 0; g < G; ++g) total += sumsq[size_t(g) * M + m];
+  for (uint32_t g = 0; g < G; ++g) total += sq[g, m];
   return 1.0f / std::sqrt(total / float(K) + kEps);
 }
 inline uint16_t norm_elem(float x, float rstd, float w) { return rne(rf(x * rstd) * w); }
@@ -41,9 +43,11 @@ inline uint16_t norm_elem(float x, float rstd, float w) { return rne(rf(x * rstd
 // rows [0, C) of resid at pitch K; sums [G][M]
 inline void norm_finish(const float* sumsq, const uint16_t* resid, const float* w, uint16_t* x, uint32_t C,
                         uint32_t M, uint32_t K = kHidden, uint32_t G = kG) {
+  const std::mdspan res(resid, C, K);
+  const std::mdspan out(x, C, K);
   for (uint32_t m = 0; m < C; ++m) {
     const float rstd = rstd_of(sumsq, M, m, K, G);
-    for (uint32_t k = 0; k < K; ++k) x[size_t(m) * K + k] = norm_elem(f32(resid[size_t(m) * K + k]), rstd, w[k]);
+    for (uint32_t k = 0; k < K; ++k) out[m, k] = norm_elem(f32(res[m, k]), rstd, w[k]);
   }
 }
 
@@ -51,15 +55,18 @@ inline void post_add(const float* sumsq_a, const uint16_t* a, const float* w, ui
                      uint32_t C, uint32_t M, uint32_t K = kHidden, uint32_t G = kG) {
   const uint32_t chunk = (K + G - 1) / G, wg = 256;
   std::vector<float> red(wg);
+  const std::mdspan in(a, C, K);
+  const std::mdspan res(resid, C, K);
+  const std::mdspan sq(sumsq_out, G, M);
   for (uint32_t m = 0; m < C; ++m) {
     const float rstd = rstd_of(sumsq_a, M, m, K, G);
-    uint16_t* rp = resid + size_t(m) * K;
+    uint16_t* rp = &res[m, 0];
     for (uint32_t g = 0; g < G; ++g) {
       const uint32_t k0 = g * chunk, k1 = std::min(K, k0 + chunk);
       for (uint32_t i = 0; i < wg; ++i) {
         float acc2 = 0.f;
         for (uint32_t k = k0 + i; k < k1; k += wg) {
-          const uint16_t n = norm_elem(f32(a[size_t(m) * K + k]), rstd, w[k]);
+          const uint16_t n = norm_elem(f32(in[m, k]), rstd, w[k]);
           const uint16_t r = rne(f32(rp[k]) + f32(n));
           rp[k] = r;
           const float v = f32(r);
@@ -69,25 +76,27 @@ inline void post_add(const float* sumsq_a, const uint16_t* a, const float* w, ui
       }
       for (uint32_t stride = wg / 2; stride > 0; stride >>= 1)
         for (uint32_t i = 0; i < stride; ++i) red[i] += red[i + stride];
-      sumsq_out[size_t(g) * M + m] = red[0];
+      sq[g, m] = red[0];
     }
   }
 }
 
 // partials [C][3 K] (B | C | x), taps [K][7] -> y [C][K]
 inline void short_conv(const float* partials, const float* taps, uint16_t* y, uint32_t C, uint32_t K = kHidden) {
-  const size_t ld = size_t(3) * K;
+  const std::mdspan part(partials, C, size_t(3) * K);
+  const std::mdspan tp(taps, K, kTaps);
+  const std::mdspan out(y, C, K);
   for (uint32_t t = 0; t < C; ++t)
     for (uint32_t c = 0; c < K; ++c) {
       float acc = 0.0f;
       for (uint32_t k = 0; k < kTaps; ++k) {
         if (t + k < kTaps - 1) continue;
-        const size_t row = size_t(t + k - (kTaps - 1)) * ld;
-        const float bx = rf(rf(partials[row + c]) * rf(partials[row + 2 * K + c]));
-        const float p = bx * taps[size_t(c) * kTaps + k];
+        const uint32_t row = t + k - (kTaps - 1);
+        const float bx = rf(rf(part[row, c]) * rf(part[row, 2 * K + c]));
+        const float p = bx * tp[c, k];
         acc = acc + p;
       }
-      y[size_t(t) * K + c] = rne(rf(partials[size_t(t) * ld + K + c]) * rf(acc));
+      out[t, c] = rne(rf(part[t, K + c]) * rf(acc));
     }
 }
 
@@ -124,20 +133,22 @@ inline Prep attn_prep(const float* partials, uint32_t m, const float* qkn, const
   p.k.resize(size_t(kKvHeads) * kHd);
   p.v.resize(size_t(kKvHeads) * kHd);
   p.gate.resize(kQHeads);
+  const std::mdspan q(p.q.data(), kQHeads, kHd);
+  const std::mdspan k(p.k.data(), kKvHeads, kHd);
+  const std::mdspan v(p.v.data(), kKvHeads, kHd);
   float xb[kHd];
   uint16_t out[kHd];
   for (uint32_t h = 0; h < kQHeads; ++h) {
     for (uint32_t d = 0; d < kHd; ++d) xb[d] = col(size_t(h) * kHd + d);
     head_norm_rope(xb, qkn, cs, out);
-    for (uint32_t d = 0; d < kHd; ++d) p.q[size_t(h) * kHd + d] = f32(out[d]);
+    for (uint32_t d = 0; d < kHd; ++d) q[h, d] = f32(out[d]);
     const float g = col(size_t(kQHeads + 2 * kKvHeads) * kHd + h);
     p.gate[h] = rf(1.0f / (1.0f + std::exp(-g)));
   }
   for (uint32_t j = 0; j < kKvHeads; ++j) {
     for (uint32_t d = 0; d < kHd; ++d) xb[d] = col(size_t(kQHeads) * kHd + size_t(j) * kHd + d);
-    head_norm_rope(xb, qkn + kHd, cs, p.k.data() + size_t(j) * kHd);
-    for (uint32_t d = 0; d < kHd; ++d)
-      p.v[size_t(j) * kHd + d] = rne(col(size_t(kQHeads + kKvHeads) * kHd + size_t(j) * kHd + d));
+    head_norm_rope(xb, qkn + kHd, cs, &k[j, 0]);
+    for (uint32_t d = 0; d < kHd; ++d) v[j, d] = rne(col(size_t(kQHeads + kKvHeads) * kHd + size_t(j) * kHd + d));
   }
   return p;
 }
@@ -152,14 +163,17 @@ inline bool visible(uint32_t q, uint32_t k, bool sliding, uint32_t window, uint3
 inline std::vector<double> attention(const float* q, const uint16_t* kc, const uint16_t* vc, uint32_t C, uint32_t t,
                                      uint32_t h, bool sliding, uint32_t window, uint32_t S, const uint32_t* span,
                                      float gate) {
-  const uint32_t j = h / (kQHeads / kKvHeads), kvn = kKvHeads * kHd;
-  const float* qr = q + (size_t(t) * kQHeads + h) * kHd;
+  const uint32_t j = h / (kQHeads / kKvHeads);
+  const std::mdspan qs(q, C, kQHeads, kHd);
+  const std::mdspan ks(kc, C, kKvHeads, kHd);
+  const std::mdspan vs(vc, C, kKvHeads, kHd);
+  const float* qr = &qs[t, h, 0];
   std::vector<double> s(C, -INFINITY), o(kHd, 0.0);
   double mx = -INFINITY;
   for (uint32_t k = 0; k < C; ++k) {
     if (!visible(t, k, sliding, window, S, span)) continue;
     double a = 0;
-    for (uint32_t d = 0; d < kHd; ++d) a += double(qr[d]) * f32(kc[size_t(k) * kvn + j * kHd + d]);
+    for (uint32_t d = 0; d < kHd; ++d) a += double(qr[d]) * f32(ks[k, j, d]);
     s[k] = a / std::sqrt(double(kHd));
     mx = std::max(mx, s[k]);
   }
@@ -168,7 +182,7 @@ inline std::vector<double> attention(const float* q, const uint16_t* kc, const u
     if (s[k] == -INFINITY) continue;
     const double p = std::exp(s[k] - mx);
     l += p;
-    for (uint32_t d = 0; d < kHd; ++d) o[d] += p * f32(vc[size_t(k) * kvn + j * kHd + d]);
+    for (uint32_t d = 0; d < kHd; ++d) o[d] += p * f32(vs[k, j, d]);
   }
   for (double& v : o) v = v / l * gate;
   return o;

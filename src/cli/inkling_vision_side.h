@@ -12,6 +12,7 @@
 // An image with more than --vision-max-pixels / (tile * tile) tokens is refused (400) from its header, not resized: the
 // processor does not resize either.
 
+#include <algorithm>
 #include <cstdint>
 #include <print>
 #include <stdexcept>
@@ -74,7 +75,10 @@ class InklingVisionSide : public server::VisionIface {
   Header header(const std::string& url) override {
     const vision::ImageInfo info = vision::probe_image(vision::decode_data_url(url));
     const vision::InklingGrid g = vision::inkling_grid(info.height, info.width, cfg_, max_tokens_);
-    return {uint32_t(g.tokens()), uint64_t(info.width) * info.height};
+    // the preprocess holds the picture (3 bytes a pixel) and the tiles' bf16 values (6 bytes a tiled pixel)
+    const uint64_t preprocess =
+        3 * uint64_t(info.width) * info.height + 6 * uint64_t(g.tokens()) * cfg_.tile * cfg_.tile;
+    return {uint32_t(g.tokens()), std::max(info.peak_bytes, preprocess + (1 << 20)), uint64_t(info.width) * info.height};
   }
   Decoded decode(const std::string& url) override {
     vision::Patches p = vision::preprocess_inkling(vision::decode_picture(vision::decode_data_url(url)), cfg_,

@@ -50,8 +50,8 @@ uint64_t prefix_hash(const Ids& ids, uint32_t n) {
 }
 
 // What the engine would copy for a session holding `ids`: the store's call, filled.
-void store(PrefixCache& c, const Ids& ids, uint32_t end) {
-  const PrefixCache::Slot s = c.reserve(ids, end, end % kB == 0);
+void store(PrefixCache& c, const Ids& ids, uint32_t end, bool anywhere = false) {
+  const PrefixCache::Slot s = c.reserve(ids, end, end % kB == 0, false, anywhere);
   if (s.state) {
     std::memset(s.state, 0, kState);
     const uint64_t h = prefix_hash(ids, end);
@@ -636,7 +636,84 @@ void test_session_cancel() {
               "generates the cold run's ids OK\n");
 }
 
+// the grid (PrefixCache's `grid`: EngineIface::restore_grid, the engines' 64 under 2048-position blocks; kB here): a
+// snapshot the prompt pass wrote is a restore point below a longer prompt's end only on the grid - a prompt end off
+// it is not, the grid point below it is - while one stored `anywhere` (a request end, decode's state) restores where
+// it sits. A cache without a grid restores the prompt end.
+void test_grid() {
+  MallocAlloc m;
+  PrefixCache c(1 << 20, kState, kKv, kB, m, {}, 0, /*grid=*/kB);
+  PrefixCache flat(1 << 20, kState, kKv, kB, m);
+  const Ids a = seq(10, 100);
+  for (PrefixCache* x : {&c, &flat}) {
+    store(*x, a, 8);    // the prompt pass's grid point (a block end here)
+    store(*x, a, 10);   // its prompt end, off the grid
+    x->release();
+  }
+  const Ids p = cat(a, seq(3, 900));
+  for (const auto& [x, want] : {std::pair{&c, 8u}, std::pair{&flat, 10u}}) {
+    const PrefixCache::Plan pl = x->plan(p, {}, false);
+    CHECK(pl.kind == PrefixCache::Plan::Restore);
+    CHECK_EQ(pl.restart, want);
+    check_plan(pl, p);
+    x->release();
+  }
+  const Ids r = cat(a, seq(3, 500));
+  store(c, r, 13, /*anywhere=*/true);   // the request end of a's session
+  c.release();
+  const Ids q = cat(r, seq(2, 700));
+  const PrefixCache::Plan pl = c.plan(q, {}, false);
+  CHECK(pl.kind == PrefixCache::Plan::Restore);
+  CHECK_EQ(pl.restart, 13u);
+  check_plan(pl, q);
+  c.release();
+  std::printf("grid: a longer prompt restores the grid point below a prompt end, a request end where it sits OK\n");
+}
+
+// prompt_pass_only (the server's recompute_answers): a snapshot stored `anywhere` - a request end, decode's state - is
+// never a restore point, so a prompt that resends the answer restores the grid point below the earlier prompt's end; a
+// resident session that is not continued still keeps its KV on the card (the restore reads no block it holds), and
+// without the switch the request end restores where it sits.
+void test_prompt_pass_only() {
+  MallocAlloc m;
+  PrefixCache c(1 << 20, kState, kKv, kB, m, {}, 0, /*grid=*/kB);
+  c.prompt_pass_only(true);
+  const Ids a = seq(10, 100);
+  store(c, a, 8);    // the prompt pass's grid point (a block end here)
+  store(c, a, 10);   // its prompt end, off the grid
+  c.release();
+  const Ids r = cat(a, seq(3, 500));
+  store(c, r, 13, /*anywhere=*/true);   // the request end of a's session
+  c.release();
+  const Ids q = cat(r, seq(2, 700));
+  PrefixCache::Plan pl = c.plan(q, {}, false);
+  CHECK(pl.kind == PrefixCache::Plan::Restore);
+  CHECK_EQ(pl.restart, 8u);
+  CHECK_EQ(pl.kv_from, 0u);   // nothing on the card: every block from the store
+  check_plan(pl, q);
+  c.release();
+  // the session on the card (a's prompt pass, then its answer), not continued: its blocks below 8 are not read in
+  pl = c.plan(q, r, true, false, /*continues=*/false);
+  CHECK(pl.kind == PrefixCache::Plan::Restore);
+  CHECK_EQ(pl.restart, 8u);
+  CHECK(pl.kv.empty());
+  c.release();
+  // not continued and nothing stored: cold
+  PrefixCache bare(1 << 20, kState, kKv, kB, m, {}, 0, kB);
+  bare.prompt_pass_only(true);
+  CHECK(bare.plan(q, r, true, false, false).kind == PrefixCache::Plan::Cold);
+  bare.release();
+  c.prompt_pass_only(false);
+  pl = c.plan(q, {}, false);
+  CHECK_EQ(pl.restart, 13u);
+  c.release();
+  std::printf("prompt pass only: a resent answer restores the grid point below the prompt end, a session's own blocks "
+              "stay on the card; without it the request end restores OK\n");
+}
+
 int main() {
+  test_grid();
+  test_prompt_pass_only();
   test_session_cancel();
   test_keep();
   test_pinned_pieces();

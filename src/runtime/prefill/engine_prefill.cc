@@ -108,6 +108,7 @@ void Engine::prepare_prefill() {
   if (model_.mrope && !pf_media_)   // a vision tower: every chunk's rotary positions (the _MR writers' last argument)
     pf_media_ = std::make_unique<prefill::MediaStage>(ctx_, pf_->chunk_cap(), model_.desc->hidden);
   if (kv_cache() == KvCache::Int8) pf_->kv8_raw_buffer();
+  if (prefill::flash_fold_heads(*model_.desc)) pf_->pf_split_buffer();   // the split flash's partials
   // without the MTP head, a prompt pass's ending runs keep their normed rows here (prefill_runs; the plan counts it)
   if (!mtp_ && !pf_own_.head_rows)
     pf_own_.head_rows = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device,
@@ -121,7 +122,7 @@ void Engine::prepare_prefill() {
   const bool i8 = prefill_backend() == PrefillBackend::L0Int8;
   if (i8) {
     if (!pfx_->int8)   // the largest int4 K the h8 walk runs: down's
-      pfx_->int8 = std::make_unique<prefill::Int8State>(ctx_, prefill_int8_max_k(*model_.desc), pf_->chunk_cap());
+      pfx_->int8 = std::make_unique<prefill::Int8State>(ctx_, prefill_int8_max_k(*model_.desc), pf_->chunk_cap(), true);
     // Every h8 linear's rotated column scales, outside any chunk and
     // any recording: cached by weight, so after the first call this loop only
     // looks them up, and no recorded list ever holds the host finish of
@@ -271,8 +272,10 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     }
   } snap_drain{*this};
   uint32_t C = 0;
+  const bool grid = prefill::prefill_grid(backend);   // the grid point only where its tail rounds as a cold run
   for (size_t off = 0; off < ids.size(); off += C) {
-    C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock, /*wide_stride=*/true);
+    C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock, /*wide_stride=*/true,
+                           /*tail=*/0, grid);
     pfx_->cx.wait();                       // before touching `ids` or `Control`
     std::memcpy(pf_->ids.ptr(), ids.data() + off, size_t(C) * 4);
     control_->pos = base + uint32_t(off);
@@ -315,15 +318,15 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     if (mtp_)   // h_{end-1}: the next chunk's row 0, a snapshot's hidden, the first draft's h
       imm_.copy(sq.hh, reinterpret_cast<uint8_t*>(hid) + size_t(C) * hid_row, hid_row);
     const uint32_t end = base + uint32_t(off) + C;
-    if (hooked && off + C < ids.size() && end % kBlock == 0) {
-      // Mid-prompt block end: the state is exactly at `end`; say so in Control before
+    if (hooked && off + C < ids.size() && prefill_hook_point(end, base + ids.size(), kBlock, grid)) {
+      // Mid-prompt block end or the prompt's grid point: the state is exactly at `end`; say so in Control before
       // the hook runs, so a hook that throws leaves pos matching the chunks written.
       control_->pos = end;
       control_->n_active = 0;
       snap_wait();   // the previous hook's copies, whose staging this one reuses
       snap_async_ = true;
       try {
-        block_hook_(end, true);
+        block_hook_(end, end % kBlock == 0);
       } catch (...) {
         snap_async_ = false;
         throw;

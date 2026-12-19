@@ -373,8 +373,17 @@ inline std::string route_variant(unsigned M, const Q4Shapes& sh = kFlashNext, bo
 // Whether one card's one-row lists (the plain step, verify(0)) bind the union read too: a shape set's 2..4-row lists
 // take gate||up on the DPAS (q4_moe_union.cl U_DPAS, not the scalar chain's sum order), so its one row does as well
 // and a row's bits do not depend on the list (q4m: the plain step's MoE parted a row from the 2..8-row lists' about
-// every 30 positions). Flash-Next runs on two cards, where every list's one row is the per-row q4_moe.cl.
+// every 30 positions; under tp its 8-row lists' up to 0.09 cosine distance). Not Flash-Next: its host experts' CPU
+// route (qwen4exp_cpu_experts.h) is the scalar chain's bits, so on the DPAS a row would depend on which experts the
+// CPU took (a timing split; one 4-row list's rows parted from the plain steps' 0.041 cosine distance under tp), and
+// its one row is the per-row q4_moe.cl.
 inline constexpr bool moe_union_one_row(const Q4Shapes& sh) { return sh.experts != 0 && !is_set(sh, kFlashNext); }
+// Whether the 8- and 16-row lists' planned MoE (wide_moe_variant, tp_wide_moe_variant) is the rows form's scalar chain
+// (q4_moe_union.cl PL_ROWS without PL_DPAS, its grids' y x kRowsMoeChunks) instead of the DPAS: the shape set whose
+// one row and 2..4-row lists keep the scalar chain (Flash-Next, above), so a row's bits do not depend on the list (on
+// the DPAS its tp 5..8-row lists' rows parted from the plain steps' up to 0.0169 cosine distance on code, an id moved
+// in 64 steps).
+inline constexpr bool wide_moe_scalar(const Q4Shapes& sh) { return sh.experts != 0 && !moe_union_one_row(sh); }
 inline std::string moe_variant(unsigned M, bool shared_bf16, bool table = false, bool union_read = false,
                                bool cpu = false, const Q4Shapes& sh = kFlashNext) {
   return "q4_moe" + m_(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
@@ -398,12 +407,28 @@ inline constexpr unsigned kTpInter = tp_inter();
 // fp32 [slots][M][hidden]) and q4_moe_finish_mail (bound from the per-row binary) crosses each card's combine through
 // the mailbox (tp_mail.h), as the wide lists do - one binary for both cards (the rank is the mail kernel's argument).
 // cpu (under tp, _TBL only): the card's host-RAM half experts computed on the CPU (q4_moe.cl CPU_ROUTE).
+// x3: an int3 layer's binary (_X3: EXP_BITS 3 with the rotated inputs, q4_exp_rot.cl; no CPU route).
 inline std::string tp_moe_mail_variant(bool table, unsigned M = 1, bool union_read = false, bool cpu = false,
-                                       const Q4Shapes& sh = kFlashNext) {
+                                       const Q4Shapes& sh = kFlashNext, bool x3 = false) {
   return "q4_moe_M" + std::to_string(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
          std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + "_SH4" + (table ? "_TBL" : "") + "_TP_L" +
-         (union_read ? "_U" : "") + (cpu ? "_CPU" : "");
+         (union_read ? "_U" : "") + (cpu ? "_CPU" : "") + (x3 ? "_X3" : "");
 }
+// The int3 routed experts' input rotations (q4_exp_rot.cl): x before gate||up ("q4_rot_x_D2560", any rows), the SwiGLU
+// rows before the down in place - one card's ("q4_rot_h_M1_I640") or a tp card's half with its block across the cut
+// finished through the cards' rotation mailboxes ("q4_rot_h_M1_I320_TP").
+// The wide and rows forms' int3 binaries are their names + "_X3" (q4_moe_union.cl EXP_BITS 3).
+inline std::string rot_x_variant(const Q4Shapes& sh = kFlashNext) { return "q4_rot_x_D" + std::to_string(sh.hidden); }
+inline std::string rot_h_variant(unsigned M, bool tp, const Q4Shapes& sh = kFlashNext) {
+  return "q4_rot_h_M" + std::to_string(M) + "_I" + std::to_string(tp ? tp_inter(sh) : sh.inter) + (tp ? "_TP" : "");
+}
+// The int8 prompt pass's x rotation ending in the 64-k group quantiser, from the fin's fp32 x ("q4_rot_x_quant_D2560",
+// q4_exp_rot.cl ROT_Q64; runtime/prefill/fp32_operands.h)
+inline std::string rot_x_quant_variant(const Q4Shapes& sh = kFlashNext) {
+  return "q4_rot_x_quant_D" + std::to_string(sh.hidden);
+}
+inline constexpr unsigned kRotBlock = 128;     // q4_exp_rot.cl RB: one sub-group a block
+inline constexpr unsigned kRotTpGroups = 3;    // ROT_TP: the card's two whole blocks and its half block a row
 // The MoE link's landing chunks (tp_moe_layout; its data words are the M-row lists' mailbox).
 inline constexpr unsigned tp_moe_fold_g(const Q4Shapes& sh = kFlashNext) { return sh.hidden / 16; }
 inline constexpr unsigned kTpMoeFoldG = tp_moe_fold_g();   // 160
@@ -447,10 +472,10 @@ inline std::string tp_sum_variant(unsigned rank, unsigned M = 1, bool wired = fa
 inline std::string tp_out_gemv_variant(unsigned M, unsigned K, const Q4Shapes& sh = kFlashNext) {
   return kernels::gemv_variant(M, K, sh.hidden, kTpOutS, 0) + "_TP";
 }
-// The 16-row list's out_proj / o_proj (and the 8-row lists' at M = 5..8): its gemm_sm row (kSmWide16, the
-// in-work-group split-K: one slice) with the send as its tail (gemm_sm.cl GEMV_TP_SEND, TP_MROWS 16: the wide-form
-// lists' own 16-row landing), gemm_sm(w, scales, x, out, peer_land, send_ctr); a chunk is a work-group's 32 columns,
-// kTpWideOutChunks a row; tp_wide_sum_variant sums the one slice of each card. (Flash-Next's set only.)
+// A tp card's out_proj / o_proj at every M (the plain step, the verify lists, the 8- and 16-row lists): its gemm_sm row
+// (kSmWide16, the in-work-group split-K: one slice) with the send as its tail (gemm_sm.cl GEMV_TP_SEND, TP_MROWS 16: a
+// 16-row landing), gemm_sm(w, scales, x, out, peer_land, send_ctr); a chunk is a work-group's 32 columns,
+// kTpWideOutChunks a row; tp_wide_sum_variant sums the one slice of each card.
 inline std::string tp_wide_out_variant(unsigned K, unsigned M = 16, const Q4Shapes& sh = kFlashNext) {
   return kernels::gemm_sm_variant(M, *kernels::small_m_tuning(K, sh.hidden, kTpOutS, 0)) + "_tp";
 }
@@ -959,18 +984,29 @@ inline bool pf_moe_i8(const model::Qwen4ExpDesc& card) { return card.pf_int8 && 
 inline bool pf_moe_i8_shared_bf16(const model::Qwen4ExpDesc& card) {
   return pf_moe_i8(card) && ((card.experts == 256 && card.moe_inter == 512) || (card.experts == 512 && card.moe_inter == 640));
 }
+// A tp card at q4m's widths (its half expert 256 wide) keeps the shared expert's h bf16 and its down on the bf16 GEMM at
+// every row count: past 1024 rows the combine down (tp_pf_moe_cmb) reads those rows, at fewer its own down launch
+// (pf_moe_q4gemm, W null: the shared items only) before q4_pf_moe_combine_tp. With the shared expert in the int8 down
+// below 1024 rows, a prefix cache restore's 48-row walk from the grid point at 5952 rounded H apart from the same rows
+// inside the 1904-row chunk (Qwen4-35B-A3B tp l0-int8, 6000 ids).
+inline bool tp_pf_moe_i8_shared_bf16(const model::Qwen4ExpDesc& card) {
+  return pf_moe_i8(card) && card.experts == 256 && card.hidden == 2048 && card.moe_inter == 256;
+}
 // "pf_moe_i8gu_K2048_N1024[_TBL]": pf_moe_i8_quant + pf_moe_i8_gu; up to 20 sub-groups of 32 columns a work-group;
 // Flash-Next's 256 (one card) and 128 (a tp card) columns, each 32 columns two sub-groups of 32 rows (WGR 2)
-inline std::string pf_moe_i8_gu_variant(const model::Qwen4ExpDesc& card, bool table) {
-  return "pf_moe_i8gu_K" + std::to_string(card.hidden) + "_N" + std::to_string(2 * card.moe_inter) + (table ? "_TBL" : "");
+// x3: an int3 layer's (_X3: pf_moe_i8.cl EXP_BITS 3 - the gate||up with the rotated rows' int8 and pf_moe_i8_hquant)
+inline std::string pf_moe_i8_gu_variant(const model::Qwen4ExpDesc& card, bool table, bool x3 = false) {
+  return "pf_moe_i8gu_K" + std::to_string(card.hidden) + "_N" + std::to_string(2 * card.moe_inter) + (table ? "_TBL" : "") +
+         (x3 ? "_X3" : "");
 }
 inline unsigned pf_moe_i8_gu_cols(unsigned experts, unsigned ng) {
   if (experts == 512) return ng % 256 == 0 ? 256 : 128;   // Flash-Next (src/kernels/CMakeLists.txt)
   return ng == 1024 ? 32 * 16 : ng;   // N 1024: half the columns, 0.97x
 }
 // "pf_moe_i8dn_K512_N2048[_TBL]": pf_moe_i8_dn
-inline std::string pf_moe_i8_dn_variant(const model::Qwen4ExpDesc& card, bool table) {
-  return "pf_moe_i8dn_K" + std::to_string(card.moe_inter) + "_N" + std::to_string(card.hidden) + (table ? "_TBL" : "");
+inline std::string pf_moe_i8_dn_variant(const model::Qwen4ExpDesc& card, bool table, bool x3 = false) {
+  return "pf_moe_i8dn_K" + std::to_string(card.moe_inter) + "_N" + std::to_string(card.hidden) + (table ? "_TBL" : "") +
+         (x3 ? "_X3" : "");
 }
 // pf_moe_i8_dn pairs two of the sort's work items a work-group (pf_moe_i8.cl's WGM 2, WGN 1, NB 4: 64 columns a
 // work-group, each item's rows two sub-groups of 32): the pair's weight tiles cross L2 once, so half the weight
@@ -984,6 +1020,11 @@ inline constexpr unsigned kPfMoeI8QuantRows = 4;   // pf_moe_i8_quant's tokens a
 // pf_gemm_i8 and its bf16-output form, each also in 128-row work-groups (pf_gemm_i8_wg_m); and the experts' pf_moe_i8
 // binaries where they are built.
 // `sh`: the model's shape set (a tp card's widths are no set's: its parent's names the prep's _MR tag).
+// A MoE set's walk also binds the forms that make its operands from fp32 (runtime/prefill/fp32_operands.h, each on by
+// its switch): the fin storing x's fp32 rows (_F32) and the experts' 64-column groups (_F32_Q64) at every chunk width
+// and form, the mixer's quantiser from them, the GDN head's, the attention gate's and the experts' SwiGLU's, and an
+// int3 layer's rotations.
+inline std::string tp_pf_rot_h_quant_variant(const Q4Shapes& sh);   // below, with the tp card's
 inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card, const Q4Shapes& sh) {
   std::vector<std::string> v = {pf_gemm_i8_variant(false), "pf_gemm_i8_B16", pf_gemm_i8_m128_variant("pf_gemm_i8"),
                                 pf_gemm_i8_m128_variant("pf_gemm_i8_B16"), pf_hcfin_i8_variant(card.hidden)};
@@ -993,11 +1034,35 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
     for (const std::string& b : {pf_quant_had_variant(K), pf_requant_rot_variant(0, K % 1024 != 0)})
       if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
   }
+  if (!card.dense()) {
+    for (const char* q : {"_F32", "_F32_Q64"}) {
+      for (unsigned C : {kPfC, kPfCWide, 8192u, kPfCMax}) v.push_back(pf_hc_up_gemm_variant(C, sh) + q);
+      for (bool wide : {false, true}) v.push_back(pf_hcfin_variant(wide, sh) + q);
+      if (pf_hc_norm_load(sh)) v.push_back(pf_hc_na_variant(true, sh) + q);
+      v.push_back(pf_hcfin_i8_variant(card.hidden) + q);
+    }
+    v.push_back(pf_quant_had_variant(card.hidden) + "_F32");
+    for (const char* pb : {"_F32", "_PB_F32"})
+      v.push_back(pf_gated_head_variant(card.gdn_k_heads, card.gdn_v_heads) + (card.gate_silu ? "_OB" : "_SIG_OB") +
+                  pb);
+    const std::string gate = pf_attn_variant(card.q_heads, card.kv_heads);
+    v.push_back((card.kv8 ? kv8_variant(gate) : gate) + "_F32");
+  }
   if (pf_moe_i8_built(card))
     for (bool table : {false, true}) {
       v.push_back(pf_moe_i8_gu_variant(card, table));
+      v.push_back(pf_moe_i8_gu_variant(card, table) + "_F32");
       v.push_back(pf_moe_i8_dn_variant(card, table));
+      if (card.forms.any_int3()) {   // an int3 layer's
+        v.push_back(pf_moe_i8_gu_variant(card, table, true));
+        v.push_back(pf_moe_i8_gu_variant(card, table, true) + "_F32");
+        v.push_back(pf_moe_i8_dn_variant(card, table, true));
+      }
     }
+  if (card.forms.any_int3()) {   // an int3 layer's rotations from fp32 (q4_int3)
+    v.push_back(rot_x_quant_variant(sh));
+    v.push_back(tp_pf_rot_h_quant_variant(sh));
+  }
   if (card.kv8) {   // over the int8 cache: the writer's int8 q and the sparse rows' int8 scores
     const std::string tag = "Q" + std::to_string(card.q_heads) + "KV" + std::to_string(card.kv_heads);
     v.push_back("pf_attn_prep_kv8_" + tag + mr_tag(sh) + "_I8S");
@@ -1012,8 +1077,9 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
 // down's bf16 rows and the card's combine, the fold of the two cards' partials. `sh` the model's set.
 inline constexpr unsigned kTpGdnK = 8, kTpGdnV = 24, kTpQHeads = 12, kTpKvHeads = 1;
 inline constexpr unsigned kTpPfGuWgN = 128;   // pf_moe_q4gemm_K2560_N640_SILU's columns a work-group (WGN 4)
-inline std::string tp_pf_moe_gu_variant(bool table, const Q4Shapes& sh = kFlashNext) {   // "pf_moe_q4gemm_K2560_N640_SILU[_TBL]_SHX"
-  return pf_moe_q4gemm_variant(sh.hidden, 2 * tp_inter(sh), true, table) + "_SHX";
+// x3: an int3 layer's ("..._SHX_X3": the routed items' int3 tiles over the rotated rows)
+inline std::string tp_pf_moe_gu_variant(bool table, const Q4Shapes& sh = kFlashNext, bool x3 = false) {   // "pf_moe_q4gemm_K2560_N640_SILU[_TBL]_SHX"
+  return pf_moe_q4gemm_variant(sh.hidden, 2 * tp_inter(sh), true, table) + "_SHX" + (x3 ? "_X3" : "");
 }
 // the card's gate||up with every row read from x through row_tok (A_IDX, no gather): built at q4m's widths, all of the
 // card's 512 columns a work-group ("pf_moe_q4gemm_K2048_N512_SILU[_TBL]_AIX"); Flash-Next's card keeps the gather
@@ -1022,8 +1088,17 @@ inline unsigned tp_pf_moe_gu_aix_cols(const Q4Shapes& sh) { return 2 * tp_inter(
 inline std::string tp_pf_moe_gu_aix_variant(bool table, const Q4Shapes& sh) {
   return pf_moe_q4gemm_variant(sh.hidden, 2 * tp_inter(sh), true, table) + "_AIX";
 }
-inline std::string tp_pf_moe_dn_variant(bool table, const Q4Shapes& sh = kFlashNext) {   // "pf_moe_q4gemm_K320_N2560[_TBL]"
-  return pf_moe_q4gemm_variant(tp_inter(sh), sh.hidden, false, table);
+inline std::string tp_pf_moe_dn_variant(bool table, const Q4Shapes& sh = kFlashNext, bool x3 = false) {   // "pf_moe_q4gemm_K320_N2560[_TBL]"
+  return pf_moe_q4gemm_variant(tp_inter(sh), sh.hidden, false, table) + (x3 ? "_X3" : "");
+}
+// an int3 layer's prompt rotation of the SwiGLU rows on a tp card ("q4_rot_h_I320_TP_P", q4_exp_rot.cl ROT_ROWS 1)
+inline std::string tp_pf_rot_h_variant(const Q4Shapes& sh = kFlashNext) {
+  return "q4_rot_h_I" + std::to_string(tp_inter(sh)) + "_TP_P";
+}
+// the same rotation ending in the 64-column group quantiser, from gate||up's fp32 h ("q4_rot_h_quant_I320_TP_P",
+// ROT_Q64; runtime/prefill/fp32_operands.h)
+inline std::string tp_pf_rot_h_quant_variant(const Q4Shapes& sh = kFlashNext) {
+  return "q4_rot_h_quant_I" + std::to_string(tp_inter(sh)) + "_TP_P";
 }
 inline std::string tp_pf_combine_variant(const Q4Shapes& sh = kFlashNext) {   // "q4_pf_moe_combine_tp_E512_T10_D2560"
   return "q4_pf_moe_combine_tp_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
@@ -1088,6 +1163,14 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
           tp_pf_moe_gu_variant(false, sh), tp_pf_moe_dn_variant(false, sh), tp_pf_moe_gu_variant(true, sh),
           tp_pf_moe_dn_variant(true, sh), tp_pf_combine_variant(sh)})
       v.push_back(n);
+  if (sh.experts && one.forms.any_int3()) {   // an int3 layer's GEMMs and rotations
+    for (bool table : {false, true}) {
+      v.push_back(tp_pf_moe_gu_variant(table, sh, true));
+      v.push_back(tp_pf_moe_dn_variant(table, sh, true));
+    }
+    v.push_back(rot_x_variant(sh));
+    v.push_back(tp_pf_rot_h_variant(sh));
+  }
   if (tp_pf_moe_gu_aix(sh))   // from kQ4AixMinRows rows: no gather
     for (bool table : {false, true}) v.push_back(tp_pf_moe_gu_aix_variant(table, sh));
   if (tp_pf_moe_gu_aix(sh)) v.push_back(tp_pf_moe_cmb_variant(sh));   // tp_pf_moe_cmb's binary
@@ -1288,7 +1371,8 @@ inline std::string wide_ple_variant(unsigned M = kWideRows, const Q4Shapes& sh =
 }
 // The MoE at 16 (or 5..8) rows: the union read with its schedule written once a layer (q4_moe_union.cl UNION_PLAN:
 // q4_moe_plan, gate||up, the down over its sets into fp32 [M][11][2560] partials, q4_moe_finish); _CPU with the CPU
-// route.
+// route. Its gate||up the DPAS, or where wide_moe_scalar the rows form's scalar chain (PL_ROWS: grids' y x
+// kRowsMoeChunks).
 inline std::string wide_moe_variant(unsigned M, bool table, bool cpu = false, const Q4Shapes& sh = kFlashNext) {
   return moe_variant(M, false, table, true, false, sh) + "_PL" + (cpu ? "_CPU" : "");
 }
@@ -1371,6 +1455,7 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
 // cpu (_TBL only): the card's host-RAM half experts computed on the CPU.
 // The 8-row lists under tp (the DFlash drafter's up to 7 drafts; the tp 8-row block) are the same form at M = 5..8
 // rows, over the same 16-row landings (TP_MROWS 16: lists of fewer rows advance the counters of the rows they skip).
+// Its gate||up as wide_moe_variant's (wide_moe_scalar: the rows form's scalar chain).
 inline std::string tp_wide_moe_variant(unsigned M, bool table, bool cpu = false, const Q4Shapes& sh = kFlashNext) {
   return "q4_moe_M" + std::to_string(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
          std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + "_SH4" + std::string(table ? "_TBL" : "") +
@@ -1394,10 +1479,10 @@ inline std::string tp_wide_moe_cross_variant(unsigned rank, unsigned M = kWideRo
   return "tp_cross_M" + std::to_string(M) + "_K" + std::to_string(2 * sh.hidden) + "_G" +
          std::to_string(2 * sh.hidden / 128) + "_S1_X_R" + std::to_string(rank) + "_sum";
 }
-// A tp card's int8 head half at M rows: gemm_sm_i8w at the verify lists' M >= 2 (kSmallMTuning's row), gemv_i8w at one.
+// A tp card's int8 head half at M rows: gemm_sm_i8w at every M (kSmallMTuning's row; the plain step's too, so its
+// logits rows are the verify lists').
 inline std::string tp_head_variant(unsigned M, unsigned hidden, unsigned vocab) {
-  const kernels::SmallMTuning* t = M >= 2 ? kernels::small_m_tuning(hidden, vocab, 1, 2) : nullptr;
-  return t ? kernels::gemm_sm_variant(M, *t) : kernels::gemv_i8w_variant(M, hidden, vocab);
+  return kernels::gemm_sm_variant(M, *kernels::small_m_tuning(hidden, vocab, 1, 2));
 }
 // (bf16 KV names: kv8_variants gives the int8 KV twins.)
 // `sh`: the model's shape set (the card's widths are half its heads, expert width and vocabulary).
@@ -1422,6 +1507,9 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
         kernels::tp_argmax_variant(kDfRows, card.vocab, card.vocab_used, rank * card.vocab),   // each run's stage 2
     };
     if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));
+    if (card.forms.any_int3())
+      for (const std::string& n : {tp_rows_moe_variant(M, table, sh) + "_X3", rot_x_variant(sh), rot_h_variant(M, true, sh)})
+        v.push_back(n);
     return v;
   }
   std::vector<std::string> v = {
@@ -1441,6 +1529,9 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
       kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
   };
   if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));   // out_proj's K
+  if (card.forms.any_int3())
+    for (const std::string& n : {tp_wide_moe_variant(M, table, false, sh) + "_X3", rot_x_variant(sh), rot_h_variant(M, true, sh)})
+      v.push_back(n);
   return v;
 }
 // The replicated rows' one-card binaries a tp card's kTpRows list binds: the embedding from Control::deep_cur, the
@@ -1461,8 +1552,10 @@ inline std::vector<std::string> tp_rows_variants(const Q4Shapes& sh) {
 }
 
 // Every binary a tensor-parallel card's decode (M = 1) or verify (M = 1..4) list binds at rank `rank` (the card's halves
-// and the replicated one-card rows; the MoE's union read at M >= 2 unless `per_row`), bf16 KV - runtime/qwen4exp/
-// qwen4exp_capture.cc's check_tp, and tests/kernels/qwen4exp_variant_names_test.cc against a set's tp block.
+// and the replicated one-card rows; the MoE's union read unless `per_row`), bf16 KV - runtime/qwen4exp/
+// qwen4exp_capture.cc's check_tp, and tests/kernels/qwen4exp_variant_names_test.cc against a set's tp block. The
+// linears and the head's half are the wide lists' gemm_sm rows at every M (out_proj / o_proj's with the send, tp_sum
+// over its one slice), so a row's bits do not depend on the list that computes it.
 inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& one, unsigned rank, bool table, unsigned M,
                                                    bool verify, bool per_row = false) {
   const Q4Shapes& sh = shapes(one);
@@ -1470,11 +1563,12 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
   std::vector<std::string> v = {
       embed_variant(M, sh), verify ? tp_gdn_defer_variant(M, sh) : tp_gdn_variant(sh),
       tp_gated_head_q4_variant(M, one.gate_silu, sh), tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh),
-      tp_sum_variant(rank, M, true, sh), hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh),
-      qsa_variant(M, false, sh), kernels::gemv_variant(M, one.hidden, c.qkvz_n(), 1, 0),
-      kernels::gemv_variant(M, one.hidden, c.qkvg_n(), 2, 0), tp_out_gemv_variant(M, c.q_n(), sh),
-      tp_head_variant(M, one.hidden, c.vocab), kernels::tp_argmax_variant(M, c.vocab, c.vocab_used, rank * c.vocab)};
-  if (c.gdn_z_n() != c.q_n()) v.push_back(tp_out_gemv_variant(M, c.gdn_z_n(), sh));   // out_proj's K beside o_proj's
+      tp_wide_sum_variant(rank, M, sh), hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh),
+      qsa_variant(M, false, sh), kernels::gemm_sm_variant(M, *kernels::small_m_tuning(one.hidden, c.qkvz_n(), 1, 0)),
+      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(one.hidden, c.qkvg_n(), 2, 0)),
+      tp_wide_out_variant(c.q_n(), M, sh), tp_head_variant(M, one.hidden, c.vocab),
+      kernels::tp_argmax_variant(M, c.vocab, c.vocab_used, rank * c.vocab)};
+  if (c.gdn_z_n() != c.q_n()) v.push_back(tp_wide_out_variant(c.gdn_z_n(), M, sh));   // out_proj's K beside o_proj's
   if (verify && M > 1 && sh.ple_heads) v.push_back(pf_ple_verify_variant(sh));
   if (one.dense()) {   // the card's gate||up half and its SiLU, the PLE prologue's fold of tp_sum's row
     const model::GemvShape gu = c.linear(model::Q4LinearId::MlpGateUp).shape;
@@ -1483,8 +1577,14 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
     v.push_back(hc_combine_norm_variant(M, HcSrc::Slices, 1, false, sh));
   } else {
     v.push_back(tp_moe_mail_variant(table, M, false, false, sh));   // q4_moe_finish_mail (and the per-row MoE)
-    v.push_back(tp_moe_mail_variant(table, M, M > 1 && !per_row, false, sh));
+    v.push_back(tp_moe_mail_variant(table, M, (M > 1 || moe_union_one_row(sh)) && !per_row, false, sh));
     v.push_back(route_variant(M, sh));
+    if (one.forms.any_int3()) {   // an int3 layer's MoE (the per-row and union binaries) and its rotations
+      v.push_back(tp_moe_mail_variant(table, M, false, false, sh, true));
+      v.push_back(tp_moe_mail_variant(table, M, M > 1 && !per_row, false, sh, true));
+      v.push_back(rot_x_variant(sh));
+      v.push_back(rot_h_variant(M, true, sh));
+    }
   }
   return v;
 }

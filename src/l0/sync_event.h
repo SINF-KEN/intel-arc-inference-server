@@ -20,12 +20,11 @@ class SyncEvent {
  public:
   SyncEvent(Context& ctx, const std::vector<const Context*>& devices);
   ~SyncEvent();
-  SyncEvent(const SyncEvent&) = delete;
-  SyncEvent& operator=(const SyncEvent&) = delete;
+  SyncEvent(const SyncEvent&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  SyncEvent& operator=(const SyncEvent&) = delete("owns a Level Zero handle it destroys; pass it by reference");
 
   void host_reset();         // zeEventHostReset
   void host_signal();        // zeEventHostSignal: releases a list waiting on it
-  bool signalled() const;    // zeEventQueryStatus == SUCCESS
   // zeEventHostSynchronize with a bound - true once signalled, false when
   // `timeout_ns` passed first (the event is left as it is). The prefill pipeline's host
   // waits on a device's per-chunk done event this way, never without a bound.
@@ -44,8 +43,8 @@ class SyncEventPool {
  public:
   SyncEventPool(Context& ctx, const std::vector<const Context*>& devices, uint32_t count);
   ~SyncEventPool();
-  SyncEventPool(const SyncEventPool&) = delete;
-  SyncEventPool& operator=(const SyncEventPool&) = delete;
+  SyncEventPool(const SyncEventPool&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  SyncEventPool& operator=(const SyncEventPool&) = delete("owns a Level Zero handle it destroys; pass it by reference");
 
   uint32_t size() const { return uint32_t(e_.size()); }
   ze_event_handle_t handle(uint32_t i) const { return e_.at(i); }

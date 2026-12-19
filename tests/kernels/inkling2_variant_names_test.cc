@@ -89,6 +89,16 @@ int main() {
                                  ink::tp_cross(m, 0), ink::tp_cross(m, 1)})
       want.insert(v);
   }
+  // a row step's forms with a row's one-request bits (one card and tp): the decode attention over the row table, o_proj
+  // with its convolution, the crossing on the fp32 wire
+  for (unsigned m = 2; m <= 16; ++m) {
+    for (const auto& [local, kv8] : {std::pair{true, false}, std::pair{false, false}, std::pair{false, true}}) {
+      want.insert(ink::attn_rows(m, local, kv8));
+      want.insert(ink::tp_attn_rows(m, local, kv8));
+    }
+    want.insert(ink::attn_post_rows(m));
+    for (unsigned rank = 0; rank < 2; ++rank) want.insert(ink::tp_cross_f32(m, rank));
+  }
   want.emplace(ink::kWideGlue);
   want.emplace(ink::kTpPrep);
   want.insert(std::string(ink::kTpPrep) + "_KV8");
@@ -152,15 +162,14 @@ int main() {
   }
   for (const char* form : {"_PAIR_PAGED", "_KV8_PAIR_PAGED", "_KV8_I8S_PAIR_PAGED"})
     prompt.insert(ink::tp_prefill_attn(false) + form);
-  for (const char* form : {"_PAIR_PAGED", "_KV8_PAIR_PAGED", "_KV8_I8S_PAIR_PAGED", "_PAIR_SPLIT_PAGED",
-                           "_KV8_PAIR_SPLIT_PAGED", "_KV8_I8S_PAIR_SPLIT_PAGED"})
+  for (const char* form : {"_PAIR_PAGED", "_KV8_PAIR_PAGED", "_KV8_I8S_PAIR_PAGED"})
     prompt.insert(ink::prefill_attn(false) + form);   // several requests: a prompt into a request's pages
   for (bool local : {false, true}) {
     prompt.insert(ink::prefill_attn(local));   // the 8-row form: inkling2_pf_attn_test's yardstick for the pair
     prompt.insert(ink::prefill_attn(local) + "_PAIR");
     prompt.insert(ink::tp_prefill_attn(local) + "_PAIR");
   }
-  for (const char* form : {"_KV8", "_KV8_PAIR", "_KV8_I8S_PAIR", "_PAIR_SPLIT", "_KV8_PAIR_SPLIT", "_KV8_I8S_PAIR_SPLIT"})
+  for (const char* form : {"_KV8", "_KV8_PAIR", "_KV8_I8S_PAIR"})
     prompt.insert(ink::prefill_attn(false) + form);
   for (const char* form : {"_KV8_PAIR", "_KV8_I8S_PAIR"}) prompt.insert(ink::tp_prefill_attn(false) + form);
   prompt.emplace(ink::kPrefillSort);

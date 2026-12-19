@@ -19,7 +19,8 @@
 //      Control::rope_shift -37, the prompt pass's rpos p - 37 on every axis) and the prompt pass's 3D positions (an
 //      8 x 8 grid's (t, h, w) over 64 of 80 rows, the text after it at p + shift) the plain binary's bits over a rope
 //      table whose row p holds, for frequency i, the row of p's position on axis mrope_axis(i) (mrope.h): the same
-//      cos / sin values, so the same bits.
+//      cos / sin values, so the same bits. With --mr <names>: every _MR writer the build makes (tests/CMakeLists.txt);
+//      one of them missing, or with no run here, fails.
 // qwen4exp_kv8_test --bench: the readers' device time, int8 against bf16 on the same lists (decode: attention + reduce
 // at p 131072, 2049 listed; prompt: the sparse flash over 64 rows of 2048..2051 listed at pos 131072) - lists of 50
 // launches, a warm-up, then 3 rounds A / B interleaved; the median round in us a launch.
@@ -43,6 +44,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -671,7 +673,7 @@ std::vector<float> mixed_rope(const std::vector<float>& rope, uint32_t lo, const
   return t;
 }
 
-void mrope_writers(Dev& dv) {
+void mrope_writers(Dev& dv, const std::set<std::string>& mr_built) {
   constexpr uint32_t rows = 2 * kernels::kKvPage, pos = 777, C = 80, lo = pos - pos % 4;
   const std::vector<float> rope = rope_table(rows);
   const std::vector<uint32_t> pages{1, 0};   // the paged builds over the two pages swapped
@@ -698,6 +700,17 @@ void mrope_writers(Dev& dv) {
   Ctl ctl(dv.ctx);
   int runs = 0;
   const int failed_before = failures;
+  // a pair not built at this form is skipped; a twin the build lists (`mr_built`) that is missing, or whose plain twin
+  // is, fails
+  std::set<std::string> untested = mr_built;
+  const auto built_twin = [&](const std::string& plain, const std::string& mr) {
+    const bool both = exists(kernels::path(plain)) && exists(kernels::path(mr));
+    if (mr_built.contains(mr)) {
+      check(both, (mr + ": listed by the build, but it or its plain twin " + plain + " is not built").c_str());
+      untested.erase(mr);
+    }
+    return both;
+  };
   // `mr` over rb at its positions (rpos, or the Control's shift) against `plain` over `prb`, on the same partials,
   // every output zeroed first and every byte compared. `outs`: the outputs in argument order after the rope table; the
   // prompt pass's take a null gate after q.
@@ -749,7 +762,7 @@ void mrope_writers(Dev& dv) {
             plain = kernels::kv_paged(plain);
             mr = kernels::kv_paged(mr);
           }
-          if (!exists(kernels::path(plain)) || !exists(kernels::path(mr))) continue;
+          if (!built_twin(plain, mr)) continue;
           const size_t qf = size_t(M) * qh * HD * 4;
           const std::vector<size_t> outs =
               kv8 ? std::vector<size_t>{qf, qf, kv16, kv16, sc, sc} : std::vector<size_t>{qf, qf, kv16, kv16};
@@ -781,7 +794,7 @@ void mrope_writers(Dev& dv) {
       for (bool paged : {false, true}) {
         const std::string plain = paged ? kernels::kv_paged(w.plain) : w.plain,
                           mr = paged ? kernels::kv_paged(w.mr) : w.mr;
-        if (!exists(kernels::path(plain)) || !exists(kernels::path(mr))) continue;
+        if (!built_twin(plain, mr)) continue;
         // q, then K / V (and their scales, q's scales, the own rows)
         const std::vector<size_t> outs = w.kind == kQ16   ? std::vector<size_t>{qb, kv16, kv16}
                                          : w.kind == kKv8 ? std::vector<size_t>{qb, kv16, kv16, sc, sc}
@@ -796,6 +809,7 @@ void mrope_writers(Dev& dv) {
       }
   }
   check(runs > 0, "no _MR writer is built beside its plain twin");
+  for (const std::string& n : untested) check(false, (n + ": listed by the build, and no run here covers it").c_str());
   std::printf("4. M-RoPE writers: %d runs (identity, shifted, 3D) of every _MR writer built against its plain twin - "
               "%s\n", runs, failures == failed_before ? "bitwise" : "DIFFERS");
 }
@@ -919,7 +933,9 @@ int main(int argc, char** argv) {
   writers(dv);
   decode_reader(dv);
   prompt_readers(dv);
-  mrope_writers(dv);
+  std::set<std::string> mr_built;   // --mr: the _MR writers the build makes (tests/CMakeLists.txt)
+  if (argc > 1 && std::string(argv[1]) == "--mr") mr_built.insert(argv + 2, argv + argc);
+  mrope_writers(dv, mr_built);
   if (failures) {
     std::printf("qwen4exp_kv8_test: %d FAIL(s)\n", failures);
     return 1;

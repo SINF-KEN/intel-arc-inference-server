@@ -52,12 +52,6 @@ void Histogram::observe(double v) {
   sum_.fetch_add(v, std::memory_order_relaxed);
 }
 
-uint64_t Histogram::count() const {
-  uint64_t n = 0;
-  for (size_t i = 0; i <= bounds_.size(); ++i) n += counts_[i].load(std::memory_order_relaxed);
-  return n;
-}
-
 void Histogram::write(std::string& out, std::string_view name, std::string_view labels) const {
   const std::string sep = labels.empty() ? "" : ",";
   // _count is the +Inf bucket's: both from the same reads, so a scrape during an observe stays consistent
@@ -95,10 +89,15 @@ std::vector<double> request_tokens_buckets(uint32_t max_model_len) {
   }
 }
 
-void write_info(std::string& out, std::string_view labels, std::string_view parallel) {
-  // the mode: the lead of the description ("tp - ...", "replica - ...", "1 card, ...")
+std::string mode_of(std::string_view parallel) {
+  // the lead of the description ("tp - ...", "replica - ...", "1 card, ...")
   std::string mode(parallel.substr(0, std::min(parallel.find(" - "), parallel.find(','))));
   if (mode == "1") mode = "1 card";
+  return mode;
+}
+
+void write_info(std::string& out, std::string_view labels, std::string_view parallel) {
+  const std::string mode = mode_of(parallel);
   write_head(out, "b70:info", "The serving mode (b70-serve --parallel as resolved) and the engine's version.", "gauge");
   write_sample(out, "b70:info",
                std::string(labels) + "," + label("mode", mode) + "," + label("parallel", parallel) + "," +
@@ -106,127 +105,114 @@ void write_info(std::string& out, std::string_view labels, std::string_view para
                1);
 }
 
-namespace {
-
-constexpr const char* kReasons[] = {"stop", "length", "abort", "error", "repetition"};
-
-size_t reason_index(std::string_view reason) {
-  for (size_t i = 0; i < std::size(kReasons); ++i)
-    if (reason == kReasons[i]) return i;
-  return 3;   // an unknown reason counts as an error
+void Counter::write(std::string& out, std::string_view name, std::string_view labels) const {
+  write_sample(out, name, labels, double(get()));
 }
 
-}  // namespace
+void ReasonCounters::add(std::string_view reason) {
+  for (size_t i = 0; i < std::size(kFinishedReasons); ++i)
+    if (reason == kFinishedReasons[i]) return by[i].add(1);
+  by[3].add(1);   // an unknown reason counts as an error
+}
+
+void ReasonCounters::write(std::string& out, std::string_view name, std::string_view labels) const {
+  for (size_t i = 0; i < std::size(kFinishedReasons); ++i)
+    by[i].write(out, name, std::string(labels) + "," + label("finished_reason", kFinishedReasons[i]));
+}
+
+void PositionCounters::add(uint32_t drafted, uint32_t accepted) {
+  for (uint32_t i = 0; i < std::min(accepted, kPositions); ++i) at[i].add(1);
+  const uint32_t n = std::min(drafted, kPositions);
+  uint32_t seen = positions.load(std::memory_order_relaxed);
+  while (seen < n && !positions.compare_exchange_weak(seen, n, std::memory_order_relaxed)) {
+  }
+}
+
+void PositionCounters::write(std::string& out, std::string_view name, std::string_view labels) const {
+  for (uint32_t i = 0; i < positions.load(std::memory_order_relaxed); ++i)
+    at[i].write(out, name, std::string(labels) + "," + label("position", std::to_string(i)));
+}
+
+Metrics::Series::Series(uint32_t max_model_len)
+    : prompt_len(request_tokens_buckets(max_model_len)),
+      generation_len(request_tokens_buckets(max_model_len)),
+      max_generation(request_tokens_buckets(max_model_len)),
+      n_param({1, 2, 5, 10, 20}),
+      max_tokens_param(request_tokens_buckets(max_model_len)),
+      ttft(time_to_first_token_buckets()),
+      itl(inter_token_latency_buckets()),
+      tpot(inter_token_latency_buckets()),
+      e2e(request_latency_buckets()),
+      queue(request_latency_buckets()),
+      inference(request_latency_buckets()),
+      prefill(request_latency_buckets()),
+      decode(request_latency_buckets()) {}
 
 Metrics::Metrics(std::string model_name, uint32_t max_model_len, std::string parallel)
     : labels_(label("model_name", model_name) + "," + label("engine", "0")),
       parallel_(std::move(parallel)),
-      ttft_(time_to_first_token_buckets()),
-      itl_(inter_token_latency_buckets()),
-      tpot_(inter_token_latency_buckets()),
-      e2e_(request_latency_buckets()),
-      queue_(request_latency_buckets()),
-      prefill_(request_latency_buckets()),
-      decode_(request_latency_buckets()),
-      inference_(request_latency_buckets()),
-      prompt_len_(request_tokens_buckets(max_model_len)),
-      generation_len_(request_tokens_buckets(max_model_len)),
-      max_generation_(request_tokens_buckets(max_model_len)),
-      max_tokens_param_(request_tokens_buckets(max_model_len)),
-      n_param_({1, 2, 5, 10, 20}) {}
+      s_(max_model_len) {}
 
 void Metrics::finished(const Request& r) {
-  success_[reason_index(r.reason)].add(1);
-  prompt_tokens_.add(r.prompt_tokens);
-  generation_tokens_.add(r.generation_tokens);
+  s_.success.add(r.reason);
+  s_.prompt_tokens.add(r.prompt_tokens);
+  s_.generation_tokens.add(r.generation_tokens);
   if (r.prefix_cache) {
-    prefix_queries_.add(r.prompt_tokens);
-    prefix_hits_.add(std::min(r.cached_tokens, r.prompt_tokens));
+    s_.prefix_queries.add(r.prompt_tokens);
+    s_.prefix_hits.add(std::min(r.cached_tokens, r.prompt_tokens));
   }
   // vLLM's intervals: queued to scheduled, scheduled to the first token (prefill), the first token to the last
   // (decode), scheduled to the last (inference); a request with no token ends its prefill at its end.
   const double first = r.first_token != 0 ? r.first_token : r.finished;
-  if (r.first_token != 0) ttft_.observe(r.first_token - r.arrived);
-  e2e_.observe(r.finished - r.arrived);
-  queue_.observe(r.scheduled - r.arrived);
-  prefill_.observe(first - r.scheduled);
-  decode_.observe(r.finished - first);
-  inference_.observe(r.finished - r.scheduled);
-  tpot_.observe(r.generation_tokens > 1 ? (r.finished - first) / (r.generation_tokens - 1) : 0.0);
-  prompt_len_.observe(r.prompt_tokens);
-  generation_len_.observe(r.generation_tokens);
-  max_generation_.observe(r.generation_tokens);   // vLLM's: the most of a request's n choices (n is always 1 here)
-  if (r.max_tokens) max_tokens_param_.observe(*r.max_tokens);
-  n_param_.observe(1);
+  if (r.first_token != 0) s_.ttft.observe(r.first_token - r.arrived);
+  s_.e2e.observe(r.finished - r.arrived);
+  s_.queue.observe(r.scheduled - r.arrived);
+  s_.prefill.observe(first - r.scheduled);
+  s_.decode.observe(r.finished - first);
+  s_.inference.observe(r.finished - r.scheduled);
+  s_.tpot.observe(r.generation_tokens > 1 ? (r.finished - first) / (r.generation_tokens - 1) : 0.0);
+  s_.prompt_len.observe(r.prompt_tokens);
+  s_.generation_len.observe(r.generation_tokens);
+  s_.max_generation.observe(r.generation_tokens);   // vLLM's: the most of a request's n choices (n is always 1 here)
+  if (r.max_tokens) s_.max_tokens_param.observe(*r.max_tokens);
+  s_.n_param.observe(1);
 }
 
 void Metrics::failed(const char* reason) {
-  success_[reason_index(reason)].add(1);
+  s_.success.add(reason);
 }
 
 void Metrics::spec_step(uint32_t drafted, uint32_t kept) {
   if (drafted == 0) return;   // vLLM counts a draft only where tokens were proposed
   const uint32_t accepted = std::min(kept, drafted);
-  drafts_.add(1);
-  draft_tokens_.add(drafted);
-  accepted_.add(accepted);
-  for (uint32_t i = 0; i < std::min(accepted, kSpecPositions); ++i) accepted_at_[i].add(1);
-  const uint32_t positions = std::min(drafted, kSpecPositions);
-  uint32_t seen = positions_.load(std::memory_order_relaxed);
-  while (seen < positions && !positions_.compare_exchange_weak(seen, positions, std::memory_order_relaxed)) {
-  }
+  s_.drafts.add(1);
+  s_.draft_tokens.add(drafted);
+  s_.accepted.add(accepted);
+  s_.accepted_at.add(drafted, accepted);
 }
 
-void Metrics::inter_token(double seconds) { itl_.observe(seconds); }
+void Metrics::inter_token(double seconds) { s_.itl.observe(seconds); }
 
-std::string Metrics::text(const State& s) const {
+std::string Metrics::text(const State& s, std::optional<uint64_t> trace_spans_dropped) const {
   std::string out;
   const auto gauge = [&](const char* name, const char* help, double v) {
     write_head(out, name, help, "gauge");
     write_sample(out, name, labels_, v);
   };
-  const auto counter = [&](const char* name, const char* help, const Counter& c) {
-    write_head(out, std::string(name) + "_total", help, "counter");
-    write_sample(out, std::string(name) + "_total", labels_, double(c.get()));
-  };
-  const auto histogram = [&](const char* name, const char* help, const Histogram& h) {
-    write_head(out, name, help, "histogram");
-    h.write(out, name, labels_);
-  };
   gauge("vllm:num_requests_running", "Number of requests in model execution batches.", s.running);
   gauge("vllm:num_requests_waiting", "Number of requests waiting to be processed.", s.waiting);
   gauge("vllm:kv_cache_usage_perc", "KV-cache usage. 1 means 100 percent usage.", s.kv_usage);
-  counter("vllm:prefix_cache_queries", "Prefix cache queries, in terms of number of queried tokens.", prefix_queries_);
-  counter("vllm:prefix_cache_hits", "Prefix cache hits, in terms of number of cached tokens.", prefix_hits_);
-  counter("vllm:prompt_tokens", "Number of prefill tokens processed.", prompt_tokens_);
-  counter("vllm:generation_tokens", "Number of generation tokens processed.", generation_tokens_);
-  write_head(out, "vllm:request_success_total", "Count of successfully processed requests.", "counter");
-  for (size_t i = 0; i < std::size(kReasons); ++i)
-    write_sample(out, "vllm:request_success_total", labels_ + "," + label("finished_reason", kReasons[i]),
-                 double(success_[i].get()));
-  histogram("vllm:request_prompt_tokens", "Number of prefill tokens processed.", prompt_len_);
-  histogram("vllm:request_generation_tokens", "Number of generation tokens processed.", generation_len_);
-  histogram("vllm:request_max_num_generation_tokens", "Histogram of maximum number of requested generation tokens.",
-            max_generation_);
-  histogram("vllm:request_params_n", "Histogram of the n request parameter.", n_param_);
-  histogram("vllm:request_params_max_tokens", "Histogram of the max_tokens request parameter.", max_tokens_param_);
-  histogram("vllm:time_to_first_token_seconds", "Histogram of time to first token in seconds.", ttft_);
-  histogram("vllm:inter_token_latency_seconds", "Histogram of inter-token latency in seconds.", itl_);
-  histogram("vllm:request_time_per_output_token_seconds", "Histogram of time_per_output_token_seconds per request.",
-            tpot_);
-  histogram("vllm:e2e_request_latency_seconds", "Histogram of e2e request latency in seconds.", e2e_);
-  histogram("vllm:request_queue_time_seconds", "Histogram of time spent in WAITING phase for request.", queue_);
-  histogram("vllm:request_inference_time_seconds", "Histogram of time spent in RUNNING phase for request.", inference_);
-  histogram("vllm:request_prefill_time_seconds", "Histogram of time spent in PREFILL phase for request.", prefill_);
-  histogram("vllm:request_decode_time_seconds", "Histogram of time spent in DECODE phase for request.", decode_);
-  counter("vllm:spec_decode_num_drafts", "Number of spec decoding drafts.", drafts_);
-  counter("vllm:spec_decode_num_draft_tokens", "Number of draft tokens.", draft_tokens_);
-  counter("vllm:spec_decode_num_accepted_tokens", "Number of accepted tokens.", accepted_);
-  write_head(out, "vllm:spec_decode_num_accepted_tokens_per_pos_total", "Accepted tokens per draft position.",
-             "counter");
-  for (uint32_t i = 0; i < positions_.load(std::memory_order_relaxed); ++i)
-    write_sample(out, "vllm:spec_decode_num_accepted_tokens_per_pos_total",
-                 labels_ + "," + label("position", std::to_string(i)), double(accepted_at_[i].get()));
+  template for (constexpr std::meta::info m : std::define_static_array(
+                    std::meta::nonstatic_data_members_of(^^Series, std::meta::access_context::unchecked()))) {
+    constexpr Metric metric = std::meta::extract<Metric>(std::meta::annotations_of_with_type(m, ^^Metric)[0]);
+    const auto& series = s_.[:m:];
+    write_head(out, metric.name, metric.help, series.kType);
+    series.write(out, metric.name, labels_);
+  }
+  if (trace_spans_dropped) {
+    write_head(out, "b70:trace_spans_dropped_total", "Trace spans dropped: the OTLP export queue was full.", "counter");
+    write_sample(out, "b70:trace_spans_dropped_total", labels_, double(*trace_spans_dropped));
+  }
   write_info(out, labels_, parallel_);
   return out;
 }

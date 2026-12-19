@@ -116,8 +116,9 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     if (model_.desc.has_ple()) ple_init();   // the request's own scratch
     if (seq_ == 0) expert_check();
     if (cpu_experts != CpuExperts::Mode::Off) {   // Qwen4ExpEngine's rule (each request its route, one CPU pool)
-      // the CPU route only at its widths, or asked for by name (which refuses any other model)
-      if (CpuExperts::has_host_experts(model_) &&
+      // the CPU route only at its widths, or asked for by name (which refuses any other model); none for int3 experts
+      // (the CPU computes int4 blocks only: the planner keeps every int3 expert on the cards)
+      if (!model_.desc.forms.any_int3() && CpuExperts::has_host_experts(model_) &&
           (CpuExperts::built_for(model_.desc) || cpu_experts == CpuExperts::Mode::All))
         q().cpu = std::make_unique<CpuExperts>(std::vector<l0::Context*>{&d0, &d1}, model_, cpu_experts,
                                                seq_ ? seqs_[0]->cpu.get() : cpu_pool_of);
@@ -269,7 +270,7 @@ void Qwen4ExpTpEngine::wire(std::array<std::unique_ptr<Card>, 2>& cards, bool wi
       c.moe_w.land = c.land_mw->ptr();
       c.moe_w.send_ctr = c.ctr_smw->ptr();
       c.moe_w.fold_ctr = c.ctr_fmw->ptr();
-      c.binding_w = c.binding;
+      c.binding_w = c.binding;   // the rotation's mailboxes as the narrow lists'
       c.binding_w.link = &c.link_w;
       c.binding_w.moe = &c.moe_w;
       continue;
@@ -289,6 +290,10 @@ void Qwen4ExpTpEngine::wire(std::array<std::unique_ptr<Card>, 2>& cards, bool wi
     c.binding.link = &c.link;
     c.binding.moe = &c.moe;
     c.binding.slots = c.slots.ptr();
+    if (c.rot_box) {
+      c.binding.rot_box = c.rot_box->ptr();
+      c.binding.peer_rot_box = peer.rot_box->ptr();
+    }
     c.binding.card = &c.desc;
     c.binding.embed = model_.parts[0].embed->ptr();   // the table in host RAM: both cards gather its row there
   }
@@ -655,7 +660,8 @@ void Qwen4ExpTpEngine::ingest(const std::vector<uint32_t>& ids) {
   }
 }
 
-std::vector<uint32_t> Qwen4ExpTpEngine::generate(uint32_t n, const std::function<void(uint32_t)>& on_token) {
+std::vector<uint32_t> Qwen4ExpTpEngine::generate(uint32_t n,
+                                               std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   for (auto& c : q().cards) c->ctl->n_active = 1;
@@ -667,7 +673,7 @@ std::vector<uint32_t> Qwen4ExpTpEngine::generate(uint32_t n, const std::function
     else
       step_plain();
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_tok_per_s_ = n != 0 && last_gen_ms_ > 0.0 ? double(n) * 1000.0 / last_gen_ms_ : 0.0;
@@ -874,9 +880,11 @@ void Qwen4ExpTpEngine::save_state(void* host) {
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::save_state: a verify is pending its commit");
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
-  if (pf_shadow_) {   // a hook beside the prefill's next chunks: the image copied at the hook's end
-    const uint8_t* sh = pf_shadow_;
-    for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), pos(), mtp())) {
+  // a hook beside the prefill's next chunks, or a pass's point inside a run (snap_view): the image copied there
+  if (pf_shadow_ || q().snap_view) {
+    const uint8_t* sh = pf_shadow_ ? pf_shadow_ : q().snap_sh->as<uint8_t>();
+    const uint32_t at = pf_shadow_ ? pos() : q().snap_at;
+    for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), at, mtp())) {
       if (r.pad || r.zero) {
         std::memset(h, 0, r.bytes);
         if (r.zero && r.tensor == SnapTensor::PleIds) std::memcpy(h, &eos, 4);
@@ -904,6 +912,12 @@ void Qwen4ExpTpEngine::save_state(void* host) {
     flush_projection();
     drafter_->save_ring(q().cards[0]->imm, h);
   }
+}
+
+void Qwen4ExpTpEngine::snap_view(bool on) {
+  if (on && q().snap_at == 0)
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::snap_view: the last pass took no snapshot inside a run");
+  q().snap_view = on;
 }
 
 void Qwen4ExpTpEngine::load_state(const void* host, uint32_t p) {
@@ -1089,12 +1103,6 @@ const dflash::DFlashDraftOut& Qwen4ExpTpEngine::draft_tap(uint32_t k, float temp
 
 const l0::Mem& Qwen4ExpTpEngine::control_block(uint32_t card) const { return q().cards.at(card)->buffers.control; }
 
-size_t Qwen4ExpTpEngine::drafter_bytes() const {
-  return drafter_ ? drafter_->bytes() + (df_staging_ ? df_staging_->size() : 0) +
-                        (df_staging0_ ? df_staging0_->size() : 0)
-                  : 0;
-}
-
 MemoryComponents Qwen4ExpTpEngine::memory_use(uint32_t card) const {
   const loader::Q4DevicePart& P = model_.parts.at(card);
   MemoryComponents c;
@@ -1163,8 +1171,8 @@ void Qwen4ExpTpEngine::flush_projection() {
   c.fence.wait();
 }
 
-void Qwen4ExpTpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
-                             const std::function<bool(uint32_t, float)>& more) {
+void Qwen4ExpTpEngine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick,
+                             std::optional<std::function_ref<bool(uint32_t, float)>> more) {
   require_mtp("draft");
   if (q().broken) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
   const uint32_t p = pos();
@@ -1203,7 +1211,7 @@ void Qwen4ExpTpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>
     uint32_t d = vb > va ? h->out_token[0] : h0->out_token[0];   // ties to card 0 (the lower ids)
     h->out_token[0] = d;   // what the head drafted, for a sampler that reads it
     if (pick) {
-      d = pick(i);
+      d = (*pick)(i);
       if (d >= model_.desc.vocab)
         throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::draft: picked id " + std::to_string(d) +
                                  " is outside the vocabulary");
@@ -1220,7 +1228,7 @@ void Qwen4ExpTpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>
       std::memcpy(&m1, &h->draft_stat[0], 4);
       std::memcpy(&s1, &h->draft_stat[1], 4);
       const float m = std::max(m0, m1);
-      if (!more(i, 1.0f / (s0 * std::exp(m0 - m) + s1 * std::exp(m1 - m)))) break;
+      if (!(*more)(i, 1.0f / (s0 * std::exp(m0 - m) + s1 * std::exp(m1 - m)))) break;
     }
   }
 }

@@ -25,8 +25,11 @@ inline std::string tp_cross_variant(unsigned M, unsigned hidden, unsigned fold_g
          (mrows == kTpMRows ? std::string() : "_MR" + std::to_string(mrows)) + (wire_bf16 ? "_BF16" : "");
 }
 // The split-K S a tp card's gate||up (its shape's `s`) is looked up and bound at in a list of M rows: 1 at the 32-row
-// step (its kSmallMTuning row in the 2x8 work-group, the SiLU's _S1 build), else the shape's.
-inline unsigned tp_gate_up_s(unsigned M, unsigned s) { return M == kTpWideMRows ? 1 : s; }
+// step (its kSmallMTuning row in the 2x8 work-group, the SiLU's _S1 build), else the shape's; the shape's at every M
+// under --deterministic (`one_form`: the 32-row step's rows then sum as every other list's).
+inline unsigned tp_gate_up_s(unsigned M, unsigned s, bool one_form = false) {
+  return M == kTpWideMRows && !one_form ? 1 : s;
+}
 // a row-parallel linear of the folded crossing with tp_send as its tail (gemv.cl / gemm_sm.cl TP_FOLD_SEND,
 // tp_fold_send.h): its gemv / gemm_sm variant name + this suffix, arguments (w, scales, x, out, peer_land, send_ctr,
 // own). Its arrival counters follow the send's call counters: tp::Layout::fold_g words more in send_ctr (TP_FOLD_G is

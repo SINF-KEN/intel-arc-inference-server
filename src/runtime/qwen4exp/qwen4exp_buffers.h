@@ -138,7 +138,6 @@ struct Qwen4ExpMtpBuffers {
   void* v_scale() const;
   void* keys() const;   // [max_len / 4][idx_key_slot_bytes] (with a pool, its whole rows)
   void* hh_row(uint32_t r) const { return static_cast<uint8_t*>(hh.ptr()) + size_t(r) * desc.hc_n() * 2; }
-  size_t bytes() const;
   size_t bytes(gs::Group g) const;
   void zero(l0::CmdList& imm, uint32_t kv_end);   // every zero_on_reset buffer (Control, KV, keys, tail, R rows), the
                                                   // KV and keys at [0, kv_end) only, as Qwen4ExpBuffers::zero

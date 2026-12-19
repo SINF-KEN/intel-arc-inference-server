@@ -19,6 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -83,6 +84,7 @@
 #include "server/qwen38_dflash2_calib_seed.h"
 #include "server/qwen4_dflash2_calib_seed.h"
 #include "server/server.h"
+#include "server/trace.h"
 #include "server/update_check.h"
 
 namespace cli {
@@ -139,8 +141,8 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpEngine> {
     return e.rows_ids();
   }
   static void commit(E& e, Adapter&, uint32_t j, uint32_t next, bool defer) { e.commit(j, next, defer); }
-  static void seed_rng(Adapter& a, const server::Sampling& s) { a.seed_rng(s); }
-  static std::mt19937_64& rng(Adapter& a) { return a.rng; }
+  static void seed_key(Adapter& a, const server::Sampling& s) { a.seed_key(s); }
+  static uint64_t key(Adapter& a) { return a.key_; }
   static void count(Adapter& a, uint32_t k, uint32_t accepted, uint32_t ids) {
     if (k > 0) {
       ++a.mtp_iters;
@@ -174,6 +176,12 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpTpEngine> {
   static uint32_t prefill_cap(E& e) { return runtime::qwen4exp::kTpPfChunks * e.model().pf_rows; }
   static constexpr bool kPass = true;
   static constexpr uint32_t kPasses = runtime::qwen4exp::kTpPfChunks;
+  // Several requests' prompts are prefilled one call each (SlotsEngineT::prefill): Qwen4ExpTpEngine::prefill_runs'
+  // pass of several runs does not keep each run's bits as its prompt alone - a run cut where a pass fills (not on the
+  // 64-position grid its gated delta rule counts from) and a run beside others part from alone (the head's logits and
+  // the first verify's rows; 8 prompts at once, tp, beside the drafter: 4-5 requests in 6 groups part, one call each
+  // 0 in 8 groups). Eight prompts at once wait for their first ids 0.95 -> 1.46 s.
+  static constexpr bool kRunsApart = true;
   static uint32_t pass_rows(E& e) { return e.model().pf_rows; }
   static uint32_t pending(E& e) { return e.pending(); }
   static uint32_t pending(E& e, Adapter&, const server::Sampling&) { return e.pending(); }
@@ -198,8 +206,8 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpTpEngine> {
     return e.rows_ids();
   }
   static void commit(E& e, Adapter&, uint32_t j, uint32_t next, bool defer) { e.commit(j, next, defer); }
-  static void seed_rng(Adapter& a, const server::Sampling& s) { a.seed_rng(s); }
-  static std::mt19937_64& rng(Adapter& a) { return a.rng; }
+  static void seed_key(Adapter& a, const server::Sampling& s) { a.seed_key(s); }
+  static uint64_t key(Adapter& a) { return a.key_; }
   static void count(Adapter& a, uint32_t k, uint32_t accepted, uint32_t ids) {
     if (k > 0) {
       ++a.mtp_iters;
@@ -258,7 +266,8 @@ struct Flags {
   [[=Help("P", "auto: Qwen3.8 on two cards runs tp at --max-num-seqs 1 with --max-len\n"
                "auto and replica at --max-num-seqs above 1; Qwen3.8-Flash-Next and Qwen4-35B-A3B on\n"
                "two cards run tp (replica-tp on four at --max-num-seqs above 1); otherwise one card\n"
-               "when the model and the asked context fit it, else tp; 1: one card.\n"
+               "when the model and the asked context fit it, else tp; 1: one card. Qwen3.8-Flash-Next\n"
+               "runs on two cards only (tp, replica-tp): one visible card, 1 and replica are refused.\n"
                "replica (Qwen3.8, Qwen4-35B-A3B, Inkling 2 Mini): the model on both cards, one engine\n"
                "each - --max-num-seqs 2 to 8 (2 when not given: one request a card), each\n"
                "exactly what it is alone; Qwen3.8's --spec dflash: a drafter on each card,\n"
@@ -268,7 +277,13 @@ struct Flags {
                "family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.\n"
                "replica-tp (four cards): two pairs of cards behind one server, each pair tp -\n"
                "--max-num-seqs up to 16.")]]
-  std::string parallel = "auto";
+  cli::Parallel parallel = cli::Parallel::Auto;
+  [[=Help("", "a request's output the same as a cold run's on every hit of the prefix cache: a follow-up turn over\n"
+              "an earlier answer restores the prompt pass's snapshot before it and computes the answer's ids again,\n"
+              "instead of resuming from the state decode wrote. Costs the answer's ids in the next turn's prompt\n"
+              "pass. Qwen3.8-27B's prompt pass also keeps one attention form for a short turn deep in the cache, so a\n"
+              "hit restores within 71 ids of the prompt's end (a 16-row turn at 32k keys 75 -> 126 ms on one card).")]]
+  bool deterministic = false;
   [[=Help("H", "the address to listen on.")]] std::string host = "0.0.0.0";
   [[=Help("P", "the port to listen on.")]] uint32_t port = 8000;
   [[=Help("NAME", "the name /v1/models lists the model under (vLLM's flag); without it the model's own - the\n"
@@ -278,6 +293,10 @@ struct Flags {
   [[=Help("", "GET /metrics: Prometheus text under vLLM's metric names, so vLLM's Grafana dashboard reads it as is\n"
               "(the startup log says where to get it).")]]
   bool metrics = false;
+  [[=Help("URL", "with --metrics: one OpenTelemetry trace a request (the request; its queue wait, prompt pass and\n"
+                 "decode below it), sent as OTLP/HTTP JSON to URL, e.g. http://localhost:4318/v1/traces (vLLM's flag);\n"
+                 "a request's traceparent header is its parent. Refused without --metrics.")]]
+  std::string otlp_traces_endpoint;
   [[=Help("", "record each request's token ids under ~/.cache/b70/session-lookup (at most 256 MiB per\n"
               "vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a\n"
               "shared server one user's speed can reveal whether a text was in another's sessions.")]]
@@ -311,16 +330,16 @@ struct Flags {
                   "presence_penalty replaces it (0: off). The server's presence and frequency penalties skip the\n"
                   "ids inside a tool call; a request's own apply everywhere. Greedy requests never get the default.")]]
   std::string override_generation_config;
-  [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
+  [[=Help("N", "Qwen3.8-Flash-Next only: load its first N layers (development mode, tp); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
                     "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
                     "its routing profile <snapshot>/expert-profile.safetensors (in our model repo) or\n"
                     "<snapshot>-expert-profile.safetensors.")]]
   Arg<std::string> layers;   // (until the full model fits)
-  [[=Help("auto|gpu|cpu", "how experts held in host RAM are served: auto picks per step from a\n"
-                          "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
-                          "computes them on the CPU.")]]
-  std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
+  [[=Help("", "how experts held in host RAM are served: auto picks per step from a\n"
+              "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
+              "computes them on the CPU.")]]
+  runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
   [[=Help("off|on|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
                       "--vision-max-pixels, taken from the context). off: image parts are refused. on: the\n"
                       "checkpoint's own tower; P: another checkpoint's tower and image processor, a directory\n"
@@ -341,25 +360,25 @@ struct Flags {
                   "each turn) and the 71 a one-card Qwen3.8-27B context holds; 64 fresh images at the decoder's\n"
                   "worst (a 100 MP progressive JPEG, ~6.5 s each) are ~7 minutes of decode for that request.")]]
   Arg<std::string> limit_mm_per_prompt{R"({"image": 64})"};
-  [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
-                          "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
-                          "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
-                          "output), auto: ram when host memory holds it, else ssd.")]]
-  Arg<std::string> n_gram_location{"ssd"};
-  [[=Hidden{}]] Arg<std::string> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout, tp or one\n"
-                 "card). The first load writes them; a later load of the same checkpoint and layout reads\n"
+  [[=Help("", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
+              "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
+              "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
+              "output), auto: ram when host memory holds it, else ssd.")]]
+  Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
+  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
+  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout). The\n"
+                 "first load writes them; a later load of the same checkpoint and layout reads\n"
                  "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
   std::string weights_cache;
   [[=Section("\n  Still being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
-  [[=Help("l0|l0-int8",
+  [[=Help("",
           "the prompt pass: bf16, or int8 - every prompt linear, the context (it turns on\n"
           "--kv-cache int8) and the attention scores: 40-47 % faster prompts than bf16 on\n"
           "Qwen3.8-27B; the most likely next token differs at 3 of 585 positions, 0 of 12 long\n"
           "exact-copy tool calls changed.",
-          "l0")]] Arg<std::string> prefill_backend;
+          "l0")]] Arg<runtime::PrefillBackend> prefill_backend;
   [[=Section("\n  Developer:\n"),
     =Help("", "Draft --spec-max ids every round and verify them all (MTP, DFlash), instead of the\n"
               "count the measured round costs pick, so two builds write the same text in an A/B.\n"
@@ -574,6 +593,14 @@ void q4_round_costs(bool fixed, std::optional<server::LiveCost>& live, Adapter& 
   fixed_round_costs(live, adapter, options, fixed ? c : options.mtp_adaptive.cost, row_prior);
 }
 
+// Drops options.vision when it ends. The tower's device memory is its card context's, and `options` (a serve path's
+// parameter, or run()'s own) ends after the path's locals have destroyed that context: a tower freed after
+// zeContextDestroy segfaulted b70-serve's exit (stopped with SIGTERM or Ctrl-C). Held as a local after the context.
+struct [[nodiscard]] VisionHeld {
+  server::Options& options;
+  ~VisionHeld() { options.vision.reset(); }
+};
+
 // Inkling 2 Mini served - runtime::inkling2::Engine behind cli::inkling2::Inkling2EngineAdapterT: one card, or
 // `replica` (a full engine on each card, --max-num-seqs 2, each with its drafter, behind cli::ReplicaEngine), or
 // `tp`: runtime::inkling2::TpEngine, every visit's heads and experts split over two cards (one faster request, or the
@@ -584,6 +611,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   namespace ci = cli::inkling2;
   namespace ri = runtime::inkling2;
   using D = model::Inkling2Desc;
+  // --deterministic: a verify deep in the cache keeps the row attention (a request's rows alone as beside others)
+  ri::Engine::set_deep_lists(!f.deterministic);
   if (f.spec != "auto" && f.spec != "off" && f.spec != "mtp" && f.spec != "dflash")
     throw std::runtime_error("--spec " + f.spec + ": Inkling 2 Mini drafts with the DFlash 2 drafter (dflash, its "
                              "folder from --draft-model or the Hugging Face cache) or the DSpark drafter its checkpoint "
@@ -591,11 +620,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   if (f.draft_model.given && f.spec != "dflash" && f.spec != "auto")
     throw std::runtime_error("--draft-model names the DFlash 2 drafter: use it with --spec dflash or auto");
   if (f.layers.given) throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Inkling 2 Mini loads every layer");
-  if (f.host_experts != "auto")
+  if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Inkling 2 Mini keeps every expert on the card; drop the flag");
-  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
-  if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
-    throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
+  const runtime::PrefillBackend backend = f.prefill_backend.value;
   // The int8 prompt pass (opt-in) runs on the int8 cache, as b70-decode's.
   const bool int8_pass = backend == runtime::PrefillBackend::L0Int8;
   const auto kv_flag = f.kv_cache.empty() ? runtime::KvCache::Bf16 : cli::parse_kv_cache_arg(f.kv_cache);
@@ -603,13 +630,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const uint32_t spec_max = f.spec_max.given ? f.spec_max.value : ci::Inkling2EngineAdapterT<ri::Engine>::kMaxK;
   if (f.spec_max.given && (spec_max == 0 || spec_max > 7))
     throw std::runtime_error("--spec-max " + std::to_string(spec_max) + ": Inkling 2 Mini's drafter verifies 1..7 drafts");
-  if (f.parallel != "auto" && f.parallel != "1" && f.parallel != "replica" && f.parallel != "tp" &&
-      f.parallel != "replica-tp")
-    throw std::runtime_error("--parallel " + f.parallel + ": Inkling 2 Mini runs on one card (1), as replica (a full "
-                             "copy on each card, two requests at once), tp (every layer split over two cards, one "
-                             "request faster or a longer context) or, on four cards, replica-tp (two tp pairs)");
   const uint32_t seqs = f.max_num_seqs.value;
-  ci::check_seqs(f.parallel, seqs, f.spec);
+  ci::check_seqs(common::enum_name(f.parallel), seqs, f.spec);
 
   const std::string snapshot_dir = loader::resolve_snapshot(path);
   // --vision: the checkpoint's tower (model.visual.backbone.*) on card 0, the embedding's, where an image is encoded.
@@ -683,9 +705,11 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                              "head has " + std::to_string(D::vocab_used) + " live rows - not this model's tokenizer");
   TemplateAdapter chat_template(snapshot_dir);
   const cli::Hardware hw = cli::hardware_gate();
-  // --parallel auto with several requests: replica on two cards; one card takes up to kMaxSeqs
-  const bool pairs = f.parallel == "replica-tp" || (f.parallel == "auto" && seqs >= 2 && hw.cards == 4);
-  if (pairs && f.parallel == "auto")
+  // --parallel auto with several requests: replica on two cards (and on four for two requests: replica-tp's pairs
+  // take two or more each); one card takes up to kMaxSeqs
+  const bool pairs =
+      f.parallel == cli::Parallel::ReplicaTp || (f.parallel == cli::Parallel::Auto && seqs >= 3 && hw.cards == 4);
+  if (pairs && f.parallel == cli::Parallel::Auto)
     std::print(stderr, "parallel: auto -> replica-tp (four cards: two tp pairs, {:d} requests)\n", seqs);
   if (pairs) {
     if (hw.cards != 4)
@@ -698,19 +722,21 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     ci::check_seqs("tp", cli::per_pair_requests(seqs, 2), f.spec);
   }
   const uint32_t pair_seqs = cli::per_pair_requests(seqs, 2);   // a pair's requests under replica-tp
-  const bool replica = f.parallel == "replica" || (f.parallel == "auto" && seqs >= 2 && hw.cards >= 2 && !pairs);
-  if (!replica && f.parallel != "tp" && !pairs) ci::check_seqs("1", seqs, f.spec);
+  const bool replica = f.parallel == cli::Parallel::Replica ||
+                       (f.parallel == cli::Parallel::Auto && seqs >= 2 && hw.cards >= 2 && !pairs);
+  if (!replica && f.parallel != cli::Parallel::Tp && !pairs) ci::check_seqs("1", seqs, f.spec);
   if (replica) ci::check_seqs("replica", seqs, f.spec);   // --parallel auto too
   if (replica) cli::require_two_devices_for_replica(hw.cards);
-  bool tp = f.parallel == "tp";
-  if (replica && f.parallel == "auto")
+  bool tp = f.parallel == cli::Parallel::Tp;
+  if (replica && f.parallel == cli::Parallel::Auto)
     std::print(stderr, "parallel: auto -> replica (two cards, {})\n",
                seqs == 2 ? std::string("one request a card") : std::to_string(seqs) + " requests");
   // several requests on a card draft with the DFlash 2 drafter or none: --spec auto without it decodes plain and says
   // how to get it
   const bool several = replica ? seqs > 2 : pairs ? pair_seqs > 1 : seqs > 1;
   // tp: the drafter's row-step commit holds kDraftSeqs requests (check_seqs refuses --spec dflash above it)
-  const bool tp_wide = (f.parallel == "tp" && seqs > ri::kDraftSeqs) || (pairs && pair_seqs > ri::kDraftSeqs);
+  const bool tp_wide =
+      (f.parallel == cli::Parallel::Tp && seqs > ri::kDraftSeqs) || (pairs && pair_seqs > ri::kDraftSeqs);
   const bool draft = f.spec != "off" && checkpoint.has_drafter() && (!several || checkpoint.dflash()) && !tp_wide;
   if (f.spec != "off" && tp_wide && checkpoint.has_drafter())
     std::print(stderr, "spec: off - under --parallel tp the DFlash 2 drafter serves up to {:d} requests at once\n",
@@ -728,8 +754,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   // The vision side: Inkling's tower on card 0 once its engine is built, in the VRAM every plan kept for it; every
   // serve path below takes its images through options.vision (replica: card 1's requests too - the features cross
   // in host memory).
-  const auto load_vision = [&](l0::Context& card) {
-    if (vision_dir.empty()) return;
+  const auto load_vision = [&](l0::Context& card) -> VisionHeld {
+    if (vision_dir.empty()) return {options};
     const auto t0 = std::chrono::steady_clock::now();
     const std::string pad_token = cli::InklingVisionSide::config(vision_dir).image_token;
     const std::optional<uint32_t> pad = tokenizer.t.token_to_id(pad_token);
@@ -739,7 +765,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                "pixels, from {}\n", double(side->device_bytes()) / 1e9,
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                cli::InklingVisionSide::max_tokens(side->processor(), f.vision_max_pixels.value), vision_dir.c_str());
+    cli::warn_without_webp();
     options.vision = std::move(side);
+    return {options};
   };
 
   options.chat_format = server::ChatFormat::inkling();
@@ -779,7 +807,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
 
   l0::Context d0(cli::active_pair[0]);
   // --parallel auto: one card when the asked context fits it, else tp (one request on two cards).
-  if (f.parallel == "auto" && !replica && !length.is_auto && hw.cards >= 2) {
+  if (f.parallel == cli::Parallel::Auto && !replica && !length.is_auto && hw.cards >= 2) {
     try {
       (void)plan(d0.memory_bytes(), vision_bytes);
     } catch (const std::runtime_error&) {
@@ -810,7 +838,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
         set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                             : std::span<const ri::DepthCost>(ri::kTpCosts));
       ri::TpEngine engine(d0, c1, checkpoint, pool, draft, chunk, kv8, int8_pass);
-      load_vision(d0);
+      const VisionHeld vision_held = load_vision(d0);
       for (uint32_t i = 0; i < 2; ++i)
         std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                            i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -863,7 +891,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                           : std::span<const ri::DepthCost>(ri::kTpCosts));
     E engine(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
-    load_vision(d0);
+    const VisionHeld vision_held = load_vision(d0);
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                          i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -935,7 +963,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                                                                   options.spec_dflash_lookup, hooked, ri::kRows, draft));
       cards.push_back({nullptr, chunk, slots.back().get()});
     }
-    load_vision(d0);
+    const VisionHeld vision_held = load_vision(d0);
     cli::ReplicaEngine router(cards, hooked, /*wide_stride=*/true, std::nullopt, uint32_t(ctx.size()));
     std::optional<server::LiveCost> live;
     if (draft) {
@@ -1005,7 +1033,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   std::print(stderr, "load: {:.1f} s ({} engine{})\n",
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), engines.size(),
              engines.size() > 1 ? "s" : "");
-  load_vision(d0);
+  const VisionHeld vision_held = load_vision(d0);
   if (draft) {
     const size_t capacity = d0.memory_bytes();
     const uint32_t without = std::min(D::trained_max_len,
@@ -1113,8 +1141,9 @@ void host_experts_switch(cli::InPlace& in, runtime::qwen4exp::CpuExperts* cpu,
                               : "every expert of this model sits on the cards: nothing is read from host memory";
 }
 
-// Qwen3.8-Flash-Next served (--layers N until the full model fits) - runtime::qwen4exp::Qwen4ExpEngine (one card or two:
-// the decode and prefill pieces) behind cli::pp::PipelineEngineAdapterT (EngineAdapter's logic
+// Qwen3.8-Flash-Next served (two cards only: tp, or replica-tp's pairs) and the Qwen4 family -
+// runtime::qwen4exp::Qwen4ExpEngine (one card or two: the decode and prefill pieces) behind
+// cli::pp::PipelineEngineAdapterT (EngineAdapter's logic
 // over the engine's host calls: greedy and sampled steps, prefix cache over the engine's snapshots,
 // MTP - draft / verify / commit - and lookup through the same verify lists), the Qwen family's request path
 // (cli::qwen4exp::chat_options: ChatFormat Qwen, or Qwen4 for Qwen4-35B-A3B / Qwen4-27B - config.json's model_type;
@@ -1217,8 +1246,9 @@ void check_mrope(const std::string& flag, const std::string& snapshot_dir) {
 
 // The tower on card 0 (the embedding's), in the VRAM the plan kept for it, into options.vision: every request's images
 // reach the engine through it (replica: card 1's requests too - the features cross in host memory).
-void attach_vision(server::Options& options, l0::Context& card0, const std::string& snapshot_dir, const QwenVision& v) {
-  if (v.dir.empty()) return;
+VisionHeld attach_vision(server::Options& options, l0::Context& card0, const std::string& snapshot_dir,
+                         const QwenVision& v) {
+  if (v.dir.empty()) return {options};
   const auto t0 = std::chrono::steady_clock::now();
   const uint32_t pad = image_token_id("--vision " + v.dir, snapshot_dir, v.dir);
   auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
@@ -1227,7 +1257,9 @@ void attach_vision(server::Options& options, l0::Context& card0, const std::stri
              "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
              side->processor().min_pixels, side->processor().max_pixels, tokens, v.dir.c_str());
+  cli::warn_without_webp();
   options.vision = std::move(side);
+  return {options};
 }
 
 // the DFlash round's stop calibrated from the model's drafter: Qwen4-35B-A3B's measured rates, else Qwen3.8-Flash-Next's
@@ -1316,7 +1348,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.hc_slab_bytes = s.hc_slab_bytes;
     model.desc.seqs = s.desc.seqs;
-    model.desc.mrope = !a.vision_dir.empty();   // --vision: the target binds the M-RoPE builds
+    model.desc.mrope = cli::mrope_builds(a.vision_dir);   // --vision: the target binds the M-RoPE builds
     cq::Q4Drafter* drafter = nullptr;
     if (a.dflash.on) {
       loader::DFlashWeights w = [&] {
@@ -1335,7 +1367,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     engines[g]->prepare_prefill();
   }
   // the tower on pair 0's first card (settle kept its bytes off device 0 of each pair: the pairs load alike)
-  attach_vision(options, root, a.snapshot_dir, QwenVision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0});
+  const VisionHeld vision_held = attach_vision(options, root, a.snapshot_dir,
+                                               QwenVision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0});
   E& e0 = *engines[0];
   const uint32_t per = e0.seqs();
   if (tokenizer.vocab_used() != e0.model().desc.vocab_used)
@@ -1465,7 +1498,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     da.pipe.mode = cli::Parallel::Tp;
     std::print(stderr, "parallel: auto -> tp (--max-num-seqs {:d}: every layer split over both cards, the requests on "
                "one KV page pool)\n", da.seqs);
-  } else if (da.pipe.mode == cli::Parallel::Auto && da.cards >= 2 && da.layers == 0 && !da.layers_auto) {
+  } else if (da.pipe.mode == cli::Parallel::Auto && da.cards >= 2 &&
+             ((da.layers == 0 && !da.layers_auto) || cq::is_flash_next(a.snapshot_dir))) {
     da.pipe.mode = cli::Parallel::Tp;
     std::print(stderr, "parallel: auto -> tp (one request at a time: every layer split over both cards, the fastest "
                "session)\n");
@@ -1504,7 +1538,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
-  model.desc.mrope = !a.vision_dir.empty();   // --vision: the target binds the M-RoPE builds
+  model.desc.mrope = cli::mrope_builds(a.vision_dir);   // --vision: the target binds the M-RoPE builds
   // the DFlash 2 drafter (cli/qwen4exp_dflash.h): its weights on the last card (tp: card 0)
   std::optional<cq::Q4Drafter> drafter;
   if (a.dflash.on) {
@@ -1524,7 +1558,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     if (drafter) drafter->attach(engine, ctx, s.max_len);
     engine.set_prefill_asked(da.pp_chunk);
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
-    attach_vision(options, engine.context(0), a.snapshot_dir, vision);
+    const VisionHeld vision_held = attach_vision(options, engine.context(0), a.snapshot_dir, vision);
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
     if (engine.seqs() > 1 && drafter && cq::Q4Drafter::rows_drafter(engine)) engine.build_rows();
     if (engine.seqs() > 1 && engine.rows_built()) {
@@ -1664,7 +1698,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   engine.set_prefill_asked(da.pp_chunk);
   engine.prepare_prefill();   // every card's prefill scratch and the binaries' check at load, not in a request
   std::print(stderr, "{}\n", engine.memory_line().c_str());
-  attach_vision(options, engine.context(), a.snapshot_dir, vision);
+  const VisionHeld vision_held = attach_vision(options, engine.context(), a.snapshot_dir, vision);
   if (tokenizer.vocab_used() != engine.model().desc.vocab_used)
     std::print(stderr, "note: {} defines {:d} ids, the greedy argmax masks from {:d}; sampling masks from {:d}\n",
                tok_path.c_str(), tokenizer.vocab_used(), engine.model().desc.vocab_used, tokenizer.vocab_used());
@@ -1681,7 +1715,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.hc_slab_bytes = s.hc_slab_bytes;
     model1.desc.seqs = s.desc.seqs;
-    model1.desc.mrope = !a.vision_dir.empty();
+    model1.desc.mrope = cli::mrope_builds(a.vision_dir);
     std::optional<cq::Q4Drafter> drafter1;   // card 1's own drafter (weights, ring, sessions), as card 0's
     if (a.dflash.on) {
       loader::DFlashWeights w = [&] {
@@ -1961,7 +1995,7 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
   const model::ModelDesc& card = *pair.card;
   const uint32_t len = pair.len;
   const std::string& layout = pair.layout;
-  attach_vision(options, d0, a.snapshot_dir, a.vision);
+  const VisionHeld vision_held = attach_vision(options, d0, a.snapshot_dir, a.vision);
   if (tokenizer.vocab_used() != card.vocab_used)
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
                        "from {:d}\n",
@@ -1984,7 +2018,7 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
   // Pinned host memory of the one context both cards share: either card's copies reach it.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
       make_prefix_alloc(d0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
-  options.parallel_desc = "tp - every layer split over 2 cards";
+  options.parallel_desc = "tp - every layer split over 2 cards";   // the server adds ", deterministic"
   if (slots_engine) {
     options.parallel_desc += ", " + std::to_string(engine.slots()) + " sequence slots (" + layout + ")";
     cli::InPlace in = g_in_place;
@@ -1999,9 +2033,10 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
              options.host.c_str(), options.port, len);
   print_eos(a.eos);
   std::print(stderr,
-             ", --parallel tp{} (crossing {}, prefill backend {}, chunk cap {:d}, crossings {}), mtp {}{:d}{}, lm_head "
+             ", --parallel tp{} (crossing {}{}, prefill backend {}, chunk cap {:d}, crossings {}), mtp {}{:d}{}, lm_head "
              "{}, kv cache {}\n",
              a.auto_why.c_str(), model::tp_crossing_name(engine.crossing()),
+             a.deterministic ? ", one form at every row count, the wire bf16" : "",
              runtime::prefill_backend_name(engine.prefill_backend()), engine.prefill_chunk_cap(),
              engine.prefill_overlaps() ? "on the copy engines" : "on the compute lists",
              a.mtp_auto ? "auto, max " : "", a.mtp_k,
@@ -2039,7 +2074,7 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
     built.push_back(std::make_unique<cli::TpPair>(*ctx[i][0], *ctx[i][1], each, tokenizer.vocab_used(), hooked,
                                                   "pair " + std::to_string(i) + ": "));
   }
-  attach_vision(options, root, a.snapshot_dir, a.vision);
+  const VisionHeld vision_held = attach_vision(options, root, a.snapshot_dir, a.vision);
   const model::ModelDesc& card = *built[0]->card;
   if (tokenizer.vocab_used() != card.vocab_used)
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
@@ -2147,7 +2182,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
       return loader::load(c, a.snapshot_dir, cli::load_len(a.max_len_arg, a.trained),
                           /*mtp=*/a.mtp_k > 0, a.lm_head);
     }();
-    model.mrope = !a.vision.dir.empty();   // --vision (card 1's requests too): the M-RoPE writers
+    model.mrope = cli::mrope_builds(a.vision.dir);   // --vision (card 1's requests too): the M-RoPE writers
     // on each card, as on one card: the head's 2-bit copy the greedy verify lists scan (without it a
     // card's verify ranked the head otherwise, and replica's ids differed from one card's).
     cli::dflash::main_candidate_head(c, model, a.mtp_k > 0);
@@ -2208,7 +2243,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     drafters.push_back(std::move(drafter));
     engines.push_back(std::move(engine));
   }
-  attach_vision(options, d0, a.snapshot_dir, a.vision);
+  const VisionHeld vision_held = attach_vision(options, d0, a.snapshot_dir, a.vision);
   options.eos_ids = a.eos;
   // The prefix store: one pinned allocation in the shared context, sized after both loads.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
@@ -2310,7 +2345,15 @@ int run(int argc, char** argv) {
   options.port = static_cast<int>(f.port);
   options.log_requests_dir = f.log_requests;
   options.metrics = f.metrics;
+  if (const std::string why = server::otlp_refusal(f.metrics, f.otlp_traces_endpoint); !why.empty())
+    throw std::runtime_error(why);
+  // d1-Omni-2B and d1-2B answer on their own routes, which record no trace
+  if (!f.otlp_traces_endpoint.empty() && cli::d1::is_d1(path))
+    throw std::runtime_error("--otlp-traces-endpoint: d1-Omni-2B and d1-2B serve their own routes, which export no "
+                             "traces; drop it (--metrics works)");
+  options.otlp_traces_endpoint = f.otlp_traces_endpoint;
   options.prefix_split_last = f.prefix_split_last;
+  options.recompute_answers = f.deterministic;
   if (const char* v = std::getenv("B70_LOOP_GUARD")) {   // an experiment switch: the guard is always on otherwise
     const std::string guard = v;
     if (guard != "on" && guard != "off") throw std::runtime_error("B70_LOOP_GUARD=" + guard + ": on or off");
@@ -2324,7 +2367,8 @@ int run(int argc, char** argv) {
       throw std::runtime_error("--reasoning-budget expects -1 or a non-negative integer, got '" + v + "'");
     options.reasoning_budget = std::stoll(v);
   }
-  {   // --limit-mm-per-prompt (vLLM's flag): '{"image": N}', the most images one request may hold
+  {   // --limit-mm-per-prompt (vLLM's flag): '{"image": N}', the most images one request may hold; another kind (video,
+      // audio) is taken at 0, as a vLLM command line for an image-only server gives it
     const std::string& v = f.limit_mm_per_prompt.value;
     if (f.limit_mm_per_prompt.given && f.vision == "off")
       throw std::runtime_error("--limit-mm-per-prompt caps a request's images, and the vision tower is off: add "
@@ -2334,9 +2378,9 @@ int run(int argc, char** argv) {
       throw std::runtime_error("--limit-mm-per-prompt expects a JSON object such as '{\"image\": 16}', got '" + v +
                                "'");
     for (const auto& [kind, n] : o.items())
-      if (kind != "image")
+      if (kind != "image" && !(n.is_number_unsigned() && n.get<uint64_t>() == 0))
         throw std::runtime_error("--limit-mm-per-prompt: this server reads images only, not " + kind +
-                                 "; give '{\"image\": N}'");
+                                 "; give '{\"image\": N}' (another kind at 0)");
     const nlohmann::json& n = o.at("image");
     if (!n.is_number_unsigned() || n.get<uint64_t>() > UINT32_MAX)
       throw std::runtime_error("--limit-mm-per-prompt: \"image\" expects a whole number of images, got " + n.dump());
@@ -2356,7 +2400,6 @@ int run(int argc, char** argv) {
   // queue (server::Options::queue_depth) and the served name (cli::served_name, from the model).
   const size_t mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
-  const std::string pp_backend_arg = f.prefill_backend.value;
   const bool have_pp_backend = f.prefill_backend.given;
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
   const bool prefix_auto = f.prefix_cache_gb == "auto";
@@ -2410,7 +2453,8 @@ int run(int argc, char** argv) {
     const std::string snapshot = loader::resolve_snapshot(path);
     options.prefix_disk.model = std::filesystem::weakly_canonical(snapshot).string();
     options.prefix_disk.model += std::format(" files {:016x}", server::disk_snapshot_hash(snapshot));
-    if (f.prefill_backend.given) options.prefix_disk.model += " prefill-backend " + f.prefill_backend.value;
+    if (f.prefill_backend.given)
+      options.prefix_disk.model += std::string(" prefill-backend ") + common::enum_name(f.prefill_backend.value);
     if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
     // The build: another build may compute other numbers for the same ids, so its entries go to a namespace of their
     // own and an upgrade needs no cleanup: this build's files age out under the cap.
@@ -2422,8 +2466,7 @@ int run(int argc, char** argv) {
   cli::dflash::Args dflash;   // --spec dflash's drafter (--draft-model)
   dflash.model = f.draft_model.value;
   dflash.have_model = f.draft_model.given;
-  cli::PipelineArgs pipe;
-  cli::parse_parallel(f.parallel, pipe);
+  cli::PipelineArgs pipe{.mode = f.parallel};
   if (f.max_num_seqs.value == 0) throw std::runtime_error("--max-num-seqs 0 would serve no request");
   uint32_t max_num_seqs = f.max_num_seqs.value;
   const bool have_max_num_seqs = f.max_num_seqs.given;
@@ -2433,6 +2476,48 @@ int run(int argc, char** argv) {
   if (have_q4_layers && !q4_layers_auto && q4_layers == 0) throw std::runtime_error("--layers 0 would load no layer");
   if (options.host.empty()) throw std::runtime_error("--host must not be empty");
   options.served_model = f.served_model_name.empty() ? cli::served_name(path) : f.served_model_name;
+  // system_fingerprint: the export and the flags that change the ids a request gets (the sums, the drafts, the
+  // defaults, the image tower and the image sizes and count it takes), as given; the server adds how the model sits on
+  // the cards (parallel_desc). A model argument that does not resolve is refused with its reason by the load below.
+  const std::string digest = [&path] {
+    try {
+      return server::export_digest(loader::resolve_snapshot(path));
+    } catch (const std::exception&) {
+      return std::string();
+    }
+  }();
+  if (!digest.empty()) {
+    const auto given = [](const auto& a) {
+      if constexpr (std::is_same_v<std::remove_cvref_t<decltype(a.value)>, std::string>)
+        return a.given ? a.value : std::string();
+      else if constexpr (std::is_enum_v<std::remove_cvref_t<decltype(a.value)>>)
+        return a.given ? std::string(common::enum_name(a.value)) : std::string();
+      else
+        return a.given ? std::to_string(a.value) : std::string();
+    };
+    options.fingerprint_setup = {
+        {"export", digest},
+        {"parallel", common::enum_name(f.parallel)},
+        {"max-num-seqs", std::to_string(f.max_num_seqs.value)},
+        {"max-len", f.max_len},
+        {"kv-cache", f.kv_cache},
+        {"prefill-backend", given(f.prefill_backend)},
+        {"prefill-chunk", given(f.prefill_chunk)},
+        {"layers", given(f.layers)},
+        {"spec", f.spec},
+        {"spec-max", given(f.spec_max)},
+        {"spec-fixed-k", f.spec_fixed_k ? "true" : "false"},
+        {"draft-model", given(f.draft_model)},
+        {"session-lookup", f.session_lookup ? "on" : "off"},
+        {"prefix-split-last", f.prefix_split_last ? "on" : "off"},
+        {"reasoning-budget", f.reasoning_budget},
+        {"override-generation-config", f.override_generation_config},
+        {"vision", f.vision},
+        {"vision-max-pixels", given(f.vision_max_pixels)},
+        {"vision-min-pixels", given(f.vision_min_pixels)},
+        {"limit-mm-per-prompt", given(f.limit_mm_per_prompt)},
+    };
+  }
   // GET /health answers 503 from here until the model is loaded and the server takes the port over (port 0, a test's
   // any port, has nothing to hand over).
   server::LoadingListener loading(options);
@@ -2460,6 +2545,13 @@ int run(int argc, char** argv) {
                  recorder.sessions(), recorder.recording_bytes() / 1e6);
     }
   }
+  // --deterministic: the prefix cache's answers computed again by the prompt pass (every chat model), Qwen3.8-27B's
+  // prompt pass row-invariant and Inkling's deep verify on the row attention; d1 has no prefix cache
+  if (f.deterministic && d1)
+    throw std::runtime_error("--deterministic: " + options.served_model + " keeps no prefix cache - drop the flag");
+  // and the l0-int8 prompt pass's int8 linears at every chunk size, so its passes also cut and restore on the 64-grid
+  // (prefill::prefill_grid; `l0` holds the grid without the flag)
+  runtime::prefill::set_prefill_row_invariant(f.deterministic);
   // d1-Omni-2B and d1-2B answer at slot rows in one pass: their own routes, none of the chat server's.
   if (d1) {
     // its pass is one call a request: the stop waits for the one running; a signal before it listens (the load) exits
@@ -2560,9 +2652,7 @@ int run(int argc, char** argv) {
   if (have_q4_layers && !is_q4)
     throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next (model_type qwen4_exp); this checkpoint "
                              "is not one");
-  runtime::PrefillBackend pp_backend{};
-  if (have_pp_backend && !runtime::parse_prefill_backend(pp_backend_arg, pp_backend))
-    throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + pp_backend_arg + "'");
+  const runtime::PrefillBackend pp_backend = f.prefill_backend.value;
   // l0-int8 on a dense model runs on the int8 context (the KV cache), turned on here.
   const bool int8_dense = have_pp_backend && pp_backend == runtime::PrefillBackend::L0Int8 &&
                           cli::int8_context_model(path);
@@ -2571,6 +2661,8 @@ int run(int argc, char** argv) {
   // serve_qwen4exp's order (cli/qwen4exp_serve.h), so a plain run sees them first.
   if (is_q4) {
     cli::qwen4exp::DecodeArgs q4a{};
+    q4a.path = path;
+    q4a.layers_auto = q4_layers_auto;
     q4a.pipe = pipe;
     q4a.lm_head = lm_head;
     q4a.kv8 = kv_cache == runtime::KvCache::Int8;
@@ -2586,12 +2678,17 @@ int run(int argc, char** argv) {
     if (!hardware) hardware = cli::hardware_gate();
     return *hardware;
   };
+  // Qwen3.8-Flash-Next on one visible card: refused before anything is read or opened (cli::qwen4exp::is_flash_next)
+  const bool flash_next = is_q4 && cli::qwen4exp::is_flash_next(path);
+  if (flash_next && get_hardware().cards < 2)
+    throw std::runtime_error(std::string(cli::qwen4exp::kFlashNextTwoCards) + " (one card visible)");
 
-  const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
-  if (f.host_experts != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
+  const auto host_experts = f.host_experts;
+  if (host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive && !is_q4)
+    throw std::runtime_error(cli::qwen4exp::host_experts_refusal(common::enum_name(host_experts)));
   const auto& n_gram = cli::qwen4exp::n_gram_location(f.n_gram_location, f.ple_table);
-  const auto ple_table = cli::qwen4exp::ple_table_mode(n_gram.value);
-  if (n_gram.given && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(n_gram.value));
+  const auto ple_table = n_gram.value;
+  if (n_gram.given && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(common::enum_name(ple_table)));
   if (!f.weights_cache.empty() && !is_q4)   // the others load in 10-20 s, little of it repack
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
@@ -2671,18 +2768,13 @@ int run(int argc, char** argv) {
     // Qwen4-35B-A3B takes its drafter with any count in every mode (cli::qwen4exp::auto_keeps_head); --parallel auto
     // on two cards is tp (replica-tp with several requests on four).
     const std::string q4_name = cli::qwen4exp::model_name(path);
-    const bool flash_next = q4_name == "Qwen3.8-Flash-Next";
     const bool q4_moe = q4_name == "Qwen4-35B-A3B";
     const std::string drafter = flash_next || q4_moe ? cli::qwen4exp::cached_drafter(q4_name) : "";
     cli::Parallel q4_mode = pipe.mode;
-    if (pipe.mode == cli::Parallel::Auto && (q4_seqs || q4_moe)) {
+    if (pipe.mode == cli::Parallel::Auto && flash_next) {
+      q4_mode = cli::Parallel::Tp;   // two cards visible (checked above)
+    } else if (pipe.mode == cli::Parallel::Auto && (q4_seqs || q4_moe)) {
       q4_mode = get_hardware().cards >= 2 ? cli::Parallel::Tp : cli::Parallel::One;
-    } else if (pipe.mode == cli::Parallel::Auto && !have_q4_layers && !drafter.empty()) {
-      cli::qwen4exp::DecodeArgs qa;
-      qa.max_len = max_len_arg;
-      qa.kv8 = kv_cache == runtime::KvCache::Int8;
-      q4_files.emplace(loader::resolve_snapshot(path), qa);
-      if (get_hardware().cards >= 2) q4_mode = cli::Parallel::Tp;
     }
     const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_name);
     auto_dflash = why.empty();
@@ -2706,7 +2798,7 @@ int run(int argc, char** argv) {
   g_in_place.spec = spec.kind == cli::SpecKind::Mtp ? "mtp" : spec.kind == cli::SpecKind::DFlash ? "dflash" : "off";
   g_in_place.spec_auto = spec_arg == "auto";
   g_in_place.spec_max = spec.max_k;
-  g_in_place.host_experts = f.host_experts;
+  g_in_place.host_experts = common::enum_name(f.host_experts);
   g_in_place.host_experts_why = "it is for Qwen3.8-Flash-Next, whose experts that do not fit the cards sit in host "
                                 "memory; this model keeps every weight on the cards";
   dflash.on = spec.kind == cli::SpecKind::DFlash;
@@ -2767,7 +2859,8 @@ int run(int argc, char** argv) {
     options.mtp_adaptive.cost = is_q4 ? server::MtpCost::flash_next_dflash() : cli::dflash::cost(dflash, lm_head);
   }
 
-  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine (one card) or Qwen4ExpTpEngine
+  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpTpEngine (two cards only), the Qwen4
+  // family runtime::qwen4exp::Qwen4ExpEngine (one card) too,
   // behind PipelineEngineAdapterT - dispatched here, before the Qwen family's kv-cache and parallel rules
   // (its own, cli::qwen4exp::check_serve, replace them), as b70-decode dispatches it.
   if (is_q4) {
@@ -2786,7 +2879,7 @@ int run(int argc, char** argv) {
     qa.seqs = max_num_seqs;
     qa.prefill = true;      // every request prefills: the plan carries the prefill scratch
     qa.host_experts = host_experts;
-    qa.host_experts_given = f.host_experts != "auto";
+    qa.host_experts_given = host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive;
     qa.ple_table = ple_table;
     qa.weights_cache = f.weights_cache;
     qa.pp_backend_given = have_pp_backend;
@@ -2847,8 +2940,8 @@ int run(int argc, char** argv) {
   // --parallel auto with an asked context: one card when the model and the context fit it, else tensor parallel
   // (cli::fits_one_card, from the checkpoint's descriptor before the load).
   if (pipe.mode == cli::Parallel::Auto &&
-      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes,
-                          mem_reserve + qwen_vision.bytes)) {
+      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve,
+                          qwen_vision.bytes)) {
     if (hw.cards < 2)
       throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "
                                "shows one - a shorter --max-len, or both cards visible (ZE_AFFINITY_MASK=0,1)");
@@ -2879,6 +2972,10 @@ int run(int argc, char** argv) {
     ts.dflash = dflash;
     ts.dflash_lookup = spec.kind == cli::SpecKind::DFlash;
     ts.max_num_seqs = max_num_seqs;
+    // Qwen3.8-27B under tp always takes one kernel form at every row count (the cards' sums cross in bf16 at every
+    // step), so a request's output is the same whatever else runs beside it and with the proposer on or off: x0.984
+    // decode on 36 tool-call requests, kept for the guarantee
+    ts.deterministic = true;
     if (pipe.pairs()) return serve_tp_pairs(ts, hw.pairs, options, tokenizer, chat_template);
     return serve_tp(ts, options, tokenizer, chat_template);
   }
@@ -2913,7 +3010,7 @@ int run(int argc, char** argv) {
     return loader::load(context, snapshot_dir, cli::load_len(max_len_arg, trained),
                         /*mtp=*/mtp_k > 0, lm_head);
   }();
-  model.mrope = !vision_dir.empty();   // --vision: the M-RoPE writers
+  model.mrope = cli::mrope_builds(vision_dir);   // --vision: the M-RoPE writers
   cli::dflash::main_candidate_head(context, model, mtp_k > 0);   // before the plan
   // the drafter beside the target, before the plan (its weights and buffers, and the engine's verify
   // slots and prefill taps for it, come out of what auto can give the context).
@@ -2966,7 +3063,7 @@ int run(int argc, char** argv) {
   // one-time rotated column-scale pass.
   engine.prepare_prefill();
   std::print(stderr, "{}\n", engine.memory_line().c_str());
-  attach_vision(options, context, snapshot_dir, qwen_vision);
+  const VisionHeld vision_held = attach_vision(options, context, snapshot_dir, qwen_vision);
   // the sampler masks at the tokenizer's count, the greedy argmax at the
   // descriptor's vocab_used (argmax.cl VOCAB_USED). They agree on every model served:
   // Qwen3.8 248077. A checkpoint whose

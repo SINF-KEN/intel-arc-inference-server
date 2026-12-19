@@ -18,12 +18,6 @@ PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len,
     : PersistentBuffers(ctx, max_len, sizes(max_len, desc, kv),
                         kv_layout(max_len, desc, desc.fa_layers, kv), control_kind) {}
 
-PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len,
-                                     const model::ModelDesc& desc, KvCache kv,
-                                     uint32_t gdn_layers, uint32_t fa_layers)
-    : PersistentBuffers(ctx, max_len, stage_sizes(max_len, desc, kv, gdn_layers, fa_layers),
-                        kv_layout(max_len, desc, fa_layers, kv)) {}
-
 PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len, const PersistentSizes& s,
                                      const KvLayout& kv, l0::MemKind control_kind)
     : control(ctx, control_kind, s.control),
@@ -156,6 +150,14 @@ l0::Mem& PrefillScratch::kv8_raw_buffer() {
     kv8_raw = std::make_unique<l0::Mem>(*ctx_, l0::MemKind::Device, bytes);
   }
   return *kv8_raw;
+}
+l0::Mem& PrefillScratch::pf_split_buffer() {
+  if (!pf_split) {
+    const size_t bytes = sizes(kv8_len, *desc_, chunk_cap_).pf_split;   // one sequence's depth
+    if (bytes == 0) throw std::runtime_error("the split flash's scratch requires 24 query / 4 KV heads (or a TP card's 12 / 2)");
+    pf_split = std::make_unique<l0::Mem>(*ctx_, l0::MemKind::Device, bytes);
+  }
+  return *pf_split;
 }
 l0::Mem& PrefillScratch::gemm_slab(const void* w, size_t bytes, bool& fresh) {
   auto it = gemm_slabs_.find(w);

@@ -101,17 +101,16 @@ ImagePrompt image_prompt(const Ids& text, uint32_t hidden) {
     }
   }
   m->shift = int32_t(kImageAt + kGrid) - int32_t(end);   // the text after the image continues at s + max(rows, cols)
-  runtime::PromptMedia::Rows rows;
-  rows.at = kImageAt;
+  std::vector<uint16_t> rows;
   uint32_t lcg = 12345;
   for (uint32_t i = 0; i < kPads * hidden; ++i) {   // bf16 words of uniform [-0.1, 0.1)
     lcg = lcg * 1664525u + 1013904223u;
     const float f = (float(lcg >> 8) / float(1u << 24) - 0.5f) * 0.2f;
     uint32_t u;
     std::memcpy(&u, &f, 4);
-    rows.bf16.push_back(uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16));
+    rows.push_back(uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16));
   }
-  m->rows.push_back(rows);
+  m->rows.emplace_back(kImageAt, std::make_shared<const std::vector<uint16_t>>(std::move(rows)));
   p.media = m;
   auto r = std::make_shared<runtime::PromptMedia>();   // rows at identity positions
   for (uint32_t t = 0; t < end; ++t) r->pos.push_back({t, t, t});   // given: set_media keeps rows inside the positions

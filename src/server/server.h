@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,6 +15,7 @@
 #include "server/deps.h"
 #include "server/images.h"
 #include "server/loop_guard.h"
+#include "server/metrics.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
 #include "server/session_lookup.h"
@@ -50,6 +53,13 @@ struct Options;
 using Reconfigure = std::function<Reconfigured(const nlohmann::json& settings, Options& opts)>;
 // The reconfigure route answers loopback clients only: 127.0.0.0/8, ::1 and their IPv4-mapped form.
 bool is_loopback(const std::string& address);
+// The export's identity for system_fingerprint: a hex sha256 over the snapshot's config.json and its weights index
+// (model.safetensors.index.json, else each *.safetensors file's name and size), file names sorted. Empty when the
+// directory has no config.json.
+std::string export_digest(const std::string& snapshot);
+// The responses' system_fingerprint: "b70-<engine version>-" and 16 hex digits of a sha256 over `setup` (every
+// "key=value", in key order). The same setup on the same engine version gives the same string after any restart.
+std::string system_fingerprint(const std::map<std::string, std::string>& setup);
 
 struct Options {
   std::string host = "0.0.0.0";
@@ -65,9 +75,6 @@ struct Options {
   // defaults). b70-serve sets it for every model from its generation_config.json (server::generation_sampling);
   // unset = Sampling{} (greedy unless the request says otherwise).
   std::optional<Sampling> sampling_defaults;
-  // generation_config.json's stop_strings (server::generation_stop_strings), applied to every request beside
-  // its own `stop` (content only, as every stop string). b70-serve sets them from the snapshot's file.
-  std::vector<std::string> stop_strings;
   // Non-empty: write DIR/NNNNNN.json per served request: timings, the
   // request body, prompt and generated ids, the generated text.
   std::string log_requests_dir;
@@ -85,6 +92,9 @@ struct Options {
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
   bool prefix_split_last = false;
+  // a prefix cache hit never resumes from state decode wrote: a follow-up turn over an earlier answer restores the last
+  // prompt-pass snapshot before it and the prompt pass computes the answer again (PrefixSession's recompute_answers)
+  bool recompute_answers = false;
   // `--spec mtp`: with an MTP engine (mtp_k() > 0), choose each iteration's K
   // per request (server::AdaptiveK, K <= min(mtp_adaptive.max_k, mtp_k())). Off: every
   // iteration drafts mtp_k(), as before.
@@ -137,12 +147,20 @@ struct Options {
   // refused (400) before any of them is read. 64: about the 60 screenshots of 1,920 x 1,080 the vision side keeps
   // features for (an agent re-sends every earlier one each turn, and past that it encodes them all again every turn),
   // the 71 such screenshots a one-card Qwen3.8-27B context holds with the tower (145,152 positions); a request of 64
-  // fresh images at the decoder's worst (a 100 MP progressive JPEG of 99 scans, ~6.5 s) is ~7 minutes of one thread's
-  // decode, outside the tower's lock and stopped when its client goes.
+  // fresh images at the decoder's worst (a 100 MP progressive JPEG of 99 scans, ~6.5 s) would be ~7 minutes of one
+  // thread's decode: the request's pixels and decode time are limited besides (below, VisionIface::kRequestPixels).
   uint32_t image_limit = 64;
+  // The seconds a request's images may spend decoding (each decode timed, not its wait for room or the tower): once
+  // they are past it the images after are refused (400). 30: a request of the largest pictures decodes 4 or 5 of them,
+  // 64 screenshots of 1,920 x 1,080 take ~2 s.
+  double image_decode_s = 30;
   // --metrics: GET /metrics, Prometheus text under vLLM's metric names (server/metrics.h). false: no route, nothing
   // recorded.
   bool metrics = false;
+  // --otlp-traces-endpoint, with --metrics only (the constructor refuses it without): one trace a request, exported as
+  // OTLP/HTTP JSON to this URL (server/trace.h). Empty: nothing traced, no exporter thread.
+  std::string otlp_traces_endpoint;
+  size_t otlp_queue_spans = 4096;   // the most spans queued for the exporter before a request's are dropped
   // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (server/loop_guard.h) has its reasoning ended, or in the answer
   // is stopped with "length". Not for a request with ignore_eos (a fixed-length run, where the model may write new
   // turns). false: nothing is checked.
@@ -153,6 +171,11 @@ struct Options {
   // --override-generation-config names presence_penalty: its value (in sampling_defaults) replaces the built-in loop
   // default (with_loop_default); false: the model card's, by the prompt's mode (default_presence_penalty).
   bool override_presence = false;
+  // system_fingerprint's setup (b70-serve sets it: the export's digest and every flag that changes the sums or the
+  // drafts: parallel, max-num-seqs, kv-cache, prefill-backend, prefill-chunk, max-len, spec, spec-max, draft-model
+  // ...); the server adds parallel_desc, and a reconfigure's applied change replaces its key's value. Empty: responses
+  // carry no system_fingerprint.
+  std::map<std::string, std::string> fingerprint_setup;
 };
 
 struct BatchEngineIface;
@@ -209,20 +232,49 @@ class Server {
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
     double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0 on the serial path or never granted)
     SessionLookupCounts session_lookup;
+    // --metrics: the request's speculative iterations, their drafted ids and the drafts kept (its trace's decode span).
+    uint32_t spec_rounds = 0, spec_drafted = 0, spec_accepted = 0;
+    void spec_step(uint32_t drafted, uint32_t kept) {
+      if (drafted == 0) return;   // as Metrics::spec_step: an iteration counts where it drafted
+      ++spec_rounds;
+      spec_drafted += drafted;
+      spec_accepted += std::min(kept, drafted);
+    }
+    // The request's images (steady seconds; count 0: none): from the first one's encode to the last one's, and the
+    // seconds their decodes and tower runs took (--metrics' trace: the `images` span).
+    struct Images {
+      double t_start = 0, t_end = 0, decode_s = 0, tower_s = 0;
+      uint32_t count = 0, encoded = 0;   // encoded: decoded and run through the tower (the rest kept)
+    } images;
     bool cancelled = false;   // the client hung up: generation stopped early
     // What the loop guard and the thinking budget did, in order: logged with the request's id once it has one.
     std::vector<GuardVerdict> guard_notes;
   };
   struct Impl;
   struct TextRouter;
+  struct ImagePlace;
 
   // `gone` is the request's cancel signal - its client has hung up, or the server is stopping: checked before each of
   // its images and their tower runs and before the prefill (ClientGone), at every snapshot point of the prompt pass
   // (PrefixSession::begin's `cancelled`) and before every id (the request then stops as the scheduler's cancel does,
   // its state kept for the prefix cache).
+  // A request with images comes with them encoded (`images`, prepare_images: before its turn), its prompt not rendered
+  // again.
+  struct Prepared {
+    std::string prompt;
+    ImagePrompt ip;
+    Outcome::Images times;
+  };
   Outcome generate(const Request& r, const std::shared_ptr<SessionStore>& store,
                    const std::function<void(const Delta&)>& emit,
-                   const std::function<bool()>& gone);
+                   const std::function<bool()>& gone, Prepared* images = nullptr);
+  // The serial server's request with image parts, before it takes its turn: the prompt rendered and encoded, its
+  // images read, decoded and encoded (holding an image place). Throws BadRequest, Busy (every image place taken) and
+  // ClientGone as submit_batched does.
+  Prepared prepare_images(const Request& r, std::function_ref<bool()> gone);
+  // The serial engine's images of the request that just ended let go (its own turn, its request-end store done): they
+  // are not held until the next request.
+  void drop_media();
   // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
   // text is encoded whole), and its image parts' URLs in `images` in the order of their pads. Image parts are refused
   // (BadRequest) without a vision side.
@@ -238,20 +290,21 @@ class Server {
   // images, `ids` as they are, no keys and no media. An image the vision side refuses is the request's 400, naming it;
   // `gone` is asked before each image and before each tower run (ClientGone: the images after it are not encoded).
   ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
-                          const std::vector<VisionIface::Probe>& probes, const std::function<bool()>& gone);
-  // the scheduler path - submit (throws BadRequest, or Busy when the queue is full: an image request before its images
-  // are decoded), then wait for the request's deltas; `emit` returns false, or `gone` (asked during its images, and
+                          const std::vector<VisionIface::Probe>& probes, std::function_ref<bool()> gone,
+                          Outcome::Images& times);
+  // the scheduler path - submit (throws BadRequest, or Busy when the queue is full, or for an image request when every
+  // image place is taken, before its images are decoded), then wait for the request's deltas; `emit` returns false, or `gone` (asked during its images, and
   // polled while nothing arrives) true, when the client is gone (the request is then cancelled).
   struct BatchedRun;
-  std::shared_ptr<BatchedRun> submit_batched(const Request& r, const std::function<bool()>& gone);
-  Outcome wait_batched(BatchedRun& run, const std::function<bool(const Delta&)>& emit,
-                       const std::function<bool()>& gone);
+  std::shared_ptr<BatchedRun> submit_batched(const Request& r, std::function_ref<bool()> gone);
+  Outcome wait_batched(BatchedRun& run, std::function_ref<bool(const Delta&)> emit,
+                       std::function_ref<bool()> gone);
   void cancel_batched(BatchedRun& run);
   void handle_batched(const httplib::Request& request, httplib::Response& response, const Request& parsed,
                       double t_start);
   void generate_tail(const Request& r, const std::string& prompt, uint32_t max_tokens,
                      const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
-                     const std::function<bool()>& gone);
+                     std::function_ref<bool()> gone);
   // `queue`: refused (false) when the queue is full; the reconfigure route waits its turn whatever the queue holds.
   bool acquire(uint64_t& ticket, bool queue = true);
   void release();
@@ -283,7 +336,11 @@ class Server {
   // --metrics: a finished request into the counters and histograms; meter_failed: one that failed with no outcome (an
   // engine error, or `gone`: cancelled before its prefill).
   void meter(const Request& r, double t_start, const Outcome& outcome);
-  void meter_failed(bool gone);
+  void meter_failed(const Request& r, double t_start, bool gone, const char* error);
+  // --otlp-traces-endpoint: the request's spans to the exporter - the request (its parent the traceparent header's),
+  // and below it the queue wait, the prompt pass and the decode, from the times `q` holds; a failed request (null
+  // `outcome`) is its request span alone, its status the error.
+  void trace(const Request& r, const Metrics::Request& q, const Outcome* outcome, const char* error);
   // The loop guard's and the thinking budget's lines for the request `id`.
   static void log_guard(const std::string& id, const Outcome& outcome);
   // The ids of the model's close-of-reasoning text, tokenised once on first use (GuardTags::close_text).

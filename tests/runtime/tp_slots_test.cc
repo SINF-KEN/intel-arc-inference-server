@@ -52,6 +52,11 @@
 //       alone (its block alone, its 8-row step): the ids printed (the 32-row list's DPAS attention rounds apart from
 //       the 8-row v2), every round completing; each slot's state saved after them (the flush) bitwise the same rounds'
 //       state whose pending rows the slot's own verify list replays.
+//   D5  a lone round's commit held across another slot's calls (b70-serve's lone round, its commit deferred to the
+//       request's next call): slot 0 drafts and verifies at K 7, slot 1 prefills the code prompt to its last id and
+//       replays that id (the prefix cache's split-last: a one-row verify), then slot 0 commits and goes on - its ids,
+//       drafts and flushed state bitwise the same rounds without slot 1 (its commit's inputs, the pending GDN rows and
+//       its drafter session's taps, are its own).
 // `runs [int8] [dflash]` (tp_slots_runs_test, _runs_int8_, _runs_dflash_): several slots' prompt rows in one call of two
 // passes (TpEngine::prefill_runs), the pool's engine (MTP head, or the drafter without it), the KV form B70_KV_CACHE's:
 //   P-R1  one run is TpEngine::prefill: 1,200 ids (one pair), and a 300-id run after 1,500 ids - the slot's state and
@@ -355,6 +360,48 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
       }
     }
     std::printf("D4 ok: every slot's state flushed after the 32-row rounds = its own verify's replay, bitwise\n");
+  }
+  // D5: slot 0's 4 rounds at K 7, the first one's commit held (or not) across slot 1's prompt and split-last replay
+  {
+    const auto held = [&](bool other, std::vector<uint32_t>& ids, std::vector<uint32_t>& drafts) {
+      for (uint32_t s : {0u, 1u}) {
+        e.select(s);
+        e.reset();
+      }
+      e.select(0);
+      e.prefill(prose);
+      for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t k = std::min(7u, e.max_verify_k());
+        const runtime::dflash::DFlashDraftOut& o = e.draft_tap(k, 0.0f, 0);
+        const std::vector<uint32_t> d(o.ids, o.ids + k);
+        e.verify(k);
+        const std::vector<uint32_t> v(e.verify_ids(), e.verify_ids() + k + 1);
+        if (i == 0 && other) {
+          e.select(1);
+          e.prefill(std::vector<uint32_t>(code.begin(), code.end() - 1));
+          e.ingest({code.back()});
+          e.select(0);
+        }
+        uint32_t j = 0;
+        while (j < k && d[j] == v[j]) ++j;
+        drafts.insert(drafts.end(), d.begin(), d.end());
+        ids.insert(ids.end(), v.begin(), v.begin() + j + 1);
+        e.commit(j, v[j]);
+      }
+      return gdn_state(e);
+    };
+    std::vector<uint32_t> ids_alone, drafts_alone, ids_held, drafts_held;
+    const std::vector<uint8_t> st_alone = held(false, ids_alone, drafts_alone);
+    const std::vector<uint8_t> st_held = held(true, ids_held, drafts_held);
+    for (uint32_t s : {0u, 1u}) {
+      e.select(s);
+      e.reset();
+    }
+    CHECK(ids_held == ids_alone);
+    CHECK(drafts_held == drafts_alone);
+    CHECK(st_held == st_alone);
+    std::printf("D5 ok: slot 0's round held across slot 1's prompt and split-last replay: its %zu ids, drafts and "
+                "state bitwise without slot 1\n", ids_held.size());
   }
   std::printf("tp_slots_test dflash OK\n");
   return 0;

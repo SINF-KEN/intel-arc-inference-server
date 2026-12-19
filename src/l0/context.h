@@ -59,8 +59,8 @@ class Context {
   static std::vector<double> peer_bandwidth_gbps(uint32_t n_gpus,
                                                  const std::vector<std::pair<uint32_t, uint32_t>>& pairs);
 
-  Context(const Context&) = delete;
-  Context& operator=(const Context&) = delete;
+  Context(const Context&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  Context& operator=(const Context&) = delete("owns a Level Zero handle it destroys; pass it by reference");
 
   ze_context_handle_t handle() const { return ctx_; }
   ze_driver_handle_t driver() const { return driver_; }

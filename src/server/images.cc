@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <new>
 #include <stdexcept>
 
 #include "server/sha256.h"
@@ -52,29 +53,44 @@ VisionIface::Probe VisionIface::probe(const std::string& url) {
   }
   const Header h = header(url);
   p.tokens = h.tokens;
+  p.bytes = h.bytes;
   p.pixels = h.pixels;
   return p;
 }
 
 VisionIface::Image VisionIface::encode(const std::string& url, const Probe& probe, const std::function<bool()>& gone) {
   if (const std::optional<Image> im = kept(probe.key)) return *im;
-  // the decode waits for room among the pixels the decodes running hold (asking `gone` while it waits)
-  const uint64_t pixels = probe.pixels != 0 ? probe.pixels : header(url).pixels;   // kept at the probe, not now
+  // the decode waits its turn, first come first served, and then for room among the bytes the decodes running hold
+  // (asking `gone` while it waits)
+  const uint64_t bytes = probe.bytes != 0 ? probe.bytes : header(url).bytes;   // kept at the probe, not now
   std::unique_lock<std::mutex> room(decode_mu_);
-  while (decoding_ != 0 && decoding_ + pixels > kDecodingPixels) {
-    if (gone()) throw Cancelled("the request was cancelled while its image waited to be decoded");
+  const uint64_t ticket = next_decode_++;
+  decode_queue_.push_back(ticket);
+  while (decode_queue_.front() != ticket || (decoding_ != 0 && decoding_ + bytes > kDecodingBytes)) {
+    if (gone()) {
+      decode_queue_.erase(std::ranges::find(decode_queue_, ticket));
+      room.unlock();
+      decode_cv_.notify_all();
+      throw Cancelled("the request was cancelled while its image waited to be decoded");
+    }
     decode_cv_.wait_for(room, std::chrono::milliseconds(200));
   }
-  decoding_ += pixels;
+  decode_queue_.pop_front();
+  decoding_ += bytes;
   room.unlock();
+  decode_cv_.notify_all();   // the next one in the queue may fit beside it
   const auto done = [&] {
     {
       const std::lock_guard<std::mutex> lock(decode_mu_);
-      decoding_ -= pixels;
+      decoding_ -= bytes;
     }
     decode_cv_.notify_all();
   };
+  const auto seconds = [](std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
   Decoded d;
+  const auto t_decode = std::chrono::steady_clock::now();
   try {
     d = decode(url);
   } catch (...) {
@@ -83,20 +99,44 @@ VisionIface::Image VisionIface::encode(const std::string& url, const Probe& prob
   }
   done();
   Image im = d.image;
+  const double decode_s = seconds(t_decode);
+  double tower_s = 0;
   {
     const std::lock_guard<std::mutex> tower(tower_mu_);
     if (gone()) throw Cancelled("the request was cancelled before its image's tower run");
-    im.features = std::make_shared<const std::vector<uint16_t>>(run(d));
+    const auto t_tower = std::chrono::steady_clock::now();
+    std::vector<uint16_t> features = run(d);
+    tower_s = seconds(t_tower);
+    const uint64_t n = features.size() * 2;
+    *live_ += n;
+    im.features = std::shared_ptr<const std::vector<uint16_t>>(
+        new std::vector<uint16_t>(std::move(features)), [live = live_, n](const std::vector<uint16_t>* v) {
+          *live -= n;
+          delete v;
+        });
   }
   const std::lock_guard<std::mutex> lock(kept_mu_);
-  for (const auto& [key, held] : kept_)
-    if (key == probe.key) return held;   // another request encoded the same URL meanwhile
-  kept_.emplace_front(probe.key, im);
-  bytes_ += im.features->size() * 2;
-  while (bytes_ > kKeptBytes && kept_.size() > 1) {
+  while (*live_ > live_limit_ && !kept_.empty()) {   // the least recently used kept features go first
     bytes_ -= kept_.back().second.features->size() * 2;
     kept_.pop_back();
   }
+  if (*live_ > live_limit_) throw std::bad_alloc();
+  bool held = false;   // another request encoded the same URL meanwhile
+  for (const auto& [key, other] : kept_)
+    if (key == probe.key) {
+      im = other;
+      held = true;
+    }
+  if (!held) {
+    kept_.emplace_front(probe.key, im);
+    bytes_ += im.features->size() * 2;
+    while (bytes_ > kKeptBytes && kept_.size() > 1) {
+      bytes_ -= kept_.back().second.features->size() * 2;
+      kept_.pop_back();
+    }
+  }
+  im.decode_s = decode_s;
+  im.tower_s = tower_s;
   return im;
 }
 
@@ -118,7 +158,7 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
     }
     const VisionIface::Image& im = images[k++];
     const uint32_t rows = im.grid_h / merge, cols = im.grid_w / merge;
-    m.rows.push_back({uint32_t(out.ids.size()), *im.features});
+    m.rows.emplace_back(uint32_t(out.ids.size()), im.features);
     uint32_t j = 0;   // the image's token: its key is the digest's 32-bit word j % 8
     for (uint32_t t = 0; t < im.grid_t; ++t)
       for (uint32_t r = 0; r < rows; ++r)
@@ -149,7 +189,7 @@ ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::v
     }
     const VisionIface::Image& im = images[k++];
     const uint32_t tokens = im.grid_t * (im.grid_h / merge) * (im.grid_w / merge);
-    out.media->rows.push_back({uint32_t(out.ids.size()), *im.features});
+    out.media->rows.emplace_back(uint32_t(out.ids.size()), im.features);
     for (uint32_t j = 0; j < tokens; ++j) {
       out.ids.push_back(pad);
       out.keys.push_back(image_key(im.digest, j));

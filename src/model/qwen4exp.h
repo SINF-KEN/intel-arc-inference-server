@@ -46,11 +46,23 @@ enum class Q4Form { Int4, Bf16 };
 const char* q4_form_name(Q4Form f);
 // A descriptor's forms: (a) the dense projections (GDN in_proj_qkv / in_proj_z / out_proj, QSA
 // q / k / v / o_proj), (b) the shared experts, (c) the MTP head's routed experts. The main model's routed
-// experts are always int4 g64.
+// experts are int4 g64, or a layer at a time int3 g64 (routed_bits).
 //   the model (ours)      {Int4, Int4, per-expert .weight} - loader::q4_forms refuses any other dense / shared form
 //   the MTP head's layer  {Bf16, Bf16, -}           - loader::q4_mtp_desc
 struct Q4Forms {
   Q4Form dense = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
+  // The main model's routed experts a layer, from each layer's qweight shape (loader::q4_forms): 4 - int4 g64 - or 3 -
+  // int3 g64, GPTQ, each matrix's input rotated by a block-diagonal orthonormal Hadamard-128 (the export's
+  // quantization_config.expert_rotation; the card rotates the inputs, loader/qwen4exp_layout.h's int3 tiles). Empty:
+  // every layer int4. An int3 export still being quantised holds both (the layers done int3, the rest int4). The MTP
+  // head's experts are int4 always.
+  std::vector<uint8_t> routed_bits;
+  bool int3(uint32_t layer) const { return layer < routed_bits.size() && routed_bits[layer] == 3; }
+  bool any_int3() const {
+    for (uint8_t b : routed_bits)
+      if (b == 3) return true;
+    return false;
+  }
 };
 
 // The family's GEMV rows that are not routed experts (the routed experts are the loader's blocks).

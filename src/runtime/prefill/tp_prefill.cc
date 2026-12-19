@@ -61,6 +61,7 @@
 #include "model/qwen35.h"
 #include "runtime/buffers.h"
 #include "runtime/control.h"
+#include "runtime/prefill_chunks.h"
 #include "runtime/prefill/attn.h"
 #include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/context.h"
@@ -116,8 +117,8 @@ struct TpPfCard {
       zeCommandListDestroy(bcs);
     }
   }
-  TpPfCard(const TpPfCard&) = delete;
-  TpPfCard& operator=(const TpPfCard&) = delete;
+  TpPfCard(const TpPfCard&) = delete("owns card memory and Level Zero objects; pass it by reference");
+  TpPfCard& operator=(const TpPfCard&) = delete("owns card memory and Level Zero objects; pass it by reference");
 
   // the MTP head's prefill buffers (allocated by TpEngine::prepare_prefill with the head): the hidden rows
   // bf16 [cap + 1][hidden] (row 0 = h_{pos-1}), the head's bf16 slab [2 x hidden][1024] (fc's K: the card's own slab
@@ -274,8 +275,9 @@ void TpEngine::prepare_prefill() {
     if (cd(0).model.mrope)   // a vision tower: every chunk's rotary positions (the _MR writers' last argument)
       for (auto& m : k.media) m = std::make_unique<prefill::MediaStage>(k.ctx, pf_cap_, d.hidden);
     if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // widening scratch, at the card's 2 kv heads
+    k.s.pf_split_buffer();   // the split flash's partials, at the card's 12 q heads
     if (pf_backend_ == PrefillBackend::L0Int8) {
-      k.int8 = std::make_unique<prefill::Int8State>(k.ctx, prefill_int8_max_k(d), pf_cap_);
+      k.int8 = std::make_unique<prefill::Int8State>(k.ctx, prefill_int8_max_k(d), pf_cap_, true);
       for (const auto& [key, w] : cd(r).model.linears) {
         if (key.second == model::LinearId::LmHead || key.second == model::LinearId::AB) continue;
         // every linear, the mixer linears too (their per-card K - 5120, out_proj / o_proj 3072 - is whole
@@ -426,8 +428,9 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     df_projected = df_from;
   }
   const bool hooked = static_cast<bool>(block_hook_);
+  const bool grid = prefill::prefill_grid(pf_backend_);   // the grid point only where its tail rounds as a cold run
   const std::vector<std::array<uint32_t, 2>> chunks =
-      tp_prefill_chunks(base, ids.size(), chunk, hooked ? kBlock : 0, /*tail=*/1);
+      tp_prefill_chunks(base, ids.size(), chunk, hooked ? kBlock : 0, /*tail=*/1, grid);
   for (size_t j = 0; j < chunks.size(); j += kPair) {
     PairPlan pp;
     const uint32_t n_ch = uint32_t(std::min<size_t>(kPair, chunks.size() - j));
@@ -577,18 +580,19 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
              " did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
       }
     p.in_flight = false;
-    // a mid-prompt pair that ends on a block end - the state is exactly at its end on both cards.
+    // a mid-prompt pair that ends on a block end or the prompt's grid point - the state is exactly at its end on both
+    // cards.
     const uint32_t end = pp.pos[last_h] + pp.rows[last_h];
     if (drafter_ && end > df_projected) {   // the pair's staged rows into both ring halves
       drafter_project_staged(df_from, df_projected, end - df_projected);
       df_projected = end;
     }
-    if (hooked && !last_pair && end % kBlock == 0) {
+    if (hooked && !last_pair && prefill_hook_point(end, base + ids.size(), kBlock, grid)) {
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
         sc(r).ctl->pos = end;
         sc(r).ctl->n_active = 0;
       }
-      block_hook_(end, true);
+      block_hook_(end, end % kBlock == 0);
     }
   }
   merge(*sc(0).ctl, *sc(1).ctl, sc(0).ctl->n_active);

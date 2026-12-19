@@ -57,6 +57,13 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt);
 // milliseconds. A 256-id cycle three times is ~770 ids written before the guard speaks.
 inline constexpr uint32_t kLoopMinPeriod = 16, kLoopMaxPeriod = 256, kLoopRepeats = 3;
 
+// Longer verbatim cycles, up to kLoopLongMaxPeriod ids: a model that drafts a whole file and its deliberation in the
+// reasoning can write the same 2,743 ids eleven times over (a 32k-id greedy reasoning of Qwen4-35B-A3B at 55k of
+// context), far past a counter per period. Each id's last kLoopWindow ids are hashed; the window's previous end, when
+// more than kLoopMaxPeriod and at most kLoopLongMaxPeriod ids back and its ids equal, is a candidate period, followed
+// id by id while the ids keep equal to the ones that far back. One hash and one map lookup an id.
+inline constexpr uint32_t kLoopWindow = 32, kLoopLongMaxPeriod = 16384;
+
 // Repeated sentences in the reasoning. A sentence ends at a newline, or at . ! ? followed by white space (a file name
 // or a decimal does not split); it is compared case-folded, with every run of punctuation and white space read as one
 // space. It counts only with at least kSentenceMinChars characters so compared and kSentenceMinWords words split at
@@ -118,6 +125,7 @@ class LoopGuard {
   void scan(std::string_view text);
   void restart();                 // a section changed: counters and the floor start again from here
   uint32_t update_runs();         // the smallest period whose cycle has occurred kLoopRepeats times, 0: none
+  uint32_t update_long_run();     // the same past kLoopMaxPeriod: the followed period when it has, 0: none
   bool read_sentences(std::string_view text);   // the reasoning's text: true when the repeated sentences are enough
   bool accepted_whole();          // the last kAcceptStretch ids of the reasoning were accepted at kAcceptRate
   void end_sentence();
@@ -131,6 +139,8 @@ class LoopGuard {
   uint32_t think_ids_ = 0;
   uint32_t floor_ = 0;            // the cycle must lie in ids_[floor_, n): after the last section change
   std::array<uint32_t, kLoopMaxPeriod - kLoopMinPeriod + 1> run_{};   // run_[P - min]: trailing ids equal to the one P back
+  std::unordered_map<uint64_t, uint32_t> windows_;   // a kLoopWindow-id window's hash -> the ids of the output at its last end
+  uint32_t long_period_ = 0, long_run_ = 0;          // the followed long period and its trailing ids equal that far back
   std::string buf_;               // the text not yet past a marker
   size_t keep_ = 0;               // the longest marker less one byte
   // The sentence being read (its normalised text as an FNV-1a hash, its length and words; its line's leading backticks

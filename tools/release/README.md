@@ -4,14 +4,14 @@ An inference engine for Intel Arc Pro B70 graphics cards, as a plain tarball - n
 and run `bin/b70-serve` (an OpenAI-compatible server) or `bin/b70-decode` (a single-model benchmark) directly.
 
 ```sh
-tar -xzf intel-inference-server-1.9.2-linux-x86_64.tar.gz
-cd intel-inference-server-1.9.2
+tar -xzf intel-inference-server-1.10.0-linux-x86_64.tar.gz
+cd intel-inference-server-1.10.0
 ```
 
 ## What is inside
 
 ```
-intel-inference-server-1.9.2/
+intel-inference-server-1.10.0/
 ├── bin/
 │   ├── b70-serve     # the server: OpenAI-compatible API on port 8000
 │   └── b70-decode    # decode-step benchmark for one checkpoint
@@ -31,23 +31,22 @@ The tarball does not bring the GPU stack; it must match the kernel driver on the
 the host's packages:
 
 - the `xe` kernel driver (the kernel module for Intel Arc Pro B70);
-- Intel's compute runtime - the Level Zero GPU driver `libze_intel_gpu` with its compiler, version
-  `26.44.40734.8`, the release the Docker image and the kernels are built with, from Intel's GitHub releases
-  (`tools/install_intel_compute.sh runtime 26.44.40734.8`; a distro or PPA package of another version can compile or
-  run the kernels differently, and ocloc 26.40 miscompiles the int8 KV cache);
-- the Level Zero loader, `libze_loader.so.1` (`libze1`), version `1.34.0` or newer.
+- Intel's compute runtime - the Level Zero GPU driver `libze_intel_gpu` with its compiler, the exact versions the
+  Docker image and the kernels are built with: compute runtime `26.44.40734.11`, IGC `2.43.10`, gmmlib `22.10.2`
+  (another version can compile or run the kernels differently, and ocloc 26.40 miscompiles the int8 KV cache);
+- the Level Zero loader, `libze_loader.so.1` (`libze1`), version `1.34.0`.
 
 On Ubuntu 26.04:
 
 ```sh
 sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
-sudo apt install libze1
-curl -fsSLO https://raw.githubusercontent.com/urakozz/intel-arc-inference-server/main/tools/install_intel_compute.sh
-sudo sh install_intel_compute.sh runtime 26.44.40734.8
+sudo apt install libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.44.40734.11-1~26.04~ppa1 \
+  libigc2=2.43.10-1~26.04 libigdfcl2=2.43.10-1~26.04 libigdgmm12=22.10.2-1~26.04~ppa1
 ```
 
 The binaries need glibc 2.43 or newer (they are built on Ubuntu 26.04), OpenSSL 3 (`libssl.so.3`, part of every
-current distribution), libwebp 7 (`libwebp.so.7`; Ubuntu and Debian `libwebp7`, Fedora `libwebp`) and access to the
+current distribution), for WebP image input libwebp 7 (`libwebp.so.7`; Ubuntu and Debian `libwebp7`, Fedora `libwebp`;
+without it WebP images are refused) and access to the
 render nodes
 (`stat -c %g /dev/dri/renderD128` names the group to run as, e.g. `render`; the fast two-card session also
 needs peer-to-peer between the cards, native from kernel 7.4).

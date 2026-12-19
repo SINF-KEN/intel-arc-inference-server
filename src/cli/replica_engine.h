@@ -14,8 +14,8 @@
 // PrefixSlots: a snapshot saved on card 0 restores on card 1, the host layout being the same - checked at
 // construction). The prompt is cut where the serial server's one Engine::prefill call cuts it (prefill_cut,
 // runtime::prefill_chunk_rows with the card's chunk cap, hooked when the prefix cache is on - the serial server's
-// PrefixSession hooks its engine then). The request's random generator is the card adapter's own, seeded from the
-// request's seed at its first sampled id exactly as in the serial server (EngineAdapter::seed_rng); the scheduler's
+// PrefixSession hooks its engine then). The request's noise key is the card adapter's own, taken from the
+// request's seed at its first sampled id exactly as in the serial server (EngineAdapter::seed_key); the scheduler's
 // per-row generator (Row::rng) is not used.
 //
 // Replica x slots: a card whose --max-len leaves spare memory serves several requests - its
@@ -65,8 +65,8 @@ class CardWorker {
     cv_.notify_all();
     thread_.join();
   }
-  CardWorker(const CardWorker&) = delete;
-  CardWorker& operator=(const CardWorker&) = delete;
+  CardWorker(const CardWorker&) = delete("runs its own threads; pass it by reference");
+  CardWorker& operator=(const CardWorker&) = delete("runs its own threads; pass it by reference");
 
   std::future<void> post(std::function<void()> fn) {
     std::packaged_task<void()> task(std::move(fn));
@@ -176,8 +176,8 @@ class ReplicaEngine : public server::BatchEngineIface {
     }
     for (uint32_t i = 1; i < slots(); ++i) {
       const Facts &a = facts_[0], &b = facts_[i];
-      if (a.mtp_k != b.mtp_k || a.verify_k != b.verify_k || a.block != b.block || a.kv_form != b.kv_form ||
-          a.drafter_key != b.drafter_key)
+      if (a.mtp_k != b.mtp_k || a.verify_k != b.verify_k || a.block != b.block || a.grid != b.grid ||
+          a.kv_form != b.kv_form || a.drafter_key != b.drafter_key)
         throw std::invalid_argument("ReplicaEngine: card " + std::to_string(slot_card_[i]) +
                                     "'s engine differs from card 0's (proposer, block, KV form or drafter)");
     }
@@ -478,6 +478,7 @@ class ReplicaEngine : public server::BatchEngineIface {
 
   // per card; the host layouts are the cards' own (equal: checked above, state_bytes / kv_bytes below).
   uint32_t block() override { return facts_[0].block; }
+  uint32_t restore_grid() override { return facts_[0].grid; }
   size_t state_bytes() override {
     size_t b0 = 0;
     for (uint32_t c = 0; c < cards_.size(); ++c) {
@@ -582,7 +583,7 @@ class ReplicaEngine : public server::BatchEngineIface {
 
  private:
   struct Facts {
-    uint32_t max_len = 0, mtp_k = 0, verify_k = 0, block = 0;
+    uint32_t max_len = 0, mtp_k = 0, verify_k = 0, block = 0, grid = 1;
     uint64_t kv_form = 0, drafter_key = 0;
     bool mtp_lookup = false, chooses = false;   // single-sequence cards only
     bool deepest = false;                       // EngineIface::drafts_deepest (single-sequence cards)
@@ -625,6 +626,7 @@ class ReplicaEngine : public server::BatchEngineIface {
       f.deepest = e->drafts_deepest();
       f.verify_k = e->verify_k();
       f.block = e->block();
+      f.grid = e->restore_grid();
       f.kv_form = e->kv_form();
       f.drafter_key = e->drafter_key();
       f.mtp_lookup = e->mtp_lookup();
@@ -638,6 +640,7 @@ class ReplicaEngine : public server::BatchEngineIface {
       f.mtp_k = b.spec_k();
       f.verify_k = b.verify_k();
       f.block = b.block();
+      f.grid = b.restore_grid();
       f.kv_form = b.kv_form();
       f.drafter_key = b.drafter_key();
       f.mtp_lookup = b.mtp_lookup();   // a card's slots run lookup inside MTP too
@@ -654,7 +657,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   CardWorker& worker(uint32_t slot) { return *workers_.at(slot_card_.at(slot)); }
   uint32_t cut(uint32_t slot, uint32_t pos, uint32_t remaining, uint32_t tail) const {
     return runtime::prefill_chunk_rows(pos, remaining, cards_.at(slot_card_.at(slot)).chunk_cap, hooked_,
-                                       facts_.at(slot).block, wide_, tail);
+                                       facts_.at(slot).block, wide_, tail, facts_.at(slot).grid > 1);
   }
   // Runs fn on slot `slot`'s card's thread (card `c`'s) and waits; rethrows what it threw.
   void on(uint32_t slot, std::function<void()> fn) { worker(slot).post(std::move(fn)).get(); }

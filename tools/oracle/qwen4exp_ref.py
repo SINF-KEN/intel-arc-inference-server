@@ -46,9 +46,11 @@ not part of the text model (the MTP head is qwen4exp_mtp.py).
     qwen4exp_ref.py trace <snapshot> --source NAME:IDS [...] [--opencode DIR] --out <dir> [--layers N]
     qwen4exp_ref.py hfcheck <snapshot> --layers N [--prompt <ids>] [--n 2100] [--gen 4]
     qwen4exp_ref.py image <snapshot> --image <file> [...] --question TEXT --out <p>.json [--gen 8] [--dtype bf16|fp32]
+                        [--hc int8] [--lm-head int8]
                         (one chat request, thinking off: the images then the question, the pads expanded to the
                         features of the vision tower in --dtype, M-RoPE positions as transformers computes them;
-                        greedy, each token's top 5 logits and the first-second margin)
+                        greedy, each token's top 5 logits and the first-second margin; the json also holds the
+                        expanded prompt ids, the positions [3][T] and the rope delta: qwen4exp_image_oracle_test)
     qwen4exp_ref.py facts <snapshot> [--qwen38-tokenizer FILE]
 
 `run`'s golden layout (bf16 activations are the rows from `act_row0`, metadata, to the end; logits from
@@ -391,6 +393,14 @@ class Ckpt:
         return self._maps[fn][s + a:s + b].view(dt).reshape(tuple(e["shape"])), e["dtype"]
 
 
+def to_device(t: torch.Tensor, device) -> torch.Tensor:
+    """t on `device`. A host tensor read from a safetensors file is a view of the file's mapping; a copy to a card
+    reads an ordinary host allocation instead (a copy from mapped pages faulted the card's copy engine)."""
+    if device is None or torch.device(device).type == "cpu" or t.device.type != "cpu":
+        return t.to(device)
+    return t.clone().to(device)
+
+
 def _cast(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return t.to(dtype) if t.is_floating_point() and t.dtype != dtype else t
 
@@ -407,13 +417,49 @@ def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16, device=Non
             die(f"{base}.qzeros is not 0x77777777: not symmetric int4 (the engine's rule is (q - 8) x scale)")
     if dtype == torch.float32:
         # Keep the int4 x scale product: widening dequant_t's bf16 output loses the reference's precision.
-        qw, sc = qw.to(device), sc.to(device)
+        qw, sc = to_device(qw, device), to_device(sc, device)
         q = ((qw.unsqueeze(1) >> (4 * torch.arange(8, device=qw.device).view(1, 8, 1))) & 15).reshape(-1, qw.shape[1])
         out = ((q.float() - 8).reshape(sc.shape[0], g, -1) * sc.float().unsqueeze(1)).flatten(0, 1).t().contiguous()
     else:
         out = _stream.dequant_t(qw, sc, g, check=base not in checked)
     checked.add(base)
     return out
+
+
+def _dequant_bits(ck: "Ckpt", base: str, bits: int, dtype=torch.bfloat16, device=None) -> torch.Tensor:
+    """Any-width GPTQ bit stream: qweight I32 [K*bits/32][N] -> W [N][K] = (q - 2^(bits-1)) x scale (qzeros the
+    symmetric constant, checked like _dequant's). bits 3 packs ten-and-two-thirds codes a word across three-word
+    runs. fp32 on `device` keeps the product exact; any other dtype dequantises in fp32 and casts once."""
+    qw, sc = ck.get(base + ".qweight"), ck.get(base + ".scales")
+    K = qw.shape[0] * 32 // bits
+    bitpos = torch.arange(K) * bits
+    word, off = bitpos // 32, bitpos % 32
+    w = qw.to(torch.int64) & 0xFFFFFFFF
+    v = w[word] >> off.unsqueeze(1)
+    spill = off + bits > 32
+    if spill.any():
+        nxt = w[torch.clamp(word + 1, max=w.shape[0] - 1)] << (32 - off).unsqueeze(1)
+        v = torch.where(spill.unsqueeze(1), v | nxt, v)
+    q = (v & ((1 << bits) - 1)).float() - (1 << (bits - 1))
+    g = K // sc.shape[0]
+    out = (q.view(sc.shape[0], g, -1) * sc.float().unsqueeze(1)).flatten(0, 1).t().contiguous()
+    return out.to(device) if device is not None else out
+
+
+def hadamard(n: int) -> torch.Tensor:
+    """The n x n Sylvester Hadamard / sqrt(n) (orthonormal, symmetric): the expert_rotation's `hadamard` block."""
+    h = torch.ones(1, 1)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h / math.sqrt(n)
+
+
+def rot_back(W: torch.Tensor, block: int) -> torch.Tensor:
+    """W [N][K] stored as W' = W R (R block-diagonal H_block over the input) -> W = W' R^T = W' R (R symmetric)."""
+    b = block
+    sh = W.shape
+    H = hadamard(b).to(device=W.device, dtype=W.dtype)
+    return (W.reshape(sh[0], sh[1] // b, b) @ H).reshape(sh)
 
 
 def layer_state(ck: Ckpt, keys, dtype: torch.dtype, checked: set, device=None) -> dict[str, torch.Tensor]:
@@ -426,7 +472,7 @@ def layer_state(ck: Ckpt, keys, dtype: torch.dtype, checked: set, device=None) -
             b = k[: -len(".qweight")]
             sd[model_name(b) + ".weight"] = _cast(_dequant(ck, b, checked, dtype, device), dtype).to(device)
         else:
-            sd[model_name(k)] = _cast(ck.get(k).to(device), dtype)
+            sd[model_name(k)] = _cast(to_device(ck.get(k), device), dtype)
     return sd
 
 
@@ -437,9 +483,10 @@ class LazyExperts:
     Forms per layer: fused bf16 (sliced), per-expert int4 (dequant_t), per-expert `.weight` (the tiny)."""
 
     def __init__(self, ck: Ckpt, tc, prefix: str, keep=(), dtype=None, override=(), device=None,
-                 bf16_from: "Ckpt | None" = None, bf16_layers=()):
+                 bf16_from: "Ckpt | None" = None, bf16_layers=(), qc: dict | None = None):
         from safetensors import safe_open
         self.ck, self.tc, self.prefix = ck, tc, prefix
+        self.qc = qc or {}                                # the export's quantization_config (expert_rotation)
         self.bf16_from, self.bf16_layers = bf16_from, set(bf16_layers)
         self.dtype = dtype or tc.dtype
         self.device = device
@@ -504,7 +551,24 @@ class LazyExperts:
             dn = ck.get_rows(b + "down_proj", e, e + 1)[0]
             return _cast(gu, self.dtype), _cast(dn, self.dtype)
         if f"{b}{e}.gate_proj.qweight" in ck:
-            g, u, d = (_dequant(ck, f"{b}{e}.{s}", self.checked, self.dtype, self.device) for s in SHARED_LINEARS)
+            base = f"{b}{e}.gate_proj"
+            # the width the stream was packed at (qweight [H x bits / 32][I]), as the engine reads it: a partial
+            # export's rule names int3 for every layer's experts while its later layers stay int4
+            bits = ck.h[ck.wm[base + ".qweight"]].get_slice(base + ".qweight").get_shape()[0] * 32 // self.tc.hidden_size
+            if bits == 4:
+                g, u, d = (_dequant(ck, f"{b}{e}.{s}", self.checked, self.dtype, self.device)
+                           for s in SHARED_LINEARS)
+            else:
+                rot = (self.qc.get("expert_rotation") or {})
+                block = rot.get("block", 128) if rot.get("type") == "hadamard" else 0
+                if bits != 4 and rot.get("type") != "hadamard":
+                    die(f"{base}: bits {bits} without an expert_rotation the reference reads")
+                def wq(s):
+                    W = _dequant_bits(ck, f"{b}{e}.{s}", bits, torch.float32, self.device)
+                    if block:
+                        W = rot_back(W, block)
+                    return _cast(W, self.dtype)
+                g, u, d = (wq(s) for s in SHARED_LINEARS)
         elif f"{b}{e}.gate_proj.weight" in ck:
             g, u, d = (ck.get(f"{b}{e}.{s}.weight") for s in SHARED_LINEARS)
         else:
@@ -519,7 +583,8 @@ class LazyExperts:
             if e in have:
                 continue
             have.add(e)
-            gate_up[e], down[e] = self.expert(layer, e)
+            gu, dn = self.expert(layer, e)
+            gate_up[e], down[e] = to_device(gu, gate_up.device), to_device(dn, down.device)
             self.filled += 1
 
     def hook(self, layer: int):
@@ -822,7 +887,8 @@ def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=
     hc_form = _load("int8_sim").hc8_state if hc8 else (lambda sd: sd)
     resident = hc_form(resident)
     lazy = LazyExperts(ck, tc, pre + "layers.", keep_experts, override=expert_override, device=device,
-                       bf16_from=src, bf16_layers=[i for i, g in bf16_groups.items() if "routed" in g])
+                       bf16_from=src, bf16_layers=[i for i, g in bf16_groups.items() if "routed" in g],
+                       qc=read_config(snapshot).get("quantization_config"))
     if lazy.override:
         print(f"routed experts of layers {sorted(lazy.override)} from --expert-override", flush=True)
 
@@ -1655,6 +1721,8 @@ def cmd_image(a) -> None:
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype]
     tc = text_config(a.snapshot, a.layers, a.experts, dtype=dtype)
     require_cacheable(tc)
+    if (a.lm_head == "int8" or a.hc == "int8") and dtype != torch.float32:
+        die("--lm-head int8 / --hc int8 are quantisation-aware fp32 judges: use --dtype fp32")
     raw = read_config(a.snapshot)
     tok = PreTrainedTokenizerFast(tokenizer_file=a.tokenizer or os.path.join(a.snapshot, "tokenizer.json"))
     template = open(os.path.join(a.snapshot, "chat_template.jinja"), encoding="utf-8").read()
@@ -1673,7 +1741,11 @@ def cmd_image(a) -> None:
     print(f"{len(ids)} prompt ids, images {[tuple(g) for g in grids.tolist()]} -> {len(feats)} features; "
           f"vision {time.time() - t0:.1f}s", flush=True)
     ple = ple_table(ple_source(a.snapshot, a.ple), tc)
-    model, pf, lazy = build_streamed(a.snapshot, tc, ple)
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple, hc8=a.hc == "int8")
+    if a.lm_head == "int8":
+        with torch.no_grad():
+            model.lm_head.weight = torch.nn.Parameter(_load("int8_sim").int8_head_weight(model.lm_head.weight),
+                                                      requires_grad=False)
     embeds, positions, delta = image_prompt_inputs(model, raw, ids, feats, grids)
     eos = tc.eos_token_id if isinstance(tc.eos_token_id, list) else [tc.eos_token_id]
     t1 = time.time()
@@ -1690,8 +1762,10 @@ def cmd_image(a) -> None:
               + "  ".join(f"{tok.decode([i])!r} {v:.2f}" for v, i in zip(top.values.tolist(), top.indices.tolist())))
     print(f"answer: {tok.decode(tokens)!r}")
     with open(a.out, "w", encoding="utf-8") as f:
-        json.dump({"images": a.image, "question": a.question, "dtype": a.dtype, "grids": grids.tolist(),
-                   "prompt_ids": len(ids), "answer": tok.decode(tokens), "steps": steps}, f, indent=1)
+        json.dump({"images": a.image, "question": a.question, "dtype": a.dtype, "lm_head": a.lm_head, "hc": a.hc,
+                   "grids": grids.tolist(),
+                   "prompt_ids": len(ids), "ids": ids, "positions": positions[:, 0].tolist(), "rope_delta": delta,
+                   "answer": tok.decode(tokens), "steps": steps}, f)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -2168,6 +2242,9 @@ def build_parser() -> argparse.ArgumentParser:
     im.add_argument("--tokenizer", help="tokenizer.json (default: the snapshot's)")
     im.add_argument("--min-pixels", type=int, default=65536, help="the processor's limits as b70-serve runs them")
     im.add_argument("--max-pixels", type=int, default=4194304)
+    im.add_argument("--lm-head", choices=["bf16", "int8"], default="bf16", help="int8-aware fp32 reference head")
+    im.add_argument("--hc", choices=["bf16", "int8"], default="bf16",
+                    help="the hyper-connection mixers as the checkpoint's bf16 or the engine's int8 g32 (fp32 only)")
     f = sub.add_parser("facts")
     f.add_argument("snapshot")
     f.add_argument("--qwen38-tokenizer")

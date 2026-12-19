@@ -197,6 +197,10 @@ struct EngineIface {
   // EngineAdapter. Defaults throw, so an engine without them runs with the cache off only.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   virtual uint32_t block() { return 2048; }                  // runtime::Engine::kBlock
+  // the positions a prompt-pass snapshot is restored at to continue with a prefill: multiples of it
+  // (runtime::kRestoreGrid: the linear attention's sub-chunk), so the rest of the prompt is computed as a cold run
+  // computes it. 1 (the default): every position, an engine whose prompt pass computes each row alone.
+  virtual uint32_t restore_grid() { return 1; }
   virtual size_t state_bytes() { return unsupported<size_t>(); }
   virtual size_t kv_bytes(uint32_t) { return unsupported<size_t>(); }
   // the KV cache's form (0 = bf16, 1 = int8), which keys the prefix cache.
@@ -264,8 +268,8 @@ struct EngineIface {
   //      now); the proposer answers d_1 .. d_k (k <= verify_k(), possibly 0) continuing x;
   //   2. it verifies them at M = k + 1 rows (the engine may verify fewer, near max_len; k = 0
   //      is one plain step) and keeps the longest acceptable prefix d_1 .. d_j - greedy: the
-  //      target's argmax equals the draft; sampled: server::accept_point_mass (the proposal is
-  //      a point mass, lossless);
+  //      target's argmax equals the draft; sampled: server::accept_sampled (the target's own
+  //      draws at the rows: the ids plain steps draw there);
   //   3. it returns x, d_1 .. d_j (1 .. k + 1 ids); pos() counts all of them, and
   //      truncate_to() shortens the run exactly as after step_many().
   using Proposer = std::function<std::vector<uint32_t>(uint32_t pending)>;
@@ -280,7 +284,7 @@ struct EngineIface {
   // drafter's window (the positions its ring holds back from the pending one). step_drafts_or_many(s, k, propose) runs
   // one iteration: it calls propose(x) exactly once, with x the pending id, and then
   //   - drafts d_1 .. d_m (m <= mtp_k()): verified exactly as step_drafts() verifies them (greedy: argmax; sampled:
-  //     accept_point_mass), the drafter's draft pass skipped - its projection of the committed rows still runs, so its
+  //     accept_sampled), the drafter's draft pass skipped - its projection of the committed rows still runs, so its
   //     ring is the one a DFlash iteration would leave;
   //   - no drafts: step_many(s, k) - one DFlash iteration at k (k = 0: one plain step).
   // It returns x and the kept drafts; truncate_to() shortens the run as after step_many().

@@ -21,11 +21,17 @@ namespace cli {
 // it - on its first card - and the others plan the text alone.
 inline size_t tower_bytes_on(uint32_t i, size_t vision_bytes) { return i == 0 ? vision_bytes : 0; }
 
+// Whether b70-serve's engines bind the M-RoPE builds (loader::LoadedModel::mrope, Qwen4ExpDesc::mrope): only with a
+// tower loaded. `vision_dir`: the checkpoint whose tower runs, empty without --vision (its default, off) - the plain
+// builds then, whose kernels read no rope shift from the control block (runtime::Control::rope_shift).
+inline bool mrope_builds(const std::string& vision_dir) { return !vision_dir.empty(); }
+
 struct TpPairPlan {
   uint32_t len = 0;              // the engine's max_len: one request's context, or the pool's positions
   runtime::PoolShape pool;       // --max-num-seqs above 1: the requests' KV page pool over both cards (pages 0: one)
   runtime::PrefillPath path;     // the prompt pass at the chunk cap the engine runs
   std::array<size_t, 2> dev{};   // what each card's plan fits: card 0's memory less the vision tower
+  std::array<size_t, 2> spare{};   // what each card's plan leaves free there: the prompt pass's resident slabs
 };
 
 // `card`: a card's descriptor (both alike); `weights`: each card's loaded slice without the RoPE table;
@@ -84,6 +90,12 @@ inline TpPairPlan served_tp_pair(const model::ModelDesc& card, model::TpCrossing
                                  " - --max-len auto gives the largest that fits" +
                                  (r == 0 && vision_bytes != 0 ? "." + tower_note(vision_bytes) : ""));
     }
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    const runtime::MemoryPlan p =
+        t.pool.pages != 0 ? runtime::tp_plan_pool(card, crossing, t.pool, weights[r], kv, t.path, mtp, drafter)
+                          : runtime::tp_card_plan(card, crossing, t.len, weights[r], kv, t.path, mtp, drafter);
+    t.spare[r] = p.total() + reserve < t.dev[r] ? t.dev[r] - p.total() - reserve : 0;
   }
   return t;
 }

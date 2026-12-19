@@ -5,6 +5,8 @@
 //
 //   56 x 90 = 5,040 patches     a 1,440 x 900 screenshot
 //   68 x 120 = 8,160 patches    1,920 x 1,080
+//   128 x 128 = 16,384 patches  the largest image at the default --vision-max-pixels (4,194,304): a surface 16,384
+//                               rows high, the most the tower launches
 //   8 x 12 = 96, 44 x 10 = 440  the oracle's small and tall cases
 //   1,004 + 108 + 4             three frames in one buffer: lengths that are no multiple of a tile or a row block,
 //                               and frames that do not start at row 0
@@ -31,8 +33,8 @@
 //      heads 3 and 12 of the big ones.
 //   3. determinism: a second run is bitwise the first.
 //
-// Prints the device time of one layer's attention for each of the two kernels on the 5,040 and 8,160 frames (the tower
-// runs it 27 times an image). Exit 77 (SKIP) without a card.
+// Prints the device time of one layer's attention for each of the two kernels on the 5,040, 8,160 and 16,384 frames
+// (the tower runs it 27 times an image). Exit 77 (SKIP) without a card.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -175,6 +177,7 @@ int main() {
                                    {"1004 + 108 + 4", 72, {1004, 108, 4}, false},
                                    {"56 x 90", 72, {5040}, true},
                                    {"68 x 120", 72, {8160}, true},
+                                   {"128 x 128", 72, {16384}, true},
                                    {"Inkling 8 tokens", 64, {33}, false},
                                    {"Inkling 18 tokens", 64, {73}, false},
                                    {"Inkling 80 tokens", 64, {321}, false},

@@ -16,10 +16,14 @@
 // ids. The block hook is set in every run, so every run's chunks end at the same block ends.
 //   on one card:
 //     0. state_bytes() / kv_bytes(n) are runtime::qwen4exp::state_snapshot_bytes / kv_snapshot_bytes;
-//     a. restores at the BLOCK ENDS 2048 and 4096 (the hook's own saves during the cold prefill): reset, load_kv(0,
-//        at) + load_state(at), prefill the tail, 32 greedy ids - the ids, the last logits, routes, selections, every
-//        layer's persistent bytes (KV, compressed keys, tail rings, GDN states and conv rings, the PLE rings) and the
-//        PLE ids BITWISE the cold run's (qwen4exp_rig::read_state);
+//     a. restores at the BLOCK ENDS 2048 and 4096 and at the GRID POINT 4992 (the last multiple of 64 below kN; the
+//        hook's own saves during the cold prefill): reset, load_kv(0, at) + load_state(at), prefill the tail, 32
+//        greedy ids - the ids, the last logits, routes, selections, every layer's persistent bytes (KV, compressed
+//        keys, tail rings, GDN states and conv rings, the PLE rings) and the PLE ids BITWISE the cold run's
+//        (qwen4exp_rig::read_state);
+//     e. a restore at a SHORTER PROMPT's grid point (b70-serve's prompt hit: a prompt of 3000 ids, its hook's save at
+//        2944) and the tail prefilled from there - the 64-position sub-chunks of the tail fall as in the cold run, which
+//        ran [2048, 4096) as one chunk: bitwise the cold run's;
 //     b. restores at the REQUEST ENDS 2049, 2050, 2051 (the QSA cut), 2052 and 5000: a session that prefilled [0, at),
 //        saved there and prefilled the rest, against a reset + restore + the same tail prefill - bitwise (against ONE
 //        cold prefill of the whole prompt a split off the 64-row grid differs where GDN WY sub-chunks move, plan
@@ -39,6 +43,7 @@
 #include "check.h"
 #include "contract_death.h"
 #include "qwen4exp_rig.h"
+#include "runtime/prefill_chunks.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace {
@@ -178,14 +183,32 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
   e.set_block_hook([&](uint32_t end, bool) { at_hook[end] = save(e); });
   e.reset();
   e.prefill(prompt);
-  CHECK(at_hook.count(4096) && at_hook.count(kN) && at_hook.count(2048));
+  CHECK(at_hook.count(4096) && at_hook.count(kN) && at_hook.count(2048) && at_hook.count(uint32_t(runtime::prefill_grid_point(kN))));
   const Out cold = finish(e);
   const std::map<uint32_t, Saved> cold_saves = at_hook;   // b / c below re-save at 2048 / 4096 from other chunkings
-  for (uint32_t at : {2048u, 4096u}) {
+  for (uint32_t at : {2048u, 4096u, uint32_t(runtime::prefill_grid_point(kN))}) {
     e.reset();
     restore(e, at_hook.at(at), at);
     e.prefill(slice(prompt, at, kN));
-    ok = report("a. restore at the block end " + std::to_string(at), finish(e), cold) && ok;
+    ok = report(std::string(at % 2048 ? "a. restore at the grid point " : "a. restore at the block end ") +
+                    std::to_string(at),
+                finish(e), cold) && ok;
+  }
+
+  // e. a shorter prompt's grid point: its prompt pass (hooked, as b70-serve's) saves there; the whole prompt's tail
+  //    prefilled from it is the cold run's.
+  {
+    constexpr uint32_t kShort = 3000;
+    const uint32_t kAt = uint32_t(runtime::prefill_grid_point(kShort));
+    at_hook.clear();
+    e.reset();
+    e.prefill(slice(prompt, 0, kShort));
+    CHECK(at_hook.count(kAt));
+    e.reset();
+    restore(e, at_hook.at(kAt), kAt);
+    e.prefill(slice(prompt, kAt, kN));
+    ok = report("e. restore at a " + std::to_string(kShort) + "-id prompt's grid point " + std::to_string(kAt),
+                finish(e), cold) && ok;
   }
 
   // b / c. request ends: the uncached session (prefill to `at`, save, prefill the rest) against a restore.

@@ -645,7 +645,7 @@ void Qwen4ExpEngine::ingest(const std::vector<uint32_t>& ids) {
   }
 }
 
-std::vector<uint32_t> Qwen4ExpEngine::generate(uint32_t n, const std::function<void(uint32_t)>& on_token) {
+std::vector<uint32_t> Qwen4ExpEngine::generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   st().ctl->n_active = 1;
@@ -660,7 +660,7 @@ std::vector<uint32_t> Qwen4ExpEngine::generate(uint32_t n, const std::function<v
       step_once();
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;
@@ -757,11 +757,6 @@ std::vector<uint32_t> Qwen4ExpEngine::read_routes() {
   return v;
 }
 
-std::pair<uint32_t, uint32_t> Qwen4ExpEngine::read_verify_misses() {
-  const std::vector<uint32_t> routes = read_verify_routes();
-  return verify_misses(st().imm, model_.parts[0], model_.desc, routes, q().last_verify_m);
-}
-
 uint32_t Qwen4ExpEngine::read_step_misses() {
   const std::vector<uint32_t> routes = read_routes();
   return step_misses(st().imm, model_.parts[0], model_.desc, routes);
@@ -834,16 +829,6 @@ std::vector<uint16_t> Qwen4ExpEngine::read_kv(uint32_t layer, uint32_t first, ui
   std::vector<uint16_t> out(size_t(count) * kv_row_bytes(d) / 2);
   read_positions(v ? s.buffers.v_layer(layer) : s.buffers.k_layer(layer), kv_row_bytes(d), kKvPage, first, count,
                  out.data());
-  return out;
-}
-
-std::vector<uint16_t> Qwen4ExpEngine::read_idx_keys(uint32_t layer, uint32_t first_block, uint32_t count) {
-  const model::Qwen4ExpDesc& d = model_.desc;
-  if (layer >= d.layers || !d.is_qsa(layer)) throw std::out_of_range("read_idx_keys: layer " + std::to_string(layer));
-  if (size_t(first_block) + count > max_len_ / d.idx_compress) throw std::out_of_range("read_idx_keys: past max_len");
-  std::vector<uint16_t> out(size_t(count) * idx_key_slot_bytes(d) / 2);   // the packed-key slots
-  read_positions(st().buffers.idx_keys_layer(layer), idx_key_slot_bytes(d), kKvPage / d.idx_compress,
-                 first_block, count, out.data());
   return out;
 }
 
@@ -939,6 +924,12 @@ size_t Qwen4ExpEngine::state_bytes() const {
 }
 size_t Qwen4ExpEngine::kv_bytes(uint32_t n_pos) const { return kv_snapshot_bytes(model_.desc, 0, n_pos, mtp()); }
 
+void Qwen4ExpEngine::snap_view(bool on) {
+  if (on && q().snap_at == 0)
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::snap_view: the last pass took no snapshot inside a run");
+  q().snap_view = on;
+}
+
 void Qwen4ExpEngine::save_state(void* host) {
   const std::shared_lock running = snap_lock();   // not under another request's prefill
   settle_all("save_state");
@@ -946,9 +937,12 @@ void Qwen4ExpEngine::save_state(void* host) {
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::save_state: a verify is pending its commit");
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
-  if (pf_shadow_) {   // a hook beside the prefill's next chunks: the image copied at the hook's point
-    const uint8_t* sh = pf_shadow_;
-    for (const SnapRun& r : state_runs(model_.desc, model_.placement, pos(), mtp())) {
+  // a hook beside the prefill's next chunks, or a pass's point inside a run (snap_view): the image copied there
+  const uint8_t* const shadow = pf_shadow_ ? pf_shadow_ : q().snap_view ? q().snap_sh->as<uint8_t>() : nullptr;
+  if (shadow) {
+    const uint32_t at = pf_shadow_ ? pos() : q().snap_at;
+    const uint8_t* sh = shadow;
+    for (const SnapRun& r : state_runs(model_.desc, model_.placement, at, mtp())) {
       if (r.pad || r.zero) {
         std::memset(h, 0, r.bytes);
         if (r.zero && r.tensor == SnapTensor::PleIds) std::memcpy(h, &eos, 4);
@@ -962,8 +956,8 @@ void Qwen4ExpEngine::save_state(void* host) {
     std::array<std::thread, kShadowThreads - 1> t;
     const auto share = [&](uint32_t i) {
       auto* hh = static_cast<uint8_t*>(host);
-      const uint8_t* s0 = pf_shadow_;
-      for (const SnapRun& r : state_runs(model_.desc, model_.placement, pos(), mtp())) {
+      const uint8_t* s0 = shadow;
+      for (const SnapRun& r : state_runs(model_.desc, model_.placement, at, mtp())) {
         if (!r.pad && !r.zero) {
           const size_t a = r.bytes * i / kShadowThreads, b = r.bytes * (i + 1) / kShadowThreads;
           std::memcpy(hh + a, s0 + a, b - a);
@@ -1290,8 +1284,8 @@ void Qwen4ExpEngine::draft_tap_rows(const std::vector<DraftRun>& runs) {
   }
 }
 
-void Qwen4ExpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
-                           const std::function<bool(uint32_t, float)>& more) {
+void Qwen4ExpEngine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick,
+                           std::optional<std::function_ref<bool(uint32_t, float)>> more) {
   require_mtp("draft");
   if (q().broken) throw std::runtime_error("prefill: a chunk failed earlier in this session; reset() first");
   const uint32_t p = pos();
@@ -1314,7 +1308,7 @@ void Qwen4ExpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& 
     L.fence.wait();
     uint32_t d = h->out_token[0];
     if (pick) {
-      d = pick(i);
+      d = (*pick)(i);
       if (d >= model_.desc.vocab)
         throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::draft: picked id " + std::to_string(d) +
                                  " is outside the vocabulary");
@@ -1326,7 +1320,7 @@ void Qwen4ExpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& 
     if (more) {   // the head's probability at its argmax, 1 / sum exp(l - max) (draft_prob.cl)
       float norm;
       std::memcpy(&norm, &h->draft_stat[1], 4);
-      if (!more(i, 1.0f / norm)) break;
+      if (!(*more)(i, 1.0f / norm)) break;
     }
   }
 }
@@ -1754,7 +1748,7 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
 }
 
 void Qwen4ExpEngine::draft_rows(const std::vector<Run>& runs,
-                                const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick) {
+                                std::function_ref<uint32_t(size_t, uint32_t, uint32_t)> pick) {
   const std::string who = "runtime::qwen4exp::Qwen4ExpEngine::draft_rows: ";
   if (runs.empty() || runs.size() > kMaxDraftRows)
     throw std::invalid_argument(who + std::to_string(runs.size()) + " requests, 1.." + std::to_string(kMaxDraftRows));
@@ -2092,16 +2086,6 @@ std::vector<float> Qwen4ExpEngine::read_gdn_state(uint32_t layer) {
   std::vector<float> v(gdn_state_bytes_per_layer(d) / 4);
   s.imm.copy(v.data(), s.buffers.gdn_state_layer(layer), v.size() * 4);
   return v;
-}
-
-std::vector<uint32_t> Qwen4ExpEngine::read_draft_selection() {
-  require_mtp("read_draft_selection");
-  std::vector<uint32_t> row(kListRow);
-  st().imm.copy(row.data(), q().mtp->list.ptr(), size_t(kListRow) * 4);
-  const uint32_t c = std::min(row[kCountWord], kListMax);
-  std::vector<uint32_t> out(row.begin(), row.begin() + c);
-  out.push_back(row[kCountWord]);
-  return out;
 }
 
 std::vector<uint32_t> Qwen4ExpEngine::read_draft_routes(uint32_t i) {

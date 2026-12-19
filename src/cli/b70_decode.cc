@@ -132,26 +132,27 @@ struct Flags {
   [[=Help("L", "KV cache and RoPE capacity. The default is auto for Inkling and 16384 for other\n"
                "models. Auto finds the largest length that fits.")]]
   Arg<std::string> max_len{"16384"};
-  [[=Help("P", "auto: one card when the model and the context fit it, else tp; 1;\n"
+  [[=Help("P", "auto: one card when the model and the context fit it, else tp\n"
+               "(Qwen3.8-Flash-Next: tp, two cards only); 1;\n"
                "tp: tensor parallel, every layer split over two cards\n"
                "(--prefill and --spec mtp / auto run on both cards).")]]
-  std::string parallel = "auto";
-  [[=Help("N|auto", "Qwen3.8-Flash-Next: load only the first N layers\n"
-                    "(development mode; Flash-Next also takes auto). Flash-Next without it loads whole: the\n"
-                    "experts that do not fit the cards are read from pinned host memory.")]]
+  cli::Parallel parallel = cli::Parallel::Auto;
+  [[=Help("N", "Qwen3.8-Flash-Next: load only the first N layers (development mode, tp).\n"
+               "Without it the whole model loads on two cards: the experts that do not fit\n"
+               "them are read from pinned host memory.")]]
   Arg<std::string> layers;   // Qwen3.8-Flash-Next
-  [[=Help("auto|gpu|cpu", "how experts held in host RAM are served: auto picks per step from a\n"
-                          "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
-                          "computes them on the CPU.")]]
-  std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
-  [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
-                          "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
-                          "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
-                          "output), auto: ram when host memory holds it, else ssd.")]]
-  Arg<std::string> n_gram_location{"ssd"};
-  [[=Hidden{}]] Arg<std::string> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout, tp or one\n"
-                 "card / pp). The first load writes them; a later load of the same checkpoint and layout reads\n"
+  [[=Help("", "how experts held in host RAM are served: auto picks per step from a\n"
+              "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
+              "computes them on the CPU.")]]
+  runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
+  [[=Help("", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
+              "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
+              "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
+              "output), auto: ram when host memory holds it, else ssd.")]]
+  Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
+  [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
+  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout). The\n"
+                 "first load writes them; a later load of the same checkpoint and layout reads\n"
                  "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
   std::string weights_cache;
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
@@ -178,24 +179,24 @@ struct Flags {
   bool profile = false;
   [[=Help("N", "--profile: instrumented steps.")]] Arg<uint32_t> steps{32};
   [[=Help("R", "--profile: R sessions over one ingest, a per-family mean +/- spread table.")]] Arg<uint32_t> repeats{1};
-  [[=Help("FILE", "Inkling (one card), Qwen3.8-Flash-Next or Qwen4-35B-A3B (one card or pp),\n"
+  [[=Help("FILE", "Inkling or Qwen4-35B-A3B (one card),\n"
                   "with --ids and --n: a plain greedy run that writes FILE\n"
                   "(<corpus>__<label>.taps.safetensors): every position's DFlash 2 drafter taps\n"
                   "(the prompt's last 2048 and each generated one), the head's top 64 logits and\n"
                   "their log-sum-exp - the input of an offline drafter acceptance measurement.\n"
-                  "Qwen3.8-Flash-Next and Qwen4-35B-A3B: --ids and --dump-taps take\n"
+                  "Qwen4-35B-A3B: --ids and --dump-taps take\n"
                   "comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
   [[=Section("\nstill being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
-  [[=Help("l0|l0-int8",
+  [[=Help("",
           "--prefill-length / --prefill: bf16, or int8 - every prompt linear, the context (it\n"
           "turns on --kv-cache int8) and the attention scores: 40-47 % faster prompts than bf16\n"
           "on Qwen3.8-27B; the most likely next token differs at 3 of 585 positions, 0 of 12\n"
           "long exact-copy tool calls changed.",
           "l0")]]
-  Arg<std::string> prefill_backend;
+  Arg<runtime::PrefillBackend> prefill_backend;
 };
 
 void usage() {
@@ -871,9 +872,7 @@ int run_inkling(const std::string& path, const Flags& f) {
     throw std::runtime_error("Use --ids for a prompt or --bench --prefill-length to time the prompt pass");
   if ((f.prefill_chunk.given || f.prefill_backend.given) && !prompt_pass)
     throw std::runtime_error("Prompt options require --ids or --bench --prefill-length");
-  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
-  if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
-    throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
+  const runtime::PrefillBackend backend = f.prefill_backend.value;
   const bool int8_pass = backend == runtime::PrefillBackend::L0Int8;
   const uint32_t asked_chunk = cli::prefill_chunk_asked(f.prefill_chunk);
   const uint32_t chunk = asked_chunk ? asked_chunk : runtime::inkling2::kPrefillRows;
@@ -885,7 +884,8 @@ int run_inkling(const std::string& path, const Flags& f) {
     throw std::runtime_error("--prefill-length 0 would prefill nothing");
   const uint32_t depth = f.prefill_length.given ? *std::max_element(lens.begin(), lens.end()) : f.depth.value;
   uint32_t planned_chunk = prompt_pass || f.profile ? chunk : 0;   // --profile ingests by the prompt pass
-  if (f.layers.given || (f.parallel != "auto" && f.parallel != "1" && f.parallel != "tp"))
+  if (f.layers.given ||
+      (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One && f.parallel != cli::Parallel::Tp))
     throw std::runtime_error("Inkling decode runs on one card or --parallel tp");
   // The int8 prompt pass runs on the int8 cache (its scores read the int8 keys), as on a dense model.
   const auto kv_flag = f.kv_cache.empty() ? runtime::KvCache::Bf16 : cli::parse_kv_cache_arg(f.kv_cache);
@@ -902,7 +902,7 @@ int run_inkling(const std::string& path, const Flags& f) {
     throw std::runtime_error("Inkling requires a positive generation length and --spec-max from 1 to 7");
   if (f.profile && f.repeats.value == 0) throw std::runtime_error("Inkling --repeats must be positive");
 
-  if (!f.dump_taps.empty() && (f.ids.empty() || f.bench || f.parallel == "tp" || f.spec_max.given ||
+  if (!f.dump_taps.empty() && (f.ids.empty() || f.bench || f.parallel == cli::Parallel::Tp || f.spec_max.given ||
                                spec == "dflash"))
     throw std::runtime_error("--dump-taps takes --ids and --n on one card");
   const loader::Inkling2Checkpoint checkpoint(path, spec == "dflash" ? f.draft_model.value : "");
@@ -941,8 +941,8 @@ int run_inkling(const std::string& path, const Flags& f) {
                card - reserve;
   };
   // --parallel auto: one card when the asked context fits it, else tp.
-  const bool tp = f.parallel == "tp" ||
-                  (f.parallel == "auto" && !length.is_auto && !one_card_fits() && hw.cards >= 2);
+  const bool tp = f.parallel == cli::Parallel::Tp ||
+                  (f.parallel == cli::Parallel::Auto && !length.is_auto && !one_card_fits() && hw.cards >= 2);
   if (tp) cli::require_two_devices_for_tp(hw.cards);
   std::optional<l0::Context> ctx1;
   if (tp) ctx1.emplace(ctx, 1);
@@ -1187,15 +1187,15 @@ int run(int argc, char** argv) {
     return cli::inkling2::plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
                                f.spec.given ? f.spec.value : "auto",
                                !f.kv_cache.empty() && cli::parse_kv_cache_arg(f.kv_cache) == runtime::KvCache::Int8,
-                               f.parallel == "tp");
+                               f.parallel == cli::Parallel::Tp);
   }
-  const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
-  if (f.host_experts != "auto" && !cli::qwen4exp::is_qwen4exp(path))
-    throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
+  const auto host_experts = f.host_experts;
+  if (host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive && !cli::qwen4exp::is_qwen4exp(path))
+    throw std::runtime_error(cli::qwen4exp::host_experts_refusal(common::enum_name(host_experts)));
   const auto& n_gram = cli::qwen4exp::n_gram_location(f.n_gram_location, f.ple_table);
-  const auto ple_table = cli::qwen4exp::ple_table_mode(n_gram.value);
+  const auto ple_table = n_gram.value;
   if (n_gram.given && !cli::qwen4exp::is_qwen4exp(path))
-    throw std::runtime_error(cli::qwen4exp::ple_table_refusal(n_gram.value));
+    throw std::runtime_error(cli::qwen4exp::ple_table_refusal(common::enum_name(ple_table)));
   if (!f.weights_cache.empty() && !cli::qwen4exp::is_qwen4exp(path))   // the others load in 10-20 s, little of it repack
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
@@ -1223,7 +1223,6 @@ int run(int argc, char** argv) {
   const bool have_depth = f.depth.given, have_tg = f.tg.given, have_steps = f.steps.given,
              have_repeats = f.repeats.given;
   const bool have_prefill_len = f.prefill_length.given, have_pp_chunk = f.prefill_chunk.given;
-  const std::string pp_backend_arg = f.prefill_backend.value;
   const bool have_pp_backend = f.prefill_backend.given;
   const std::string spec_arg = cli::parse_spec(f.spec.value);
   const bool have_spec = f.spec.given;
@@ -1233,8 +1232,7 @@ int run(int argc, char** argv) {
   dflash.model = f.draft_model.value;
   dflash.have_model = f.draft_model.given;
   runtime::KvCache kv_cache = f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
-  cli::PipelineArgs pipe;
-  cli::parse_parallel(f.parallel, pipe);
+  cli::PipelineArgs pipe{.mode = f.parallel};
   const bool have_layers = f.layers.given;
   const bool layers_auto = have_layers && f.layers.value == "auto";   // Qwen3.8-Flash-Next's planner N
   const uint32_t layers = have_layers && !layers_auto ? cli::flags::parse_u32("--layers", f.layers.value) : 0;
@@ -1310,10 +1308,7 @@ int run(int argc, char** argv) {
   if (have_pp_backend && !have_prefill_len && !prefill)
     throw std::runtime_error("--prefill-backend belongs to --prefill-length and --prefill; the"
                              " decode path has no GEMM backend");
-  runtime::PrefillBackend pp_backend{};
-  if (have_pp_backend && !runtime::parse_prefill_backend(pp_backend_arg, pp_backend))
-    throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" +
-                             pp_backend_arg + "'");
+  const runtime::PrefillBackend pp_backend = f.prefill_backend.value;
   // l0-int8 on a dense model runs on the int8 context (the KV cache), turned on here.
   const bool int8_dense = have_pp_backend && pp_backend == runtime::PrefillBackend::L0Int8 &&
                           cli::int8_context_model(path);
@@ -1342,7 +1337,8 @@ int run(int argc, char** argv) {
   if (dflash.on) dflash.max_k = spec.max_k;
   dflash.have_max = have_spec_max;
   cli::dflash::check_flags(dflash);
-  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine (one card) or Qwen4ExpTpEngine -
+  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpTpEngine (two cards only), the Qwen4
+  // family Qwen4ExpEngine (one card) too -
   // dispatched here, before the Qwen engine's parallel and kv-cache rules (its own refusals,
   // cli/qwen4exp_decode.h: l0-int8 beside int8 KV, --spec mtp, the whole
   // model without --layers). A path that does not resolve is not this family - the flows below report it.
@@ -1369,7 +1365,7 @@ int run(int argc, char** argv) {
     qa.prefill = prefill || !f.dump_taps.empty();   // --ids through Qwen4ExpEngine::prefill
     qa.dump_taps = f.dump_taps;
     qa.host_experts = host_experts;
-    qa.host_experts_given = f.host_experts != "auto";
+    qa.host_experts_given = host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive;
     qa.ple_table = ple_table;
     qa.weights_cache = f.weights_cache;
     qa.pp = have_prefill_len;       // --prefill-length N already set depth = N above
@@ -1439,7 +1435,7 @@ int run(int argc, char** argv) {
   // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
   // tensor parallel (cli::fits_one_card, from the checkpoint's descriptor before the load).
   if (pipe.mode == cli::Parallel::Auto &&
-      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve)) {
+      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve, 0)) {
     std::print(stderr, "parallel: auto -> tp (the model and the context do not fit one card)\n");
     if (hw.cards < 2)
       throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "

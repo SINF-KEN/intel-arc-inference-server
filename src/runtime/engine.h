@@ -264,7 +264,7 @@ class Engine {
   // the control block: two back-to-back generate() calls are one continuous
   // stream.
   std::vector<uint32_t> generate(uint32_t n,
-                                 const std::function<void(uint32_t)>& on_token = {});
+                                 std::optional<std::function_ref<void(uint32_t)>> on_token = {});
 
   // Over the last generate() call, wall clock around the whole loop (callback
   // included). 0 before the first call.
@@ -315,8 +315,8 @@ class Engine {
   // `more` (the serial server's per-step K): called after draft list i with the device idle and the
   // head's probability for draft i (its softmax at the drafted id, draft_prob.cl); false stops drafting there, so
   // draft_ids() may hold fewer than k. Needs draft_probs().
-  void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
-             const std::function<bool(uint32_t i, float p)>& more = {});
+  void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t i)>> pick = {},
+             std::optional<std::function_ref<bool(uint32_t i, float p)>> more = {});
   // the selected slot has the draft lists with the probability (one-slot engines with the head).
   bool draft_probs() const;
   const std::vector<uint32_t>& draft_ids() const { return seq().draft_ids; }
@@ -544,7 +544,7 @@ class Engine {
   // return replaces the row's argmax as d_{i+1} (draft()'s `pick`).
   static constexpr uint32_t kMaxDraftRows = 4;
   void draft_rows(const std::vector<Run>& runs,
-                  const std::function<uint32_t(size_t r, uint32_t i, uint32_t argmax)>& pick = {});
+                  std::optional<std::function_ref<uint32_t(size_t r, uint32_t i, uint32_t argmax)>> pick = {});
   const uint32_t* rows_ids() const            // [rows] the argmax of every row, run order
     pre(slots() >= 2);
   const float* rows_logits_device() const;     // [rows][kVocab] fp32, device memory (verify_logits_device()'s)

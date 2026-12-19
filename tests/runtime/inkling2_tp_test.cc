@@ -3,11 +3,12 @@
 // The prompt (synthetic ids, then PROMPT's) in 2,048-row chunks, two in flight with the all-reduces on the copy engine,
 // against the same ids one chunk a prefill call (one chunk in flight): every cache and history on both cards, the
 // head's logits and first id; the tensors both cards hold whole equal between the cards after the prompt, after
-// plain steps and after drafted steps; then the prompt with the prefix cache's hook (each mid-prompt block end from
-// the cards' shadows while the next chunks run), and from each stored block end a restore that prefills the rest:
+// plain steps and after drafted steps; then the prompt with the prefix cache's hook (each mid-prompt block end and the
+// grid point - the last multiple of 64 - from the cards' shadows while the next chunks run), and from each stored
+// point a restore that prefills the rest:
 // every cache and history but the rings (a restore brings back their window's rows only) and the logits equal the
 // uncached run; from the prompt-end snapshot (a repeated prompt, nothing prefilled) the plain ids equal the cold
-// run's. Ids against one card are the f32 judge's (inkling2_decode_test ... tp). kv8: the int8 cache; int8: the int8
+// run's; the prompt cut off the 64-grid in two calls: the logits and first id of one call. Ids against one card are the f32 judge's (inkling2_decode_test ... tp). kv8: the int8 cache; int8: the int8
 // prompt pass on it. Two cards; skipped (77) with one.
 #include <algorithm>
 #include <bit>
@@ -148,15 +149,15 @@ int main(int argc, char** argv) {
   while (agree < kPlain && plain[agree] == drafted[agree]) ++agree;
   std::printf("drafted ids agree with plain ids for the first %u of %u\n", agree, kPlain);
 
-  // The prefix cache: each mid-prompt block end stored from the shadows, then restored and the rest prefilled.
+  // The prefix cache: each mid-prompt snapshot point (the block ends and the prompt's last multiple of 64) stored
+  // from the shadows, then restored and the rest prefilled.
   struct Stored {
     uint32_t end;
     std::vector<std::byte> state, kv;
   };
   std::vector<Stored> stored;
   tp.reset();
-  tp.set_block_hook([&](uint32_t end, bool block_end) {
-    if (!block_end && end != prompt.size()) return;
+  tp.set_block_hook([&](uint32_t end, bool) {
     auto& s = stored.emplace_back(Stored{end, std::vector<std::byte>(tp.state_bytes()), {}});
     tp.save_state(s.state.data());
     s.kv.resize(tp.kv_bytes(end));
@@ -183,6 +184,16 @@ int main(int argc, char** argv) {
     CHECK_EQ(tp.prefill({prompt.data() + s.end, prompt.size() - s.end}, kChunk), first);
     const auto label = "restored at " + std::to_string(s.end) + ", the rest prefilled";
     same(overlapped, state(tp), top, logits(tp), label.c_str(), false);
+  }
+  // a cut off the 64-grid: Inkling has no linear attention, so its prompt pass gives the same bytes wherever it is cut
+  for (const size_t x : {prompt.size() / 64 * 64 - 13, prompt.size() / 64 * 64 - 77}) {
+    tp.reset();
+    (void)tp.prefill({prompt.data(), x}, kChunk);
+    const uint32_t c = tp.prefill({prompt.data() + x, prompt.size() - x}, kChunk);
+    const bool off = c == first && logits(tp) == top;
+    std::printf("cut at %zu (off the grid), the rest prefilled: first id %u / %u, logits %s\n", x, first, c,
+                off ? "bitwise" : "DIFFER");
+    CHECK(off);
   }
   std::printf("inkling2_tp_test: PASS\n");
 }

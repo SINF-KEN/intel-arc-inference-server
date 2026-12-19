@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "common/bf16.h"
+#include "common/enum_reflect.h"
 #include "common/json.h"
 #include "common/parallel_for.h"
 #include "common/repack.h"
@@ -262,18 +263,7 @@ void bake_small(const model::SmallTensor& t, const uint8_t* src, uint8_t* dst, W
 }
 
 const char* id_name(model::LinearId id) {
-  switch (id) {
-    case model::LinearId::QkvZ: return "QkvZ";
-    case model::LinearId::AB: return "AB";
-    case model::LinearId::OutProj: return "OutProj";
-    case model::LinearId::GateUp: return "GateUp";
-    case model::LinearId::Down: return "Down";
-    case model::LinearId::Qkv: return "Qkv";
-    case model::LinearId::OProj: return "OProj";
-    case model::LinearId::LmHead: return "LmHead";
-    case model::LinearId::kCount: break;   // the table size, not a linear
-  }
-  return "?";
+  return id == model::LinearId::kCount ? "?" : common::enum_name(id);   // kCount: the table size, not a linear
 }
 
 // Host staging, allocated once and reused, and sized from the linears this

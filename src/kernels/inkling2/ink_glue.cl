@@ -36,11 +36,39 @@
 #if H % WG != 0
 #error "ink_glue: a row is whole work-group steps"
 #endif
-#if INK_PREFILL
+// INK_QUANT 1 (the prompt glue's `_Q` builds: the int8 prompt pass's operands from fp32): the norms whose rows feed
+// int8 linears - ink_depth_mix_norm, ink_norm without a message, ink_post_mix_norm, ink_prefill_controller - also
+// rotate (D_K, H_256 / 16: ink_int8.cl's R_K) and quantise each row from its fp32 value, with no bf16 rounding before
+// the rotation (prefill/pf_rotq.h; tests/kernels/rotq_ref.h is the reference). Two more arguments, last: xq int8 and
+// xs, indexed by the row as the kernel's bf16 output is; one scale a row (ink_quant_rot's rule), or with INK_G64 1
+// (`_Q64`) one a 64-k group (xs [row][H / 64]: pf_moe_i8.cl INK_S4's rows). The bf16 rows are still written.
+// The row kernels run 144 lanes (WG_Q, nine sub-groups of 16): the first 128 are the bf16 form's kernel, lane for
+// lane - every sum and tree over those 128 - and leave the row's fp32 values in local memory; the last 16 walk no
+// columns and write no partial. Then sub-group b rotates and quantises the row's 256-block b.
+// ink_prefill_controller keeps its 128 lanes: `mixed` is fp32 in these builds (the mix_cat kernels write x's bf16
+// value there as fp32; the controller's x goes back unrounded), and after the rows' scales sub-group r rotates and
+// quantises row r0 + r, block after block from `mixed` (two passes with one scale a row: the maximum, then the words).
+// RQ_DUMP 1 (test builds only): one more argument, last, `dump` fp32, indexed as xq: the fp32 row the rotation starts
+// from.
+#ifndef INK_QUANT
+#define INK_QUANT 0
+#endif
+#ifndef INK_G64
+#define INK_G64 0
+#endif
+#if (INK_QUANT && (!INK_PREFILL || !INK_CONTROLLER_FUSION || H != 2304)) || (INK_G64 && !INK_QUANT)
+#error "ink_glue: INK_QUANT is the prompt glue's (INK_PREFILL, INK_CONTROLLER_FUSION) at nine 256-blocks a row; INK_G64 its 64-k group scales"
+#endif
+#if INK_QUANT
+#define ROW_LOOP(i) for (uint i = lane < WG ? lane : H; i < H; i += WG)
+#define ROW_PUT(dst, v) if (lane < WG) dst = v
+#elif INK_PREFILL
 #define ROW_LOOP(i) for (uint i = lane; i < H; i += WG)
+#define ROW_PUT(dst, v) dst = v
 #else
 #define ROW_LOOP(i) \
   __attribute__((opencl_unroll_hint)) for (uint i##_step = 0, i = lane; i##_step < H / WG; ++i##_step, i += WG)
+#define ROW_PUT(dst, v) dst = v
 #endif
 #if !INK_PREFILL
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -75,6 +103,78 @@ inline void ink_tree_sums(float* x, uint n, uint lane, __local float* scratch) {
 #define GLUE_LOAD(x) (x)
 #define GLUE_STORE(x) (x)
 #endif
+// The controllers' mixed rows: GLUE_T, or fp32 under INK_QUANT - MIX_IN the mix's x as the bf16 form passes it on.
+#if INK_QUANT
+#define MIX_T float
+#define MIX_LOAD(x) (x)
+#define MIX_STORE(x) (x)
+#define MIX_IN(x) bf16f(rne_bf16(x))
+#else
+#define MIX_T GLUE_T
+#define MIX_LOAD(x) GLUE_LOAD(x)
+#define MIX_STORE(x) GLUE_STORE(x)
+#define MIX_IN(x) GLUE_STORE(x)
+#endif
+
+#if INK_QUANT
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#include "prefill/pf_rotq.h"
+#define WG_Q 144
+#define GLUE_SG_Q __attribute__((intel_reqd_sub_group_size(16)))
+#define QS_ROW (INK_G64 ? H / 64 : 1)   /* xs words a row */
+#ifdef RQ_DUMP
+#define QUANT_ARGS , __global uchar* restrict xq, __global float* restrict xs, __global float* restrict dump
+#define DUMP_PARAM , __global float* dump
+#define DUMP_ROW(at) , dump + (at)
+#else
+#define QUANT_ARGS , __global uchar* restrict xq, __global float* restrict xs
+#define DUMP_PARAM
+#define DUMP_ROW(at)
+#endif
+// ink_int8.cl's D_K: a fixed pseudo-random sign a k (bit 15 of a Knuth multiplicative hash).
+inline float ink_sign(uint k) { return ((k * 2654435761u) >> 15) & 1u ? -1.0f : 1.0f; }
+// The sub-group's 256 values v (lane l's v[j] = element 16 j + l of block b, the fp32 value x its sign) rotated and
+// scaled: ink_int8.cl's ink_fwht256, the same butterflies in the same order.
+__attribute__((always_inline)) inline void ink_rot256(__private float* v) {
+  rq_fwht(v, 16u);
+  rq_scale(v, 16u, RQ_SCALE_256);
+}
+// A row kernel's second phase, every lane of its nine sub-groups: sub-group b takes block b of the row's fp32 values
+// y (local memory, behind the caller's barrier), rotates it and writes its int8 words; `red` meets the sub-groups'
+// maxima for the row's one scale.
+__attribute__((always_inline)) inline void ink_rotq_row(__local const float* y, __local float* red,
+                                                        __global uchar* xq, __global float* xs DUMP_PARAM) {
+  const uint b = get_sub_group_id(), l = get_sub_group_local_id();
+  float v[16];
+#pragma unroll
+  for (uint j = 0; j < 16u; ++j) {
+    const uint k = 256u * b + 16u * j + l;
+#ifdef RQ_DUMP
+    dump[k] = y[k];
+#endif
+    v[j] = y[k] * ink_sign(k);
+  }
+  ink_rot256(v);
+#if INK_G64
+  rq_store_g64(v, 16u, xq + 256u * b, xs + 4u * b, 1u);
+#else
+  float amax = rq_amax(v, 16u);
+  if (l == 0u) red[b] = amax;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  amax = 0.0f;
+  for (uint i = 0; i < H / 256; ++i) amax = fmax(amax, red[i]);
+  const float scale = amax / 127.0f;
+  const float iv = scale == 0.0f ? 0.0f : 1.0f / scale;
+  if (b == 0u && l == 0u) *xs = scale;
+  rq_store_row(v, 16u, iv, xq + 256u * b);
+#endif
+}
+#else
+#define WG_Q WG
+#define GLUE_SG_Q
+#define QUANT_ARGS
+#endif
 
 // Finished states stay in the bank. An optional final state is the working
 // residual, so the caller can mix it in place without copying it to the bank.
@@ -96,8 +196,8 @@ inline void ink_depth_scales(__global const float* states, __global const float*
       sum += h[i] * h[i];
       dot += query[(size_t)q * H + i] * h[i];
     }
-    squares[lane] = sum;
-    dots[lane] = dot;
+    ROW_PUT(squares[lane], sum);
+    ROW_PUT(dots[lane], dot);
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint stride = WG / 2; stride; stride >>= 1) {
       if (lane < stride) {
@@ -180,14 +280,17 @@ __kernel void ink_depth_mix(__global const float* states, __global const float* 
 }
 
 // Fuse the mixed residual with the projection's weighted RMS and BF16 pack.
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-GLUE_SG
+__attribute__((reqd_work_group_size(WG_Q, 1, 1)))
+GLUE_SG GLUE_SG_Q
 __kernel void ink_depth_mix_norm(__global const float* states, __global const float* query,
                                  __global ushort* output, uint count, uint rows, float eps,
                                  __global const float* gamma0, __global const float* gamma1,
-                                 __global const float* gamma2, __global const float* last PF_ROW0_ARG) {
+                                 __global const float* gamma2, __global const float* last PF_ROW0_ARG QUANT_ARGS) {
   const uint r = MIX_ROW, q = MIX_STREAM, lane = get_local_id(0);
   __local float dots[SCALE_ROWS * WG], squares[SCALE_ROWS * WG], scale[BANK], score[BANK], mixed[H];
+#if INK_QUANT
+  __local float red[H / 256];
+#endif
   ink_depth_scales(states, last, query, count, rows, r, q, lane, 1e-6f, dots, squares, scale, score);
   float sum = 0.f;
   ROW_LOOP(i) {
@@ -196,7 +299,7 @@ __kernel void ink_depth_mix_norm(__global const float* states, __global const fl
     sum += value * value;
   }
 #if INK_PREFILL
-  squares[lane] = sum;
+  ROW_PUT(squares[lane], sum);
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint s = WG / 2; s; s >>= 1) {
     if (lane < s) squares[lane] += squares[lane + s];
@@ -208,29 +311,55 @@ __kernel void ink_depth_mix_norm(__global const float* states, __global const fl
   const float inv = 1.f / sqrt(sum / H + eps);
 #endif
   const __global float* gamma = q == 0 ? gamma0 : q == 1 ? gamma1 : gamma2;
+#if INK_QUANT
+  const size_t qrow = (size_t)q * rows + r;
+  ROW_LOOP(i) {   // the normed fp32 value over mixed[i] (each word one lane's), and its bf16 row
+    const float y = (mixed[i] * inv) * gamma[i];
+    output[qrow * H + i] = rne_bf16(y);
+    mixed[i] = y;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  ink_rotq_row(mixed, red, xq + qrow * H, xs + qrow * QS_ROW DUMP_ROW(qrow * H));
+#else
   ROW_LOOP(i)
     output[((size_t)q * rows + r) * H + i] = rne_bf16((mixed[i] * inv) * gamma[i]);
+#endif
 }
 
 // One work-group per row. A null message produces an ordinary weighted
 // norm. With a message, each arm gets unweighted RMS into one controller A row.
-__attribute__((reqd_work_group_size(WG, 1, 1)))
+__attribute__((reqd_work_group_size(WG_Q, 1, 1)))
+GLUE_SG_Q
 __kernel void ink_norm(__global const float* input, __global const float* message,
-                       __global const float* gamma, __global ushort* out, float eps) {
+                       __global const float* gamma, __global ushort* out, float eps QUANT_ARGS) {
   const uint row = get_group_id(0), lane = get_local_id(0);
   const uint arms = message ? 2 : 1;
   __local float sums[WG];
+#if INK_QUANT
+  __local float normed[H], red[H / 256];
+#endif
   for (uint a = 0; a < arms; ++a) {
     const __global float* x = (a ? message : input) + (size_t)row * H;
     float local_sum = 0.f;
     ROW_LOOP(i) local_sum += x[i] * x[i];
-    sums[lane] = local_sum;
+    ROW_PUT(sums[lane], local_sum);
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint s = WG / 2; s; s >>= 1) {
       if (lane < s) sums[lane] += sums[lane + s];
       barrier(CLK_LOCAL_MEM_FENCE);
     }
     const float inv = 1.f / sqrt(sums[0] / H + eps);
+#if INK_QUANT
+    if (!message) {   // uniform: the plain weighted norm's row is a linear's int8 operand too
+      ROW_LOOP(i) {
+        const float y = (x[i] * inv) * (gamma ? gamma[i] : 1.f);
+        out[(size_t)row * H + i] = rne_bf16(y);
+        normed[i] = y;
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      ink_rotq_row(normed, red, xq + (size_t)row * H, xs + (size_t)row * QS_ROW DUMP_ROW((size_t)row * H));
+    } else
+#endif
     ROW_LOOP(i)
       out[((size_t)row * arms + a) * H + i] = rne_bf16((x[i] * inv) * (gamma ? gamma[i] : 1.f));
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -411,7 +540,7 @@ __kernel void ink_tap(__global const float* x, __global const ushort* a, __globa
 #if INK_CONTROLLER_FUSION
 inline float ink_rms_inverse(float sum, uint lane, float eps, __local float* squares) {
 #if INK_PREFILL
-  squares[lane] = sum;
+  ROW_PUT(squares[lane], sum);
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint s = WG / 2; s; s >>= 1) {
     if (lane < s) squares[lane] += squares[lane + s];
@@ -447,15 +576,18 @@ inline void ink_attention_residual(__global float* out, __global const float* ra
 #endif
 }
 
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-GLUE_SG
+__attribute__((reqd_work_group_size(WG_Q, 1, 1)))
+GLUE_SG GLUE_SG_Q
 __kernel void ink_post_mix_norm(__global const float* bank, __global float* last,
                                  __global const float* query, __global ushort* out,
                                  __global const float* gamma, uint states, uint rows, float eps,
                                  __global const float* raw, __global const float* history,
-                                 __global const float* taps, __global const float* residual PF_ROW0_ARG) {
+                                 __global const float* taps, __global const float* residual PF_ROW0_ARG QUANT_ARGS) {
   const uint r = get_group_id(0) + PF_ROW0, lane = get_local_id(0);
   __local float dots[SCALE_ROWS * WG], squares[SCALE_ROWS * WG], scale[BANK], score[BANK], temp[H];
+#if INK_QUANT
+  __local float red[H / 256];
+#endif
 #if INK_PREFILL
   ink_attention_residual(last, raw, history, taps, residual, r, lane);
 #else
@@ -469,8 +601,18 @@ __kernel void ink_post_mix_norm(__global const float* bank, __global float* last
     ss += x * x;
   }
   const float inv = ink_rms_inverse(ss, lane, eps, squares);
+#if INK_QUANT
+  ROW_LOOP(i) {   // the normed fp32 value over temp[i] (each word one lane's), and its bf16 row
+    const float y = (temp[i] * inv) * gamma[i];
+    out[(size_t)r * H + i] = rne_bf16(y);
+    temp[i] = y;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  ink_rotq_row(temp, red, xq + (size_t)r * H, xs + (size_t)r * QS_ROW DUMP_ROW((size_t)r * H));
+#else
   ROW_LOOP(i)
     out[(size_t)r * H + i] = rne_bf16((temp[i] * inv) * gamma[i]);
+#endif
 }
 
 // All four message streams for the next pass share its saved midpoint and output.
@@ -492,7 +634,7 @@ __attribute__((reqd_work_group_size(WG, 1, 1)))
 GLUE_SG
 __kernel void ink_mix_cat(__global const float* bank, __global float* last,
                           __global const float* query, __global const GLUE_T* messages,
-                          __global GLUE_T* mixed, __global ushort* cat,
+                          __global MIX_T* mixed, __global ushort* cat,
                           uint states, uint rows, uint shared_mix, float eps,
                           __global const float* raw, __global const float* history,
                           __global const float* taps, __global const float* residual PF_ROW0_ARG) {
@@ -507,7 +649,7 @@ __kernel void ink_mix_cat(__global const float* bank, __global float* last,
     const float x = ink_depth_value(bank, last, scale, states, rows, r, i);
     const float msg = GLUE_LOAD(messages[start + i]);
     temp[i] = x;
-    mixed[start + i] = GLUE_STORE(x);
+    mixed[start + i] = MIX_IN(x);
     sx += x * x;
     sm += msg * msg;
   }
@@ -557,13 +699,13 @@ __kernel void ink_controller_norm(__global const float* mixed, __global const fl
 #define CTRL_ATOMS (H / 16)
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink_prefill_controller(__global const ushort* rank, __global GLUE_T* mixed,
+__kernel void ink_prefill_controller(__global const ushort* rank, __global MIX_T* mixed,
                                      __global const GLUE_T* messages, __global ushort* out,
                                      __global const ushort* f0, __global const ushort* f1,
                                      __global const ushort* f2, __global const ushort* g0,
                                      __global const ushort* g1, __global const ushort* g2,
                                      __global const float* q_norm, __global const float* k_norm,
-                                     __global const float* v_norm, uint rows, float eps, uint row0) {
+                                     __global const float* v_norm, uint rows, float eps, uint row0 QUANT_ARGS) {
   const uint r0 = row0 + get_group_id(0) * 8, stream = get_group_id(1);
   const uint sg = get_sub_group_id(), l = get_sub_group_local_id(), lane = get_local_id(0);
   __global const ushort* fw = stream == 0 ? f0 : stream == 1 ? f1 : f2;
@@ -608,9 +750,9 @@ __kernel void ink_prefill_controller(__global const ushort* rank, __global GLUE_
 #pragma unroll
     for (uint r = 0; r < 8; ++r) {
       const size_t j = ((size_t)stream * rows + min(r0 + r, rows - 1)) * H + col;
-      const float x = (1.f - tanh(fr[r])) * GLUE_LOAD(mixed[j]) + tanh(gr[r]) * GLUE_LOAD(messages[j]);
+      const float x = (1.f - tanh(fr[r])) * MIX_LOAD(mixed[j]) + tanh(gr[r]) * GLUE_LOAD(messages[j]);
       sum[r] += x * x;
-      if (r0 + r < rows) mixed[j] = GLUE_STORE(x);
+      if (r0 + r < rows) mixed[j] = MIX_STORE(x);
     }
   }
 #pragma unroll
@@ -623,12 +765,63 @@ __kernel void ink_prefill_controller(__global const ushort* rank, __global GLUE_
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (lane < 8) inv[lane] = 1.f / sqrt(squares[lane][0] / H + eps);
+#if INK_QUANT
+  barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);   // a row's sub-group reads every lane's words of `mixed`
+#else
   barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+#if INK_QUANT
+  // sub-group sg owns row r0 + sg: its 16 lanes take the row's nine 256-blocks in turn (lane l's v[j] = element
+  // 16 j + l of the block), the normed fp32 value from `mixed` - its bf16 row, then its sign, rotation and int8 words.
+  // No barrier from here: nothing below is shared between sub-groups.
+  if (r0 + sg >= rows) return;   // uniform in the sub-group: past the chunk's rows
+  const size_t base = ((size_t)stream * rows + r0 + sg) * H;
+  const float ir = inv[sg];
+#if INK_G64
+#define CTRL_PASSES 1u
+#else
+#define CTRL_PASSES 2u
+#endif
+  float iv = 0.0f, amax = 0.0f;
+  for (uint pass = 0; pass < CTRL_PASSES; ++pass) {
+    for (uint b = 0; b < H / 256; ++b) {
+      float v[16];
+#pragma unroll
+      for (uint j = 0; j < 16u; ++j) {
+        const uint k = 256u * b + 16u * j + l;
+        const float y = (mixed[base + k] * ir) * gamma[k];
+        if (pass == 0u) {
+          out[base + k] = rne_bf16(y);
+#ifdef RQ_DUMP
+          dump[base + k] = y;
+#endif
+        }
+        v[j] = y * ink_sign(k);
+      }
+      ink_rot256(v);
+#if INK_G64
+      rq_store_g64(v, 16u, xq + base + 256u * b, xs + (base / H) * QS_ROW + 4u * b, 1u);
+#else
+      if (pass == 0u)
+        amax = fmax(amax, rq_amax(v, 16u));
+      else
+        rq_store_row(v, 16u, iv, xq + base + 256u * b);
+#endif
+    }
+#if !INK_G64
+    const float scale = amax / 127.0f;   // the row's maximum after the first pass
+    iv = scale == 0.0f ? 0.0f : 1.0f / scale;
+    if (pass == 0u && l == 0u) xs[base / H] = scale;
+#endif
+  }
+#undef CTRL_PASSES
+#else
   for (uint r = 0; r < 8 && r0 + r < rows; ++r)
     for (uint i = lane; i < H; i += WG) {
       const size_t j = ((size_t)stream * rows + r0 + r) * H + i;
       out[j] = rne_bf16((GLUE_LOAD(mixed[j]) * inv[r]) * gamma[i]);
     }
+#endif
 }
 
 // The prompt pass's row kernels for a window controller's shared mix and the cross-pass messages: one work-group a
@@ -715,7 +908,7 @@ inline float ink_pf_value(__global const float* states, __global const float* la
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void ink_prefill_mix_cat(__global const float* bank, __global const float* last,
                                   __global const float* query, __global const GLUE_T* messages,
-                                  __global GLUE_T* mixed, __global ushort* cat, uint count, uint rows, float eps,
+                                  __global MIX_T* mixed, __global ushort* cat, uint count, uint rows, float eps,
                                   uint row0) {
   const uint r = row0 + get_group_id(0), lane = get_local_id(0);
   __local float scratch[BANK * 2 * WG], temp[H];
@@ -730,7 +923,7 @@ __kernel void ink_prefill_mix_cat(__global const float* bank, __global const flo
     for (uint st = 0; st < 3; ++st) {
       const size_t at = ((size_t)st * rows + r) * H + i;
       const float msg = GLUE_LOAD(messages[at]);
-      mixed[at] = GLUE_STORE(x);
+      mixed[at] = MIX_IN(x);
       sm[st] += msg * msg;
     }
   }

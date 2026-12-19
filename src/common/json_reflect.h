@@ -15,9 +15,9 @@
 // refusal reads 'k' is missing or not a non-negative integer.
 //
 // `read` takes an object's keys into such a struct where the config's values ARE the descriptor's (a drafter's widths):
-// uint32_t, double, bool and std::string members, or a std::optional of one. A member without an initializer is a
-// required key; one with an initializer keeps it when the key is absent or null, a std::optional stays empty. A value
-// of the wrong type calls `fail`: 'k' is missing or not a non-negative integer (a number, a boolean, a string).
+// uint32_t, double and bool members, or a std::optional of one. A member without an initializer is a required key;
+// one with an initializer keeps it when the key is absent or null, a std::optional stays empty. A value of the wrong
+// type calls `fail`: 'k' is missing or not a non-negative integer (a number, a boolean).
 #include <cmath>
 #include <cstdint>
 #include <meta>
@@ -99,7 +99,7 @@ T read(const Value& o, const Fail& fail) {
     if (v && v->is_null()) v = nullptr;   // null is absent (transformers writes an unset value as null)
     bool typed = false;
     V got{};
-    const char* kind = "a string";
+    const char* kind = "a boolean";
     if constexpr (std::is_same_v<V, uint32_t>) {
       kind = "a non-negative integer";
       typed = v && v->is_number() && v->num() >= 0 && v->num() == std::floor(v->num()) && v->num() <= 4294967295.0;
@@ -108,15 +108,10 @@ T read(const Value& o, const Fail& fail) {
       kind = "a number";
       typed = v && v->is_number();
       if (typed) got = v->num();
-    } else if constexpr (std::is_same_v<V, bool>) {
-      kind = "a boolean";
+    } else {
+      static_assert(std::is_same_v<V, bool>, "read: a member is uint32_t, double, bool or a std::optional of one");
       typed = v && v->is_bool();
       if (typed) got = v->boolean();
-    } else {
-      static_assert(std::is_same_v<V, std::string>, "read: a member is uint32_t, double, bool, std::string or a "
-                                                    "std::optional of one");
-      typed = v && v->is_string();
-      if (typed) got = v->str();
     }
     if (!v && may_be_absent) {
       // the initializer, or an empty optional

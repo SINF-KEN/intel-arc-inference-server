@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "runtime/prefill_chunks.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
 
@@ -308,6 +309,10 @@ inline uint32_t media_value(const runtime::PromptMedia* m, uint32_t p, uint32_t 
 
 struct StateMockEngine : server::EngineIface {
   uint32_t blk = 4;
+  // restore_grid(); above 1 the prompt pass mixes each id's place in its call's grid into the state (as the gated
+  // delta rule's 64-position sub-chunks, counted from the call's first id, round), so a prefill that continues a
+  // restore off the grid computes another state than a cold run, and it hooks at its grid point as the engines do
+  uint32_t grid = 1;
   uint32_t maxlen = 1024;
   std::vector<uint32_t> words;   // what it generates: ids the MockTok knows
   uint32_t bad_id = 0xFFFFFFFFu; // prefill throws when it meets it (after writing the ids before)
@@ -318,6 +323,7 @@ struct StateMockEngine : server::EngineIface {
   uint64_t rng = 0;
   size_t prefilled = 0, ingested = 0, resets = 0, state_loads = 0, kv_loaded = 0;
   std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset() keeps it)
+  std::shared_ptr<const runtime::PromptMedia> seen;    // the last set_media's that was not null
   size_t media_sets = 0;
   // save_kv inside a block hook lands its copy only as prefill() returns, as Qwen4ExpEngine's do (on the prefill's own
   // lists, which it waits for before returning); until then the host bytes are 0xA5
@@ -357,15 +363,17 @@ struct StateMockEngine : server::EngineIface {
   void prefill(const std::vector<uint32_t>& ids) override {
     if (ids.empty()) throw std::runtime_error("mock: empty prefill");
     in_prefill = true;
+    const uint32_t start = p, grid_point = uint32_t(runtime::restore_grid_point(p + ids.size(), grid));
     try {
       for (size_t i = 0; i < ids.size(); ++i) {
         if (ids[i] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
         consume(ids[i]);
+        if (grid > 1) state = mix(state, (p - 1 - start) % grid);
         ++prefilled;
         if (on_prefill_id) on_prefill_id(p);
         const bool last = i + 1 == ids.size();
         if (last) cur = next();
-        if (hook && (last || p % blk == 0)) hook(p, p % blk == 0);
+        if (hook && (last || p % blk == 0 || (grid > 1 && p == grid_point))) hook(p, p % blk == 0);
       }
     } catch (...) {
       in_prefill = false;
@@ -394,6 +402,7 @@ struct StateMockEngine : server::EngineIface {
   std::optional<uint32_t> pending_id(const server::Sampling&) override { return cur; }   // what step() returns next
 
   uint32_t block() override { return blk; }
+  uint32_t restore_grid() override { return grid; }
   size_t state_bytes() override { return sizeof(uint64_t); }
   size_t kv_bytes(uint32_t n) override { return size_t(n) * sizeof(uint32_t); }
   void save_state(void* host) override { std::memcpy(host, &state, sizeof state); }
@@ -416,6 +425,7 @@ struct StateMockEngine : server::EngineIface {
   }
   void set_block_hook(BlockHook h) override { hook = std::move(h); }
   void set_media(std::shared_ptr<const runtime::PromptMedia> m) override {
+    if (m) seen = m;
     media = std::move(m);
     ++media_sets;
   }
@@ -532,6 +542,10 @@ struct MockBatchEngine : server::BatchEngineIface {
     bool pending = false;
     std::vector<uint64_t> ring;
     std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset keeps it)
+    std::shared_ptr<const runtime::PromptMedia> seen;    // the last set_media's that was not null
+    uint64_t snap_state = 0;   // the state at snap_at, copied by a chunk's snapshot point (Chunk::snap)
+    uint32_t snap_at = 0;
+    bool snap_view = false;
   };
   explicit MockBatchEngine(uint32_t n_slots = 4, uint32_t len = 1024) : maxlen(len) {
     slot.resize(n_slots);
@@ -644,7 +658,20 @@ struct MockBatchEngine : server::BatchEngineIface {
   }
   uint32_t verify_k() override { return lookup; }
   uint32_t prefill_cut(uint32_t, uint32_t at, uint32_t remaining) override {
-    return cut == 0 ? 0 : std::min(remaining, cut - at % cut);
+    uint32_t r = cut == 0 ? 0 : std::min(remaining, cut - at % cut);
+    // `grid` > 1: also at the prompt's grid point (the engines' prefill_chunk_rows); `snaps`: the pass copies the state
+    // at a chunk's snapshot point (Chunk::snap), save_state reads it under snap_view
+    if (const uint64_t g = runtime::prefill_grid_point(uint64_t(at) + remaining); grid > 1 && at < g)
+      r = std::min<uint32_t>(r == 0 ? remaining : r, uint32_t(g - at));
+    return r;
+  }
+  uint32_t grid = 1;
+  bool snaps = false;
+  uint32_t restore_grid() override { return grid; }
+  bool pass_snaps() override { return snaps; }
+  void snap_view(uint32_t i, bool on) override {
+    if (on && slot.at(i).snap_at == 0) throw std::logic_error("mock: no snapshot point in the slot's last chunk");
+    slot.at(i).snap_view = on;
   }
   bool overlaps_prefill() override { return overlap; }
   // the pass form (runtime::Engine::prefill_runs): a call's chunks are one pass of `pass` rows (0: no pass).
@@ -754,7 +781,10 @@ struct MockBatchEngine : server::BatchEngineIface {
     return m;
   }
   uint32_t pos(uint32_t i) override { return slot.at(i).p; }
-  void set_media(uint32_t i, std::shared_ptr<const runtime::PromptMedia> m) override { slot.at(i).media = std::move(m); }
+  void set_media(uint32_t i, std::shared_ptr<const runtime::PromptMedia> m) override {
+    if (m) slot.at(i).seen = m;
+    slot.at(i).media = std::move(m);
+  }
   void reset(uint32_t i) override {
     Slot& s = slot.at(i);
     std::fill(s.kv.begin(), s.kv.end(), 0);
@@ -783,9 +813,17 @@ struct MockBatchEngine : server::BatchEngineIface {
       if (s.p + c.n > slot_max_len(c.slot)) throw std::runtime_error("mock: past the slot's max_len");
       e += " " + std::to_string(c.slot) + ":" + std::to_string(c.n);
       run_of(c.slot).clear();
+      if (c.snap != 0 && (!snaps || c.snap <= s.p || c.snap >= s.p + c.n))
+        throw std::logic_error("mock: a snapshot point outside the chunk");
+      if (c.snap != 0) e += "@" + std::to_string(c.snap);
+      s.snap_at = 0;
       const uint32_t end = s.p + c.n, from = end > window ? std::max(s.p, end - window) : s.p;
       for (uint32_t k = 0; k < c.n; ++k) {
         if (c.ids[k] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
+        if (s.p == c.snap) {
+          s.snap_state = s.state;
+          s.snap_at = s.p;
+        }
         consume(s, c.ids[k]);
         if (s.p - 1 >= from) project(s, s.p - 1);
       }
@@ -919,10 +957,13 @@ struct MockBatchEngine : server::BatchEngineIface {
   void save_state(uint32_t i, void* host) override {
     if (commit_together)
       for (uint32_t x = 0; x < slot.size(); ++x) run_of(x).clear();
-    std::memcpy(host, &slot.at(i).state, sizeof(uint64_t));
-    if (spec && ring_in_state)
+    const Slot& sl = slot.at(i);
+    std::memcpy(host, sl.snap_view ? &sl.snap_state : &sl.state, sizeof(uint64_t));
+    if (spec && ring_in_state) {
+      if (sl.snap_view) throw std::logic_error("mock: no ring at a snapshot point");
       std::memcpy(static_cast<uint8_t*>(host) + 8, slot[i].ring.data(), window * sizeof(uint64_t));
-    events.push_back(ev("save_state", i, slot[i].p));
+    }
+    events.push_back(ev("save_state", i, sl.snap_view ? sl.snap_at : sl.p));
   }
   void load_state(uint32_t i, const void* host, uint32_t at) override {
     Slot& s = slot.at(i);

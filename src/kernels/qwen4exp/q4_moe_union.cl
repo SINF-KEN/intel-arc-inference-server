@@ -24,6 +24,11 @@
 //             row's K-slice tree and q4_moe_down's epilogue (the combine; under MOE_TP_PART each slot's fp32 partial).
 // The weights are found only through Q4_EXPERT_GU / Q4_EXPERT_DN (q4_moe.cl's pair, the _TBL table row form included),
 // so an expert in pinned host memory is read once over the link too.
+//
+// EXP_BITS 3 (the `_X3` binaries, Flash-Next's int3 routed experts under tp; EXP_ROT 1): a routed expert's tiles are
+// int3 (q4_exp3.h: the same nibble words, so every dot below is unchanged) and its gate||up reads the rotated x - a
+// last argument x_rot of q4_moe_gate_up, the shared expert keeps x and its int4 tiles; the down's h rows of the routed
+// slots come rotated (q4_exp_rot.cl q4_rot_h, between the two launches). No CPU route, no UNION_COUNT.
 #pragma OPENCL FP_CONTRACT OFF
 
 #ifndef M
@@ -80,10 +85,44 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #define NPAIR (M * MOE_K)           /* the routed (row, slot) pairs of one verify */
 #define G_UP (HIDDEN / GROUP)
 #define NT_UP (2 * INTER / SG)
-#define UP_BLK_U32 ((size_t)NT_UP * G_UP * TILE_U32)
+#ifndef EXP_BITS
+#define EXP_BITS 4
+#endif
+#ifndef EXP_ROT
+#define EXP_ROT 0
+#endif
+#if EXP_BITS == 3
+#if !EXP_ROT || CPU_ROUTE || defined(UNION_COUNT)
+#error "q4_moe_union EXP_BITS 3: the rotated inputs (EXP_ROT 1), no CPU route or count"
+#endif
+#include "q4_exp3.h"
+#define RT_U32 TILE3_U32            /* a routed tile's words */
+// a tile walk's form: t3 (uniform) - a routed expert's int3 tile, else an int4 one (the shared expert's)
+#define T3_ARG , const bool t3
+#define T3_PASS(b) , (b)
+#define T_STRIDE (t3 ? TILE3_U32 : TILE_U32)
+#define T_SCALE (t3 ? TILE3_SCALES : 128)
+#define LOAD_TILE(tile, lane, wv) \
+  if (t3) load_tile3(tile, wv);   \
+  else load_tile8(tile, lane, wv)
+#define XR_ARG , __global const ushort* restrict x_rot
+#define X_ROUTED x_rot
+#define X_SEL(shared) ((shared) ? x : x_rot)
+#else
+#define RT_U32 TILE_U32
+#define T3_ARG
+#define T3_PASS(b)
+#define T_STRIDE TILE_U32
+#define T_SCALE 128
+#define LOAD_TILE(tile, lane, wv) load_tile8(tile, lane, wv)
+#define XR_ARG
+#define X_ROUTED x
+#define X_SEL(shared) x
+#endif
+#define UP_BLK_U32 ((size_t)NT_UP * G_UP * RT_U32)
 #define G_DN (INTER / GROUP)
 #define NT_DN (HIDDEN / SG)
-#define DN_BLK_U32 ((size_t)NT_DN * G_DN * TILE_U32)
+#define DN_BLK_U32 ((size_t)NT_DN * G_DN * RT_U32)
 #define WG_UP (4 * SG * UP_KS)
 #define WG_DN (SG * SLOTS)        /* the down: a sub-group a set, every K slice (one wave on the card) */
 #if HIDDEN % GROUP != 0 || INTER % 32 != 0 || INTER % GROUP != 0 || HIDDEN % SG != 0
@@ -120,11 +159,11 @@ inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) 
 // gacc from 0 over the 8 words, acc += gacc x scale). Row r's activations start at x + xo[r]. nr is a constant at each
 // call (tile_dot_rows below), so the row loops unroll, the row arrays stay in registers and no row is computed masked.
 inline void tile_dot_nr(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
-                        const uint nr, uint g0, uint g1, uint lane, __private float* acc) {
-  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
+                        const uint nr, uint g0, uint g1, uint lane, __private float* acc T3_ARG) {
+  for (uint g = g0; g < g1; ++g, tile += T_STRIDE) {
     uint wv[8];
-    load_tile8(tile, lane, wv);
-    const float scale = vload_half(lane, (const __global half*)(tile + 128));
+    LOAD_TILE(tile, lane, wv);
+    const float scale = vload_half(lane, (const __global half*)(tile + T_SCALE));
     // Each row's 64 activations of the k-group in one block read (lane l holds k l, 16 + l, 32 + l, 48 + l), made fp32
     // once; k 8 j + i is component j / 2 of lane 8 (j % 2) + i (sub_group_broadcast at a constant lane) - not a
     // uniform load and a conversion a product. With the fma below, the chain is the down's cost at 5..16 rows, not its
@@ -164,36 +203,36 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
 }
 // n <= M rows (rows past n: acc 0).
 inline void tile_dot_rows(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
-                          uint n, uint g0, uint g1, uint lane, __private float* acc) {
+                          uint n, uint g0, uint g1, uint lane, __private float* acc T3_ARG) {
   #pragma unroll
   for (uint r = 0; r < M; ++r) acc[r] = 0.f;
-  if (n >= M) tile_dot_nr(tile, x, xo, M, g0, g1, lane, acc);
+  if (n >= M) tile_dot_nr(tile, x, xo, M, g0, g1, lane, acc T3_PASS(t3));
 #if M > 1
-  else if (n == 1) tile_dot_nr(tile, x, xo, 1, g0, g1, lane, acc);
+  else if (n == 1) tile_dot_nr(tile, x, xo, 1, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #if M > 2
-  else if (n == 2) tile_dot_nr(tile, x, xo, 2, g0, g1, lane, acc);
+  else if (n == 2) tile_dot_nr(tile, x, xo, 2, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #if M > 3
-  else if (n == 3) tile_dot_nr(tile, x, xo, 3, g0, g1, lane, acc);
+  else if (n == 3) tile_dot_nr(tile, x, xo, 3, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #if M > 4
   // M 5..16: n 4..8 their own constants; past 8 all M rows (the rows past n repeat the last pair's row: xo, unread) -
   // a row's chain is the same at any nr, and a count known only at run time puts the row arrays in memory (on
   // Qwen4-35B-A3B's 16-row list over 4 requests: gate||up 14.2 ms a list, down 8.1)
-  else if (n == 4) tile_dot_nr(tile, x, xo, 4, g0, g1, lane, acc);
+  else if (n == 4) tile_dot_nr(tile, x, xo, 4, g0, g1, lane, acc T3_PASS(t3));
 #if M > 5
-  else if (n == 5) tile_dot_nr(tile, x, xo, 5, g0, g1, lane, acc);
+  else if (n == 5) tile_dot_nr(tile, x, xo, 5, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #if M > 6
-  else if (n == 6) tile_dot_nr(tile, x, xo, 6, g0, g1, lane, acc);
+  else if (n == 6) tile_dot_nr(tile, x, xo, 6, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #if M > 7
-  else if (n == 7) tile_dot_nr(tile, x, xo, 7, g0, g1, lane, acc);
+  else if (n == 7) tile_dot_nr(tile, x, xo, 7, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #if M > 8
-  else if (n == 8) tile_dot_nr(tile, x, xo, 8, g0, g1, lane, acc);
-  else tile_dot_nr(tile, x, xo, M, g0, g1, lane, acc);
+  else if (n == 8) tile_dot_nr(tile, x, xo, 8, g0, g1, lane, acc T3_PASS(t3));
+  else tile_dot_nr(tile, x, xo, M, g0, g1, lane, acc T3_PASS(t3));
 #endif
 #endif
 }
@@ -316,17 +355,17 @@ inline void q4_lut_fill(__local uint* lut) {
 #endif
 inline void tile_dot_dpas(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
                           uint n, uint g0, uint g1, uint lane, __local const uint* restrict lut,
-                          __private float* acc) {
+                          __private float* acc T3_ARG) {
   float8 c0 = (float8)(0.f), c1 = (float8)(0.f);
 // PL_HOLD 1: 6..8 rows take the hold-all form too (every row's A held over the k-group; bitwise the per-step form)
 #ifndef PL_HOLD
 #define PL_HOLD 0
 #endif
 #if M <= 5 || (M > 8 && !PL_ROWS) || PL_HOLD
-  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
+  for (uint g = g0; g < g1; ++g, tile += T_STRIDE) {
     uint wv[8];
-    load_tile8(tile, lane, wv);
-    const float scale = vload_half(lane, (const __global half*)(tile + 128));
+    LOAD_TILE(tile, lane, wv);
+    const float scale = vload_half(lane, (const __global half*)(tile + T_SCALE));
     short xa[16][4];
     #pragma unroll
     for (uint r = 0; r < 16; ++r) {
@@ -357,10 +396,10 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
   // d of the 4-wide block read is step d's) - holding all four spilled at 128 GRF a thread (q4m's 896 / 1856 B at 7 /
   // 8 rows, Flash-Next's 512 / 1408 / 2368 at 6..8); q4m's 8-row block 227 -> 204 us, its tp card's 124 -> 112
   // (qwen4exp_moe_plan_test --time). At 16 rows this form spilled more and ran slower.
-  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
+  for (uint g = g0; g < g1; ++g, tile += T_STRIDE) {
     uint wv[8];
-    load_tile8(tile, lane, wv);
-    const float scale = vload_half(lane, (const __global half*)(tile + 128));
+    LOAD_TILE(tile, lane, wv);
+    const float scale = vload_half(lane, (const __global half*)(tile + T_SCALE));
     float8 s0 = (float8)(0.f), s1 = (float8)(0.f);
     #pragma unroll
     for (uint d = 0; d < 4; ++d) {
@@ -400,7 +439,7 @@ __attribute__((reqd_work_group_size(WG_UP, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const ushort* restrict x,
                              __global const uint* restrict w, SH_T restrict w_sh, __global ushort* restrict h CNT_ARG
-                             CPU_ARGS) {
+                             CPU_ARGS XR_ARG) {
   __local float red[M][4 * UP_KS][SG];
   const uint lid = get_local_id(0);
   const uint lane = lid % SG;
@@ -456,7 +495,7 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
   if (lid == 0) atomic_inc(cnt + (shared ? MOE_E : e));
 #endif
   const uint g0 = q * (G_UP / UP_KS);
-  const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * TILE_U32;
+  const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * RT_U32;
   for (uint base = 0; base < n_all; base += M) {   // more than M pairs only on a row that repeats an id
     const uint n = min((uint)M, n_all - base);
     uint xo[M], rs[M];   // the pair's x row and its [row][slot] place
@@ -467,13 +506,14 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
     }
     float acc[M];
 #if U_DPAS
-    tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
-                  lane, lut, acc);
+    tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, X_SEL(shared), xo, n, g0,
+                  g0 + G_UP / UP_KS, lane, lut, acc T3_PASS(!shared));
 #else
     if (!shared) {
-      tile_dot_rows(tile, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
+      tile_dot_rows(tile, X_ROUTED, xo, n, g0, g0 + G_UP / UP_KS, lane, acc T3_PASS(true));
     } else {
-      tile_dot_rows(w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
+      tile_dot_rows(w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32, x, xo, n, g0, g0 + G_UP / UP_KS, lane,
+                    acc T3_PASS(false));
     }
 #endif
     #pragma unroll
@@ -568,10 +608,11 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 #endif
         float acc[M];
         if (!shared) {
-          tile_dot_rows(Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS,
-                        lane, acc);
+          tile_dot_rows(Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * RT_U32, h, xo, n, g0, g0 + G_DN / DN_KS,
+                        lane, acc T3_PASS(true));
         } else {
-          tile_dot_rows(w_sh + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS, lane, acc);
+          tile_dot_rows(w_sh + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS, lane,
+                        acc T3_PASS(false));
         }
 #if MOE_TP_PART
         #pragma unroll
@@ -630,8 +671,8 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 //     of the plan does not see the bits).
 //   q4_moe_gate_up(plan, x, w, w_sh, h)                grid (11 x NT_UP / 4, M), WG 64 x UP_KS - as above, each
 //     dot on the bf16 DPAS (tile_dot_dpas, below: not bitwise the form above); PL_ROWS (`_PLR`, the list over several
-//     requests' 4-row verifies) each pair's scalar tile_dot_rows chain instead, so every row's h, part and y are the
-//     4-row _U form's bitwise whatever rows share the list (on Qwen4-35B-A3B, 4 requests at 2048: the 16-row form
+//     requests' 4-row verifies; Flash-Next's 8- and 16-row lists' _PL) each pair's scalar tile_dot_rows chain instead,
+//     so every row's h, part and y are the 4-row _U form's bitwise whatever rows share the list (on Qwen4-35B-A3B, 4 requests at 2048: the 16-row form
 //     without the schedule cost 28.3 + 20.8 ms a list against 6.9 + 9.3 ms for four 4-row lists).
 //   q4_moe_down(plan, h, w, w_sh, part [, cpu_y])      grid (HIDDEN / 16, ceil((10 M + 1) / 11)), WG 16 x 11: sub-group
 //     s of work-group (n_tile, y) the set 11 y + s - each pair's K-slice tree into part fp32 [M][SLOTS][HIDDEN] (a
@@ -771,7 +812,7 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
 __attribute__((reqd_work_group_size(WG_UP, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const ushort* restrict x,
-                             __global const uint* restrict w, SH_T restrict w_sh, __global ushort* restrict h) {
+                             __global const uint* restrict w, SH_T restrict w_sh, __global ushort* restrict h XR_ARG) {
   __local float red[PL_N(PL_CH_UP)][4 * UP_KS][SG];   // a pass's rows (PL_ROWS: a chunk's)
   const uint lid = get_local_id(0);
   const uint lane = lid % SG;
@@ -790,7 +831,7 @@ __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const 
   const bool shared = set == 0;
   const uint e = plan[PL_SET(set)], off = plan[PL_SET(set) + 1], n_all = plan[PL_SET(set) + 2];
   const uint g0 = q * (G_UP / UP_KS);
-  const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * TILE_U32;
+  const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * RT_U32;
   // past one chunk only on a row that repeats an id
   for (uint base = PL_FIRST(PL_CH_UP); base < n_all; base += PL_STEP(PL_CH_UP)) {
     const uint n = min((uint)PL_N(PL_CH_UP), n_all - base);
@@ -802,11 +843,11 @@ __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const 
     }
     float acc[M16];
 #if PL_ROWS && !PL_DPAS
-    tile_dot_rows(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
-                  lane, acc);
+    tile_dot_rows(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, X_SEL(shared), xo, n, g0,
+                  g0 + G_UP / UP_KS, lane, acc T3_PASS(!shared));
 #else
-    tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
-                  lane, lut, acc);
+    tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, X_SEL(shared), xo, n, g0,
+                  g0 + G_UP / UP_KS, lane, lut, acc T3_PASS(!shared));
 #endif
     #pragma unroll
     for (uint r = 0; r < PL_N(PL_CH_UP); ++r) red[r][sg][lane] = acc[r];
@@ -871,12 +912,17 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
     float v[DN_KS][PL_N(PL_CH_DN)];
     for (uint q = 0; q < DN_KS; ++q) {   // K slice q: q4_moe_down's sub-group (slot, q) chain
       const uint g0 = q * (G_DN / DN_KS), g1 = g0 + G_DN / DN_KS;
+#if EXP_BITS == 3
+      const __global uint* restrict wt =
+          shared ? w_sh + ((size_t)n_tile * G_DN + g0) * TILE_U32 : Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * RT_U32;
+#else
       const __global uint* restrict wt = (shared ? w_sh : Q4_EXPERT_DN(w, e)) + ((size_t)n_tile * G_DN + g0) * TILE_U32;
+#endif
       #pragma unroll
       for (uint r = 0; r < PL_N(PL_CH_DN); ++r) v[q][r] = 0.f;
-      if (n == 1) tile_dot_nr(wt, h, xo, 1, g0, g1, lane, v[q]);
-      else if (n == 2) tile_dot_nr(wt, h, xo, 2, g0, g1, lane, v[q]);
-      else tile_dot_nr(wt, h, xo, PL_N(PL_CH_DN), g0, g1, lane, v[q]);
+      if (n == 1) tile_dot_nr(wt, h, xo, 1, g0, g1, lane, v[q] T3_PASS(!shared));
+      else if (n == 2) tile_dot_nr(wt, h, xo, 2, g0, g1, lane, v[q] T3_PASS(!shared));
+      else tile_dot_nr(wt, h, xo, PL_N(PL_CH_DN), g0, g1, lane, v[q] T3_PASS(!shared));
     }
     for (uint stride = DN_KS / 2; stride > 0; stride >>= 1)   // the K-slice tree, the form above's order
       for (uint k = 0; k < stride; ++k)

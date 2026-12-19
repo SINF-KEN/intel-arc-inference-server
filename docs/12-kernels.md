@@ -1071,12 +1071,10 @@ every chunk stages positions (a text request's are its index, its shift 0). The 
 both ways (one card, tp, the pool, both prompt passes, both KV forms, MTP and the DFlash rows): without the tower no
 name carries `_MR`; with it the names are the same with only target KV writers swapped for their twins. Qwen3.8-27B's
 one-card lists form their three writer names in `runtime/capture.cc` from the same flag; no host function lists them.
-`runtime::Control` is 832 bytes: the shift word (`rope_shift`, word 192), then the cut rows' word. Against release
-1.9.2 (both trees configured, their `build.ninja` read): 7,505 kernel binaries there, 7,886 here; none removed and no
-command line changed; 381 added: 345 `_MR` builds of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and
-`qwen4exp/q4_qsa.cl`, the 21 work-group twins (`_SG0`) of `_MR` prompt-pass writers that `pf_attn_prep_sg_test`
-builds, and 15 `vis_*`. Every one of the 702 binaries both trees build from a source the M-RoPE builds share has the
-same preprocessed source byte for byte.
+`runtime::Control` is 832 bytes: the shift word (`rope_shift`, word 192), then the cut rows' word. Image input adds
+381 kernel binaries and changes no other one's command line or preprocessed source: 345 `_MR` builds of `attn.cl`,
+`kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, the 21 work-group twins (`_SG0`) of `_MR` prompt-pass
+writers that `pf_attn_prep_sg_test` builds, and 15 `vis_*`.
 
 ### What the tests assert
 
@@ -1409,10 +1407,14 @@ A short chunk deep in the cache - an agentic turn of a few to a few hundred new 
 only a handful of work-groups for the whole card, each walking every key. The
 split form (`pf_flash_attn_split`, `SPLIT=1`, the 8-row kernel's tile loop) cuts the key range into spans, one
 work-group per span, 8 rows and kv head, each writing its unnormalised O and its running max and sum; `pf_flash_merge`
-folds the spans (the largest max, each span weighted by `exp2` of its distance to it). It changes the softmax's
-association, so it is judged, not bitwise: on synthetic data `flash_split_test` holds it to the fp64 attention (it
-lands closer than the whole-chunk kernel). The span count is a rule in `runtime/prefill/attn.cc`. On Qwen3.8 it takes
-chunks to 128 rows from 1024 keys (a 16-row turn at 128k keys 4.5x faster).
+folds the spans (the largest max, each span weighted by `exp2` of its distance to it). On Qwen3.8 and the TP card
+every flash form is its span-fold build (`FOLD=1`, `prefill/pf_flash_fold.h`): a row's keys fall in fixed absolute
+spans of 2,048 keys, each span's softmax starts from fresh accumulators, and the spans fold in ascending order - in
+the whole-chunk walks, which fold at every span boundary they cross, and in the split, whose spans the merge folds.
+A row's output is then the same bits in any chunk (`flash_split_test --fold`), so the split needs no judging and a
+prefix cache hit's short chunks round as a cold run's. The rule in `runtime/prefill/attn.cc` takes chunks to 128
+rows from 1024 keys at any depth: the spans' partials have their own scratch, planned for every span of the deepest
+128-row chunk the context holds (Qwen3.8 one card 101 MB at 65,536 positions, 406 MB at 262,144; a tp card half).
 
 The composed attention (`pf_gemm_T1` for `S = QKᵀ` per 256-row block, `pf_softmax_causal`, `pf_gemm_T0` for `P V`,
 batched over a group's six q-heads, then `pf_attn_gate`) is kept only as the correctness reference the tests grade
@@ -1708,7 +1710,7 @@ feature, so the CPU runs the same source.
   (torch's flash kernels do round them), and the output `acc / sum` is rounded once. On the same bf16 q, k, v this is
   within 1 bf16 ulp of an fp32 attention on 99.98% bit-equal words; torch's bf16 attention is itself 80-85% bit-equal to
   that fp32 result and up to 4 ulp away from it, which is the noise this kernel does not have.
-- **Cost, derived.** Per (query, key, head): 144 FMAs and one `exp2`. A 5,040-patch image is 16 heads x 5,040^2 x 27
+- **Cost, worked out.** Per (query, key, head): 144 FMAs and one `exp2`. A 5,040-patch image is 16 heads x 5,040^2 x 27
   layers = 11 x 10^9 pairs, 3.2 TFLOP counting an FMA as 2. At the fp32 vector peak of the card (256 EUs x 16 lanes x 2
   x 2.8 GHz = 22.9 TFLOP/s, computed) and 30-50% of it, as a broadcast-operand FMA loop with this much register use
   runs, that is 0.28-0.46 s a screenshot; the cost grows as the square of the patches (8,160 patches: x 2.6; 65,536: x
@@ -1747,7 +1749,7 @@ The same attention on the matrix engine, in the form of `pf_flash_attn`: the sam
 - **Head size.** `HD` is a define (default 72, a multiple of 8): another model's tower with 64-wide heads is one more
   `ocloc` variant of this source (`-DHD=64`), not a copy. Inkling's tower builds it as `vis_flash_attn_hd64`
   ([below](#vis_flash_attn_hd64)).
-- **Cost, derived.** Per (query, key, head): 160 multiply-adds on the matrix engine (80 dims, twice), one `exp2` and
+- **Cost, worked out.** Per (query, key, head): 160 multiply-adds on the matrix engine (80 dims, twice), one `exp2` and
   about ten fp32 vector operations (scale, mask, maximum, subtract, round, sum). A 5,040-patch image is 1.1 x 10^10 of
   them over 16 heads and 27 layers: 3.5 TFLOP on the matrix engine, 19 ms at the 183 TFLOP/s peak; the vector operations
   at the fp32 peak (256 EUs x 16 lanes x 2.8 GHz = 11.5 x 10^12 a second) 10 ms, the `exp2` at a quarter rate 4 ms. Not
@@ -1870,7 +1872,7 @@ binary; neither is launched by a tower: `vis_attn` and `vis_attn_hd64` are the r
 compare `vis_flash_attn` and `vis_flash_attn_hd64` with. With 64 the work-item holds 64 + 64 floats and the 256-register
 build leaves headroom. The segment is the whole image and its class token: `seg0 = 0`, `seg_len = 1 + patches`.
 
-Derived cost (measured below: 8.75 ms a layer at 5,185 rows, 0.20 s an image): per (query, key, head) 128 FMAs and one
+Worked-out cost (measured below: 8.75 ms a layer at 5,185 rows, 0.20 s an image): per (query, key, head) 128 FMAs and one
 `exp2`; a 5,185-row image is 16 heads x 5,185^2 x 23 layers = 9.9 x 10^9 pairs, 2.5 TFLOP counting an FMA as 2, which at
 30-50% of the fp32 vector peak (22.9 TFLOP/s) is 0.22-0.37 s; it grows with the square of the rows (10,485 rows, the
 default limit's largest image: x 4.1).
@@ -1903,7 +1905,7 @@ What the surfaces need, checked against `InklingTower`'s buffers:
   and no recompile warning. Control, the same source with `-DRB=3`: a warning "spilled around 104" and `spill_size:
   6656`, so the check does see a spill. HD = 64 needs 4 dim atoms of Q and O where HD = 72 needs 5, so it has room.
 
-Derived cost: the 9.9 x 10^9 pairs of a 5,185-row image, 256 matrix-engine FLOP a pair (four dim atoms, twice, an
+Worked-out cost: the 9.9 x 10^9 pairs of a 5,185-row image, 256 matrix-engine FLOP a pair (four dim atoms, twice, an
 FMA as 2): 2.5 TFLOP, 14 ms at the 183 TFLOP/s peak; about ten fp32 vector operations a pair at 11.5 x 10^12 a second,
 9 ms; the `exp2` at a quarter rate, 3 ms. Not overlapped 26 ms, at half the peak about 50 ms. Measured on the card
 (`tests/runtime/vis_flash_attn_test.cc`, one layer, best of 5): 2.02 ms against `vis_attn_hd64`'s 8.75 ms at 5,185 rows

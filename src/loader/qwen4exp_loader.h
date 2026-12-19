@@ -104,7 +104,6 @@ struct Q4LoadedModel {
   size_t unconsumed = 0, read_per_token = 0, subnormal_scales = 0, skipped = 0;
   double seconds = 0, lm_head_quant_seconds = 0;
   double expert_check_ms = 0;                      // the table check's cost: the loader's sampling + the device pass
-  size_t total_bytes() const;                     // every part's weights + RoPE (the PLE table apart)
 };
 
 // True when `snapshot_dir`'s config.json says model_type "qwen4_exp" (or "qwen4_exp_text") - the CLIs' dispatch.

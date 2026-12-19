@@ -109,7 +109,7 @@ class Meter {
 // why. `model` names the responses' model field.
 // `listening` runs once the model is loaded, before the port is taken; `server` is set while it listens.
 inline int serve(const std::string& path, bool w8a8, const std::string& model, const std::string& host, int port,
-                 bool metrics, const std::function<void()>& listening, std::atomic<httplib::Server*>& server) {
+                 bool metrics, std::function_ref<void()> listening, std::atomic<httplib::Server*>& server) {
   l0::Context ctx(0);
   runtime::lfm3::Pass pass(ctx, path, w8a8);
   const runtime::lfm3::Decider decider(loader::resolve_snapshot(path));

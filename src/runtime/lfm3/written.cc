@@ -359,8 +359,8 @@ bool found(const std::wregex& re, std::wstring_view s) {
 
 // re.finditer with a lookbehind before the pattern: each match from the left, its start where `behind` holds, the
 // next search from its end
-void each(const std::wregex& re, std::wstring_view s, const std::function<bool(size_t)>& behind,
-          const std::function<void(const std::match_results<std::wstring_view::const_iterator>&)>& fn) {
+void each(const std::wregex& re, std::wstring_view s, std::function_ref<bool(size_t)> behind,
+          std::function_ref<void(const std::match_results<std::wstring_view::const_iterator>&)> fn) {
   for (size_t p = 0; p <= s.size();) {
     std::match_results<std::wstring_view::const_iterator> m;
     if (behind(p) &&

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "check.h"
+#include "fp32_operands_env.h"
 #include "cli/inkling2_decode.h"
 #include "cli/pipeline_args.h"
 #include "loader/lm_head_int8.h"
@@ -27,6 +28,7 @@ size_t landing(const ink::TpWeights& w, uint32_t arena, size_t offset) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  fp32_operands_from_env();   // the *_fp32_operands twin: the fp32 forms' plans
   CHECK_EQ(argc, 2);
   const loader::Inkling2Checkpoint checkpoint(argv[1]);
   const auto& d = checkpoint.desc();

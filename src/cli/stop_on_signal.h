@@ -43,8 +43,8 @@ class StopOnSignal {
     ::close(write_fd_);
     ::close(read_fd_);
   }
-  StopOnSignal(const StopOnSignal&) = delete;
-  StopOnSignal& operator=(const StopOnSignal&) = delete;
+  StopOnSignal(const StopOnSignal&) = delete("restores what it changed when it ends; one per scope");
+  StopOnSignal& operator=(const StopOnSignal&) = delete("restores what it changed when it ends; one per scope");
 
  private:
   static_assert(std::atomic<int>::is_always_lock_free, "the handler's counter must be lock-free");

@@ -8,10 +8,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
 #include <string>
 #include <vector>
 #include "check.h"
+#include "contract_death.h"
 #include "kernels/batch_kernels.h"
 #include "model/model_desc.h"
 #include "runtime/batch_rows.h"
@@ -30,16 +30,6 @@ constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;       
 // 32.53 GB, the 1 GB reserve.
 constexpr size_t kBudget = 32530000000ull - size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
-
-template <class F>
-bool throws(F f) {
-  try {
-    f();
-  } catch (const std::invalid_argument&) {
-    return true;
-  }
-  return false;
-}
 
 void check_device_layout() {
   // The kernels' BROW_* words (src/kernels/CMakeLists.txt) mirror BatchRow's fields: capture.cc (B70_BATCH_PROBE)
@@ -76,35 +66,35 @@ void check_rules() {
   CHECK(ts[0].shift == -37 && ts[1].shift == -37 && ts[2].shift == 0 && ts[4].shift == 0);
   CHECK_EQ(t[0].shift, 0);
   // A run may write its own src (the tile is read before the first write: in-place row 0).
-  CHECK(!throws([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {1, 5}}, {3, 10, 1, 3, {3}}}); }));
+  CHECK(!dies([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {1, 5}}, {3, 10, 1, 3, {3}}}); }));
   // The rules.
-  CHECK(throws([&] { runtime::make_rows(lay, {}); }));                                            // no row
+  CHECK(dies([&] { runtime::make_rows(lay, {}); }));                                            // no row
   // 9 rows in two runs is a step (the 16-row list's); a run of 9 rows is not.
-  CHECK(!throws([&] { runtime::make_rows(lay, {{0, 0, 5, 0, {4, 5, 6, 7, 8}}, {1, 0, 4, 1, {9, 10, 11, 12}}}); }));
+  CHECK(!dies([&] { runtime::make_rows(lay, {{0, 0, 5, 0, {4, 5, 6, 7, 8}}, {1, 0, 4, 1, {9, 10, 11, 12}}}); }));
   {
     std::vector<runtime::BatchRow> r9(9);
     for (uint32_t m = 0; m < 9; ++m) r9[m].pos = m;   // slot 0, kv_base 0, one src
-    CHECK(throws([&] { runtime::check_rows(r9, lay, true); }));
+    CHECK(dies([&] { runtime::check_rows(r9, lay, true); }));
     r9.resize(8);
-    CHECK(!throws([&] { runtime::check_rows(r9, lay, true); }));
+    CHECK(!dies([&] { runtime::check_rows(r9, lay, true); }));
   }
-  CHECK(throws([&] { runtime::make_rows(lay, {{4, 0, 1, 4, {5}}}); }));                             // no slot 4
-  CHECK(throws([&] { runtime::make_rows(lay, {{1, 8191, 2, 1, {5, 6}}}); }));                       // past the slot
-  CHECK(throws([&] { runtime::make_rows(lay, {{1, 10, 1, 1, {5}}, {2, 10, 1, 2, {6}}, {1, 11, 1, 1, {7}}}); }));  // split
-  CHECK(throws([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {5, 5}}}); }));                         // one dst twice
-  CHECK(throws([&] { runtime::make_rows(lay, {{1, 10, 1, 1, {2}}, {2, 10, 1, 2, {6}}}); }));          // another run's src
-  CHECK(throws([&] { runtime::make_rows(lay, {{1, 10, 1, 3, {5}}, {2, 10, 1, 3, {6}}}); }));          // one src, two runs
-  CHECK(throws([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {5}}}); }));                            // dsts != rows
+  CHECK(dies([&] { runtime::make_rows(lay, {{4, 0, 1, 4, {5}}}); }));                             // no slot 4
+  CHECK(dies([&] { runtime::make_rows(lay, {{1, 8191, 2, 1, {5, 6}}}); }));                       // past the slot
+  CHECK(dies([&] { runtime::make_rows(lay, {{1, 10, 1, 1, {5}}, {2, 10, 1, 2, {6}}, {1, 11, 1, 1, {7}}}); }));  // split
+  CHECK(dies([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {5, 5}}}); }));                         // one dst twice
+  CHECK(dies([&] { runtime::make_rows(lay, {{1, 10, 1, 1, {2}}, {2, 10, 1, 2, {6}}}); }));          // another run's src
+  CHECK(dies([&] { runtime::make_rows(lay, {{1, 10, 1, 3, {5}}, {2, 10, 1, 3, {6}}}); }));          // one src, two runs
+  CHECK(dies([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {5}}}); }));                            // dsts != rows
   // Rows built by hand: a position gap and a src change inside a run, a wrong base.
   runtime::RowTable r = runtime::make_rows(lay, {{1, 10, 3, 1, {5, 6, 7}}});
   r[2].pos = 13;
-  CHECK(throws([&] { runtime::check_rows(r, lay); }));
+  CHECK(dies([&] { runtime::check_rows(r, lay); }));
   r[2].pos = 12;
   r[1].src = 2;
-  CHECK(throws([&] { runtime::check_rows(r, lay); }));
+  CHECK(dies([&] { runtime::check_rows(r, lay); }));
   r[1].src = 1;
   r[0].kv_base = 0;
-  CHECK(throws([&] { runtime::check_rows(r, lay); }));
+  CHECK(dies([&] { runtime::check_rows(r, lay); }));
 }
 
 // a KV page pool's sequences - every one at the per-request cap. A row's base is its sequence's region of
@@ -118,7 +108,7 @@ void check_pool_layout() {
   CHECK_EQ(lay.total(), 4u * 19 * runtime::kKvPage);   // the table's entries x kKvPage
   const runtime::RowTable t = runtime::make_rows(lay, {{0, cap - 4, 4, 0, {4, 5, 6, 7}}, {3, 40, 4, 12, {12, 13, 14, 15}}});
   CHECK_EQ(t[4].kv_base, 3u * 19 * runtime::kKvPage);
-  CHECK(throws([&] { runtime::make_rows(lay, {{2, cap - 1, 2, 8, {8, 9}}}); }));   // a row at the cap
+  CHECK(dies([&] { runtime::make_rows(lay, {{2, cap - 1, 2, 8, {8, 9}}}); }));   // a row at the cap
   std::printf("pool layout: 4 sequences of %u, bases a table region of 19 pages each\n", cap);
 }
 

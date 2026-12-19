@@ -161,15 +161,31 @@ __kernel void pf_attn_gate(__global const float* restrict o,
 // (pf_int8.cl's pf_quant_had over the row pf_attn_gate writes: the same int8 words and scale) - xq [C][OUT_N] int8,
 // xs [C], sgn the rotation's signs over OUT_N - not to `out`. Sub-group b's lane l holds element 16 j + l of block b:
 // four heads, j's 128-element pieces block reads of o and of the gate's partials.
+// HAD_F32 1: the rotation starts from the fp32 product f32(rne_bf16(o)) . sigmoid(gate), without its bf16 rounding
+// (o and the gate rounded as ever; prefill/pf_rotq.h, tests/kernels/rotq_ref.h's dense_row of that product).
+// RQ_DUMP (test builds, with HAD_F32): a last argument `dump`, fp32 [C][OUT_N], that product.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#ifndef HAD_F32
+#define HAD_F32 0
+#endif
+#if defined(RQ_DUMP) && !HAD_F32
+#error "pf_attn: RQ_DUMP dumps the fp32 form's values (HAD_F32)"
+#endif
+#if HAD_F32
+#pragma OPENCL FP_CONTRACT OFF
+#endif
 #define NBLK (OUT_N / 1024)
 #include "prefill/pf_had.h"
 __attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void pf_attn_gate_had(__global const float* restrict o,
                                __global const float* restrict qkv_partials, __global const float* restrict sgn,
-                               __global char* restrict xq, __global float* restrict xs, uint stride_h) {
+                               __global char* restrict xq, __global float* restrict xs, uint stride_h
+#ifdef RQ_DUMP
+                               , __global float* restrict dump
+#endif
+                               ) {
   const uint m = get_group_id(1);
   const uint b = get_sub_group_id();
   __local float red[NBLK];
@@ -185,11 +201,25 @@ __kernel void pf_attn_gate_had(__global const float* restrict o,
     const float oa[8] = {ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7};
     const float ga[8] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7};
     const float sa[8] = {sg.s0, sg.s1, sg.s2, sg.s3, sg.s4, sg.s5, sg.s6, sg.s7};
+#if HAD_F32
+    float f[8];
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      const float g = bf16f(rne_bf16(ga[i]));
+      f[i] = bf16f(rne_bf16(oa[i])) * sigmoid_f32(g);
+      v[8u * r + i] = f[i] * sa[i];
+    }
+#ifdef RQ_DUMP
+    intel_sub_group_block_write8((__global uint*)(dump + (size_t)m * OUT_N + b * 1024u + r * 128u),
+                                 as_uint8((float8)(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])));
+#endif
+#else
 #pragma unroll
     for (uint i = 0; i < 8u; ++i) {
       const float g = bf16f(rne_bf16(ga[i]));
       v[8u * r + i] = bf16f(rne_bf16(bf16f(rne_bf16(oa[i])) * sigmoid_f32(g))) * sa[i];
     }
+#endif
   }
   pf_had_quant(v, red, xq + (size_t)m * OUT_N, xs + m);
 }

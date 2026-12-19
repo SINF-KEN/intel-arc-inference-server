@@ -6,8 +6,10 @@
 // replace (runtime::PromptMedia).
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <list>
 #include <memory>
@@ -27,7 +29,8 @@ namespace server {
 // fake one makes them up. What every side shares is here: the features of the last images kept by the sha256 of their
 // URL (a chat client sends the whole history every turn: an image already seen is neither decoded nor encoded again),
 // each image read as far as its header before anything is decoded, the decode and preprocess on the request's own
-// thread within a budget of decoded pixels, and one tower run at a time - the only step its lock covers.
+// thread within a budget of the host memory they hold (first come, first served), and one tower run at a time - the
+// only step its lock covers.
 class VisionIface {
  public:
   virtual ~VisionIface() = default;
@@ -35,14 +38,23 @@ class VisionIface {
     uint32_t grid_t = 0, grid_h = 0, grid_w = 0;   // the patch grid
     std::array<uint8_t, 32> digest{};              // sha256 of what the tower saw: the grid and the patches
     std::shared_ptr<const std::vector<uint16_t>> features;   // bf16 [grid_t * grid_h * grid_w / merge^2][hidden]
+    double decode_s = 0, tower_s = 0;   // encode()'s decode and tower run (0: the features were kept)
   };
   // the features kept: about 60 images of 1,920 x 1,080 on the Qwen models (2,040 tokens, 8.4 MB each at Qwen3.8-27B's
   // width), 85 on Inkling 2 Mini (1,296 tokens, 6 MB each)
   static constexpr size_t kKeptBytes = size_t(512) << 20;
-  // The pixels the decodes in flight hold: a decode waits while the ones running and it would pass this. A decode
-  // peaks at about 6 bytes a pixel (100 MP, the largest decode_image takes: ~600 MB), so the decodes hold at most
-  // ~2.4 GB of host memory - four of the largest at once, or any number of smaller ones within it.
-  static constexpr uint64_t kDecodingPixels = 400'000'000;
+  // The features alive at once: kept, and held by the requests and their slots (runtime::PromptMedia shares them, not a
+  // copy). A fresh image's features past it drop the least recently used kept ones; still past it, the image is
+  // std::bad_alloc (the request's 503). 4 GiB: 8 requests of 64 screenshots of 1,920 x 1,080 at Qwen3.8-27B's width.
+  static constexpr uint64_t kLiveBytes = uint64_t(4) << 30;
+  // The host memory the decodes in flight hold (each one's decode and preprocess at their peak, from its header): a
+  // decode waits while the ones running and it would pass this, and the decodes waiting go in the order they came. A
+  // 1,920 x 1,080 screenshot holds 37 MB (18 bytes a pixel through the Qwen preprocess), the largest decode_image
+  // takes, 100 MP, up to 1.8 GB: one of those at a time, or any number of smaller ones within it.
+  static constexpr uint64_t kDecodingBytes = 2'400'000'000;
+  // The pixels one request's images may hold together: 4 of the largest decode_image takes (100 MP), 64 screenshots of
+  // 1,920 x 1,080 (133 MP) with room to spare. A request of more is refused (400) from the headers, nothing decoded.
+  static constexpr uint64_t kRequestPixels = 400'000'000;
 
   // An image part's URL read as far as the image's header, no pixel decoded: its tokens in the prompt and what
   // encode() goes on from. Throws std::invalid_argument saying what is wrong with the URL or the header (the
@@ -50,7 +62,8 @@ class VisionIface {
   struct Probe {
     std::array<uint8_t, 32> key{};   // the sha256 of the URL: the features kept for it
     uint32_t tokens = 0;
-    uint64_t pixels = 0;             // the decoded picture's (0: the URL's features were kept)
+    uint64_t bytes = 0;              // the host memory its decode and preprocess hold (0: the URL's features were kept)
+    uint64_t pixels = 0;             // the picture's (0: kept)
   };
   Probe probe(const std::string& url);
   // The image `probe` read, encoded: its kept features, or decoded and preprocessed on the calling thread and run
@@ -67,11 +80,13 @@ class VisionIface {
 
  protected:
   // A side's steps, on the request's thread; each throws std::invalid_argument for what is wrong with the image.
-  // header(): the image's tokens and the pixels its decode holds, from its header alone. decode(): the image decoded
+  // header(): the image's tokens, the host memory its decode and preprocess hold at their peak (vision::ImageInfo::
+  // peak_bytes and the preprocess's) and its pixels, from its header alone. decode(): the image decoded
   // and preprocessed - the Image's grid and digest (features null) and the patches the tower takes. run(): the tower
   // over them, its features (encode() holds the tower for it).
   struct Header {
     uint32_t tokens = 0;
+    uint64_t bytes = 0;
     uint64_t pixels = 0;
   };
   struct Decoded {
@@ -81,6 +96,7 @@ class VisionIface {
   virtual Header header(const std::string& url) = 0;
   virtual Decoded decode(const std::string& url) = 0;
   virtual std::vector<uint16_t> run(const Decoded& d) = 0;
+  uint64_t live_limit_ = kLiveBytes;   // (a test sets it lower)
 
  private:
   std::optional<Image> kept(const std::array<uint8_t, 32>& key);   // the features kept for `key`, used now
@@ -88,7 +104,11 @@ class VisionIface {
   std::list<std::pair<std::array<uint8_t, 32>, Image>> kept_;   // kept_mu_; most recently used first
   size_t bytes_ = 0;                                             // kept_mu_
   std::condition_variable decode_cv_;
-  uint64_t decoding_ = 0;   // decode_mu_: the pixels the decodes running hold
+  uint64_t decoding_ = 0;                 // decode_mu_: the bytes the decodes running hold
+  std::deque<uint64_t> decode_queue_;     // decode_mu_: the decodes waiting for room, in the order they came
+  uint64_t next_decode_ = 0;              // decode_mu_
+  // the bytes of the features alive (their deleter takes theirs off, wherever the last holder lets them go)
+  std::shared_ptr<std::atomic<uint64_t>> live_ = std::make_shared<std::atomic<uint64_t>>(0);
 };
 
 struct ImagePrompt {

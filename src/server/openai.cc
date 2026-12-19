@@ -125,13 +125,16 @@ struct Body {
   std::string id, object;
   uint64_t created;
   std::string model;
+  std::optional<std::string> system_fingerprint{};
   std::vector<Choice> choices{};
   std::optional<UsageOut> usage{};
   std::optional<std::vector<uint32_t>> prompt_token_ids{};
 };
 
 Body base(const Request& r, const std::string& id, uint64_t created, const char* object) {
-  return {.id = id, .object = object, .created = created, .model = r.model};
+  Body body{.id = id, .object = object, .created = created, .model = r.model};
+  if (!r.system_fingerprint.empty()) body.system_fingerprint = r.system_fingerprint;
+  return body;
 }
 
 UsageOut usage_out(const Request& r, Usage u) {
@@ -354,24 +357,6 @@ std::vector<uint32_t> generation_eos_ids(const json& g) {
   return ids;
 }
 
-std::vector<std::string> generation_stop_strings(const json& g) {
-  std::vector<std::string> out;
-  if (!g.is_object() || !g.contains("stop_strings") || g.at("stop_strings").is_null()) return out;
-  const json& v = g.at("stop_strings");
-  if (v.is_string()) {
-    out.push_back(v.get<std::string>());
-    return out;
-  }
-  if (!v.is_array())
-    throw std::invalid_argument("generation_config.json stop_strings is neither a string nor a list of strings");
-  for (const json& s : v) {
-    if (!s.is_string())
-      throw std::invalid_argument("generation_config.json stop_strings holds a non-string entry: " + s.dump());
-    out.push_back(s.get<std::string>());
-  }
-  return out;
-}
-
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults) {
   // Parsed in the body's key order; messages and tools are taken out as they are (the template prints that order).
   ojson request;
@@ -413,6 +398,22 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       out.template_kwargs = request.at("chat_template_kwargs");
     }
     out.reasoning_effort = std::move(fields.reasoning_effort);
+    // The `thinking` object other OpenAI-shaped APIs take ({"type": "enabled" | "disabled"}, Anthropic's
+    // "budget_tokens" with it): an agent harness configured for one of them sends it to us as well. Its switch where
+    // chat_template_kwargs.enable_thinking does not say, its budget where none of the budget fields below does.
+    std::optional<int64_t> thinking_budget;
+    if (const auto t = request.find("thinking"); t != request.end() && t->is_object()) {
+      const auto type = t->find("type");
+      const bool given = fields.chat_template_kwargs && fields.chat_template_kwargs->enable_thinking;
+      if (type != t->end() && type->is_string() && !given) {
+        if (*type == "disabled") out.enable_thinking = false;
+        if (*type == "enabled") out.enable_thinking = true;
+      }
+      if (const auto b = t->find("budget_tokens"); b != t->end() && !b->is_null()) {
+        if (!b->is_number_integer() || b->get<int64_t>() < 0) invalid("thinking.budget_tokens must be an integer, 0 or more");
+        thinking_budget = b->get<int64_t>();
+      }
+    }
     // The first of the names clients use that the body carries (null is absent; -1 leaves it to the server's flag).
     for (const char* key : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"}) {
       if (!request.contains(key) || request.at(key).is_null()) continue;
@@ -421,6 +422,7 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       if (v.get<int64_t>() >= 0) out.reasoning_budget = v.get<int64_t>();
       break;
     }
+    if (!out.reasoning_budget && thinking_budget) out.reasoning_budget = thinking_budget;
   } else {
     if (!request.contains("prompt")) invalid("missing prompt");
     if (!request.at("prompt").is_string()) invalid("prompt must be a string");

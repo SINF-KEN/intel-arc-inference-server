@@ -125,6 +125,8 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     throw std::invalid_argument("runtime::TpEngine: a crossing needs non-zero bounds");
   if (lens.size() > 1 && crossing_ != model::TpCrossing::Folded)
     throw std::invalid_argument("runtime::TpEngine: sequence slots are built for the folded crossing");
+  if (opt.deterministic && crossing_ != model::TpCrossing::Folded)
+    throw std::invalid_argument("runtime::TpEngine: the deterministic lists are built for the folded crossing");
   if (lens.size() > TpTapDrafter::kMaxSlots && drafter_)
     throw std::invalid_argument("runtime::TpEngine: DFlash under tensor parallel serves up to " +
                                 std::to_string(TpTapDrafter::kMaxSlots) + " requests (" + std::to_string(lens.size()) +
@@ -164,6 +166,7 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     // the head's descriptor - the one-card model's (the head is whole on each card; tp_card_desc is cut
     // from model::qwen38(), the one model TP is built for).
     link.head = mtp_ ? &model::qwen38() : nullptr;
+    link.deterministic = opt.deterministic;
     c.link = link;
     if (wide_ || wide_taps_) {   // the same crossing on the landing laid out for 32 rows
       link.peer_land = peer.land_w->ptr();
@@ -535,7 +538,8 @@ void TpEngine::capture_tap_lists(uint32_t card, Seq& s, const CaptureOptions& op
   const model::ModelDesc& d = *c.model.desc;
   x.wide.reset();
   for (uint32_t M = 1; M <= std::min(drafter_->card(card).max_k(), TapVerifyDims::kSlots - 1) + 1; ++M) {
-    const uint32_t from = opt.force_attn == VerifyAttnForce::Auto && opt.profile == nullptr && !x.bind.pages
+    const uint32_t from = opt.force_attn == VerifyAttnForce::Auto && opt.profile == nullptr && !x.bind.pages &&
+                                  !c.link.deterministic
                               ? verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads)
                               : kDpasNever;
     x.verifies.push_back(build_tp_verify_taps(c.ctx, c.model, c.buffers, x.tv, c.link, M, opt, x.bind));
@@ -569,8 +573,9 @@ void TpEngine::capture_mtp_lists(uint32_t card, Seq& s) {
   const model::ModelDesc& d = *c.model.desc;
   for (uint32_t M = 1; M <= MtpBuffers::kSlots; ++M) {
     x.verifies.push_back(build_tp_verify(c.ctx, c.model, c.buffers, *c.mtp, c.link, M, {}, x.bind));
-    const uint32_t from =
-        x.bind.pages ? kDpasNever : verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads);
+    const uint32_t from = x.bind.pages || c.link.deterministic
+                              ? kDpasNever
+                              : verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads);
     x.verify_deep.push_back(from != kDpasNever ? std::make_unique<CapturedStep>(build_tp_verify(
                                                      c.ctx, c.model, c.buffers, *c.mtp, c.link, M,
                                                      attn_forced(VerifyAttnForce::Dpas), x.bind))
@@ -794,7 +799,7 @@ void TpEngine::ingest(const std::vector<uint32_t>& ids) {
   }
 }
 
-std::vector<uint32_t> TpEngine::generate(uint32_t n, const std::function<void(uint32_t)>& on_token) {
+std::vector<uint32_t> TpEngine::generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->n_active = 1;
@@ -809,7 +814,7 @@ std::vector<uint32_t> TpEngine::generate(uint32_t n, const std::function<void(ui
       step_once();
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;
@@ -1141,8 +1146,8 @@ void TpEngine::set_draft_input(uint32_t i, uint32_t id) {
   }
 }
 
-void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
-                     const std::function<bool(uint32_t, float)>& more) {
+void TpEngine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick,
+                     std::optional<std::function_ref<bool(uint32_t, float)>> more) {
   require_mtp("draft");
   Seq& s = seq();
   const uint32_t pos = sc(0).ctl->pos;
@@ -1174,7 +1179,7 @@ void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     uint32_t d = (vb > va) || (vb == va && b.out_token[0] < a.out_token[0]) ? b.out_token[0] : a.out_token[0];
     if (pick) {
       a.out_token[0] = b.out_token[0] = d;   // what the device drafted, for a sampler that reads it
-      d = pick(i);
+      d = (*pick)(i);
       if (d >= model::Qwen35::kVocab)
         throw std::runtime_error("runtime::TpEngine::draft: picked id " + std::to_string(d) +
                                  " is outside the vocabulary");
@@ -1191,7 +1196,7 @@ void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
       std::memcpy(&mb, &b.draft_stat[0], 4);
       std::memcpy(&sb, &b.draft_stat[1], 4);
       const float m = std::max(ma, mb);
-      if (!more(i, 1.0f / (sa * std::exp(ma - m) + sb * std::exp(mb - m)))) break;
+      if (!(*more)(i, 1.0f / (sa * std::exp(ma - m) + sb * std::exp(mb - m)))) break;
     }
   }
 }
@@ -1537,7 +1542,7 @@ void TpEngine::read_draft_rows_logits_into(float* host, uint32_t m) const {
 }
 
 void TpEngine::draft_rows(const std::vector<Run>& runs,
-                          const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick) {
+                          std::optional<std::function_ref<uint32_t(size_t, uint32_t, uint32_t)>> pick) {
   require_mtp("draft_rows");
   const uint32_t M = static_cast<uint32_t>(runs.size());
   if (M < 2 || M - 2 >= draft_rows_steps_[0].size())
@@ -1586,7 +1591,7 @@ void TpEngine::draft_rows(const std::vector<Run>& runs,
       std::memcpy(&vb, &b.out_value[m], 4);
       uint32_t d = (vb > va) || (vb == va && b.out_token[m] < a.out_token[m]) ? b.out_token[m] : a.out_token[m];
       if (pick) {
-        d = pick(m, i, d);
+        d = (*pick)(m, i, d);
         if (d >= model::Qwen35::kVocab)
           throw std::runtime_error("runtime::TpEngine::draft_rows: picked id " + std::to_string(d) +
                                    " is outside the vocabulary");

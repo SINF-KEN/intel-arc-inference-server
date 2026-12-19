@@ -173,8 +173,8 @@ std::array<std::vector<DFlashDrafter::DraftRun>, 2> DFlashDrafter::by_group(cons
   return g;
 }
 
-void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
-                                    const std::function<void(l0::CmdList&)>& replay) {
+void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
+                                    std::function_ref<void(l0::CmdList&)> replay) {
   require(seqs_draft_ != nullptr && seqs_head_ == nullptr,
           "draft_rows() before attach() to an engine of several slots (a split draft: its layers and head)");
   const auto g = by_group(runs);
@@ -183,9 +183,9 @@ void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, const std
   check_rows(runs);
 }
 
-void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
-                                    const std::function<void(l0::CmdList&)>& layers,
-                                    const std::function<void(l0::CmdList&)>& head) {
+void DFlashDrafter::draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
+                                    std::function_ref<void(l0::CmdList&)> layers,
+                                    std::function_ref<void(l0::CmdList&)> head) {
   require(seqs_head_ != nullptr, "the split batched draft before attach_split_rows");
   const auto g = by_group(runs);
   if (one_pass(g)) {   // every request's block in one pair of replays
@@ -221,7 +221,7 @@ void DFlashDrafter::check_rows(const std::vector<DraftRun>& runs) {
 }
 
 bool DFlashDrafter::rows_table(uint32_t z0, const std::vector<DraftRun>& runs,
-                               const std::function<SlotAt(uint32_t)>& at, bool eight) {
+                               std::function_ref<SlotAt(uint32_t)> at, bool eight) {
   namespace kd = kernels::dflash;
   // the runs packed into the 8-row list while they fit it, else each its own block of the
   // kSeqsRows list (block i at rows kM i ..: every block's rows at the DPAS part's row block).
@@ -391,8 +391,8 @@ void DFlashDrafter::attach_split_rows(l0::Context& layers, l0::Context& head, co
   }
 }
 
-const DFlashDraftOut& DFlashDrafter::draft_with(const std::function<void(l0::CmdList&)>& layers,
-                                                const std::function<void(l0::CmdList&)>& head, uint32_t k,
+const DFlashDraftOut& DFlashDrafter::draft_with(std::function_ref<void(l0::CmdList&)> layers,
+                                                std::function_ref<void(l0::CmdList&)> head, uint32_t k,
                                                 float temperature, uint64_t seed) {
   require(head_ != nullptr, "the split draft before attach_split");
   require(k >= 1 && k <= max_k_, "k " + std::to_string(k) + " is outside 1.." + std::to_string(max_k_));
@@ -416,7 +416,7 @@ const DFlashDraftOut& DFlashDrafter::draft(Engine& e, uint32_t k, float temperat
   return draft_with([&e](l0::CmdList& list) { e.replay_aux(list); }, k, temperature, seed);
 }
 
-const DFlashDraftOut& DFlashDrafter::draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k,
+const DFlashDraftOut& DFlashDrafter::draft_with(std::function_ref<void(l0::CmdList&)> replay, uint32_t k,
                                                 float temperature, uint64_t seed) {
   require(draft_ != nullptr && head_ == nullptr,
           "draft before attach (a split draft runs on two cards: draft_with(layers, head))");

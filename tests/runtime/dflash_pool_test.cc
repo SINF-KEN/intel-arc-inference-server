@@ -211,6 +211,7 @@ std::string pages_str(const std::vector<uint32_t>& v) {
 //   P2  a sequence's reset gives its pages back, every byte zero, and the next session on them gives A's record;
 //   P4  a prompt over three pages on sequence 1 (two prompt chunks, the drafter's window projected at its end) gives
 //       A's record bitwise; P5 the same prompt in calls of 2048 ids (the scheduler's chunks).
+//   P11 a lone iteration's commit held across another sequence's prompt and split-last replay gives A's record.
 int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsnap, const std::vector<uint32_t>& prompt,
               const std::vector<uint32_t>& longer) {
   constexpr uint32_t P = runtime::kKvPage;
@@ -353,6 +354,34 @@ int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsna
       };
       request(0, std::vector<uint32_t>(longer.begin(), longer.begin() + 3), 8);
       request(1, std::vector<uint32_t>(longer.begin(), longer.begin() + 3425), 32);
+    }
+    // P11: a lone iteration's commit held across another sequence's calls (b70-serve's lone round: the commit waits in
+    // the request's adapter until its next call) - sequence 0 drafts and verifies, sequence 1 prefills 700 ids to its
+    // last one and replays that id (the prefix cache's split-last: a one-row verify), then sequence 0 commits and
+    // iterates on: A's record bitwise (its commit's inputs - its GDN states and its drafter session's taps - its own)
+    reset_all();
+    {
+      start(r, 0, prompt);
+      std::vector<uint32_t> ids{e.control()->cur_token[0]};
+      const uint32_t k = std::min(kK, e.max_verify_k());
+      const runtime::dflash::DFlashDraftOut& o = r.d->draft(e, k, 0.0f, 0);
+      const std::vector<uint32_t> drafts(o.ids, o.ids + k);
+      e.verify(k);
+      const std::vector<uint32_t> v(e.verify_ids(), e.verify_ids() + k + 1);
+      const std::vector<uint32_t> other(longer.begin(), longer.begin() + 700);
+      start(r, 1, std::vector<uint32_t>(other.begin(), other.end() - 1));
+      e.ingest({other.back()});
+      e.select(0);
+      uint32_t j = 0;
+      while (j < k && drafts[j] == v[j]) ++j;
+      ids.insert(ids.end(), drafts.begin(), drafts.begin() + j);
+      e.commit(j, v[j]);
+      for (uint32_t i = 1; i < kIters; ++i) iterate(r, ids);
+      const Record x = finish(r, 0, ids);
+      const bool same = x == ref;
+      std::printf("P11 sequence 0's iteration held across sequence 1's prompt and split-last replay: %s\n",
+                  same ? "bitwise A" : "DIFFERS");
+      ok &= same;
     }
   }
   std::printf("dflash_pool_test --pool: %s\n", ok ? "PASS" : "FAIL");

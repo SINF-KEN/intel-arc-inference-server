@@ -10,8 +10,10 @@ shortest_edge 65536 / longest_edge 16777216), which is copied beside the fixture
 
 Every expected number is the image processor's own, on the picture transformers' `load_image` returns for the encoded
 bytes (PIL open, exif_transpose, convert("RGB"): what the processor reads when it is given a base64 string or a data
-URL). One picture is the engine's instead of load_image's: a 16-bit gray PNG, which PIL opens as I;16 and clips at 255
-on the way to RGB (a white page), keeps each sample's high byte, as PIL does for every other 16-bit PNG (see `load`).
+URL). Two pictures are the server's instead of load_image's: a 16-bit gray PNG, which PIL opens as I;16 and clips at
+255 on the way to RGB (a white page), keeps each sample's high byte, as PIL does for every other 16-bit PNG; and a
+picture PIL opens as RGBA is composited onto white, as vLLM's loader does, where convert("RGB") drops its alpha (see
+`load`).
 
   smart_resize.csv   transformers' smart_resize on a sweep of sizes and pixel limits, near the factor's rounding halves
                      and the limits, plus random sizes: `height width factor min max -> height width`, or `-> error`
@@ -313,12 +315,17 @@ def sha(b):
 
 
 def load(data):
-    """load_image's picture of the encoded bytes, but a 16-bit gray PNG keeps each sample's high byte."""
+    """load_image's picture of the encoded bytes, but a 16-bit gray PNG keeps each sample's high byte, and a picture PIL
+    opens as RGBA is composited onto white as vLLM's loader does (its rgba_to_rgb) before the processor reads it."""
     picture = load_image(base64.b64encode(data).decode())
     with Image.open(io.BytesIO(data)) as raw:
         if raw.mode.startswith("I;16"):
             high = np.asarray(ImageOps.exif_transpose(raw)).astype(np.uint16) >> 8
             picture = Image.fromarray(high.astype(np.uint8), "L").convert("RGB")
+        if raw.mode == "RGBA":
+            rgba = ImageOps.exif_transpose(raw)
+            picture = Image.new("RGB", rgba.size, (255, 255, 255))
+            picture.paste(rgba, mask=rgba.split()[3])
     return picture
 
 

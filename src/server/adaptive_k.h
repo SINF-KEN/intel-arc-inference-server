@@ -154,12 +154,12 @@ struct RowCost {
 // step, its rows (each draft one, each row's pending id one) within `budget`. A draft whose count costs infinity (no
 // list of the engine's takes it) is not dealt and its row takes no more. Rows in age order; returns their drafts.
 std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::vector<uint32_t>& want, uint32_t budget,
-                                   const std::function<double(const std::vector<uint32_t>&)>& cost);
+                                   std::function_ref<double(const std::vector<uint32_t>&)> cost);
 // The same deal over each row's own odds: kept[n][j] the odds that row n's first j + 1 drafts are all kept (alpha^(j+1)
 // above; after the draft pass, the running product of the drafts' calibrated selector probabilities), kept[n] at least
 // want[n] long.
 std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
-                                   uint32_t budget, const std::function<double(const std::vector<uint32_t>&)>& cost);
+                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost);
 
 // A (depth, table) list ascending (AdaptiveKOptions::by_depth): the table at pos, interpolated between the depths, the
 // ends held. Every table has the first's rows.

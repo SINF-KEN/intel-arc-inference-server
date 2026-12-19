@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "cli/flags.h"
 #include "cli/pcie_link.h"
 
 #include "runtime/buffer_sizes.h"
@@ -32,9 +33,20 @@
 
 namespace cli {
 
-// The parallel mode as given. ReplicaTp is four cards as two pairs behind one router, each pair running the model
-// tensor parallel.
-enum class Parallel { Auto, One, Replica, Tp, ReplicaTp };
+// The parallel mode as given (the names are --parallel's spellings). Replica is one engine per card (b70-serve);
+// ReplicaTp is four cards as two pairs behind one router, each pair running the model tensor parallel (b70-serve).
+enum class Parallel {
+  Auto [[=common::Name("auto")]],
+  One [[=common::Name("1")]],
+  Tp [[=common::Name("tp")]],
+  Replica [[=common::Name("replica")]],
+  ReplicaTp [[=common::Name("replica-tp")]],
+};
+// --parallel pp and replica-pp, before the list of what it takes (cli::flags::parse_enum).
+inline void refuse_value(Parallel, const std::string&, const std::string& v) {
+  if (v == "pp" || v == "replica-pp")
+    throw std::runtime_error("--parallel " + v + " was removed - use tp, replica or replica-tp");
+}
 
 struct PipelineArgs {
   Parallel mode = Parallel::Auto;
@@ -46,21 +58,7 @@ struct PipelineArgs {
 };
 
 inline void parse_parallel(const std::string& v, PipelineArgs& a) {
-  if (v == "auto") {
-    a.mode = Parallel::Auto;
-  } else if (v == "1") {
-    a.mode = Parallel::One;
-  } else if (v == "replica") {   // one engine per card (b70-serve)
-    a.mode = Parallel::Replica;
-  } else if (v == "tp") {   // tensor parallel
-    a.mode = Parallel::Tp;
-  } else if (v == "replica-tp") {   // two tensor-parallel pairs (b70-serve, four cards)
-    a.mode = Parallel::ReplicaTp;
-  } else if (v == "pp" || v == "replica-pp") {
-    throw std::runtime_error("--parallel " + v + " was removed - use tp, replica or replica-tp");
-  } else {
-    throw std::runtime_error("--parallel expects auto, 1, tp, replica or replica-tp, got '" + v + "'");
-  }
+  a.mode = flags::parse_enum<Parallel>("--parallel", v);
 }
 
 // --parallel tp's refusals that need no device. What does not run under tensor parallel is refused

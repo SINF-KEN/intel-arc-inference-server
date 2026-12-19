@@ -125,7 +125,7 @@ The prompt pass alone (`b70-decode`: no drafter, no prefix cache), t/s:
 | setup | 4k-token prompt | 32k-token prompt | 128k-token prompt |
 |---|---:|---:|---:|
 | two cards `tp` | 4,833 | 6,754 | 5,434 |
-| two cards `tp`, int8 prompt pass + int8 KV | **6,029** | **8,535** | 5,815 |
+| two cards `tp`, int8 prompt pass + int8 KV | **5,704** | **7,578** | 5,815 |
 | two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~7,600-8,200 `l0-int8` | |
 
 The 4k and 32k figures are the current build's (`b70-decode --bench --prefill-length 4096,32768`); the 128k column
@@ -219,7 +219,7 @@ t/s:
 | setup | 4k | 16k | 32k | 64k |
 |---|---:|---:|---:|---:|
 | one card (bf16) | 5,110 | 4,808 | 4,429 | 3,838 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,641** | **5,029** | **4,791** | **3,915** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,417** | **5,029** | **4,648** | **3,915** |
 | two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` | **8,514** | **8,397** | **8,102** | **6,817** |
 
 On two cards `l0-int8` runs the experts' gate||up on a 4-bit copy made at load (3.6 GB a card on `tp`). The int8 rows'
@@ -233,9 +233,9 @@ The prompt pass alone (`b70-decode --bench --prefill-length 4096,32768`: no draf
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card (bf16) | 2,042 | 1,671 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,401** | **2,749** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,329** | **2,761** |
 | two cards `tp` (bf16) | 3,034 | 2,436 |
-| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **5,052** | **4,246** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **5,146** | **4,321** |
 
 With `--prefill-backend l0-int8`, `--max-len auto` sizes one card's context for 4096-row prompt chunks (245,504 with
 the DFlash drafter and the int8 cache; `--max-len 262144` for the full context at 2048-row chunks) and runs them to
@@ -354,9 +354,9 @@ ids before the timed ones, so the 4k pass is not timed on a card still at idle c
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,690 | 8,836 |
-| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 11,763 | 10,984 |
+| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 11,537 | 10,723 |
 | two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16), `--max-len 65536` | 13,416 | 15,320 |
-| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 15,217 | **18,072** |
+| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 14,602 | **17,431** |
 | two cards `replica`, 2 prompts sent together (total), DFlash 2 | 16,773 | |
 | two cards `replica`, 8 prompts sent together (total), DFlash 2 | 13,457 | |
 | two cards `tp`, 4 prompts sent together (total), DFlash 2 | 9,389 | |

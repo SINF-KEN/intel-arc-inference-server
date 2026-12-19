@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "runtime/prefill_chunks.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
 #include "server/server.h"
@@ -39,8 +40,14 @@ struct MallocAlloc : server::HostAlloc {
 };
 
 struct Fixture {
-  explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "") {
+  // `grid` above 1: the engine's restore grid (StateMockEngine::grid) and a block of 8 times it, a multiple of the
+  // grid as the engines' 2048 is of 64, wide enough that the grid point (runtime::kGridMargin ids before the prompt's
+  // end) of these tests' prompts lies above their last block end
+  explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "", uint32_t grid = 1,
+                   bool recompute = false) {
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
+    engine.grid = grid;
+    if (grid > 1) engine.blk = 8 * grid;
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
@@ -48,6 +55,7 @@ struct Fixture {
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = split;   // the mechanism tests run the opt-in split
+    options.recompute_answers = recompute;
     options.prefix_disk.dir = disk_dir;
     options.prefix_disk.cap_bytes = size_t(1) << 30;
     options.prefix_disk.model = "mock";
@@ -314,6 +322,86 @@ void test_chat_unsplit() {
   std::printf("chat without the split: the repeat restores at %u of %u OK\n", b.cached, len);
 }
 
+// An engine with a restore grid (8 here; the gated delta rule's 64): a prompt that holds an earlier prompt whole
+// restores at that prompt's grid point - the prompt pass stores a snapshot there - and prefills from it as a cold run
+// does, so it answers as the server without a cache. Its prompt-end snapshot, off the grid, is a restore point only
+// for the same prompt whole; continuing a prefill from there gives the mock (as the engines) another state. A prompt
+// that resends the earlier answer restores the request end, the state decode wrote: the one hit that keeps no such
+// promise (not compared).
+void test_grid() {
+  constexpr uint32_t kGrid = 8;
+  Fixture on(size_t(1) << 20, false, "", kGrid), off(0, false, "", kGrid);
+  const auto both = [&](const json& conv) {
+    const auto a = on.chat(conv, 6), b = off.chat(conv, 6);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.out_ids == b.out_ids);
+    return a;
+  };
+  json first;
+  Fixture::Reply r1;
+  for (int n = 30;; ++n) {   // a prompt whose end is off the grid
+    first = json::array({msg("system", words("sys", n)), msg("user", "first question here")});
+    r1 = both(first);
+    if (r1.prompt_ids.size() % kGrid != 0) break;
+  }
+  const uint32_t len = uint32_t(r1.prompt_ids.size());
+  // the first prompt whole, then an assistant turn the model did not write and a new question
+  json second = first;
+  second.push_back(msg("assistant", "zzz yyy"));
+  second.push_back(msg("user", "second question"));
+  const auto r2 = both(second);
+  CHECK_EQ(r2.cached, runtime::restore_grid_point(len, kGrid));
+  // the first answer resent: the request end (decode's state) restores off the grid
+  json third = first;
+  third.push_back(msg("assistant", r1.content));
+  third.push_back(msg("user", "third"));
+  const auto r3 = on.chat(third, 6);
+  CHECK_EQ(r3.status, 200);
+  CHECK_EQ(r3.cached, len + 6);
+  std::printf("grid %u: a prompt of %u ids held whole restores at %u, as the cold server answers; an answer resent "
+              "restores its request end at %u OK\n", kGrid, len, r2.cached, r3.cached);
+}
+
+// recompute_answers on the same grid: the answer resent restores the grid point below the first prompt's end and the
+// prompt pass computes the answer again, so the follow-up answers as the server without a cache - the hit the default
+// leaves to decode's state. With --prefix-split-last (its last prompt id through decode, outside the promise) the
+// restore is the grid point below len - 1, never the len - 1 snapshot.
+void test_grid_recompute() {
+  constexpr uint32_t kGrid = 8;
+  for (const bool split : {false, true}) {
+    Fixture on(size_t(1) << 20, split, "", kGrid, true), off(0, split, "", kGrid);
+    json first;
+    Fixture::Reply r1;
+    for (int n = 30;; ++n) {   // a prompt whose end is off the grid
+      first = json::array({msg("system", words("sys", n)), msg("user", "first question here")});
+      r1 = on.chat(first, 6);
+      CHECK_EQ(r1.status, 200);
+      if (r1.prompt_ids.size() % kGrid != 0) break;
+    }
+    const uint32_t len = uint32_t(r1.prompt_ids.size());
+    json second = first;
+    second.push_back(msg("assistant", r1.content));
+    second.push_back(msg("user", "third"));
+    const auto a = on.chat(second, 6), b = off.chat(second, 6);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(split || a.out_ids == b.out_ids);
+    const uint32_t pass_end = split ? len - 1 : len;
+    CHECK_EQ(a.cached, runtime::restore_grid_point(pass_end, kGrid));
+    // and its own follow-up again: the second prompt's grid point (split last: its prompt end len - 1, a restore point
+    // wherever it sits)
+    json third = second;
+    third.push_back(msg("assistant", a.content));
+    third.push_back(msg("user", "fourth"));
+    const auto c = on.chat(third, 6), d = off.chat(third, 6);
+    CHECK(c.status == 200 && d.status == 200);
+    CHECK(split || c.out_ids == d.out_ids);
+    CHECK_EQ(c.cached, split ? a.prompt_ids.size() - 1 : runtime::restore_grid_point(a.prompt_ids.size(), kGrid));
+    std::printf("grid %u, recompute answers%s: an answer resent restores at %u of %u (the first prompt's %u), the next "
+                "at %u%s OK\n", kGrid, split ? " (split last)" : "", a.cached,
+                uint32_t(a.prompt_ids.size()), len, c.cached, split ? "" : ", both as the cold server answers");
+  }
+}
+
 void test_small_budget() {
   // A budget below one session's entries: requests still succeed and agree.
   Fixture tiny(96);
@@ -407,6 +495,8 @@ int main() {
   test_history_drops_last_id();
   test_completions_unsplit();
   test_chat_unsplit();
+  test_grid();
+  test_grid_recompute();
   test_small_budget();
   test_budget_zero_unsplit();
   test_disk_restart(false);

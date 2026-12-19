@@ -22,6 +22,11 @@
 //      is written: bitwise the five launches (gather, fold + finish twice).
 // NORM_QUANT: kernels pf_res_norm_quant and pf_norm_finish_quant (below), the int8 prompt pass's norm ending in
 //   pf_quant_had's rotation and quantisation.
+// NORM_F32 (NORM_QUANT, not KOL_NORM): the rotation starts from the norm's fp32 value f32(r) * rstd * w[k], without
+//   its bf16 rounding (prefill/pf_rotq.h; tests/kernels/rotq_ref.h's dense_row of that value is the reference).
+//   NORM_X (with NORM_F32): the kernels also write pf_res_norm's bf16 rows x = rne(f32(r) * rstd * w[k]) (an
+//   argument `x` after xs, [M][K]) - the input norm of a layer whose rows have a bf16 reader beside the int8 linear.
+//   RQ_DUMP (test builds): a last argument `dump`, fp32 [M][K], the value the rotation starts from before its sign.
 // KOL_NORM (NORM_QUANT only): the norm in Kolibri's form, kol_prep.cl's kol_norm_finish - x̂ rounded first and plain
 //   w, rne(f32(rne(r · rstd)) · w[k]), eps KOL_EPS (default 1e-6f) - LFM3's (d1-Omni-2B) W8A8 pass.
 // SANDWICH (NORM_QUANT, KOL_NORM, S_PREV 1): kernel pf_sandwich_norm_quant in place of pf_res_norm_quant - LFM3's
@@ -68,6 +73,24 @@
 #endif
 #ifndef SANDWICH
 #define SANDWICH 0
+#endif
+#ifndef NORM_F32
+#define NORM_F32 0
+#endif
+#ifndef NORM_X
+#define NORM_X 0
+#endif
+#if NORM_F32 && (!NORM_QUANT || KOL_NORM || SANDWICH)
+#error "pf_norm_fused: NORM_F32 is pf_res_norm_quant's and pf_norm_finish_quant's, on the plain norm"
+#endif
+#if NORM_X && !NORM_F32
+#error "pf_norm_fused: NORM_X writes the bf16 rows beside the fp32 form's int8 rows (NORM_F32)"
+#endif
+#if defined(RQ_DUMP) && !NORM_F32
+#error "pf_norm_fused: RQ_DUMP dumps the fp32 form's values (NORM_F32)"
+#endif
+#if NORM_F32
+#pragma OPENCL FP_CONTRACT OFF
 #endif
 #if KOL_NORM && !(NORM_QUANT || SANDWICH)
 #error "pf_norm_fused: KOL_NORM is built only for NORM_QUANT and SANDWICH"
@@ -169,13 +192,29 @@ __attribute__((always_inline)) inline void group_sums_reg(__private const float*
   }
 }
 #if NORM_QUANT
+// The fp32 forms' extra arguments and the row's pointers passed on to norm_had_quant
+#if NORM_X
+#define NQ_X_ARG , __global ushort* restrict x
+#define NQ_X_ROW , x + (size_t)m * K
+#else
+#define NQ_X_ARG
+#define NQ_X_ROW
+#endif
+#ifdef RQ_DUMP
+#define NQ_DUMP_ARG , __global float* restrict dump
+#define NQ_DUMP_ROW , dump + (size_t)m * K
+#else
+#define NQ_DUMP_ARG
+#define NQ_DUMP_ROW
+#endif
 // pf_norm_finish's arithmetic over the sub-group's values v (the row's sum of squares `total`; e0 the sub-group's
 // first element), each normed value times its sign, then the rotation and quantisation into the row's xq / xs.
+// NORM_F32: the normed value is not rounded to bf16 first; NORM_X: its bf16 word into the row's x.
 __attribute__((always_inline)) inline void norm_had_quant(__private float* v, float total, uint e0,
                                                           __global const float* restrict norm_w,
                                                           __global const float* restrict sgn, __local float* red,
                                                           __local float* xch, __global char* restrict xq,
-                                                          __global float* restrict xs) {
+                                                          __global float* restrict xs NQ_X_ARG NQ_DUMP_ARG) {
 #if KOL_NORM
   const float rstd = 1.0f / sqrt(total / (float)K + KOL_EPS);
 #else
@@ -188,6 +227,23 @@ __attribute__((always_inline)) inline void norm_had_quant(__private float* v, fl
     const float8 s8 = as_float8(intel_sub_group_block_read8((__global const uint*)(sgn + e0 + r * 128u)));
     const float wv[8] = {w8.s0, w8.s1, w8.s2, w8.s3, w8.s4, w8.s5, w8.s6, w8.s7};
     const float sv[8] = {s8.s0, s8.s1, s8.s2, s8.s3, s8.s4, s8.s5, s8.s6, s8.s7};
+#if NORM_F32
+    float f[8];
+#pragma unroll
+    for (uint q = 0; q < 8u; ++q) {
+      f[q] = v[8u * r + q] * rstd * wv[q];
+      v[8u * r + q] = f[q] * sv[q];
+    }
+#if NORM_X
+    intel_sub_group_block_write_us8(x + e0 + r * 128u,
+                                    (ushort8)(rne_bf16(f[0]), rne_bf16(f[1]), rne_bf16(f[2]), rne_bf16(f[3]),
+                                              rne_bf16(f[4]), rne_bf16(f[5]), rne_bf16(f[6]), rne_bf16(f[7])));
+#endif
+#ifdef RQ_DUMP
+    intel_sub_group_block_write8((__global uint*)(dump + e0 + r * 128u),
+                                 as_uint8((float8)(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])));
+#endif
+#else
 #pragma unroll
     for (uint q = 0; q < 8u; ++q)
 #if KOL_NORM
@@ -195,6 +251,7 @@ __attribute__((always_inline)) inline void norm_had_quant(__private float* v, fl
 #else
       v[8u * r + q] = bf16f(rne_bf16(v[8u * r + q] * rstd * wv[q])) * sv[q];
 #endif
+#endif  // NORM_F32
   }
 #if HAD_SG > 1
   pf_had_quant_split(v, red, xch, xq, xs);
@@ -321,7 +378,8 @@ __kernel void pf_res_norm_quant(__global const float* restrict partials,
                                 __global ushort* restrict resid,
                                 __global const float* restrict norm_w,
                                 __global const float* restrict sgn,
-                                __global char* restrict xq, __global float* restrict xs, uint m_count) {
+                                __global char* restrict xq, __global float* restrict xs NQ_X_ARG, uint m_count
+                                NQ_DUMP_ARG) {
   const uint m = get_group_id(1);
   const uint sgi = get_sub_group_id(), lane = get_sub_group_local_id();
   const uint e0 = (sgi / HAD_SG) * 1024u + (sgi % HAD_SG) * NQ_J * 16u;
@@ -355,7 +413,7 @@ __kernel void pf_res_norm_quant(__global const float* restrict partials,
   }
   group_sums_reg(v, gs, e0 / FOLD_CHUNK, lane);
   barrier(CLK_LOCAL_MEM_FENCE);
-  norm_had_quant(v, group_total(gs), e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m);
+  norm_had_quant(v, group_total(gs), e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m NQ_X_ROW NQ_DUMP_ROW);
 }
 #endif  // SANDWICH
 
@@ -369,7 +427,8 @@ __kernel void pf_norm_finish_quant(__global const float* restrict sumsq,
                                    __global const ushort* restrict resid,
                                    __global const float* restrict norm_w,
                                    __global const float* restrict sgn,
-                                   __global char* restrict xq, __global float* restrict xs, uint m_count) {
+                                   __global char* restrict xq, __global float* restrict xs NQ_X_ARG,
+                                   uint m_count NQ_DUMP_ARG) {
   const uint m = get_group_id(1);
   const uint sgi = get_sub_group_id();
   const uint e0 = (sgi / HAD_SG) * 1024u + (sgi % HAD_SG) * NQ_J * 16u;
@@ -386,7 +445,7 @@ __kernel void pf_norm_finish_quant(__global const float* restrict sumsq,
 #pragma unroll
     for (uint q = 0; q < 8u; ++q) v[8u * r + q] = bf16f(rb[q]);
   }
-  norm_had_quant(v, total, e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m);
+  norm_had_quant(v, total, e0, norm_w, sgn, red, xch, xq + (size_t)m * K, xs + m NQ_X_ROW NQ_DUMP_ROW);
 }
 #endif  // NORM_QUANT
 #else

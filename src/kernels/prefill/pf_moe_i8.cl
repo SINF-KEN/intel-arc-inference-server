@@ -37,6 +37,23 @@
 // h [rows][N / 2]; no int8 h (the down reads bf16). With the correctly rounded exp and divide the epilogue held this
 // form at 0.915x of the gathered one at 2,048 rows and 1.057x at 4,096; native, 0.847x and 0.977x (inkling2_pf_moe_test
 // --bench-i8), the h error against the s4 copy's product the same to four places.
+//
+// EXP_BITS 3 (the `_X3` binaries: Flash-Next's int3 routed experts, their inputs rotated): a routed item's tiles are
+// int3 (q4_exp3.h: the same nibble words, so the s4 operand is code - 4), the shared expert's int4. pf_moe_i8_gu takes
+// two more arguments, the rotated rows' int8 xqr / xsr (pf_moe_i8_quant of x_rot) that the routed items read, and is
+// run with bf16_rows 2 (h bf16, every row); pf_moe_i8_hquant(h, hq, hs, rows) then quantises h as the epilogue would -
+// after q4_exp_rot.cl's q4_rot_h has rotated the routed rows in place (the rotation's block crosses the tp cut, so it
+// cannot sit in the epilogue). The down reads int3 tiles for the routed items.
+//
+// The operands from fp32 (the `_F32` binaries, PF_MOE_I8_GU's): tests/kernels/rotq_ref.h's quant_g64 is their reference.
+// QUANT_F32 1: pf_moe_i8_quant reads fp32 rows (the hyper-connection fin's FIN_F32 rows) in place of bf16 ones.
+// H_F32 1: pf_moe_i8_gu's SwiGLU product silu(gate) x up keeps its fp32 value (the gate, the up and the SiLU rounded
+// as in the bf16 form) into the int8 quantisation of h. The rows written to h: bf16_rows 1, the shared expert's bf16
+// rows, rounded from that value (the bf16 form's words); bf16_rows 2 (EXP_BITS 3), the routed items' rows as fp32
+// ([rows][N / 2] floats) for q4_exp_rot.cl's q4_rot_h_quant, which rotates and quantises them - the shared expert's
+// rows are not rotated, so its items take the int8 epilogue. No pf_moe_i8_hquant in these binaries.
+// RQ_DUMP 1 (with H_F32; test builds only): one more argument, last, `dump` fp32 [rows][N / 2]: the fp32 h of every
+// row the epilogue quantises.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -80,6 +97,18 @@
 #ifndef INK_S4
 #define INK_S4 0
 #endif
+#ifndef QUANT_F32
+#define QUANT_F32 0
+#endif
+#ifndef H_F32
+#define H_F32 0
+#endif
+#if (QUANT_F32 || H_F32) && (INK_S4 || !defined(PF_MOE_I8_GU))
+#error "pf_moe_i8: QUANT_F32 and H_F32 are the gate||up binary's (not the s4 copy's softcapped SwiGLU)"
+#endif
+#if defined(RQ_DUMP) && !H_F32
+#error "pf_moe_i8: RQ_DUMP dumps H_F32's fp32 h"
+#endif
 
 #define SG 16
 #define NONE 0xFFFFFFFFu
@@ -90,7 +119,33 @@
 #define CN (16 * NB)
 #define WG_N (CN * WGN)
 #define G (K / GROUP)
+#ifndef EXP_BITS
+#define EXP_BITS 4
+#endif
+#if EXP_BITS == 3
+#if INK_S4
+#error "pf_moe_i8 EXP_BITS 3: the int4 layout-1 blocks only (not the s4 copy)"
+#endif
+#include "q4_exp3.h"
+#define BLK_U32 ((size_t)(N / 16) * G * TILE3_U32)
+// item e's tile words and scale word (uniform across a sub-group), its 8 nibble words of the lane
+#define T_W (e == EXPERTS ? TILE_U32 : TILE3_U32)
+#define T_SC (e == EXPERTS ? 128 : TILE3_SCALES)
+#define T_READ(v, tl)                     \
+  uint8 v;                                \
+  if (e == EXPERTS) {                     \
+    v = intel_sub_group_block_read8(tl);  \
+  } else {                                \
+    uint w3_[8];                          \
+    load_tile3(tl, w3_);                  \
+    v = vload8(0, w3_);                   \
+  }
+#else
 #define BLK_U32 ((size_t)(N / 16) * G * TILE_U32 + INK_S4)
+#define T_W TILE_U32
+#define T_SC 128
+#define T_READ(v, tl) const uint8 v = intel_sub_group_block_read8(tl);
+#endif
 #if N % WG_N != 0 || K % GROUP != 0
 #error "pf_moe_i8: N whole work-group blocks, K whole 64-k groups"
 #endif
@@ -103,16 +158,16 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 // group gg's 16 NB columns: 8 words a lane (its column's 64 nibbles) and the column's f16 scale
 #define LOAD_GROUP(gg)                                                                             \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
-    __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE_U32;  \
-    const uint8 v = intel_sub_group_block_read8(tl);                                               \
+    __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * T_W;       \
+    T_READ(v, tl)                                                                                  \
     bw[b][0] = as_int4(v.lo ^ (uint4)(0x88888888u));                                               \
     bw[b][1] = as_int4(v.hi ^ (uint4)(0x88888888u));                                               \
-    sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 128)));     \
+    sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + T_SC)));    \
   }
-// a lane's 64-byte line of a 544-byte tile (lanes 0-8 cover it), into L1
+// a lane's 64-byte line of a tile (an int4 tile's 544 bytes: lanes 0-8; an int3 tile's 416: lanes 0-6), into L1
 #define PREFETCH_GROUP(gg)                                                                                         \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
-      Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE_U32 + pf_off, 0, LSC_LDCC_L1C_L3C);
+      Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * T_W + pf_off, 0, LSC_LDCC_L1C_L3C);
 // one group's DPAS: rows' 8-row block a (its two k32 halves a0, a1, its rows' scales xr) against every column block
 #define GROUP_DPAS(a0, a1, xr, a)                                                                              \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                             \
@@ -200,6 +255,12 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
 #if SILU_SIG
                            , __global const ushort* restrict sig
 #endif
+#if EXP_BITS == 3
+                           , __global const uchar* restrict xqr, __global const float* restrict xsr
+#endif
+#ifdef RQ_DUMP
+                           , __global float* restrict dump
+#endif
                            ) {
 #if INK_S4
   const uint it = get_group_id(1) / 4u, part = R * (get_group_id(1) % 4u);
@@ -222,7 +283,7 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
   __global const uint* restrict Wb = e == EXPERTS ? W_sh : W + (size_t)e * BLK_U32;
 #endif
   const bool full = rows >= 64u;
-  const uint pf_off = 16u * min(lane, 8u);
+  const uint pf_off = 16u * min(lane, (uint)(T_W - 1) / 16u);   // lanes past an int3 tile's end take its last line
   float8 acc[NAH][NB];
 #pragma unroll
   for (int a = 0; a < NAH; ++a)
@@ -238,7 +299,13 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
   const bool stager = lid < R * A_LPR;
   const uint a_row = lid / A_LPR, a_k = A_KPL * (lid % A_LPR);
   const uint a_tok = stager && a_row < rows ? row_tok[row0 + a_row] : NONE;
+#if EXP_BITS == 3   // a routed item reads the rotated rows
+  const __global uchar* restrict a_src = (e == EXPERTS ? xq : xqr) + (size_t)(a_tok == NONE ? 0u : a_tok) * K + a_k;
+  const __global float* restrict xs_a = e == EXPERTS ? xs : xsr;
+#else
   const __global uchar* restrict a_src = xq + (size_t)(a_tok == NONE ? 0u : a_tok) * K + a_k;
+#define xs_a xs
+#endif
   const uint a_dst = (((a_row / 8u) * 2u + a_k / 32u) * 8u + a_row % 8u) * 32u + a_k % 32u;
   AV a_next;
   float x_next = 0.0f;
@@ -249,7 +316,7 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
 #define A_STAGE(gg)                                                                              \
   do {                                                                                           \
     a_next = a_tok == NONE ? (AV)(0u) : AV_LOAD(0, (const __global uint*)(a_src + (gg) * GROUP)); \
-    if (a_k == 0) x_next = a_tok == NONE ? 0.0f : xs[(size_t)a_tok * G + (gg)];                  \
+    if (a_k == 0) x_next = a_tok == NONE ? 0.0f : xs_a[(size_t)a_tok * G + (gg)];                \
   } while (0)
 #define A_STORE(bf)                                                                   \
   do {                                                                                \
@@ -287,6 +354,9 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
   }
 #undef A_STAGE
 #undef A_STORE
+#if EXP_BITS != 3
+#undef xs_a
+#endif
 
 #if INK_S4
   // atom 2p gate, 2p + 1 its up: each sum x the outer scale rounded to bf16, packed g | u << 16 (the accumulators end
@@ -350,14 +420,36 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
     for (int p = 0; p < NB / 2; ++p) {
       const float8 gv = acc[a][2 * p], uv = acc[a][2 * p + 1];
       float8 hv;
+#if H_F32
+#define PF_SILU_ROW(r) hv.s##r = bf16f(PF_SILU(rne_bf16(gv.s##r))) * bf16f(rne_bf16(uv.s##r));
+#else
 #define PF_SILU_ROW(r) hv.s##r = bf16f(rne_bf16(bf16f(PF_SILU(rne_bf16(gv.s##r))) * bf16f(rne_bf16(uv.s##r))));
+#endif
       PF_SILU_ROW(0) PF_SILU_ROW(1) PF_SILU_ROW(2) PF_SILU_ROW(3) PF_SILU_ROW(4) PF_SILU_ROW(5) PF_SILU_ROW(6)
       PF_SILU_ROW(7)
 #undef PF_SILU_ROW
       acc[a][2 * p] = hv;
     }
 #undef PF_SILU
+#if H_F32
+#if EXP_BITS == 3
+  if (bf16_rows == 2u && e != EXPERTS) {   // uniform: a routed item's rows fp32 into h, for the rotation
+    __global float* restrict Xf = (__global float*)h + (size_t)row0 * HN;
+#pragma unroll
+    for (int a = 0; a < NAH; ++a)
+#pragma unroll
+      for (int p = 0; p < NB / 2; ++p)
+        intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)Xf, 2 * N, live, 2 * N,
+                                                   (int2)((int)((nb + 32u * (uint)p) >> 1),
+                                                          8 * (int)(rh * NAH) + 8 * a),
+                                                   (__private uint*)&acc[a][2 * p]);
+    return;
+  }
+#endif
+  if (e == EXPERTS && bf16_rows == 1u) {   // uniform: the shared expert's rows bf16 into h
+#else
   if (bf16_rows == 2u || (e == EXPERTS && bf16_rows == 1u)) {   // uniform: the rows bf16 into h
+#endif
     __global ushort* restrict X = h + (size_t)row0 * HN;
 #pragma unroll
     for (int a = 0; a < NAH; ++a)
@@ -365,13 +457,26 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
       for (int p = 0; p < NB / 2; ++p) {
         ushort xv[8];
 #pragma unroll
+#if H_F32
+        for (int r = 0; r < 8; ++r) xv[r] = rne_bf16(acc[a][2 * p][r]);
+#else
         for (int r = 0; r < 8; ++r) xv[r] = (ushort)(as_uint(acc[a][2 * p][r]) >> 16);
+#endif
         intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)X, N, live, N,
                                                    (int2)((int)((nb + 32u * (uint)p) >> 1),
                                                           8 * (int)(rh * NAH) + 8 * a), xv);
       }
     return;
   }
+#ifdef RQ_DUMP
+#pragma unroll
+  for (int a = 0; a < NAH; ++a)
+#pragma unroll
+    for (int p = 0; p < NB / 2; ++p)
+      intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)(dump + (size_t)row0 * HN), 2 * N, live, 2 * N,
+                                                 (int2)((int)((nb + 32u * (uint)p) >> 1), 8 * (int)(rh * NAH) + 8 * a),
+                                                 (__private uint*)&acc[a][2 * p]);
+#endif
   // each row's max |h| over this sub-group's columns (lanes 0-7 store a block's eight), then lane l takes rows l,
   // l + 16, l + 32, l + 48 (of its row sub-group's: l + 16 (rh RI + i)): the max over the SPG sub-groups of its
   // 64-column group, the factor 127 / max
@@ -431,16 +536,26 @@ __kernel void pf_moe_i8_gu(__global const uint* restrict items, __global const u
 #endif
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
+#if QUANT_F32
+__kernel void pf_moe_i8_quant(__global const float* restrict x, __global uchar* restrict xq, __global float* restrict xs,
+                              uint C) {
+#else
 __kernel void pf_moe_i8_quant(__global const ushort* restrict x, __global uchar* restrict xq, __global float* restrict xs,
                               uint C) {
+#endif
   const uint t = get_group_id(0) * 4u + get_sub_group_id();
   if (t >= C) return;
   const uint lane = get_sub_group_local_id();
 #pragma unroll 4
   for (uint g = 0; g < G; g += 2) {
+#if QUANT_F32
+    const float8 v = as_float8(intel_sub_group_block_read8((__global const uint*)(x + (size_t)t * K + g * GROUP)));
+    const float4 fa = v.lo, fb = v.hi;
+#else
     const ushort8 v = intel_sub_group_block_read_us8(x + (size_t)t * K + g * GROUP);
     const float4 fa = (float4)(bf16f(v.s0), bf16f(v.s1), bf16f(v.s2), bf16f(v.s3));
     const float4 fb = (float4)(bf16f(v.s4), bf16f(v.s5), bf16f(v.s6), bf16f(v.s7));
+#endif
     const float ma = sub_group_reduce_max(fmax(fmax(fabs(fa.s0), fabs(fa.s1)), fmax(fabs(fa.s2), fabs(fa.s3))));
     const float mb = sub_group_reduce_max(fmax(fmax(fabs(fb.s0), fabs(fb.s1)), fmax(fabs(fb.s2), fabs(fb.s3))));
     const float inva = ma > 0.0f ? 127.0f / ma : 0.0f;
@@ -455,6 +570,27 @@ __kernel void pf_moe_i8_quant(__global const ushort* restrict x, __global uchar*
     }
   }
 }
+#if EXP_BITS == 3 && !H_F32
+// h bf16 [rows][N / 2] -> hq int8 [rows][N / 2] and hs [rows / 8][N / 128][8]: the gate||up epilogue's quantisation
+// (each row's 64-column groups, s = max |h| / 127, convert_char_sat_rte of h x 127 / max), one sub-group a row - the
+// same bytes as the epilogue's from the same h.
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void pf_moe_i8_hquant(__global const ushort* restrict h, __global uchar* restrict hq, __global float* restrict hs,
+                               uint rows) {
+  const uint r = get_group_id(0) * 4u + get_sub_group_id();
+  if (r >= rows) return;
+  const uint lane = get_sub_group_local_id();
+  for (uint g = 0; g < HG; ++g) {
+    const ushort4 v = intel_sub_group_block_read_us4(h + (size_t)r * HN + g * GROUP);
+    const float4 f = (float4)(bf16f(v.s0), bf16f(v.s1), bf16f(v.s2), bf16f(v.s3));
+    const float m = sub_group_reduce_max(fmax(fmax(fabs(f.s0), fabs(f.s1)), fmax(fabs(f.s2), fabs(f.s3))));
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    intel_sub_group_block_write_uc4(hq + (size_t)r * HN + g * GROUP, as_uchar4(convert_char4_sat_rte(f * inv)));
+    if (lane == 0u) hs[((size_t)(r / 8u) * HG + g) * 8u + r % 8u] = m / 127.0f;
+  }
+}
+#endif
 #endif  // PF_MOE_I8_GU
 
 #ifdef PF_MOE_I8_DN
@@ -470,15 +606,15 @@ ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int width_
 // and immediate offsets, no 64-bit tile address rebuilt a group
 #define DN_LOAD(wt)                                                                                \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
-    __global const uint* tl = (wt) + (size_t)b * G * TILE_U32;                                     \
-    const uint8 v = intel_sub_group_block_read8(tl);                                               \
+    __global const uint* tl = (wt) + (size_t)b * G * T_W;                                          \
+    T_READ(v, tl)                                                                                  \
     bw[b][0] = as_int4(v.lo ^ (uint4)(0x88888888u));                                               \
     bw[b][1] = as_int4(v.hi ^ (uint4)(0x88888888u));                                               \
-    sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 128)));     \
+    sc[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + T_SC)));    \
   }
 #define DN_PREFETCH(wt)                                                                                            \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) __builtin_IB_lsc_prefetch_global_uint(                            \
-      (wt) + (size_t)b * G * TILE_U32 + pf_off, 0, LSC_LDCC_L1C_L3C);
+      (wt) + (size_t)b * G * T_W + pf_off, 0, LSC_LDCC_L1C_L3C);
 #ifdef ABL_W
 #undef DN_LOAD
 #undef DN_PREFETCH
@@ -507,11 +643,11 @@ __kernel void pf_moe_i8_dn(__global const uint* restrict items, __global const u
 #else
   __global const uint* restrict Wb = e == EXPERTS ? W_sh : W + (size_t)e * BLK_U32;
 #endif
-  __global const uint* wt = Wb + (size_t)(nb / 16u) * G * TILE_U32;   // group g's tile of column block 0
+  __global const uint* wt = Wb + (size_t)(nb / 16u) * G * T_W;   // group g's tile of column block 0
   __global const uchar* restrict Ab = A + (size_t)(mb + 8u * NAH * rh) * K;   // this row part's first row
   __global const float* hp = hs + (size_t)(mb / 8u + NAH * rh) * G * 8u;      // its first 8-row block's scales
   const bool full = rows >= 64u;
-  const uint pf_off = 16u * min(lane, 8u);
+  const uint pf_off = 16u * min(lane, (uint)(T_W - 1) / 16u);   // lanes past an int3 tile's end take its last line
   float8 acc[NAH][NB];
 #pragma unroll
   for (int a = 0; a < NAH; ++a)
@@ -519,9 +655,9 @@ __kernel void pf_moe_i8_dn(__global const uint* restrict items, __global const u
     for (int b = 0; b < NB; ++b) acc[a][b] = (float8)(0.0f);
   int4 bw[NB][2];
   float sc[NB];
-  for (uint d = 0; d < PF_W && d < G; ++d) { if (act) DN_PREFETCH(wt + d * TILE_U32) }
-  for (uint g = 0; g < G; ++g, wt += TILE_U32, hp += 8) {
-    if (g + PF_W < G) { if (act) DN_PREFETCH(wt + PF_W * TILE_U32) }
+  for (uint d = 0; d < PF_W && d < G; ++d) { if (act) DN_PREFETCH(wt + d * T_W) }
+  for (uint g = 0; g < G; ++g, wt += T_W, hp += 8) {
+    if (g + PF_W < G) { if (act) DN_PREFETCH(wt + PF_W * T_W) }
     if (act) DN_LOAD(wt)
 #if !DN_A8
     // 32 rows x 64 int8 k a message: afrag[r][c 32 + i] = the k32 half c of row i

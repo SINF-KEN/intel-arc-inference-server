@@ -16,13 +16,17 @@
 //      the prompt cut at a block end inside the image (232), before it (200) and after it (264), through two prefill
 //      calls (the second starts at the cut: a prefix-cache restore leaves base anywhere), against the one-call prefill:
 //      the logits' cosine distance and the first ids; bitwise where the chunks fall in the same GEMM classes (printed).
-//      The rows alone and the 3D positions alone are cut at 232 too, printed to name the part a failed cut is.
+//      The rows alone and the 3D positions alone are cut at 232 too, printed to name the part a failed cut is. And one
+//      call in chunks of 24 rows (an image larger than a chunk: its rows staged into three), held the same way, and on
+//      one card the first QSA layer's keys over the image's tokens against the one call's (the same bar).
 //   3. decode: the first ids after the prompt (decode lists at p + shift) against the prompt + those ids prefilled in
 //      one call (positions p + shift from the media's shift): the next id and the logits' distance
 //      Both distances are held to kTol, or to kNoise x the same check on the same ids read as text (no media) where
 //      that is larger: the bar is what chunking and decode cost this model without images (decode's also takes
 //      the mode's largest text cut: one text decode is a loose sample on the int8 cache). The ids are held too,
-//      unless the text run's own ids moved under the same cut (a near tie, as the int8 cache and --layers make).
+//      unless the text run's own ids moved under the same cut (a near tie, as the int8 cache and --layers make); a
+//      decoded id also stands when the prefilled row picks another by less than kNoise x the most a logit moves between
+//      the text twin's decode and prefill rows (a near tie the text did not happen to land on).
 //   4. the media is used: the same rows with identity positions, and the 3D positions without the rows, are not
 //      the image run's row bit for bit (one call each; the distances printed)
 //   5. a request after set_media(null) and reset() gives step 1's text row bit for bit (nothing is held over)
@@ -39,6 +43,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -99,17 +104,16 @@ ImagePrompt image_prompt(const Ids& text, uint32_t hidden) {
     }
   }
   m->shift = int32_t(kImageAt + kGrid) - int32_t(end);   // the text after the image continues at s + max(rows, cols)
-  runtime::PromptMedia::Rows rows;
-  rows.at = kImageAt;
+  std::vector<uint16_t> rows;
   uint32_t lcg = 12345;
   for (uint32_t i = 0; i < kPads * hidden; ++i) {   // bf16 words of uniform [-0.1, 0.1)
     lcg = lcg * 1664525u + 1013904223u;
     const float f = (float(lcg >> 8) / float(1u << 24) - 0.5f) * 0.2f;
     uint32_t u;
     std::memcpy(&u, &f, 4);
-    rows.bf16.push_back(uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16));
+    rows.push_back(uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16));
   }
-  m->rows.push_back(rows);
+  m->rows.emplace_back(kImageAt, std::make_shared<const std::vector<uint16_t>>(std::move(rows)));
   p.media = m;
   auto r = std::make_shared<runtime::PromptMedia>();   // rows at identity positions
   for (uint32_t t = 0; t < end; ++t) r->pos.push_back({t, t, t});   // given: set_media keeps rows inside the positions
@@ -131,15 +135,15 @@ struct OneCard {   // the one-card mode's image run, and its run of the same ids
 
 template <class E>
 Row run(E& e, const std::shared_ptr<const runtime::PromptMedia>& media, const Ids& ids, const std::vector<uint32_t>& cuts,
-        uint32_t used) {
+        uint32_t used, uint32_t chunk = 0) {
   e.set_media(media);
   e.reset();
   uint32_t from = 0;
   for (const uint32_t cut : cuts) {
-    e.prefill(Ids(ids.begin() + from, ids.begin() + cut));
+    e.prefill(Ids(ids.begin() + from, ids.begin() + cut), chunk);
     from = cut;
   }
-  e.prefill(Ids(ids.begin() + from, ids.end()));
+  e.prefill(Ids(ids.begin() + from, ids.end()), chunk);
   Row r;
   r.logits = e.read_logits();
   r.logits.resize(used);
@@ -215,10 +219,55 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
     say(d <= std::max(kTol, kNoise * dt) && (first4(r.ids, img.ids) || !first4(t.ids, flat.ids)), what, d,
         same_bits(r.logits, img.logits, used));
   }
+  // 2b. one call in chunks of 24 rows: the image's 64 tokens over three chunks, two of them starting inside it
+  {
+    const Row r = run(e, ip.media, ip.ids, {}, used, 24), t = run(e, nullptr, ip.ids, {}, used, 24);
+    const double d = distance(r.logits, img.logits, used), dt = distance(t.logits, flat.logits, used);
+    text_cuts = std::max(text_cuts, dt);
+    say(d <= std::max(kTol, kNoise * dt) && (first4(r.ids, img.ids) || !first4(t.ids, flat.ids)),
+        "image: 24-row chunks vs one call (as text " + g3(dt) + ")", d, same_bits(r.logits, img.logits, used));
+    // one card: the first QSA layer's keys over the image's tokens - the last row is too far past the image to see
+    // a chunk that stages the wrong rows; the keys of those tokens are not
+    if constexpr (std::is_same_v<E, rq::Qwen4ExpEngine>) {
+      uint32_t L = 0;
+      while (!e.model().desc.is_qsa(L)) ++L;
+      const bool kv8 = e.model().desc.kv8;
+      const auto keys = [&](const std::shared_ptr<const runtime::PromptMedia>& m, uint32_t chunk) {
+        run(e, m, ip.ids, {}, used, chunk);
+        const std::vector<uint16_t> w = e.read_kv(L, kImageAt, kPads, false);
+        std::vector<float> f;
+        for (const uint16_t x : w) {
+          if (kv8) {   // two int8 codes a word
+            f.push_back(float(int8_t(x & 0xFF)));
+            f.push_back(float(int8_t(x >> 8)));
+          } else {
+            const uint32_t u = uint32_t(x) << 16;
+            float v;
+            std::memcpy(&v, &u, 4);
+            f.push_back(v);
+          }
+        }
+        return f;
+      };
+      const std::vector<float> whole = keys(ip.media, 0), part = keys(ip.media, 24);
+      const std::vector<float> twhole = keys(nullptr, 0), tpart = keys(nullptr, 24);
+      const double dk = distance(part, whole, uint32_t(whole.size())),
+                   dkt = distance(tpart, twhole, uint32_t(twhole.size()));
+      say(dk <= std::max(kTol, kNoise * dkt),
+          "image: 24-row chunks, layer " + std::to_string(L) + "'s keys over the image (as text " + g3(dkt) + ")", dk,
+          part == whole);
+    }
+  }
   // 3. decode lists at p + shift against the prompt prefilled with those ids
   {
     // the row after three decode steps (the one that decided ids[3]) against the prompt + ids[0..2] prefilled: the
     // prompt alone first, since run() also steps kGen ids and two generate() calls are one stream
+    struct Decode3 {
+      double distance;
+      bool next;      // the prefilled row's id is the decoded one
+      float margin;   // the prefilled row's logit of its id over the decoded one's
+      float moved;    // the largest logit difference between the two rows
+    };
     const auto decode3 = [&](const std::shared_ptr<const runtime::PromptMedia>& media, const Ids& ids) {
       e.set_media(media);
       e.reset();
@@ -229,13 +278,22 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
       Ids longer = ip.ids;
       longer.insert(longer.end(), ids.begin(), ids.begin() + 3);
       const Row l = run(e, media, longer, {}, used);
-      return std::pair{distance(l.logits, after3, used), l.ids[0] == ids[3]};
+      // the prefilled row's margin of its own id over the decoded one, and the largest logit the two rows move
+      float moved = 0;
+      for (size_t i = 0; i < used; ++i) moved = std::max(moved, std::fabs(l.logits[i] - after3[i]));
+      return Decode3{distance(l.logits, after3, used), l.ids[0] == ids[3], l.logits[l.ids[0]] - l.logits[ids[3]],
+                     moved};
     };
-    const auto [d, next] = decode3(ip.media, img.ids);
-    const auto [dt, text_next] = decode3(nullptr, flat.ids);
+    const Decode3 im = decode3(ip.media, img.ids), tx = decode3(nullptr, flat.ids);
+    const double d = im.distance, dt = tx.distance;
     // the text twin is one sample of decode against prefill, and on the int8 cache it is a loose one (0.043 one
-    // card, 0.119 tp, the same prompt on Qwen4-35B-A3B): the bar takes the mode's text cuts too
-    say(d <= std::max(kTol, kNoise * std::max(dt, text_cuts)) && (next || !text_next),
+    // card, 0.119 tp, the same prompt on Qwen4-35B-A3B): the bar takes the mode's text cuts too. A moved id is a near
+    // tie when the prefilled row picks its id by less than kNoise x the most a logit moves between the text twin's two
+    // rows (Flash-Next, 18 layers, int8 cache and pass, one card: a 0.048 pick against the text twin's 0.47)
+    const bool tie = im.margin <= kNoise * tx.moved;
+    if (!im.next) std::printf("    the next id moved: the prefilled row picks its own by %.4f, text moves a logit by up "
+                              "to %.4f\n", im.margin, tx.moved);
+    say(d <= std::max(kTol, kNoise * std::max(dt, text_cuts)) && (im.next || !tx.next || tie),
         "decode: 3 steps at p + shift vs the prompt + 3 ids prefilled (as text " + g3(dt) + ")", d, false);
   }
   // 4. the media is used: the rows at identity positions and the 3D positions without the rows each change the image

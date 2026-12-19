@@ -4,8 +4,8 @@
 // these. The request path is the Qwen family's (cli/qwen4exp_chat.h: ChatFormat Qwen, XML tool
 // calls, reasoning on "<think>\n", EOS and sampling defaults from generation_config.json); the engine is
 // runtime::qwen4exp::Qwen4ExpEngine behind cli::pp::PipelineEngineAdapterT (src/cli/pipeline_serve_adapter.h:
-// EngineAdapter's logic over the engine's host calls - no third copy of the speculative loop), on one card, or
-// runtime::qwen4exp::Qwen4ExpTpEngine on two.
+// EngineAdapter's logic over the engine's host calls - no third copy of the speculative loop), on one card (the Qwen4
+// family; Qwen3.8-Flash-Next is refused there, is_flash_next), or runtime::qwen4exp::Qwen4ExpTpEngine on two.
 //
 //   --layers N|auto        b70-decode's development mode; without it the whole model is served with the expert tier
 //                          (cli/qwen4exp_decode.h settle: the experts that do not fit the cards in pinned host memory)
@@ -19,7 +19,7 @@
 //                          (1..3, default 3); lookup's drafts through the same verify lists); the planner carries the
 //                          head's weights and buffers; --spec auto is the head, or the DFlash 2 drafter where it serves
 //                          faster (auto_keeps_head)
-//   --spec dflash          the DFlash 2 drafter in place of the head, on one card or --parallel tp (with
+//   --spec dflash          the DFlash 2 drafter in place of the head, on --parallel tp (with
 //                          --max-num-seqs a drafter session a request, its ring, taps and lists, the scratch shared):
 //                          our packed int4 export from the HF cache, else the bf16 release (int8 at load), unless
 //                          --draft-model names one; K <= --spec-max (1..7) drafts a round from one drafter pass (the

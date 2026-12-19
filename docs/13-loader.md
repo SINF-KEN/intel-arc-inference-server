@@ -735,7 +735,7 @@ checkpoint's 128 bf16 shards for it are skipped by design. The engine reads `<sn
 by `tools/quantize/qwen4exp/ple_int8.py`: per n-gram head, an int8 row table with per-row scales, plus three I64
 constants. [17-running-models.md](17-running-models.md) has the command. A checkpoint without the file is refused with
 the converter's command line, and the I64 tensors are held to the hash formula in `qwen4exp_ple_hash.h`.
-`load_q4_ple` refuses a table larger than MemAvailable minus 16 GiB. It then pins the table as 16 + 16 ranges of host
+`q4_ple_alloc` refuses a table larger than MemAvailable minus 16 GiB. It then pins the table as 16 + 16 ranges of host
 USM (memory the card can read directly over PCIe), one per head and about 3.2 GB each, never as one 51.8 GB
 allocation. Before copying the data it writes and reads back a tag on every 2 MiB page of every range, to catch two
 ranges that alias the same memory. It then copies the rows, compares sampled rows, and uploads the device pointer

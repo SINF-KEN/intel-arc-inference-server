@@ -1944,24 +1944,16 @@ foreach(name IN LISTS B70_INKLING_KERNELS)
 endforeach()
 add_dependencies(probe_ink_attn_depth ${PIAD_TARGETS})
 foreach(name IN LISTS B70_INKLING_PREFILL_KERNELS)
-  if(name MATCHES "^kol_pf_flash_attn_.*_F(_KV8|_KV8_I8S)?_PAIR(_SPLIT)?$")
+  if(name MATCHES "^kol_pf_flash_attn_.*_F(_KV8|_KV8_I8S)?_PAIR$")
     add_dependencies(probe_ink_attn_depth kernel_${name})
   endif()
 endforeach()
-# a row step's attention (rows<R>x<N>): kol_attn's row form at 4 / 8 / 16 rows (one fma chain a head and row, the row
-# steps' form before the DPAS one) beside the DPAS row forms.
-foreach(MM 4 8 16)
-  foreach(_v "F|WINDOW=0;RING=0;KV_PAGED=2048" "F_KV8|WINDOW=0;RING=0;KV_PAGED=2048;KV8=1" "W1024_R4096|WINDOW=1024;RING=4096")
-    string(REPLACE "|" ";" _v "${_v}")
-    list(GET _v 0 _tag)
-    list(SUBLIST _v 1 -1 _defs)
-    set(_n kol_attn_M${MM}_T32_Q24KV8_REL16E1024_SINK_GATE_${_tag}_ROWS)
-    add_ocloc_kernel(${_n} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/kolibri/kol_attn.cl
-                     DEFINES CTRL_POS=0 CTRL_NACT=1 M=${MM} TGT=32 Q_HEADS=24 KV_HEADS=8 REL_BIAS=1024 REL_DIM=16
-                             SINK_TOK=1 SINK_PITCH=64 GATE=1 ATTN_SPLIT=1 ${_defs} BATCH_ROWS=1 BROW_WORDS=8 BROW_POS=0
-                             BROW_KVB=1 BROW_SLOT=4 BROW_ACC=6)
-    add_dependencies(probe_ink_attn_depth kernel_${_n})
-  endforeach()
+# a row step's attention (rows<R>x<N>): kol_attn's row form at 4 / 8 / 16 rows (one fma chain a head and row: a row's
+# one-request bits) beside the DPAS row forms.
+foreach(name IN LISTS B70_INKLING_KERNELS)
+  if(name MATCHES "^kol_attn_M(4|8|16)_T32_Q24KV8_.*_ROWS$")
+    add_dependencies(probe_ink_attn_depth kernel_${name})
+  endif()
 endforeach()
 foreach(name IN LISTS B70_INKLING_KERNELS)
   if(name MATCHES "^kol_pf_flash_attn_Q24KV8_.*_PAIR_ROWS$")
@@ -1999,11 +1991,7 @@ foreach(_card "3072;N3072_QKV1024;Q24KV8;I1152" "1536;N1536_QKV512;Q12KV4;I576")
   list(GET _card 2 _heads)
   list(GET _card 3 _inter)
   foreach(MM 1 8 16)
-    if(MM EQUAL 1 AND NOT _qn EQUAL 3072)   # a tp card's one row: gemv_i8w; one card's the verify rows' gemm_sm
-      list(APPEND _pif_names gemv_i8w_M1_K2304_${_qkv}_FULL)
-    else()
-      list(APPEND _pif_names gemm_sm_i8w_M${MM}_K2304_${_qkv}_FULL)
-    endif()
+    list(APPEND _pif_names gemm_sm_i8w_M${MM}_K2304_${_qkv}_FULL)   # gemm_sm at every row count, both card forms
     if(MM EQUAL 1 AND _qn EQUAL 3072)
       list(APPEND _pif_names gemm_sm_i8w_M1_K3072_N2304_wg_INKPOST)
     else()
@@ -2168,6 +2156,18 @@ if(B70_Q4EXP)
   target_compile_options(qwen4_dflash_rounds PRIVATE -freflection)
   b70_target_kernel_dir(qwen4_dflash_rounds)
   add_dependencies(qwen4_dflash_rounds b70-decode)
+endif()
+
+# --- qwen4_kv_rows ---
+# Qwen4-35B-A3B's logits rows on a forced continuation after a prompt (bf16 or int8 KV cache), loaded as b70-serve
+# does on one card: the engine's side of the f32 judge of a KV cache form at depth.
+if(B70_Q4EXP)
+  add_executable(qwen4_kv_rows qwen4_kv_rows.cc)
+  target_include_directories(qwen4_kv_rows PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(qwen4_kv_rows PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_l0 b70_server)
+  target_compile_options(qwen4_kv_rows PRIVATE -freflection)
+  b70_target_kernel_dir(qwen4_kv_rows)
+  add_dependencies(qwen4_kv_rows b70-decode)
 endif()
 
 # The PLE table's reads from the drive (--n-gram-location ssd's reader), no GPU: rows/s and a batch's time at a depth.

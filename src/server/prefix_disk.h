@@ -53,6 +53,7 @@ struct DiskMeta {
   uint64_t state_bytes = 0;      // the payload's state region (with the head image); 0 for a block
   uint64_t kv_bytes = 0;         // its KV region
   bool head = false;             // the state region ends with a head image
+  bool anywhere = false;         // a restore point off the grid (PrefixCache::reserve's `anywhere`)
   std::vector<uint32_t> ids;     // ids [begin, end), exact (full u32: an image position's key may be >= 2^31)
 };
 

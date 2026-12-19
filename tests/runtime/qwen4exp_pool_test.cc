@@ -24,6 +24,10 @@
 // starts on buffers it took back from the tier and zeroed, and its ids are held to its run alone.
 //   P7 every request on its own thread (bind: b70-serve's form - tp's turns a step at a time), its
 //      prompt in pieces and its iterations: each bitwise itself alone, and every page free after the resets.
+//   P8 a request's iteration held across another's calls (b70-serve's lone round, its commit deferred to the request's
+//      next call): request 0 drafts and verifies, the last request's prompt and its last id through the split-last
+//      replay (a one-row verify), then request 0 commits and goes on - bitwise itself alone (its commit's inputs, the
+//      pending GDN rows and the head's hidden rows, are its own).
 // With `pass`: several requests' prompt pieces in one pass (Qwen4ExpEngine::prefill_runs or
 // Qwen4ExpTpEngine::prefill_runs, a 4096-row scratch), each ending piece's head after it (prefill_head),
 // then the requests' iterations - each request against its trace alone on the one-request engine at the same cuts
@@ -35,6 +39,11 @@
 //   tp: B6 up to four requests' 2048 ids into two passes of 4096 rows (two in flight), and B7
 //      two requests' 2560 ids into 4096 + 1024 rows - the second's run split over both passes, alone cut the same
 //      way (1536, then 1024): each bitwise itself alone.
+//   B8 a run with a snapshot point inside it (PrefillRunIn::snap: the run in two parts, the state between them copied
+//      into its shadow) against the same ids cut there into two calls: its state at the point (save_state under
+//      snap_view) and both requests' traces bitwise - 200 ids at 192 and 2100 at 2048 beside a second request of 300
+//      ids, and on tp the second request first with 2048 ids (the point at the second pass's start) and 2900 (inside
+//      it).
 // With `rows` (one card): the requests' prompts in pieces as above, then each iteration's verifies in one list
 // (each request's own draft chain; verify_rows: one verify over every request's 4 rows; each commits):
 //   V1 two requests, V2 every request (up to 4: 16 rows): each bitwise itself alone - its ids, its logits after each
@@ -46,6 +55,7 @@
 // each request's verify(3) one after another against one verify_rows over all of them, ms. `ssd`: the PLE table's
 // rows read from the drive (--n-gram-location ssd, what b70-serve runs) in place of pinned in host memory.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +64,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <span>
 #include <memory>
 #include <type_traits>
 #include <string>
@@ -466,6 +477,54 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
   return 0;
 }
 
+// B8 (the file comment): request 0's p0 with its point at s, request 1's p1 beside it (first when `first1`).
+template <class E>
+int snap_case(E& e, const Ids& p0, const Ids& p1, uint32_t s, bool first1) {
+  using In = typename E::PrefillRunIn;
+  const size_t vocab = e.model().desc.vocab;
+  std::array<std::vector<uint8_t>, 2> st;
+  std::array<std::array<Trace, 2>, 2> t;
+  for (uint32_t way = 0; way < 2; ++way) {   // 0: two calls cut at s, 1: one call with the point inside
+    for (uint32_t r : {0u, 1u}) {
+      e.select(r);
+      e.reset();
+    }
+    const In a{0, p0.data(), way ? uint32_t(p0.size()) : s, way == 1, way ? s : 0u};
+    const In b{1, p1.data(), uint32_t(p1.size()), true};
+    const std::vector<In> runs = first1 ? std::vector<In>{b, a} : std::vector<In>{a, b};
+    e.prefill_runs(runs);
+    for (const In& r : runs)
+      if (r.last) e.prefill_head(r.slot);
+    e.select(0);
+    st[way].resize(e.state_bytes());
+    if (way) {
+      e.snap_view(true);
+      e.save_state(st[way].data());
+      e.snap_view(false);
+    } else {
+      e.save_state(st[way].data());
+      const In rest{0, p0.data() + s, uint32_t(p0.size() - s), true};
+      e.prefill_runs(std::span(&rest, 1));
+      e.prefill_head(0);
+    }
+    for (uint32_t it = 0; it < kIters; ++it)
+      for (uint32_t r : {0u, 1u}) {
+        e.select(r);
+        iteration(e, t[way][r], vocab);
+      }
+    for (uint32_t r : {0u, 1u}) {
+      e.select(r);
+      finish(e, t[way][r]);
+    }
+  }
+  const std::string what = "B8: " + std::to_string(p0.size()) + " ids, the point at " + std::to_string(s) + " beside " +
+                           std::to_string(p1.size()) + (first1 ? " (first)" : "");
+  const bool same = st[0] == st[1];
+  std::printf("%s: the point's state %s\n", what.c_str(), same ? "bitwise the call cut there" : "DIFFERS");
+  return (same ? 0 : 1) + report((what + ", request 0").c_str(), t[1][0], t[0][0]) +
+         report((what + ", request 1").c_str(), t[1][1], t[0][1]);
+}
+
 template <class E>
 int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids& src, uint32_t n, bool two) {
   int bad = 0;
@@ -520,6 +579,15 @@ int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, co
     for (uint32_t r : cases[c].reqs) {
       e->select(r);
       e->reset();
+    }
+  }
+  const auto head = [&](uint32_t r, size_t len) { return Ids(prompts[r].begin(), prompts[r].begin() + len); };
+  if (n >= 2) {
+    bad += snap_case(*e, head(0, 200), head(1, 300), 192, false);
+    bad += snap_case(*e, head(0, 2100), head(1, 300), 2048, false);
+    if (two) {
+      bad += snap_case(*e, head(0, 2100), head(1, 2048), 2048, true);
+      bad += snap_case(*e, head(0, 2100), head(1, 2900), 2048, true);
     }
   }
   return bad;
@@ -660,6 +728,47 @@ int run(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids
     for (uint32_t it = 0; it < kIters; ++it) iteration(*e, t, e->model().desc.vocab);
     finish(*e, t);
     bad += report("P5: a snapshot of one request restored into another and continued", t, longest);
+  }
+  // P8: a request's iteration held across another's calls (b70-serve's lone round: its commit waits in the request's
+  // adapter until the request's next call) - request 0 drafts and verifies, request n - 1's prompt to its last id and
+  // that id through the prefix cache's split-last replay (ingest: a one-row verify), then request 0's commit and its
+  // other iterations: bitwise request 0 alone
+  {
+    for (uint32_t r = 0; r < n; ++r) {
+      e->select(r);
+      e->reset();
+    }
+    const size_t vocab = e->model().desc.vocab;
+    Trace t;
+    e->select(0);
+    for (const Ids& piece : pieces(ps[0])) e->prefill(piece);
+    const uint32_t k = std::min(kK, e->max_verify_k());
+    CHECK(k > 0);
+    const uint32_t x = e->pending();
+    e->draft(k);
+    const Ids d(e->draft_ids().begin(), e->draft_ids().begin() + k);
+    e->verify(k);
+    const Ids v(e->verify_ids(), e->verify_ids() + k + 1);
+    std::vector<float> l(vocab);
+    e->read_logits_into(l.data(), 1);
+    const Ids& other = ps[n - 1];
+    e->select(n - 1);
+    for (const Ids& piece : pieces(Ids(other.begin(), other.end() - 1))) e->prefill(piece);
+    e->ingest({other.back()});
+    e->select(0);
+    uint32_t j = 0;
+    while (j < k && d[j] == v[j]) ++j;
+    t.ids.push_back(x);
+    t.ids.insert(t.ids.end(), d.begin(), d.begin() + j);
+    e->commit(j, v[j]);
+    t.logits.push_back(std::move(l));
+    for (uint32_t it = 1; it < kIters; ++it) iteration(*e, t, vocab);
+    finish(*e, t);
+    bad += report("P8: request 0's iteration held across another request's prompt and split-last replay", t, alone[0]);
+    for (uint32_t r = 0; r < n; ++r) {
+      e->select(r);
+      e->reset();
+    }
   }
   return bad;
 }

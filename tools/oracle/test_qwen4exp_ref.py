@@ -583,6 +583,102 @@ def test_int4_experts():
               f"dequantised twin, bitwise")
 
 
+def test_int3_experts():
+    """A 3-bit routed-expert export (qweight [K*3/32][N] GPTQ bit stream, qzeros the zero-4-stored-as-3 words,
+    extra_config bits 3, expert_rotation hadamard-128 input orthonormal): LazyExperts unpacks at 3 bits (bitwise the
+    tool's pack_codes inverse) and rotates back with rot_back, equal to gptq_experts' dequant-then-rotate up to one
+    f32 ulp before the bf16 cast."""
+    import shutil
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("gptq_experts_test",
+                                         os.path.join(_HERE, "..", "quantize", "qwen4exp", "gptq_experts.py"))
+    ge = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(ge)
+    d0 = os.path.join(TMP, "i4-ours")
+    if not os.path.exists(d0):
+        mk.make(d0, hidden=128, layer_types="lllq", experts=8, topk=2, form="ours", group=64)
+    d = os.path.join(TMP, "i3-rot")
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree(d0, d)
+    import json as _json
+    with open(os.path.join(d, "config.json")) as f:
+        cfg = _json.load(f)
+    qc = cfg["quantization_config"]
+    qc.setdefault("extra_config", {})["model.language_model.layers.*.mlp.experts.*"] = {
+        "bits": 3, "group_size": 64, "sym": True, "data_type": "int"}
+    qc["expert_rotation"] = {"type": "hadamard", "block": 128, "dims": "input", "norm": "orthonormal"}
+    with open(os.path.join(d, "config.json"), "w") as f:
+        _json.dump(cfg, f, indent=1)
+    # rewrite every routed expert at 3 bits, rotated: W' = W R quantised, stored
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    tc = ref.text_config(d)
+    pre = "model.language_model.layers."
+    H = ge.hadamard(128)
+    tensors = {}
+    with safe_open(os.path.join(d, "model.safetensors"), framework="pt", device="cpu") as h:
+        for k in h.keys():
+            tensors[k] = h.get_tensor(k)
+    E = tc.num_experts
+    for L in range(tc.num_hidden_layers):
+        b = f"{pre}{L}.mlp.experts."
+        if b + "0.gate_proj.qweight" not in tensors:
+            continue
+        for e in range(E):
+            for s in ("gate_proj", "up_proj", "down_proj"):
+                base = f"{b}{e}.{s}"
+                W = mk.unpack_int4(tensors[base + ".qweight"], tensors[base + ".scales"], 64)
+                Wr = ge.rot_last(W.float(), H)
+                # quantise the rotated weight RTN-style at 3 bits, g64, full range (the form under test is the
+                # bytes + the rotation, not the tuning)
+                N, K = Wr.shape
+                Wg = Wr.view(N, K // 64, 64)
+                mx = Wg.abs().amax(-1, keepdim=True)
+                sc = (mx / 4).half().float()
+                q = torch.clamp(torch.round(Wg / sc), -4, 3)
+                codes = (q + 4).reshape(N, K).t().contiguous().to(torch.int64)
+                scales = sc.squeeze(-1).t().contiguous()
+                t = ge.pack_tensor(codes, scales, 3)
+                for suf, v in t.items():
+                    tensors[base + "." + suf] = v
+    save_file(tensors, os.path.join(d, "model.safetensors.partial"))
+    os.replace(os.path.join(d, "model.safetensors.partial"), os.path.join(d, "model.safetensors"))
+    ck = ref.Ckpt(d)
+    lazy = ref.LazyExperts(ck, tc, pre, qc=qc)
+    gu_r, dn_r = lazy.expert(2, 5)
+    b = f"{pre}2.mlp.experts.5."
+    # direct expectation: unpack the stored 3-bit codes and rotate back
+    qw = tensors[b + "gate_proj.qweight"].to(torch.int64) & 0xFFFFFFFF
+    sc = tensors[b + "gate_proj.scales"].float()
+    K = qw.shape[0] * 32 // 3
+    bitpos = torch.arange(K) * 3
+    word, off = bitpos // 32, bitpos % 32
+    v = qw[word] >> off.unsqueeze(1)
+    spill = off + 3 > 32
+    nxt = qw[torch.clamp(word + 1, max=qw.shape[0] - 1)] << (32 - off).unsqueeze(1)
+    v = torch.where(spill.unsqueeze(1), v | nxt, v)
+    q = (v & 7).float() - 4
+    W = (q.view(sc.shape[0], K // sc.shape[0], -1) * sc.unsqueeze(1)).flatten(0, 1).t().contiguous()
+    want_g = ref.rot_back(W, 128).to(torch.bfloat16)
+    assert torch.equal(gu_r[: tc.moe_intermediate_size], want_g), \
+        (gu_r[: tc.moe_intermediate_size].float() - want_g.float()).abs().max()
+    qw = tensors[b + "down_proj.qweight"].to(torch.int64) & 0xFFFFFFFF
+    sc = tensors[b + "down_proj.scales"].float()
+    K = qw.shape[0] * 32 // 3
+    bitpos = torch.arange(K) * 3
+    word, off = bitpos // 32, bitpos % 32
+    v = qw[word] >> off.unsqueeze(1)
+    spill = off + 3 > 32
+    nxt = qw[torch.clamp(word + 1, max=qw.shape[0] - 1)] << (32 - off).unsqueeze(1)
+    v = torch.where(spill.unsqueeze(1), v | nxt, v)
+    q = (v & 7).float() - 4
+    W = (q.view(sc.shape[0], K // sc.shape[0], -1) * sc.unsqueeze(1)).flatten(0, 1).t().contiguous()
+    want_d = ref.rot_back(W, 128).to(torch.bfloat16)
+    assert torch.equal(dn_r, want_d), (dn_r.float() - want_d.float()).abs().max()
+    print("  int3 g64 + hadamard-128 rotation: LazyExperts unpacks 3-bit and rotates back, equal to the tool's rule")
+
+
 def test_fused_experts():
     """The original's storage (`model.language_model.*`, fused gate_up_proj [E][2I][H] gate rows first,
     down_proj [E][H][I], `mtp.*` beside): the port reads it per expert and equals transformers on the same
@@ -1069,7 +1165,7 @@ TESTS = [test_fp32_dequant, test_fp32_state_dump, test_run_resumes_from_checkpoi
          test_streamed_equals_hf_bf16, test_streamed_equals_hf_fp32, test_chunked_prefill_equals_hf,
          test_indexer_cache_bitwise, test_indexer_gaps_small_budget, test_layers_truncation, test_route_ties, test_int4_experts, test_fused_experts,
          test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_families_streamed_equal_hf,
-         test_image_prompt_equals_hf_bf16, test_image_prompt_equals_hf_fp32, test_cli_image]
+         test_image_prompt_equals_hf_bf16, test_image_prompt_equals_hf_fp32, test_cli_image, test_int3_experts]
 
 
 def main() -> None:

@@ -1,5 +1,6 @@
 #include "server/scheduler.h"
 
+#include "runtime/prefill_chunks.h"
 #include "server/prompt_lookup.h"
 
 #include <algorithm>
@@ -20,13 +21,17 @@ namespace server {
 
 // ---- PrefixSlots: prefix cache per slot ---------------------------------------------------------
 
-PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk)
+PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk,
+                         bool recompute_answers)
     : engine_(engine),
+      recompute_(recompute_answers),
       cache_(budget_bytes, engine.state_bytes(), PrefixCache::KvBytesFn([this](uint32_t n) {
                return engine_.kv_bytes(n);
              }),
-             engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key())),
+             engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key()), /*head_bytes=*/0,
+             engine.restore_grid()),
       slots_(engine.slots()) {
+  cache_.prompt_pass_only(recompute_);
   if (disk != nullptr) cache_.enable_disk(*disk);
 }
 
@@ -41,7 +46,14 @@ uint32_t PrefixSlots::match(uint32_t slot, const std::vector<uint32_t>& prompt) 
 
 uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) {
   Slot& s = slots_.at(slot);
-  const PrefixCache::Plan plan = cache_.plan(prompt, s.resident, s.valid);
+  // a resident prompt alone (no id fed) off the grid is not continued: the prompt restores its grid snapshot instead;
+  // recompute_answers: neither is a session decode wrote into, and only its prompt-pass rows count as on the card
+  const bool on_grid = s.resident.size() % engine_.restore_grid() == 0;
+  const PrefixCache::Plan plan =
+      recompute_ && s.decoded
+          ? cache_.plan(prompt, std::vector<uint32_t>(s.resident.begin(), s.resident.begin() + s.pass_end), s.valid,
+                        false, false)
+          : cache_.plan(prompt, s.resident, s.valid, false, recompute_ ? on_grid : s.decoded || on_grid);
   if (plan.disk_entries != 0)
     std::print(stderr, "prefix: slot {:d} read {:d} entries ({:.1f} MB) back from disk in {:.1f} ms\n", slot,
                plan.disk_entries, plan.disk_bytes / 1e6, plan.disk_ms);
@@ -91,6 +103,8 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) 
   s.resident.assign(prompt.begin(), prompt.begin() + plan.restart);
   s.prompt = prompt;
   s.valid = true;
+  s.decoded = false;
+  s.pass_end = plan.restart;
   return plan.restart;
 }
 
@@ -98,23 +112,34 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) 
 int PrefixSlots::donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const {
   for (uint32_t q = 0; q < slots_.size(); ++q) {
     const Slot& k = slots_[q];
-    if (q == slot || !k.valid || k.resident.size() < upto || prompt.size() < upto) continue;
+    // recompute_answers: a page the prompt pass wrote, not decode
+    if (q == slot || !k.valid || k.resident.size() < upto || prompt.size() < upto || (recompute_ && k.pass_end < upto))
+      continue;
     if (engine_.overlaps_prefill() && engine_.card_of(q) != engine_.card_of(slot)) continue;   // pages never cross cards
     if (std::equal(prompt.begin(), prompt.begin() + upto, k.resident.begin())) return int(q);
   }
   return -1;
 }
 
-void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last) {
+void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) {
   Slot& s = slots_.at(slot);
   if (!s.valid) return;
   s.resident.assign(s.prompt.begin(), s.prompt.begin() + end);
-  if (last || end % cache_.block() == 0) store(slot, end);
+  s.pass_end = end;
+  const uint32_t g = cache_.grid();
+  // a block end, the grid point, and --prefix-split-last's prompt end (len - 1, restored there wherever it sits); a
+  // prompt end off the grid is never a restore point here (no head image), so it is not stored
+  const bool split_end = last && end != s.prompt.size();
+  if (end % cache_.block() == 0 || end == runtime::restore_grid_point(pass_end, g) || split_end)
+    store(slot, end, split_end && !recompute_);
 }
 
 void PrefixSlots::fed(uint32_t slot, uint32_t id) {
   Slot& s = slots_.at(slot);
-  if (s.valid) s.resident.push_back(id);
+  if (s.valid) {
+    s.resident.push_back(id);
+    s.decoded = true;
+  }
 }
 
 void PrefixSlots::end(uint32_t slot) {
@@ -128,7 +153,8 @@ void PrefixSlots::end(uint32_t slot) {
     s.valid = false;
     return;
   }
-  store(slot, pos);
+  if (recompute_ && s.decoded) return;   // the prompt pass's snapshots are stored already; decode's rows never are
+  store(slot, pos, s.decoded);
   bool snap = false;
   const uint32_t blocks = cache_.holds(s.resident, pos, &snap);
   if (!snap)   // a store that did not fit (or no store at all): say so, a later turn will prefill again
@@ -171,10 +197,10 @@ uint32_t PrefixSlots::held(uint32_t slot) {
   return s.valid ? static_cast<uint32_t>(s.resident.size()) : 0;
 }
 
-void PrefixSlots::store(uint32_t slot, uint32_t end) {
+void PrefixSlots::store(uint32_t slot, uint32_t end, bool anywhere) {
   Slot& s = slots_.at(slot);
   try {
-    const PrefixCache::Slot r = cache_.reserve(s.resident, end, end % cache_.block() == 0);
+    const PrefixCache::Slot r = cache_.reserve(s.resident, end, end % cache_.block() == 0, false, anywhere);
     if (!r.empty()) {
       if (r.state) engine_.save_state(slot, r.state);
       for (const auto& p : r.kv) engine_.save_kv(slot, p.begin, p.end, p.host);
@@ -211,7 +237,6 @@ struct Scheduler::Impl {
   uint64_t next_order = 0;                    // mu
   uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
   int incoming = 0;                           // mu: requests received and not yet submitted (incoming())
-  size_t placed = 0;                          // mu: places held for requests not yet submitted (take_place())
   bool stopping = false;                      // mu
   bool cancel_all = false;                    // mu: cancel_all() asked, the next tick cancels every request
   std::thread thread;
@@ -349,7 +374,7 @@ double Scheduler::now() const {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-std::shared_ptr<Job> Scheduler::submit(SchedRequest r, bool placed) {
+std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   if (r.prompt.empty()) throw std::invalid_argument("prompt encodes to zero tokens");
   if (r.prompt.size() + 1 > impl_->max_len) {
     throw std::invalid_argument("prompt is " + std::to_string(r.prompt.size()) +
@@ -364,8 +389,7 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r, bool placed) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const size_t free = impl_->n_slots - impl_->active;
-    if (placed) --impl_->placed;
-    else if (impl_->queued() + impl_->placed >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
+    if (impl_->queued() >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
     job->arrived = now();
     job->order = impl_->next_order++;
     impl_->waiting.push_back(job);
@@ -373,19 +397,6 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r, bool placed) {
   }
   impl_->cv.notify_all();
   return job;
-}
-
-bool Scheduler::take_place() {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  const size_t free = impl_->n_slots - impl_->active;
-  if (impl_->queued() + impl_->placed >= free + opts_.queue_depth * impl_->n_pairs) return false;
-  ++impl_->placed;
-  return true;
-}
-
-void Scheduler::give_place() {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  --impl_->placed;
 }
 
 void Scheduler::incoming(int delta) {
@@ -418,7 +429,7 @@ void Scheduler::cancel_all() {
 
 size_t Scheduler::waiting() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->queued() + impl_->placed;
+  return impl_->queued();
 }
 
 size_t Scheduler::active() const {
@@ -542,6 +553,7 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
 }
 
 void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
+  contract_assert(slot < impl_->n_slots && !impl_->slots[slot]);   // a free slot
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     ++impl_->active;
@@ -696,11 +708,21 @@ void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, s
       } catch (const std::exception&) {
       }
     }
+    if (impl_->media[slot]) {   // the request's images go with it: the next request on the slot sets its own
+      try {
+        engine_.set_media(slot, nullptr);
+      } catch (const std::exception& e) {
+        std::print(stderr, "scheduler: slot {:d}'s images could not be dropped at the request's end: {}\n", slot,
+                   e.what());
+      }
+      impl_->media[slot] = false;
+    }
     impl_->slots[slot] = nullptr;
     impl_->ended[slot] = ++impl_->ends;
     std::lock_guard<std::mutex> lock(impl_->mu);
     --impl_->active;
   }
+  job->req.media.reset();
   job->finished_ = true;
   if (job->req.on_done) {
     try {
@@ -725,8 +747,22 @@ BatchEngineIface::Chunk Scheduler::next_chunk(const Job& j, bool cut) {
   const uint32_t engine_cut = engine_.prefill_cut(slot, j.prefilled, n);
   if (engine_cut != 0) n = std::min(n, engine_cut);
   else if (cut && opts_.chunk != 0) n = std::min(n, opts_.chunk);
+  // a cut at the prompt's grid point, where the engine copies the state inside a pass: the chunk goes on to the next
+  // cut after it, the point's snapshot taken during the call (the tail's few ids no call of their own)
+  uint32_t snap = 0;
+  if (const uint32_t at = j.prefilled + n; engine_cut != 0 && cache_ && engine_.pass_snaps() &&
+                                           engine_.restore_grid() > 1 && at < end &&
+                                           at == runtime::prefill_grid_point(end)) {
+    snap = at;
+    const uint32_t more = engine_.prefill_cut(slot, at, end - at);
+    n += more != 0 ? more : end - at;
+  }
   if (opts_.prefill_rows != 0) n = std::min(n, opts_.prefill_rows);
-  return {slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false, &j.req.sampling};
+  if (j.prefilled + n <= snap) snap = 0;
+  BatchEngineIface::Chunk c{slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false,
+                            &j.req.sampling};
+  c.snap = snap;
+  return c;
 }
 
 bool Scheduler::prefill_plan(PrefillCall& call) {
@@ -834,6 +870,7 @@ void Scheduler::pack_pass(PrefillCall& call) {
     BatchEngineIface::Chunk c = cuts[i];
     c.n = std::min(c.n, share[i]);
     if (c.n == 0) continue;   // waits for a later pass
+    if (j.prefilled + c.n <= c.snap) c.snap = 0;
     c.last = !j.split && j.prefilled + c.n == j.req.prompt.size();
     if (pooled(c.slot) && !engine_.take_pages(c.slot, j.prefilled + c.n)) continue;   // sits out this call
     call.jobs.push_back(jobs[i]);
@@ -871,9 +908,19 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
         if (cache_) cache_->fed(c.slot, c.ids[0]);
       } else {
         j->prefilled += c.n;
+        if (cache_ && c.snap) {   // the grid point inside the chunk: its state from the call's copy
+          engine_.snap_view(c.slot, true);
+          try {
+            cache_->prefilled(c.slot, c.snap, false, j->split ? len - 1 : len);
+          } catch (...) {
+            engine_.snap_view(c.slot, false);
+            throw;
+          }
+          engine_.snap_view(c.slot, false);
+        }
         // The prompt-end snapshot: at len, or at len - 1 under split-last.
         const bool prompt_end = c.last || (j->split && j->prefilled == len - 1);
-        if (cache_) cache_->prefilled(c.slot, j->prefilled, prompt_end);
+        if (cache_) cache_->prefilled(c.slot, j->prefilled, prompt_end, j->split ? len - 1 : len);
       }
     } catch (const std::exception& e) {
       finish(j, Finish::Error, e.what());
@@ -955,7 +1002,7 @@ void Scheduler::force(const std::shared_ptr<Job>& j, bool at_start) {
 // With prompt lookup each row carries its request's proposer; a SlotsFailed fails only the rows it names.
 // One speculative step's rows: every decoding request whose card `take` accepts (and has no chunk in flight), its K from
 // its own policy, dealt within the card's (or the engine's) row budget.
-void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::vector<std::shared_ptr<Job>>& jobs,
+void Scheduler::spec_rows(std::function_ref<bool(uint32_t card)> take, std::vector<std::shared_ptr<Job>>& jobs,
                           std::vector<BatchEngineIface::SpecRow>& rows) {
   const uint32_t cap = impl_->cap;
   std::vector<uint32_t> ks;
@@ -1073,7 +1120,7 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
 // runs; server.cc's per-id rules for each row.
 void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
                              const std::vector<BatchEngineIface::SpecRow>& rows,
-                             const std::function<std::vector<std::vector<uint32_t>>()>& step) {
+                             std::function_ref<std::vector<std::vector<uint32_t>>()> step) {
   std::vector<std::vector<uint32_t>> runs;
   std::vector<std::string> failed(rows.size());
   try {

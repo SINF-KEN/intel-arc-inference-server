@@ -71,21 +71,50 @@ AttnMode attn_mode();
 void set_attn_mode_for_test(AttnMode m);
 const char* attn_mode_name(AttnMode m);
 
-// The split-K flash for a short chunk deep in the cache. `flash_split_span` is the rule:
-// 0 runs today's one-pass launch (bitwise as before); otherwise the key range [0, pos) is cut
-// into flash_split_count(pos, span) spans of `span` keys (a multiple of the 64-key tile), one
-// work-group each per 8 rows and kv head, folded by pf_flash_merge (attn.cc has the measurement
-// behind the rule). Built at Qwen3.8's heads (24 / 4) and a tensor-parallel card's (12 / 2); any other model
-// keeps today's launch. Auto is the
-// engine's; Off / On are a test seam (the timing pairs and the f32 judge's two runs): On splits whenever
-// a split is possible (pos >= 64).
+// The split-K flash for a short chunk deep in the cache. `flash_split_span` is the rule: 0 runs the one-pass walk;
+// otherwise the keys [0, pos + C) are cut into flash_split_count(pos, C, span) spans of `span` keys, one work-group
+// each per 8 rows and kv head, folded by pf_flash_merge (attn.cc has the rule's reasons). Built at Qwen3.8's heads
+// (24 / 4) and a tensor-parallel card's (12 / 2); any other model keeps its one launch. Auto is the engine's; Off / On
+// are a test seam (the timing pairs and the f32 judge's two runs): On splits from pos 0. The spans' partials live in
+// their own scratch (PrefillScratch::pf_split_buffer), planned for every span of the deepest chunk of kSplitMaxRows
+// rows, so the split never turns off for room.
+//
+// At those heads every flash launch is the span-fold build (kernels::span_fold, prefill/pf_flash_fold.h): a row's keys
+// fall in fixed absolute spans of kFoldSpan keys, each span's softmax from fresh accumulators, folded in ascending
+// order, in the walks (which fold at every span boundary they cross) and in the split (whose spans the merge folds) -
+// so a row's attention is the same bits in a whole chunk, in a short split chunk and at any chunk start. That is what
+// lets a prefix cache hit's tail from the 64-grid round as the same rows of a cold run (prefill_grid).
 enum class FlashSplit { Auto, Off, On };
 FlashSplit flash_split_mode();
 void set_flash_split_for_test(FlashSplit m);
+// The one span of every span-fold launch of the engine, walks and splits alike: never a function of the chunk, so a
+// row folds the same spans in every chunk. Whole 64-key tiles. The fold walk against the plain one-pass walk
+// (probe_turn_chunks, card 0, a short turn's whole chunk): bf16 KV 16 rows at 8192 keys 83.1 -> 83.9 ms, at 32768
+// 128.3 -> 130.0, 128 rows at 32768 258.2 -> 263.2; int8 KV at 32768 16 rows 144.9 -> 148.0, 128 rows 206.7 -> 208.4.
+inline constexpr uint32_t kFoldSpan = PrefillScratchDims::kFoldSpan;
+// The most rows a split chunk has; larger chunks walk (attn.cc has the rule's numbers).
+inline constexpr uint32_t kSplitMaxRows = PrefillScratchDims::kSplitMaxRows;
+static_assert(kFoldSpan > 0 && kFoldSpan % 64 == 0, "a fold span is whole 64-key tiles");
+// The span-fold flash forms exist at these heads (Qwen3.8 one card, a tp card): the split and its count apply here only.
+inline bool flash_fold_heads(const model::ModelDesc& d) {
+  return (d.fa_q_heads == 24 && d.fa_kv_heads == 4) || (d.fa_q_heads == 12 && d.fa_kv_heads == 2);
+}
+// `b70-serve --deterministic`: every row-invariance the default prompt pass does not keep - on `l0-int8`, the int8
+// linears at every chunk size (step.h dense_mlp_backend), so its passes also cut at the grid point (prefill_grid).
+void set_prefill_row_invariant(bool on);
+bool prefill_row_invariant();
+// Whether a prompt pass on backend `b` cuts at the prompt's grid point (runtime/prefill_chunks.h) and the adapters
+// restore on the 64-grid: wherever a hit's tail from the grid rounds as the same rows of a cold run. `l0` always (the
+// span fold keeps a row's attention alike in any chunk, the bf16 linears are per row); `l0-int8` under
+// prefill_row_invariant only (by default a short chunk's MLP is bf16 math, a long one's int8). One card and tp alike.
+inline bool prefill_grid(PrefillBackend b) { return b == PrefillBackend::L0 || prefill_row_invariant(); }
 uint32_t flash_split_span(const model::ModelDesc& d, uint32_t pos, uint32_t C);
-inline uint32_t flash_split_count(uint32_t pos, uint32_t span) { return span ? (pos + span - 1) / span : 1; }
+// The spans of a split chunk of C rows at `pos`: every span that holds one of its keys [0, pos + C).
+inline uint32_t flash_split_count(uint32_t pos, uint32_t C, uint32_t span) {
+  return span ? (pos + C - 1) / span + 1 : 1;
+}
 // int8 KV: a split chunk of few rows reads the int8 rows in place (no kv8_widen launch); a larger one
-// widens and runs the raw split, and so does one that reads its own rows (kv8_own_rows, attn_chunk_kv8).
+// widens and runs the raw split.
 bool kv8_split_in_place(const model::ModelDesc& d, uint32_t pos, uint32_t C);
 
 // (1) q/k RMSNorm, partial RoPE, and the chunk's K/V written into the cache at
@@ -139,22 +168,16 @@ void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C
 // int8 form of the composed path: `require_kv8_path` refuses it, so an int8 cache is never
 // read as bf16.
 void require_kv8_path(PrefillBackend backend);
-// l0-int8 over the int8 cache: whether the chunk at `pos` scores by int8 DPAS (kv8.cl
-// KV8_I8S) - a whole chunk on Qwen3.8's heads or a tensor-parallel card's 12 / 2 (the pair form); a split chunk keeps
-// the bf16 scores. The writer then stores q as int8 with its fp32 scales (kv8_q_scales) and attn_chunk_kv8 reads them: both ask
-// this with the same backend, pos and C.
+// l0-int8 over the int8 cache: whether the chunk at `pos` scores by int8 DPAS (kv8.cl KV8_I8S) - every chunk on
+// Qwen3.8's heads or a tensor-parallel card's 12 / 2: a whole chunk by the int8-score pair, a split chunk by the
+// int8-score split (in place, or over kv8_widen's rows with K kept int8), so a row scores alike in any chunk. The
+// writer then stores q as int8 with its fp32 scales (kv8_q_scales) and attn_chunk_kv8 reads them: both ask this with
+// the same backend, pos and C.
 bool kv8_int8_scores(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uint32_t C);
-// l0-int8 over the int8 cache: whether the chunk at `pos` reads its own rows as bf16 (kv8.cl KV8_OWN) - a
-// split chunk on a tensor-parallel card's 12 / 2, the one bf16-score chunk the int8 linears feed (a whole chunk scores
-// by int8, kv8_int8_scores; a split chunk alone runs its layer on the l0 walk, dense_mlp_backend, so this is a split
-// run in a pass of more rows). The writer then also stores the chunk's rotated K / V rows as bf16 into the widened
-// scratch at their positions and attn_chunk_kv8 reads them from there, older rows from the int8 cache: both ask this with the same backend, pos and C.
-bool kv8_own_rows(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uint32_t C);
 // `int8_q` (kv8_int8_scores): q into pf_q as int8 [C][q-heads][256], its fp32 scales after the chunk cap's rows.
-// `own` (kv8_own_rows): also the chunk's K / V rows as bf16 into the widened scratch (unpaged).
 void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                          const float* qkv_partials, const float* fa_small, const float* rope,
-                         const KvLayer& kv, const void* pages = nullptr, bool int8_q = false, bool own = false,
+                         const KvLayer& kv, const void* pages = nullptr, bool int8_q = false,
                          const uint32_t* rpos = nullptr);
 void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                     const uint16_t* q, const KvLayer& kv, PrefillBackend backend, const void* pages = nullptr);

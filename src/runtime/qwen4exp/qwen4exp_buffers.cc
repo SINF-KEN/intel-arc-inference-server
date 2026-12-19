@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <meta>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "kernels/qwen4exp_kernels.h"
 #include "l0/cmdlist.h"
@@ -19,53 +21,30 @@ uint32_t kind_index(const model::Qwen4ExpDesc& d, uint32_t first, uint32_t layer
   return n;
 }
 size_t kv_rows_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) { return size_t(max_len) * kv_row_bytes(d); }
+
+// Allocates every l0::Mem member of `b` that a member of `s` sizes (named alike), `kind(name)` its memory, in b's
+// member order. gs::buffers_problem (qwen4exp_buffers.h) pairs the two one to one, so a sizes member without its
+// buffer does not compile.
+template <class B, class S, class Kind>
+void allocate(l0::Context& ctx, B& b, const S& s, const Kind& kind) {
+  template for (constexpr auto member : gs::fields<B>()) {
+    constexpr auto src = gs::field_named<S>(std::meta::identifier_of(member));
+    if constexpr (src != std::meta::info{} && std::meta::dealias(std::meta::type_of(member)) == ^^l0::Mem) {
+      l0::Mem m(ctx, kind(std::meta::identifier_of(member)), s.[:src:]);
+      b.[:member:].swap(m);
+    }
+  }
+}
+l0::MemKind device_memory(std::string_view) { return l0::MemKind::Device; }
 }  // namespace
 
-#define Q4_PS persistent_sizes(d, p, len)
-#define Q4_SS scratch_sizes(scratch ? *scratch : d, len, mtp ? mtp_rows : kM)
 Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
                                  uint32_t dev, uint32_t len, bool mtp, const model::Qwen4ExpDesc* scratch,
                                  uint32_t mtp_rows, l0::MemKind control_kind)
-    : control(ctx, control_kind, Q4_PS.control),
-      kv(ctx, l0::MemKind::Device, Q4_PS.kv),
-      kv_scale(ctx, l0::MemKind::Device, Q4_PS.kv_scale),
-      idx_keys(ctx, l0::MemKind::Device, Q4_PS.idx_keys),
-      idx_tail(ctx, l0::MemKind::Device, Q4_PS.idx_tail),
-      gdn_state(ctx, l0::MemKind::Device, Q4_PS.gdn_state),
-      conv_ring(ctx, l0::MemKind::Device, Q4_PS.conv_ring),
-      ple(ctx, l0::MemKind::Device, Q4_PS.ple),
-      H(ctx, l0::MemKind::Device, Q4_SS.H),
-      xn(ctx, l0::MemKind::Device, Q4_SS.xn),
-      x(ctx, l0::MemKind::Device, Q4_SS.x),
-      partials(ctx, l0::MemKind::Device, Q4_SS.partials),
-      down_f32(ctx, l0::MemKind::Device, Q4_SS.down_f32),
-      inj(ctx, l0::MemKind::Device, Q4_SS.inj),
-      ab(ctx, l0::MemKind::Device, Q4_SS.ab),
-      gdn_o(ctx, l0::MemKind::Device, Q4_SS.gdn_o),
-      idx_f32(ctx, l0::MemKind::Device, Q4_SS.idx_f32),
-      idx_q(ctx, l0::MemKind::Device, Q4_SS.idx_q),
-      scores(ctx, l0::MemKind::Device, Q4_SS.scores),
-      list(ctx, l0::MemKind::Device, Q4_SS.list),
-      diag(ctx, l0::MemKind::Device, Q4_SS.diag),
-      attn_q(ctx, l0::MemKind::Device, Q4_SS.attn_q),
-      attn_gate(ctx, l0::MemKind::Device, Q4_SS.attn_gate),
-      attn_part(ctx, l0::MemKind::Device, Q4_SS.attn_part),
-      attn_out(ctx, l0::MemKind::Device, Q4_SS.attn_out),
-      logits_r(ctx, l0::MemKind::Device, Q4_SS.logits_r),
-      routes(ctx, l0::MemKind::Device, Q4_SS.routes),
-      moe_h(ctx, l0::MemKind::Device, Q4_SS.moe_h),
-      y(ctx, l0::MemKind::Device, Q4_SS.y),
-      ple_e(ctx, l0::MemKind::Device, Q4_SS.ple_e),
-      ple_kv(ctx, l0::MemKind::Device, Q4_SS.ple_kv),
-      ple_ids(ctx, l0::MemKind::Device, Q4_SS.ple_ids),
-      ple_consts(ctx, l0::MemKind::Device, Q4_SS.ple_consts),
-      logits(ctx, l0::MemKind::Device, Q4_SS.logits),
-      argmax_part(ctx, l0::MemKind::Device, Q4_SS.argmax_part),
-      desc(d),
-      placement(p),
-      device(dev),
-      max_len(len),
-      rows(mtp ? mtp_rows : kM) {
+    : desc(d), placement(p), device(dev), max_len(len), rows(mtp ? mtp_rows : kM) {
+  allocate(ctx, *this, persistent_sizes(d, p, len),
+           [&](std::string_view name) { return name == "control" ? control_kind : l0::MemKind::Device; });
+  allocate(ctx, *this, scratch_sizes(scratch ? *scratch : d, len, rows), device_memory);
   model::validate(p, d);
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpBuffers: max_len " + std::to_string(len) + " is not whole indexer blocks");
@@ -79,8 +58,6 @@ Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d,
     if (vs.wide_idx) wide_idx = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.wide_idx);
   }
 }
-#undef Q4_PS
-#undef Q4_SS
 
 static void require_kind(const Qwen4ExpBuffers& b, uint32_t layer, bool qsa, const char* what) {
   if (!b.holds(layer))
@@ -185,28 +162,13 @@ const l0::Mem* snap_mem(const Qwen4ExpBuffers& b, const Qwen4ExpMtpBuffers* mtp,
 }
 
 // --- the MTP head's buffers ------------------------------------------------------------------------------
-#define Q4_MS mtp_sizes(d, len, rows)
 Qwen4ExpMtpBuffers::Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t len, uint32_t rows)
-    : hctl(ctx, l0::MemKind::Shared, Q4_MS.hctl),
-      kv(ctx, l0::MemKind::Device, Q4_MS.kv),
-      kv_scale(ctx, l0::MemKind::Device, Q4_MS.kv_scale),
-      idx_keys(ctx, l0::MemKind::Device, Q4_MS.idx_keys),
-      idx_tail(ctx, l0::MemKind::Device, Q4_MS.idx_tail),
-      hh(ctx, l0::MemKind::Device, Q4_MS.hh),
-      list(ctx, l0::MemKind::Device, Q4_MS.list),
-      diag(ctx, l0::MemKind::Device, Q4_MS.diag),
-      xe(ctx, l0::MemKind::Device, Q4_MS.xe),
-      xh(ctx, l0::MemKind::Device, Q4_MS.xh),
-      fe(ctx, l0::MemKind::Device, Q4_MS.fe),
-      fh(ctx, l0::MemKind::Device, Q4_MS.fh),
-      logits(ctx, l0::MemKind::Device, Q4_MS.logits),
-      routes(ctx, l0::MemKind::Device, Q4_MS.routes),
-      desc(d),
-      max_len(len) {
+    : desc(d), max_len(len) {
+  allocate(ctx, *this, mtp_sizes(d, len, rows),
+           [](std::string_view name) { return name == "hctl" ? l0::MemKind::Shared : l0::MemKind::Device; });
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpMtpBuffers: max_len " + std::to_string(len) + " is not whole indexer blocks");
 }
-#undef Q4_MS
 
 void* Qwen4ExpMtpBuffers::k() const { return pool ? pool->mtp_k() : kv.ptr(); }
 void* Qwen4ExpMtpBuffers::v() const {
@@ -219,9 +181,6 @@ void* Qwen4ExpMtpBuffers::v_scale() const {
 }
 void* Qwen4ExpMtpBuffers::keys() const { return pool ? pool->mtp_idx_keys.ptr() : idx_keys.ptr(); }
 
-size_t Qwen4ExpMtpBuffers::bytes() const {
-  return bytes(gs::Group::Kv) + bytes(gs::Group::State) + bytes(gs::Group::Scratch);
-}
 size_t Qwen4ExpMtpBuffers::bytes(gs::Group g) const { return gs::buffer_bytes<l0::Mem, MtpSizes>(*this, g); }
 
 void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
@@ -236,22 +195,10 @@ void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
 }
 
 // --- the KV page pool (several requests) ---------------------------------------------------------------------
-#define Q4_PO pool_sizes(d, p, len, hd)
 Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                            uint32_t len, const model::Qwen4ExpDesc* hd)
-    : kv(ctx, l0::MemKind::Device, Q4_PO.kv),
-      kv_scale(ctx, l0::MemKind::Device, Q4_PO.kv_scale),
-      idx_keys(ctx, l0::MemKind::Device, Q4_PO.idx_keys),
-      mtp_kv(ctx, l0::MemKind::Device, Q4_PO.mtp_kv),
-      mtp_kv_scale(ctx, l0::MemKind::Device, Q4_PO.mtp_kv_scale),
-      mtp_idx_keys(ctx, l0::MemKind::Device, Q4_PO.mtp_idx_keys),
-      page_table(ctx, l0::MemKind::Device, Q4_PO.page_table),
-      desc(d),
-      head(hd),
-      placement(p),
-      device(dev),
-      rows(pool_rows(d, len)),
-      cap_pages(kv_pages(len)) {
+    : desc(d), head(hd), placement(p), device(dev), rows(pool_rows(d, len)), cap_pages(kv_pages(len)) {
+  allocate(ctx, *this, pool_sizes(d, p, len, hd), device_memory);
   model::validate(p, d);
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpPool: max_len " + std::to_string(len) + " is not whole indexer blocks");
@@ -260,7 +207,6 @@ Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const
   for (const l0::Mem* m : {&kv, &kv_scale, &idx_keys, &mtp_kv, &mtp_kv_scale, &mtp_idx_keys, &page_table})
     imm.fill(m->ptr(), 0u, m->size());
 }
-#undef Q4_PO
 
 static uint32_t pool_index(const Qwen4ExpPool& p, uint32_t layer, const char* what) {
   if (layer >= p.placement.layers || !p.desc.is_qsa(layer))

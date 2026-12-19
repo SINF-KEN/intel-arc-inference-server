@@ -14,8 +14,6 @@
 // taken. Device-free and header-only.
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 #include <vector>
 #include "runtime/buffer_sizes.h"
 
@@ -78,14 +76,11 @@ class KvPool {
 
   // stage 2: `seq`'s next table entry becomes `from`'s page `index` - the positions [index kKvPage,
   // (index + 1) kKvPage) both hold, read-only while both do (the page's count says how many). `seq` must hold exactly
-  // `index` pages and `from` more than `index`; throws std::invalid_argument otherwise. Returns the page.
-  uint32_t share(uint32_t seq, uint32_t index, uint32_t from) {
+  // `index` pages and `from` more than `index` (a contract violation otherwise). Returns the page.
+  uint32_t share(uint32_t seq, uint32_t index, uint32_t from)
+    pre(seq != from && pages_of(seq).size() == index && pages_of(from).size() > index && index < max_pages()) {
     std::vector<uint32_t>& t = tables_.at(seq);
-    const std::vector<uint32_t>& f = tables_.at(from);
-    if (seq == from || t.size() != index || f.size() <= index || index + 1 > max_pages_)
-      throw std::invalid_argument("KvPool::share: page " + std::to_string(index) + " of a sequence holding " +
-                                  std::to_string(f.size()) + " into one holding " + std::to_string(t.size()));
-    const uint32_t p = f[index];
+    const uint32_t p = tables_.at(from)[index];
     ++refs_[p];
     whole_[p] = true;
     t.push_back(p);

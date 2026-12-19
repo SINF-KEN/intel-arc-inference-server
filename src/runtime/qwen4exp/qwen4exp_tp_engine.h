@@ -131,8 +131,8 @@ class Qwen4ExpTpEngine {
                    const Q4TpOptions& opt = {}, CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off,
                    TapDrafter* drafter = nullptr, const CpuExperts* cpu_pool_of = nullptr);
   ~Qwen4ExpTpEngine();
-  Qwen4ExpTpEngine(const Qwen4ExpTpEngine&) = delete;
-  Qwen4ExpTpEngine& operator=(const Qwen4ExpTpEngine&) = delete;
+  Qwen4ExpTpEngine(const Qwen4ExpTpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
+  Qwen4ExpTpEngine& operator=(const Qwen4ExpTpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
 
   // The request every other call acts on (0 after construction); bind(seq): the calling thread's calls act on `seq`.
   void select(uint32_t seq);
@@ -162,7 +162,7 @@ class Qwen4ExpTpEngine {
   // the lent experts' fill waited for and the table rows at it (Qwen4ExpEngine::settle_experts)
   void settle_experts();
   void ingest(const std::vector<uint32_t>& ids);
-  std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
+  std::vector<uint32_t> generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token = {});
   void set_token(uint32_t id);
   uint32_t pending() const;
   uint32_t pos() const;
@@ -280,14 +280,18 @@ class Qwen4ExpTpEngine {
   // ring after the call) - and each run's state as prefill() leaves it (a run that does not end its prompt: pos + n).
   // An ending run's head runs at prefill_head(slot), before the next call. One run is prefill() of its ids (its head
   // run there): bitwise and launch for launch. Each slot at most once; no block hook (the caller cuts each run at its
-  // snapshot points and stores after the call).
+  // snapshot points and stores after the call). `snap`: as Qwen4ExpEngine::PrefillRunIn's - the run in two parts split
+  // there (in one pass or across two), the state between them copied into the request's shadow, which save_state
+  // reads between snap_view(true) and snap_view(false).
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
+    uint32_t snap = 0;
   };
   void prefill_runs(std::span<const PrefillRunIn> runs);
+  void snap_view(bool on);
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);
@@ -350,8 +354,8 @@ class Qwen4ExpTpEngine {
   uint32_t max_verify_k() const;
   // `more(i, p)` (greedy; Qwen4ExpEngine::draft's): p merged from the two halves' softmax max and
   // normaliser; false stops drafting there.
-  void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
-             const std::function<bool(uint32_t i, float p)>& more = {});
+  void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t i)>> pick = {},
+             std::optional<std::function_ref<bool(uint32_t i, float p)>> more = {});
   bool draft_probs() const { return mtp(); }
   const std::vector<uint32_t>& draft_ids() const { return q().draft_ids; }
   void verify(uint32_t k);
@@ -387,10 +391,10 @@ class Qwen4ExpTpEngine {
   bool tap_samples() const { return drafter_ && drafter_->samples(); }
   uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
   const l0::Mem& control_block(uint32_t card) const;   // card 1's: the drafter's draft list binds it
-  size_t drafter_bytes() const;   // the drafter's weights and buffers (both cards) and its prompt tap stagings
   // Card `card`'s device bytes in tp_plan's terms: its model half, every request's KV and decode state (buffers,
   // crossings, the head's on card 1) and with several requests the card's KV page pool once. Not the prefill scratch
-  // (prepare_prefill holds it to the plan itself) nor the drafter (drafter_bytes(), both cards).
+  // (prepare_prefill holds it to the plan itself) nor the drafter (its weights and buffers on both cards and its prompt
+  // tap stagings).
   MemoryComponents memory_use(uint32_t card) const;
 
  private:
@@ -467,6 +471,9 @@ class Qwen4ExpTpEngine {
     MtpBinding mtp_bind;
     std::unique_ptr<l0::SyncEvent> draft_ev;
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
+    std::unique_ptr<l0::Mem> snap_sh;   // the state at snap_at of its last prefill_runs' run (PrefillRunIn::snap)
+    uint32_t snap_at = 0;
+    bool snap_view = false;
     uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' lists while its logits are read from there
     uint32_t rows_g = 0;          // ... of its group's row cards (kAllRows: the 32-row list's)
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list

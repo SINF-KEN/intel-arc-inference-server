@@ -90,7 +90,7 @@ Pass::Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8)
   }
   // a layer linear: the W8A8 file's (named `q8name`) or the checkpoint's bf16 [N][K] built by `rows`
   auto lin = [&](const std::string& q8name, uint32_t N, uint32_t K,
-                 const std::function<std::vector<uint16_t>()>& rows) {
+                 std::function_ref<std::vector<uint16_t>()> rows) {
     Lin L;
     L.K = K;
     L.N = N;

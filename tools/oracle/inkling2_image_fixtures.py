@@ -15,7 +15,8 @@ transformers' `load_image` returns for the encoded bytes (PIL open, exif_transpo
 when it is given a base64 string or a data URL. That RGB picture keeps the file's transparency key in `info`, and the
 processor's process_image turns a picture with one into RGBA, so its pixels of that colour become the 204 / 153
 checkerboard. As in the Qwen fixtures, a 16-bit gray PNG is the engine's picture instead: each sample's high byte, where
-PIL's I;16 -> RGB conversion clips at 255.
+PIL's I;16 -> RGB conversion clips at 255; and a picture PIL opens as RGBA is composited onto white, as vLLM's loader
+does.
 
   cases.json       one entry per image: the input (a file of this directory, or of the Qwen fixtures: "dir" says which),
                    the picture's size, the sha256 of the picture's RGB bytes and its transparency key (the colour's low
@@ -108,7 +109,7 @@ pal = scene(90, 50, 7).quantize(16)
 own.append(("palette_key_index", "png", png(pal, transparency=3)))
 rgba = np.asarray(scene(70, 50, 8).convert("RGBA")).copy()
 rgba[..., 3] = (np.arange(70) * 255 // 69)[None]
-own.append(("rgba_ramp_alpha_dropped", "png", png(Image.fromarray(rgba, "RGBA"))))
+own.append(("rgba_ramp_on_white", "png", png(Image.fromarray(rgba, "RGBA"))))
 for n, fmt, data in own:
     with open(os.path.join(OUT, f"{n}.png"), "wb") as f:
         f.write(data)
@@ -124,12 +125,17 @@ def sha(b):
 
 
 def load(data):
-    """load_image's picture of the encoded bytes, but a 16-bit gray PNG keeps each sample's high byte."""
+    """load_image's picture of the encoded bytes, but a 16-bit gray PNG keeps each sample's high byte, and a picture PIL
+    opens as RGBA is composited onto white as vLLM's loader does (its rgba_to_rgb) before the processor reads it."""
     picture = load_image(base64.b64encode(data).decode())
     with Image.open(io.BytesIO(data)) as raw:
         if raw.mode.startswith("I;16"):
             high = np.asarray(ImageOps.exif_transpose(raw)).astype(np.uint16) >> 8
             picture = Image.fromarray(high.astype(np.uint8), "L").convert("RGB")
+        if raw.mode == "RGBA":
+            rgba = ImageOps.exif_transpose(raw)
+            picture = Image.new("RGB", rgba.size, (255, 255, 255))
+            picture.paste(rgba, mask=rgba.split()[3])
     return picture
 
 

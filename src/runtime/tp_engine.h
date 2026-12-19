@@ -130,6 +130,9 @@ struct TpOptions {
   // adds whatever its landing slot holds - so the wall is the cards' compute alone. The numbers are WRONG; never set
   // outside that measurement.
   bool prefill_timing_no_crossing = false;
+  // `--deterministic` (TpLink::deterministic): every decode, verify and row list in one form at every row count, so a
+  // request's ids do not depend on the lists that compute its rows (the other requests in a step, the drafts)
+  bool deterministic = false;
 };
 
 class TpEngine {
@@ -146,8 +149,8 @@ class TpEngine {
            const TpOptions& opt = {}, KvCache kv = default_kv_cache(), TpTapDrafter* drafter = nullptr,
            std::vector<uint32_t> slot_lens = {}, uint32_t pool_pages = 0);
   ~TpEngine();
-  TpEngine(const TpEngine&) = delete;
-  TpEngine& operator=(const TpEngine&) = delete;
+  TpEngine(const TpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
+  TpEngine& operator=(const TpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
 
   // Engine's contract on both cards: zeroes both persistent groups (both Controls), the landing buffers, the counters
   // and the state words; clears a failure. With several slots, the SELECTED slot's state only (its Controls, GDN states,
@@ -197,7 +200,7 @@ class TpEngine {
   // Whether the crossings ran on the copy engines (the wavefront) or, on a device without a copy-only queue group,
   // in order on the compute lists. Valid after prepare_prefill().
   bool prefill_overlaps() const;
-  std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
+  std::vector<uint32_t> generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token = {});
   void set_token(uint32_t id);   // the pending id, into both Controls
   uint32_t pending() const;      // the pending id (both Controls hold it)
   double last_tok_per_s() const { return last_tok_per_s_; }
@@ -240,8 +243,8 @@ class TpEngine {
   uint32_t max_draft() const;
   uint32_t max_verify_k() const;
   // `more`: Engine::draft's - the head's probability for the merged draft from both cards' halves.
-  void draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick = {},
-             const std::function<bool(uint32_t, float)>& more = {});
+  void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick = {},
+             std::optional<std::function_ref<bool(uint32_t, float)>> more = {});
   bool draft_probs() const;
   const std::vector<uint32_t>& draft_ids() const { return seq().draft_ids; }
   void verify(uint32_t k);
@@ -333,7 +336,7 @@ class TpEngine {
   // row r.
   void verify_rows(const std::vector<Run>& runs);
   void draft_rows(const std::vector<Run>& runs,
-                  const std::function<uint32_t(size_t r, uint32_t i, uint32_t argmax)>& pick = {});
+                  std::optional<std::function_ref<uint32_t(size_t r, uint32_t i, uint32_t argmax)>> pick = {});
   const uint32_t* rows_ids() const;
   void read_rows_logits_into(float* host, uint32_t row0, uint32_t rows) const;
   // Probes (probe_tp_rows_step): the row list of `rows` rows (2..8, 16 or 32) built again on both cards with per-launch

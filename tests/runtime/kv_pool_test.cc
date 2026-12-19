@@ -200,13 +200,7 @@ void check_share() {
   CHECK_EQ(pool.refs(a[0]), 2u);
   CHECK(pool.pages_of(1)[2] != a[2]);
   CHECK_EQ(pool.pages_free(), 4u);
-  bool threw = false;
-  try {
-    pool.share(1, 1, 0);                                 // not B's next entry
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  CHECK(threw);
+  CHECK(dies([&] { pool.share(1, 1, 0); }));            // not B's next entry
   // B writes into page 1: a private copy; A keeps the old one.
   uint32_t old = 0, fresh = 0;
   CHECK(pool.make_private(1, 1, &old, &fresh));

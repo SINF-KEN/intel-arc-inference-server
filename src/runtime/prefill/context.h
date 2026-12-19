@@ -67,8 +67,8 @@ class Context {
   Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev);
   explicit Context(l0::Context& c) : Context(c.handle(), c.device()) {}
   ~Context();
-  Context(const Context&) = delete;
-  Context& operator=(const Context&) = delete;
+  Context(const Context&) = delete("owns card memory and Level Zero objects; pass it by reference");
+  Context& operator=(const Context&) = delete("owns card memory and Level Zero objects; pass it by reference");
 
   void wait();
   // `args` as a span: a launch whose last argument is there or not (the `_MR` writers' rotary positions)

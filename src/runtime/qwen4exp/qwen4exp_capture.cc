@@ -400,10 +400,10 @@ class Walk {
               v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON and B70_TP=ON");
   }
 
-  // out_proj / o_proj's all-reduce in the slices form over `buf` (in place). The send is
-  // folded into the linear (linear(..., send): each gemv work-group pushes its chunk into the peer's landing), so here
-  // only tp_sum(buf, land, buf, sum_ctr, state, spin_limit) - it waits for the peer's chunks and sums into one row (the
-  // next combine folds it as one slice). The MoE's is wired into its down and finish (moe()).
+  // out_proj / o_proj's all-reduce over `buf` (in place), each card's one slice. The send is folded into the linear
+  // (linear(..., send): each gemm_sm work-group pushes its chunk into the peer's landing), so here only tp_sum(buf,
+  // land, buf, sum_ctr, state, spin_limit) - it waits for the peer's chunks and sums the two slices, card 0's first,
+  // into one row (the next combine folds it as one slice). The MoE's is wired into its down and finish (moe()).
   // `via`: the link it crosses on (a dense model's MLP: the MoE's link, as the MoE's crossing).
   // The wide lists at the shape set's hc_tail_rows hold it back for the next combine (combine(): with its norm weights the _HCT form, tp_sum(buf, land,
   // sum_ctr, state, spin_limit, ctrl, H, inj, norm_w, xn), grid (1, M), which folds the sum into H and writes xn as
@@ -414,8 +414,7 @@ class Walk {
     const auto sum = [this, buf, t](const float* w) {
       const bool hct = w != nullptr;
       l0::Kernel& k = kernel(hct ? kq::tp_wide_sum_tail_variant(t->rank, M_, sh())
-                             : wide() ? kq::tp_wide_sum_variant(t->rank, M_, sh())
-                                      : kq::tp_sum_variant(t->rank, M_, true, sh()),
+                                 : kq::tp_wide_sum_variant(t->rank, M_, sh()),
                              "tp_sum", hct ? kq::kHcTailWg : kq::kTpWg);
       k.arg_ptr(0, buf);
       k.arg_ptr(1, t->land);
@@ -601,9 +600,11 @@ class Walk {
       launch(k, N / t.cols);
   }
   // which kernel the int4 / int8 linears bind (runtime/gemv_kind.h): gemm_sm at M >= 2 unless forced.
-  // Tensor parallel binds gemv at every M (a verify row is the M = 1 step's) - but the 16-row list's card shapes with a
-  // gemm_sm row (small_m). One card's plain step and verify(0) bind the row lists' gemm_sm wherever the shape is built
-  // at M = 1 (kernels::pool_plain_tuning), gemv elsewhere: a row's bits do not depend on the list that computes it
+  // Tensor parallel binds gemv (the MTP head's layer, the draft lists) - but the card's shapes their gemm_sm rows at
+  // every M (small_m), so a row's bits do not depend on the list (gemv's sum order at the plain step and the 2..4-row
+  // lists parted their rows from the 8-row lists', up to 0.013 cosine distance on Qwen4-35B-A3B's prose). One card's
+  // plain step and verify(0) bind the row lists' gemm_sm wherever the shape is built at M = 1
+  // (kernels::pool_plain_tuning), gemv elsewhere: a row's bits do not depend on the list that computes it
   // (gemv_i8w's head at one row parted every logits row of the plain step from the 2..8-row lists').
   kernels::LinearKind lkind() const {
     if (wide() && !tp_) return kernels::LinearKind::SmallM;   // one card's 16-row list has no gemv rows
@@ -621,15 +622,16 @@ class Walk {
   bool card() const { return tp_ && layer_ != -2; }
   // The gemm_sm row of a shape this list binds, or null (gemv / gemv_i8w).
   const kernels::SmallMTuning* small_m(uint32_t K, uint32_t N, uint32_t S, uint32_t layout) const {
-    if (wide() && card()) return kernels::small_m_tuning(K, N, S, layout);   // qkv||z, q||gate||k||v, out (kSmWide16)
+    if (card() && spec_.kind != ListKind::Draft)   // qkv||z, q||gate||k||v, out, the head's half (kSmWide16 / its pool)
+      return kernels::small_m_tuning(K, N, S, layout);
     if (lkind() != kernels::LinearKind::SmallM) return nullptr;
     return M_ == 1 ? kernels::pool_plain_tuning(K, N, S, layout) : kernels::small_m_tuning(K, N, S, layout);
   }
   // A dense linear into `out`: gemv(w, scales, x, out) grid (N / 64, S) for int4 layout 0 - at M >= 2 gemm_sm (spec
   // gemv's arguments and [S][M][N] output at the shape's S, the consumer's fold unchanged) -, gemv_bf16
-  // otherwise. Returns the slices it wrote (S, 1 for bf16). `send` (tp's out_proj / o_proj): the gemv with
-  // tp_send folded in, its chunks into send->peer_land (cross() then sums). `any_s`: the consumer binds its build at
-  // the slices returned (gate||up's prep_silu_mul: gemm_sm's 2x8 work-group writes one).
+  // otherwise. Returns the slices it wrote (S, 1 for bf16). `send` (tp's out_proj / o_proj): the card's gemm_sm row
+  // with tp_send folded in, its chunks into send->peer_land (cross() then sums its one slice). `any_s`: the consumer
+  // binds its build at the slices returned (gate||up's prep_silu_mul: gemm_sm's 2x8 work-group writes one).
   uint32_t linear(const loader::DeviceWeight& w, const void* x, const l0::Mem& out, const TpLink* send = nullptr,
                   bool any_s = false) {
     const model::GemvShape& s = w.shape;
@@ -644,13 +646,13 @@ class Walk {
       if (t && !send && !any_s)
         require(kernels::gemm_sm_out_s(*t) == s.S, "gemm_sm writes another split-K S than the consumer folds");
       if (send)
-        require((!t || wide()) && s.N == d_.hidden && s.S == kq::kTpOutS,
-                "the send-folded linear is out_proj / o_proj's: N hidden, S 4, gemv or the 16-row list's gemm_sm "
-                "(kernels::qwen4exp::tp_out_gemv_variant, tp_wide_out_variant)");
+        require(t && s.N == d_.hidden && s.S == kq::kTpOutS,
+                "the send-folded linear is out_proj / o_proj's: N hidden, S 4, the card's gemm_sm row "
+                "(kernels::qwen4exp::tp_wide_out_variant)");
       l0::Kernel& k = t ? kernel(send ? kq::tp_wide_out_variant(s.K, M_, sh()) : kernels::gemm_sm_variant(M_, *t),
                                  kernels::gemm_sm_entry(M_, *t), kernels::gemm_sm_wg_size(M_, *t))
-                        : kernel(send ? kq::tp_out_gemv_variant(M_, s.K, sh()) : kernels::gemv_variant(M_, s.K, s.N, s.S, s.layout),
-                                 "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout, M_));
+                        : kernel(kernels::gemv_variant(M_, s.K, s.N, s.S, s.layout), "gemv",
+                                 kernels::gemv_wg_size(s.K, s.N, s.S, s.layout, M_));
       k.arg_ptr(0, w.mem.ptr());
       k.arg_ptr(1, w.scales->ptr());
       k.arg_ptr(2, x);
@@ -1300,9 +1302,12 @@ class Walk {
     const bool tbl = L.expert_row != nullptr;
     const bool tpm = card();   // the head's MoE (draft steps) is one card's, whole
     // a verify (M >= 2) reads each distinct expert once for every row that chose it (q4_moe_union.cl, bitwise the
-    // per-row form); q4_moe_finish is the per-row binary's. One card's one row too where the lists' gate||up is on the
-    // DPAS (kq::moe_union_one_row).
-    const bool un = (M_ > 1 || (!tp_ && kq::moe_union_one_row(sh()))) && !shb &&
+    // per-row form); q4_moe_finish is the per-row binary's. The one row too where the lists' gate||up is on the DPAS
+    // (kq::moe_union_one_row; a tp card's as one card's).
+    // an int3 layer (tp only; loader::check refuses one card): the binaries' _X3 forms (no CPU route), their inputs
+    // rotated (q4_exp_rot.cl) - x into x_rot before gate||up, the SwiGLU rows in place before the down
+    const bool x3 = tpm && layer_ >= 0 && d_.forms.int3(uint32_t(layer_));
+    const bool un = (M_ > 1 || kq::moe_union_one_row(sh())) && !shb &&
                     !spec_.opt.force_per_row_moe;   // the bf16 shared expert: q4_moe.cl's rows
     // this layer's host-RAM experts to the CPU (qwen4exp_cpu_experts.h) - x and the route out (the route's _HO binary
     // writes both host copies), `ready`; gate||up without the CPU's experts; the wait on `done` before the down, which
@@ -1310,7 +1315,7 @@ class Walk {
     const bool in_part = !part_.layers.empty() && std::less_equal<>()(&part_.layers.front(), &L) &&
                          std::less_equal<>()(&L, &part_.layers.back());   // not the head's layer
     const uint32_t li = in_part ? uint32_t(&L - part_.layers.data()) : 0;
-    const bool cpu = spec_.cpu && tbl && in_part && spec_.cpu->has(spec_.card, li) && (M_ == 1 || un);
+    const bool cpu = !x3 && spec_.cpu && tbl && in_part && spec_.cpu->has(spec_.card, li) && (M_ == 1 || un);
     CpuExperts::Channel ch;
     if (cpu) {
       ch = spec_.cpu->channel(spec_.card, M_, li);
@@ -1328,9 +1333,17 @@ class Walk {
       launch(k, 1, M_);
     }
     if (cpu) step_.list.barrier_signal(ch.ready);
-    if (wide() || (rows() && spec_.kind != ListKind::Draft)) return moe_wide(L, rt, tbl, cpu, ch);
+    void* const x_rot = static_cast<uint8_t*>(b_->moe_h.ptr()) + x_rot_offset(d_, b_->rows);
+    if (x3) {
+      // q4_rot_x(x, x_rot), grid (2560 / 128 sub-groups, M)
+      l0::Kernel& k = kernel(kq::rot_x_variant(sh()), "q4_rot_x", 16);
+      k.arg_ptr(0, b_->x.ptr());
+      k.arg_ptr(1, x_rot);
+      launch(k, d_.hidden / kq::kRotBlock, M_);
+    }
+    if (wide() || (rows() && spec_.kind != ListKind::Draft)) return moe_wide(L, rt, tbl, cpu, ch, x3 ? x_rot : nullptr);
     const std::string mv =
-        tpm ? kq::tp_moe_mail_variant(tbl, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
+        tpm ? kq::tp_moe_mail_variant(tbl, M_, un, cpu, sh(), x3) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
     {
       // q4_moe_gate_up(route, x, w_gu, w_sh_gu, h), grid (11 x 20, M) - tp: the card's half, 11 x 10
       l0::Kernel& k = kernel(mv, "q4_moe_gate_up", tpm ? kq::tp_moe_gate_up_wg() : kq::moe_gate_up_wg(sh()));
@@ -1345,8 +1358,10 @@ class Walk {
         k.arg<uint64_t>(6, ch.msz);
         k.arg_ptr(7, ch.dec);
       }
+      if (x3) k.arg_ptr(5, x_rot);
       launch(k, tpm ? kq::tp_moe_gate_up_groups(sh()) : kq::moe_gate_up_groups(sh()), M_);
     }
+    if (x3) rot_h();
     if (cpu) step_.list.wait_event(ch.done);
     {
       // q4_moe_down(route, h, w_dn, w_sh_dn, y), grid (2560 / 16, M) - y is NOT folded: the next combine does
@@ -1391,7 +1406,25 @@ class Walk {
   // logits rows, free until the head), q4_moe_finish the combine into y. Under tp the card's halves (the plan is the
   // same: both cards route on the same bits): q4_moe_finish_mail - each card's combine of its own partials (the routed
   // sum and the shared partial) stored into the peer's box, the two cards' summed card 0's first, the roundings into y.
-  void moe_wide(const loader::Q4Layer& L, void* rt, bool tbl, bool cpu, const CpuExperts::Channel& ch) {
+  // An int3 layer's SwiGLU rows rotated in place before the down: q4_rot_h(h, peer_box, box, state, spin_limit, rank,
+  // 0), grid (3 sub-groups, 10 slots, M) - the routed slots' rows, the block across the cut finished through the cards'
+  // rotation mailboxes
+  void rot_h() {
+    require(tp_->rot_box && tp_->peer_rot_box && M_ <= kq::kTpRows, "an int3 layer without the rotation mailboxes");
+    const TpLink& t = *tp_->moe;
+    l0::Kernel& k = kernel(kq::rot_h_variant(M_, true, sh()), "q4_rot_h", 16);
+    k.arg_ptr(0, b_->moe_h.ptr());
+    k.arg_ptr(1, tp_->peer_rot_box);
+    k.arg_ptr(2, tp_->rot_box);
+    k.arg_ptr(3, t.state);
+    k.arg<uint32_t>(4, t.spin_limit);
+    k.arg<uint32_t>(5, t.rank);
+    k.arg<uint32_t>(6, 0u);
+    launch(k, kq::kRotTpGroups, d_.top_k, M_);
+  }
+
+  // x_rot: an int3 layer's rotated x (tp; the _X3 binaries, the rotation of the SwiGLU rows between)
+  void moe_wide(const loader::Q4Layer& L, void* rt, bool tbl, bool cpu, const CpuExperts::Channel& ch, void* x_rot) {
     void* plan = b_->argmax_part.ptr();
     void* part = b_->logits.ptr();
     const bool tpm = card();
@@ -1399,11 +1432,14 @@ class Walk {
                 b_->logits.size() >= size_t(M_) * (d_.top_k + 1) * d_.hidden * 4,
             "the 16-row MoE's schedule / partial rows do not fit argmax_part / logits");
     const bool rows32 = tpm && M_ == kq::kTpRows;   // a tp card's 32-row list: the rows form with the tp finish
-    const std::string mv = rows32 ? kq::tp_rows_moe_variant(M_, tbl, sh())
+    const bool x3 = x_rot != nullptr;
+    const std::string mv4 = rows32 ? kq::tp_rows_moe_variant(M_, tbl, sh())
                            : tpm  ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh())
                            : rows() ? kq::rows_moe_variant(M_, tbl, sh())
                                     : kq::wide_moe_variant(M_, tbl, cpu, sh());
-    const uint32_t ch_y = rows() && (!tpm || rows32) ? kq::kRowsMoeChunks : 1;   // the rows form's pairs in chunks: its grids' y
+    const std::string mv = x3 ? mv4 + "_X3" : mv4;
+    // the rows form's pairs in chunks: its grids' y (a shape set's every planned form where wide_moe_scalar)
+    const uint32_t ch_y = (rows() && (!tpm || rows32)) || kq::wide_moe_scalar(sh()) ? kq::kRowsMoeChunks : 1;
     {
       // q4_moe_plan(route, plan, cut [, w_gu, mlo, msz, dec]), grid (1); cut: the list's Control::cut_rows (the rows
       // a verify over several requests does not verify; 0 in every other list)
@@ -1429,8 +1465,10 @@ class Walk {
       k.arg_ptr(2, tbl ? L.expert_row : L.gate_up->ptr());
       k.arg_ptr(3, L.shared->ptr());
       k.arg_ptr(4, b_->moe_h.ptr());
+      if (x3) k.arg_ptr(5, x_rot);
       launch(k, tpm ? kq::tp_moe_gate_up_groups(sh()) : kq::moe_gate_up_groups(sh()), M_ * ch_y);
     }
+    if (x3) rot_h();
     if (cpu) step_.list.wait_event(ch.done);
     {
       // q4_moe_down(plan, h, w_dn, w_sh_dn, part [, cpu_y]), grid (2560 / 16, ceil((10 M + 1) / 11))
@@ -1531,9 +1569,9 @@ class Walk {
     require(lm.shape.N == c_.vocab && lm.shape.K == d_.hidden, "lm_head is not [vocab][hidden]");
     if (lm.kind == model::WeightKind::Int8) {
       require(bool(lm.scales), "the int8 lm_head has no row scales");
-      // gemm_sm_i8w at M >= 2 (gemv_i8w's arguments and [M][N] output); a tp card's vocabulary half at every verify
-      // list's M >= 2 (kq::tp_head_variant)
-      const kernels::SmallMTuning* t = tp_ && M_ >= 2 && spec_.kind != ListKind::Draft
+      // gemm_sm_i8w at M >= 2 (gemv_i8w's arguments and [M][N] output); a tp card's vocabulary half at every M
+      // (kq::tp_head_variant)
+      const kernels::SmallMTuning* t = tp_ && spec_.kind != ListKind::Draft
                                            ? kernels::small_m_tuning(lm.shape.K, lm.shape.N, 1, 2)
                                            : small_m(lm.shape.K, lm.shape.N, 1, 2);
       require(lkind() == kernels::LinearKind::Gemv || M_ == 1 || t, "no gemm_sm_i8w row for the int8 lm_head");
@@ -1868,30 +1906,6 @@ CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loade
                    Qwen4ExpBuffers& b, l0::Mem* tap, const l0::Mem* injected, const ListSpec& spec,
                    const MtpBinding* mtp, const Q4TpBinding* tp) {
   return Walk(ctx, m, part, b, tap, injected, spec, mtp, tp).run();
-}
-
-std::pair<uint32_t, uint32_t> verify_misses(l0::CmdList& imm, const loader::Q4DevicePart& part,
-                                            const model::Qwen4ExpDesc& d, const std::vector<uint32_t>& routes,
-                                            uint32_t M) {
-  if (!part.expert_table) return {0, 0};
-  std::vector<uint64_t> table(part.expert_table->size() / 8);
-  imm.copy(table.data(), part.expert_table->ptr(), table.size() * 8);
-  uint32_t distinct = 0, host = 0;
-  for (uint32_t l = part.first; l < part.end; ++l) {
-    const loader::Q4Layer& L = part.layer(l);
-    std::vector<bool> seen(d.experts, false);
-    const uint64_t lo = L.mirror ? reinterpret_cast<uint64_t>(L.mirror->ptr()) : 0, hi = L.mirror ? lo + L.mirror->size() : 0;
-    for (uint32_t r = 0; r < M; ++r)
-      for (uint32_t k = 0; k < d.top_k; ++k) {
-        const uint32_t e = routes[(size_t(l) * M + r) * kRouteWords + kernels::qwen4exp::route::kIds + k];
-        if (e >= d.experts || seen[e]) continue;
-        seen[e] = true;
-        ++distinct;
-        const uint64_t a = table[size_t(l - part.first) * 2 * d.experts + e];
-        host += a >= lo && a < hi;
-      }
-  }
-  return {distinct, host};
 }
 
 uint32_t step_misses(l0::CmdList& imm, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& d,

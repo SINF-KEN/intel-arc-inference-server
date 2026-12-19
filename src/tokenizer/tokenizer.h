@@ -15,8 +15,8 @@ class Tokenizer {
  public:
   explicit Tokenizer(const std::string& tokenizer_json_path);
   ~Tokenizer();
-  Tokenizer(const Tokenizer&) = delete;
-  Tokenizer& operator=(const Tokenizer&) = delete;
+  Tokenizer(const Tokenizer&) = delete("owns the loaded tokenizer; pass it by reference");
+  Tokenizer& operator=(const Tokenizer&) = delete("owns the loaded tokenizer; pass it by reference");
 
   uint32_t vocab_size() const;
   std::vector<uint32_t> encode(std::string_view text, bool add_special = false,

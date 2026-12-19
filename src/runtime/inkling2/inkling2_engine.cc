@@ -481,8 +481,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const auto& wr = weights_.weights.at(a + "wr_du.weight");
     const auto& ws = weights_.weights.at(a + "attn_sink_proj.weight");
     stage("qkv");
-    // one card's one row binds the verify rows' gemm_sm (a row's bits do not depend on the list); tp's on gemv_i8w
-    launch(list, tp_.on() ? k::tp_qkv(m) : k::qkv(m), m == 1 && tp_.on() ? "gemv_i8w" : "gemm_sm_i8w", 64,
+    // gemm_sm at every row count, the one row too, so a row's bits do not depend on the list
+    launch(list, tp_.on() ? k::tp_qkv(m) : k::qkv(m), "gemm_sm_i8w", 64,
            (2 * tp_.q_n() + 2 * tp_.kv_n() + tp_.rel_n() + 64) / 64, 1,
            at(qkv_arena, wq.offset), at(qkv_arena, wq.scales), activ(0), q,
            at(qkv_arena, wk.offset), at(qkv_arena, wk.scales), ak, fresh.k,
@@ -562,27 +562,23 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch(list, pv, "ink_qkv_prep", 128, heads, m, q, relative, q_scale, r_scale, fresh.k, fresh.v, kc, vc, k_taps,
                v_taps, kt, vt, ck, cv, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                desc_.log_alpha, pages);
-      // a request's own list: the row split (attn_decode); a row step: the prompt flash's verify form on
-      // DPAS over the row table, a work-group a (run, kv head, key span) - a step carries at most one run a request and
-      // m rows - then its merge. Against kol_attn's row form (one fma chain a head and row), kernels alone at 4,096
-      // positions, 20 window + 4 full visits (bf16 cache): 4 requests x 4 rows 3.80 -> 2.10 ms, 4 x 2 rows 2.68 ->
-      // 1.81, one request's 8 rows 1.68 -> 0.92.
-      const auto attn_rows = (tp_.on() ? k::tp_prefill_attn(bool(v.window)) : k::prefill_attn(bool(v.window))) +
-                             (kv8 ? "_KV8_PAIR_ROWS" : "_PAIR_ROWS");
+      // a request's own list: the row split (attn_decode); a row step: kol_attn's row form over the row table, a
+      // work-group a run of one request's rows (grid z: at most one run a request), each row's blocks, waves and sums
+      // the one-request attn(m, local)'s, so a request's rows hold their bits beside other requests'.
+      const auto attn_rows = !rows    ? std::string()
+                             : tp_.on() ? k::tp_attn_rows(m, bool(v.window), kv8)
+                                        : k::attn_rows(m, bool(v.window), kv8);
       const auto av = attn_decode + (v.window ? "" : "_PAGED");
       const uint32_t runs = std::min(m, slots());
       if (rows && kv8)
-        launch_3d(list, attn_rows, "kol_pf_flash_attn", k::kPrefillAttnGroup, runs, tp_.kv_heads(), kRowSpans, q,
-                  ck, cv, ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, static_cast<std::byte*>(sinks) + q0 * f32,
-                  g, part, rt, ring_rows, pages);
+        launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, ks,
+                  vs, part, relative, rel, rt, ring_rows, pages);
       else if (rows && v.window)   // the rings: no page table
-        launch_3d(list, attn_rows, "kol_pf_flash_attn", k::kPrefillAttnGroup, runs, tp_.kv_heads(), kRowSpans, q,
-                  ck, cv, s.attn_output->ptr(), ctrl_, relative, rel, static_cast<std::byte*>(sinks) + q0 * f32, g,
-                  part, rt, ring_rows);
+        launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, part,
+                  relative, rel, rt, ring_rows);
       else if (rows)
-        launch_3d(list, attn_rows, "kol_pf_flash_attn", k::kPrefillAttnGroup, runs, tp_.kv_heads(), kRowSpans, q,
-                  ck, cv, s.attn_output->ptr(), ctrl_, relative, rel, static_cast<std::byte*>(sinks) + q0 * f32, g,
-                  part, rt, ring_rows, pages);
+        launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, part,
+                  relative, rel, rt, ring_rows, pages);
       else if (flash && kv8)
         launch_3d(list, verify + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q,
                   ck, cv, ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
@@ -599,8 +595,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch_3d(list, av, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck, cv, part,
                   relative, rel, pages);
       if (rows)
-        launch(list, attn_rows, "kol_pf_flash_merge", D::head_dim, tp_.q_heads(), m, part, s.attn_output->ptr(), ctrl_,
-               kRowSpans, static_cast<std::byte*>(sinks) + q0 * f32, g);
+        launch(list, attn_rows, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
+               static_cast<std::byte*>(sinks) + q0 * f32, g, rt);
       else if (flash)
         launch(list, verify + "_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, m, part, s.attn_output->ptr(),
                ctrl_, kVerifySpans, sinks, g);
@@ -645,7 +641,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const auto* post_taps = weight(layer + "attn_sconv.weight");
     const auto* post_residual = v.block_boundary ? nullptr : current;
     // The output convolution and the partial sum before the MLP mix, which then starts from `next`: o_proj's
-    // epilogue at one row; ink_post_conv at more (a row's convolution reads the earlier rows' outputs).
+    // epilogue at one row and in a row step (its row form: a row's convolution over its run's earlier rows and its
+    // request's history, the one-row build's values); ink_post_conv at more rows of one request.
     const void* raw = fresh.attn;
     if (tp_.on()) {
       // This card's heads' share of o_proj, the all-reduce into the row, then its convolution and partial sum.
@@ -669,9 +666,11 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
              at(wo_arena, wo.scales), s.attn_output->ptr(), fresh.attn, history, post_taps, post_residual, next);
       raw = nullptr;
     } else if (recording_rows_) {   // each row's convolution over its request's rows and history
-      linear(list, a + "wo_ud.weight", m, s.attn_output->ptr(), fresh.attn);
-      launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps,
-             post_residual, next, nullptr, buffers_.persistent.row_table->ptr(), uint32_t(conv_h_stride_ / f32));
+      const auto& wo = weights_.weights.at(a + "wo_ud.weight");
+      const auto& wo_arena = buffers_.weights.arena(wo.arena);
+      launch(list, k::attn_post_rows(m), "gemm_sm_i8w", 256, D::hidden / 32, 1, at(wo_arena, wo.offset),
+             at(wo_arena, wo.scales), s.attn_output->ptr(), fresh.attn, history, post_taps, post_residual, next,
+             buffers_.persistent.row_table->ptr(), uint32_t(conv_h_stride_ / f32));
       raw = nullptr;
     } else {
       linear(list, a + "wo_ud.weight", m, s.attn_output->ptr(), fresh.attn);
@@ -811,10 +810,10 @@ void Engine::record_candidate_head(l0::CmdList& list, uint32_t m) {
   launch(list, k::head_candidates(), "head_cand_argmax", 256, m, 1, score, cand, s.argmax_parts->ptr());
 }
 
-void Engine::record_all_reduce(l0::CmdList& list, uint32_t m, const void* part, void* sum) {
+void Engine::record_all_reduce(l0::CmdList& list, uint32_t m, const void* part, void* sum, bool bf16_wire) {
   static_assert(kTpFoldG == k::kTpFoldG);
   const auto& t = buffers_.tp;
-  const auto cross = k::tp_cross(m, tp_.rank);
+  const auto cross = m > 1 && !bf16_wire ? k::tp_cross_f32(m, tp_.rank) : k::tp_cross(m, tp_.rank);
   const std::string stage = profile_stage_;
   profile_stage_ = "all-reduce";
   const bool wide = m > kRows;   // the 16-row step's own landing (TP_MROWS 16)
@@ -930,7 +929,7 @@ void Engine::profile_draft(uint32_t anchor) {
   profile_list("draft profile at " + std::to_string(committed_), [&](l0::CmdList& list) { record_draft(list); });
 }
 
-void Engine::profile_list(const std::string& what, const std::function<void(l0::CmdList&)>& record) {
+void Engine::profile_list(const std::string& what, std::function_ref<void(l0::CmdList&)> record) {
   constexpr uint32_t events = 1u << 12;
   profile_pool_ = std::make_unique<l0::EventPool>(ctx_, events);
   profile_events_.reserve(events);
@@ -1110,7 +1109,7 @@ void Engine::record_draft(l0::CmdList& list) {
     launch(list, module, "df_attn_reduce", 128, tp_.draft_q_heads(), m,
            ctrl_, dctl, d.draft_parts->ptr(), q, kk, vv, scale, attention);
     linear(list, a + "o_proj.weight", m, attention, q);
-    if (split) record_all_reduce(list, m, q, u);
+    if (split) record_all_reduce(list, m, q, u, /*bf16_wire=*/true);
     launch(list, prep, "df_add", 256, D::hidden / 256, m, split ? u : q, resid);
     profile_stage_ = "draft mlp";
     launch(list, prep, "df_norm", 256, 1, m, resid, weight(layer + "post_attention_layernorm.weight"), norm, act);
@@ -1118,7 +1117,7 @@ void Engine::record_draft(l0::CmdList& list) {
     linear(list, layer + "mlp.up_proj.weight", m, act, u);
     launch(list, draft_glue, "ink_draft_silu", 128, m * tp_.draft_inter() / 128, 1, q, u, act);
     linear(list, layer + "mlp.down_proj.weight", m, act, q);
-    if (split) record_all_reduce(list, m, q, u);
+    if (split) record_all_reduce(list, m, q, u, /*bf16_wire=*/true);
     launch(list, prep, "df_add", 256, D::hidden / 256, m, split ? u : q, resid);
   }
 
@@ -1449,7 +1448,7 @@ void Engine::record_step_outputs(l0::CmdList& list, bool round) {
             sizeof(uint32_t));
 }
 
-l0::CmdList& Engine::rows_step(std::span<const RowRun> runs, const std::function<void(l0::CmdList&)>& close) {
+l0::CmdList& Engine::rows_step(std::span<const RowRun> runs, std::function_ref<void(l0::CmdList&)> close) {
   if (!pool_) throw std::logic_error("Inkling verify_rows: one request has no row step");
   uint32_t m = 0;
   for (const RowRun& r : runs) m += uint32_t(r.ids.size());
@@ -1630,7 +1629,7 @@ void Engine::draft_rows(std::span<const DraftRun> runs) {
   queue_.synchronize();
 }
 
-l0::CmdList& Engine::draft_rows_list(std::span<const DraftRun> runs, const std::function<void(l0::CmdList&)>& close) {
+l0::CmdList& Engine::draft_rows_list(std::span<const DraftRun> runs, std::function_ref<void(l0::CmdList&)> close) {
   if (!batched_draft()) throw std::logic_error("Inkling draft_rows: the batched draft is the packed int4 drafter's");
   if (runs.empty() || runs.size() > kDraftSeqs)
     throw std::invalid_argument("Inkling draft_rows: 1.." + std::to_string(kDraftSeqs) + " requests a pass");

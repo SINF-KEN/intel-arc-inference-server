@@ -28,8 +28,8 @@
 #include <cstdint>
 #include <inplace_vector>
 #include <span>
+#include <stdckdint.h>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 #include "model/model_desc.h"
@@ -70,13 +70,13 @@ struct BatchLayout {
     return slots.size() > 1 ? kv_pages(slots[slot].max_len) * kKvPage : slots[slot].max_len;
   }
   uint32_t total() const {
-    uint64_t t = 0;
-    for (uint32_t s = 0; s < slots.size(); ++s) t += kv_len(s);
-    if (t > 0xFFFFFFFFull) throw std::invalid_argument("BatchLayout: the slots' positions overflow 32 bits");
-    return static_cast<uint32_t>(t);
+    uint32_t t = 0;
+    for (uint32_t s = 0; s < slots.size(); ++s)
+      if (ckd_add(&t, t, kv_len(s))) throw std::invalid_argument("BatchLayout: the slots' positions overflow 32 bits");
+    return t;
   }
-  uint32_t kv_base(uint32_t slot) const {
-    if (slot >= slots.size()) throw std::out_of_range("BatchLayout: no slot " + std::to_string(slot));
+  uint32_t kv_base(uint32_t slot) const
+    pre(slot < slots.size()) {
     uint32_t b = 0;
     for (uint32_t s = 0; s < slot; ++s) b += kv_len(s);
     return b;
@@ -93,63 +93,57 @@ struct RowRun {
 };
 using RowRuns = std::inplace_vector<RowRun, DecodeScratchDims::kWideRowsM>;   // a step's runs: one row each at least
 
-// The rules a table keeps - the kernels assume them and check none:
+// The rules a table keeps - the kernels assume them and check none; a table that breaks one is its builder's bug (a
+// contract violation):
 //   1..kWideRowsM rows, a run at most kM; a slot < the layout's, a row's position < its slot's max_len,
 //   kv_base the slot's;
 //   a slot's rows contiguous (one run per slot), at consecutive positions, with one src;
 //   every dst distinct, and no dst another run's src (every work-group walks the runs in order, so a later run would
 //   read a state an earlier run of the same step had overwritten; its OWN src it may write - the tile is read first).
 //   `deferred` (the DEFERRED row build): no row writes a dst - every dst is its run's src, unchecked.
-inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, bool deferred = false) {
-  auto fail = [](const std::string& w) { throw std::invalid_argument("runtime::check_rows: " + w); };
-  if (rows.empty() || rows.size() > DecodeScratchDims::kWideRowsM)
-    fail(std::to_string(rows.size()) + " rows; a step carries 1.." + std::to_string(DecodeScratchDims::kWideRowsM));
+inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, bool deferred = false)
+  pre(!rows.empty() && rows.size() <= DecodeScratchDims::kWideRowsM) {
   std::inplace_vector<uint32_t, DecodeScratchDims::kWideRowsM> seen, srcs;   // per run: its slot, its src
   uint32_t run = 0;
   for (size_t m = 0; m < rows.size(); ++m) {
     const BatchRow& r = rows[m];
-    if (r.slot >= lay.slots.size()) fail("row " + std::to_string(m) + " names slot " + std::to_string(r.slot));
-    if (r.pos >= lay.slots[r.slot].max_len)
-      fail("row " + std::to_string(m) + " at position " + std::to_string(r.pos) + " is past slot " +
-           std::to_string(r.slot) + "'s " + std::to_string(lay.slots[r.slot].max_len));
-    if (r.kv_base != lay.kv_base(r.slot)) fail("row " + std::to_string(m) + "'s kv_base is not its slot's");
+    contract_assert(r.slot < lay.slots.size());
+    contract_assert(r.pos < lay.slots[r.slot].max_len);
+    contract_assert(r.kv_base == lay.kv_base(r.slot));
     const bool first = m == 0 || rows[m - 1].slot != r.slot;
     run = first ? 1 : run + 1;
-    if (run > DecodeScratchDims::kM)   // the wide lists' delta-net chunks hold whole runs of at most kM (gdn_step.cl)
-      fail("row " + std::to_string(m) + ": a run of more than " + std::to_string(DecodeScratchDims::kM) + " rows");
+    contract_assert(run <= DecodeScratchDims::kM);   // the wide lists' delta-net chunks hold whole runs (gdn_step.cl)
     if (first) {
-      if (std::ranges::contains(seen, r.slot))
-        fail("slot " + std::to_string(r.slot) + "'s rows are split (a slot is one run)");
+      contract_assert(!std::ranges::contains(seen, r.slot));   // a slot is one run
       seen.push_back(r.slot);
       srcs.push_back(r.src);
     } else {
-      if (r.pos != rows[m - 1].pos + 1) fail("row " + std::to_string(m) + " does not follow its run's position");
-      if (r.src != rows[m - 1].src) fail("row " + std::to_string(m) + " changes its run's src");
+      contract_assert(r.pos == rows[m - 1].pos + 1);
+      contract_assert(r.src == rows[m - 1].src);
     }
   }
+  // GCC 16.2 drops a contract_assert that is a loop's whole body: the pairwise rules are folded into flags first.
+  // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
+  bool one_src = true, one_dst = true, own_src = true;
   for (size_t i = 0; i < srcs.size(); ++i)
-    for (size_t j = i + 1; j < srcs.size(); ++j)
-      if (srcs[i] == srcs[j]) fail("two runs read one src " + std::to_string(srcs[i]));
+    for (size_t j = i + 1; j < srcs.size(); ++j) one_src = one_src && srcs[i] != srcs[j];
   for (size_t m = 0; m < rows.size() && !deferred; ++m) {
-    for (size_t n = m + 1; n < rows.size(); ++n)
-      if (rows[m].dst == rows[n].dst) fail("rows " + std::to_string(m) + " and " + std::to_string(n) + " write one dst");
+    for (size_t n = m + 1; n < rows.size(); ++n) one_dst = one_dst && rows[m].dst != rows[n].dst;
     for (size_t n = 0; n < rows.size(); ++n)
-      if (rows[n].slot != rows[m].slot && rows[m].dst == rows[n].src)
-        fail("row " + std::to_string(m) + " writes another run's src " + std::to_string(rows[m].dst));
+      own_src = own_src && (rows[n].slot == rows[m].slot || rows[m].dst != rows[n].src);
   }
+  contract_assert(one_src);   // no two runs read one src
+  contract_assert(one_dst);   // no two rows write one dst
+  contract_assert(own_src);   // no row writes another run's src
 }
 
-// The runs as a table, checked.
+// The runs as a table, checked (check_rows).
 inline RowTable make_rows(const BatchLayout& lay, const RowRuns& runs, bool deferred = false) {
   RowTable t;
   for (const RowRun& run : runs) {
-    if (run.rows == 0 || run.dst.size() != run.rows)
-      throw std::invalid_argument("runtime::make_rows: slot " + std::to_string(run.slot) + "'s run has " +
-                                  std::to_string(run.rows) + " rows and " + std::to_string(run.dst.size()) + " dsts");
+    contract_assert(run.rows != 0 && run.dst.size() == run.rows);
     for (uint32_t j = 0; j < run.rows; ++j) {
-      if (t.size() == t.capacity())
-        throw std::invalid_argument("runtime::make_rows: more than " + std::to_string(t.capacity()) +
-                                    " rows; a step carries 1.." + std::to_string(t.capacity()));
+      contract_assert(t.size() < t.capacity());   // a step carries 1..kWideRowsM rows
       BatchRow r;
       r.pos = run.pos + j;
       r.kv_base = run.slot < lay.slots.size() ? lay.kv_base(run.slot) : 0;

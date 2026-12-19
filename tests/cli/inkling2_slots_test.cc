@@ -14,7 +14,10 @@
 //       16-row step (7, 3, 1, 1 drafts); two rows keep the 8-row step (5, 1);
 //   S8  the row budget: 8 rows for two decoding requests, the engine's 16 from three; four requests at K 3 (16-row
 //       steps) give each request its ids alone;
-//   S9  set_media reaches the selected slot's request only, and null takes it away again.
+//   S9  a lone round's deferred commit is made before another request's call: the engine commits a lone verify from
+//       the step scratch (the convolution rows, the drafter's taps), which the other request's split-last replay (a
+//       one-row verify) rewrites - the mock checks a lone verify's commit is the last one's.
+//   S10 set_media reaches the selected slot's request only, and null takes it away again.
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -54,6 +57,7 @@ struct MockInk {
   struct Seq {
     std::vector<uint32_t> h;          // committed ids
     std::vector<uint32_t> verified;   // the last verify's ids, uncommitted
+    bool lone = false;                // they are a lone verify's (not a row step's run)
     runtime::dflash::DFlashDraftOut out{};
     uint32_t cur[kRows] = {};
     std::shared_ptr<const runtime::PromptMedia> media;
@@ -64,6 +68,9 @@ struct MockInk {
   uint32_t cur = 0;
   std::vector<uint32_t> row_ids, row_pred;
   uint64_t row_steps = 0, lone_verifies = 0;
+  // the request whose lone verify the step scratch holds: the engine commits a lone verify from that scratch (the
+  // convolution rows, the drafter's taps), which any other request's verify or row step rewrites
+  uint32_t scratch = UINT32_MAX;
   // the drafter: the model's ids, but a draft misses where (position + index) % 5 == 4
   void draft(Seq& q, uint32_t anchor) {
     std::vector<uint32_t> h = q.h;
@@ -91,11 +98,18 @@ struct MockInk {
   std::span<const uint32_t> verify(std::span<const uint32_t> ids, bool = false) {
     ++lone_verifies;
     s().verified.assign(ids.begin(), ids.end());
+    s().lone = true;
+    scratch = cur;
     row_pred = predict(s(), ids);
     return row_pred;
   }
   void commit(uint32_t rows) {
     CHECK(rows >= 1 && rows <= s().verified.size());
+    if (s().lone && scratch != cur) {
+      std::fprintf(stderr, "request %u's lone verify committed after request %u's call rewrote the step scratch\n", cur,
+                   scratch);
+      CHECK(false);
+    }
     s().h.insert(s().h.end(), s().verified.begin(), s().verified.begin() + rows);
     s().verified.clear();
   }
@@ -168,9 +182,11 @@ struct MockInk {
     for (const RowRun& r : runs) rows += r.ids.size();
     if (rows < 2 || rows > max_rows()) throw std::invalid_argument("Inkling verify_rows: a row step carries 2..16 rows");
     row_ids.clear();
+    scratch = UINT32_MAX;
     for (const RowRun& r : runs) {
       Seq& q = seqs[r.slot];
       q.verified.assign(r.ids.begin(), r.ids.end());
+      q.lone = false;
       const auto p = predict(q, q.verified);
       row_ids.insert(row_ids.end(), p.begin(), p.end());
     }
@@ -186,6 +202,10 @@ struct MockInk {
 
 namespace cli {
 template <> struct SlotsTraits<MockInk> : InklingSlotsTraits<MockInk> {};
+// tp's prompt passes are two chunks in flight (TpEngine::prefill_runs' two lanes of chunk_rows(prefill_rows())): the
+// scheduler's room is both lanes less the 64-grid split, or a call of 4,096 rows overflows the second lane
+static_assert(SlotsTraits<runtime::inkling2::TpEngine>::kPasses == 2);
+static_assert(SlotsTraits<runtime::inkling2::Engine>::kPasses == 1);
 }  // namespace cli
 
 namespace {
@@ -354,7 +374,28 @@ int main() {
     }
     std::printf("S8: 8 rows for two requests, 16 from three; four requests' 16-row steps give each its ids alone\n");
   }
-  // S9: a slot's media is its own request's; reset keeps it, null clears it
+  // S9: a lone round's commit stays deferred in its request's adapter; another request's prompt then ends through
+  // the split-last replay (a one-row verify): the deferred commit is made before that verify rewrites the step
+  // scratch, and both requests keep their ids alone
+  {
+    MockInk m(ctx, 4);
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+    const auto p0 = prompt(0, 40);
+    e.prefill({{0, p0.data(), uint32_t(p0.size()), true}});
+    auto s0 = decode(e, {0}, 1)[0];   // a lone round, its commit deferred
+    const auto p1 = prompt(1, 47);
+    e.prefill({{1, p1.data(), uint32_t(p1.size()) - 1, false}});
+    server::BatchEngineIface::Chunk last{1, p1.data() + p1.size() - 1, 1, true};
+    last.replay = true;
+    e.prefill({last});
+    const auto more = decode(e, {0}, 3)[0];
+    s0.insert(s0.end(), more.begin(), more.end());
+    CHECK(std::equal(s0.begin(), s0.end(), alone[0].begin()));
+    const auto s1 = decode(e, {1}, 3)[0];
+    CHECK(std::equal(s1.begin(), s1.end(), alone[1].begin()));
+    std::printf("S9: a lone round's deferred commit made before another request's split-last replay\n");
+  }
+  // S10: a slot's media is its own request's; reset keeps it, null clears it
   {
     MockInk m(ctx, 4);
     cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
@@ -365,7 +406,7 @@ int main() {
     CHECK(m.seqs[2].media == media);
     e.set_media(2, nullptr);
     CHECK(!m.seqs[2].media);
-    std::printf("S9: set_media reaches the selected slot's request, reset keeps it, null clears it\n");
+    std::printf("S10: set_media reaches the selected slot's request, reset keeps it, null clears it\n");
   }
   std::printf("inkling2_slots_test OK\n");
   return 0;

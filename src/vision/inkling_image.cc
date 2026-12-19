@@ -87,7 +87,7 @@ InklingGrid inkling_grid(uint32_t height, uint32_t width, const InklingProcessor
 }
 
 Patches preprocess_inkling(const Picture& picture, const InklingProcessorConfig& cfg, uint32_t patch,
-                           uint32_t max_tokens) try {
+                           uint32_t max_tokens) {
   const Image& im = picture.image;
   const uint32_t tile = cfg.tile;
   if (patch == 0 || tile % patch != 0) refuse("the patch size does not divide the image token's tile");
@@ -130,12 +130,9 @@ Patches preprocess_inkling(const Picture& picture, const InklingProcessorConfig&
             const uint8_t background = ((gy / 8 + gx / 8) % 2 == 0) ? 204 : 153;
             for (int c = 0; c < 3; ++c) dst[c] = lut[c][clear ? background : px[c]];
           }
-  });
+  }, &image_threads());
   out.digest = patches_digest(out.grid_t, out.grid_h, out.grid_w, out.bf16);
   return out;
-} catch (const std::bad_alloc&) {
-  // the patches of an image this size cannot be allocated: the image's size at fault, refused as its other faults are
-  refuse("image needs more host memory to preprocess than the server can allocate: send a smaller image");
 }
 
 }  // namespace vision

@@ -68,8 +68,24 @@
 // ATTN_SPLIT (Inkling's verify rows, M > 1): a pair's wave weights (the bias, the max, the exps, their sum) computed by
 // one sub-group - pair pr by sub-group pr % NSG - into local memory, not by all eight; each sub-group then takes its
 // dims' P V from them. The same values in the same order: bitwise the unsplit form.
+// ATTN_SPLIT=2 (Inkling's row steps and a lone request's deep lists): the split with one barrier a wave and two
+// local-memory messages a pair and sub-group. Who computes what, and when, changes; no value or order does - bitwise
+// the forms above:
+//   scores   a sub-group's two positions' dots of every pair collected a lane a pair and written as one block a
+//            position (sc_p [position][pair]) - not a store a pair; the next wave's scores are computed before the
+//            barrier that ends this wave's weights (both double buffered), so a wave costs one barrier, not two.
+//   weights  the pair's owner keeps its running max and sum in its registers and its relative q a dim a lane (read
+//            once, not a wave), and writes the wave's 16 weights a lane with the rescale beside them as one block.
+//   P V      every sub-group reads that block once and takes weight s from lane s - not 17 loads a pair.
+// Every sub-group shuffle and broadcast runs with all of the sub-group's lanes active (a value taken from a lane that
+// a branch has switched off is undefined): the dot leaves lane 0 before the lane that keeps it is picked, and the
+// relative bias is computed for the whole wave - a key past the bias extent or the row's bound at the table's last
+// distance - before the keys the row sees are selected.
 #ifndef ATTN_SPLIT
 #define ATTN_SPLIT 0
+#endif
+#if ATTN_SPLIT == 2 && REL_BIAS && REL_DIM != 16
+#error "ATTN_SPLIT=2 holds a pair's relative q a dim a lane: REL_DIM 16"
 #endif
 #if KV8 && (SLIDING || !GATE)
 #error "kol_attn KV8: the full layers' cache only (the rings stay bf16), with the output gate (Inkling's form)"
@@ -334,7 +350,14 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
 #endif
 
   __local float qpack[LPR * HD];              // [m][qhl][128]
+#if ATTN_SPLIT == 2
+#define OPR ((LPR + NSG - 1) / NSG)           /* the pairs a sub-group owns: pair sg + NSG i */
+#define NCH ((LPR + SG - 1) / SG)             /* a position's scores in blocks of 16 pairs */
+  __local float sc_p[2][WAVE_P][NCH * SG];    // the wave's raw dots [position][pair], double buffered
+  __local uint swr[2][LPR][2 * SG];           // a pair's wave weights a lane, then its rescale; double buffered
+#else
   __local float sc_x[2][LPR][WAVE_P];         // the wave's raw dots, double buffered
+#endif
   for (uint i = lid; i < LPR * HD; i += WG) {
     const uint pr = i / HD, d = i % HD;
     const uint m = PAIR_M(pr), qhl = pr % GQA;
@@ -342,7 +365,48 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
-#if ATTN_SPLIT
+#if ATTN_SPLIT == 2
+  float omx[OPR], osm[OPR], acc[LPR];         // the owned pairs' running max and sum (uniform); every pair's dim
+  for (uint i = 0; i < OPR; ++i) { omx[i] = -INFINITY; osm[i] = 0.0f; }
+  for (uint q = 0; q < LPR; ++q) acc[q] = 0.0f;
+#if REL_BIAS
+  float rq[OPR];                              // the owned pairs' relative q: lane d its dim d
+#pragma unroll
+  for (uint i = 0; i < OPR; ++i) {
+    const uint pr = sgid + NSG * i, m = PAIR_M(pr);
+    const bool have = pr < LPR && m < ROWS_LIVE;   // else row 0's, never used
+    const __global float* r = relative_q + ((size_t)ROW_ABS(have ? m : 0u) * Q_HEADS + j * GQA + pr % GQA) * REL_DIM;
+    rq[i] = as_float(intel_sub_group_block_read((__global const uint*)r));
+  }
+#endif
+// The scores of the wave in kreg into sc_p[sb]: this sub-group's two positions, every pair of the group.
+#define PIPE_SCORES(sb)                                                                                     \
+  {                                                                                                         \
+    float sv[PPS][NCH];                                                                                     \
+    for (uint pp = 0; pp < PPS; ++pp)                                                                       \
+      for (uint ch = 0; ch < NCH; ++ch) sv[pp][ch] = 0.0f;                                                  \
+    _Pragma("unroll") for (uint pr = 0; pr < LPR; ++pr) {                                                   \
+      const uint m = PAIR_M(pr);                                                                            \
+      if (m < mlo || m >= mhi) continue; /* uniform */                                                      \
+      const uint8 qa = intel_sub_group_block_read8((__local const uint*)&qpack[pr * HD]);                   \
+      float qv[PER_LANE];                                                                                   \
+      qv[0] = as_float(qa.s0); qv[1] = as_float(qa.s1); qv[2] = as_float(qa.s2);                            \
+      qv[3] = as_float(qa.s3); qv[4] = as_float(qa.s4); qv[5] = as_float(qa.s5);                            \
+      qv[6] = as_float(qa.s6); qv[7] = as_float(qa.s7);                                                     \
+      for (uint pp = 0; pp < PPS; ++pp) {                                                                   \
+        float a = 0.0f;                                                                                     \
+        for (uint t = 0; t < PER_LANE; ++t) a = fma(qv[t], KVAL(kreg[pp][t]), a);                           \
+        for (uint stride = SG / 2; stride > 0; stride >>= 1)                                                \
+          a += intel_sub_group_shuffle_down(a, a, stride);                                                  \
+        const float dot = sub_group_broadcast(a, 0u); /* lane 0: the dot */                                 \
+        sv[pp][pr / SG] = lane == pr % SG ? dot : sv[pp][pr / SG];                                          \
+      }                                                                                                     \
+    }                                                                                                       \
+    for (uint pp = 0; pp < PPS; ++pp)                                                                       \
+      for (uint ch = 0; ch < NCH; ++ch)                                                                     \
+        intel_sub_group_block_write((__local uint*)&sc_p[sb][sgid + NSG * pp][ch * SG], as_uint(sv[pp][ch])); \
+  }
+#elif ATTN_SPLIT
   __local float smx[LPR], ssm[LPR], srs[LPR], swl[LPR][WAVE_P];   // each pair's running max and sum, its wave's weights
   float acc[LPR];
   for (uint q = 0; q < LPR; ++q) acc[q] = 0.0f;
@@ -410,9 +474,101 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
     }
     load_v(kv_v, KV8_VARG(v_scale) bstart, j, sgid, first, last, vreg);
 #endif
+#if ATTN_SPLIT == 2
+    PIPE_SCORES(wc & 1u)
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
     for (uint w = 0; w < nwaves; ++w, ++wc) {
       const uint p0 = bstart + w * WAVE_P;
       const uint buf = wc & 1u;
+#if ATTN_SPLIT == 2
+      // this wave's weights by each pair's owner, from the scores written before the last barrier
+#pragma unroll
+      for (uint i = 0; i < OPR; ++i) {
+        const uint pr = sgid + NSG * i;
+        if (pr >= LPR) break;                 // uniform within the sub-group
+        const uint m = PAIR_M(pr);
+        if (m < mlo || m >= mhi) continue;    // uniform
+        const float mxp = omx[i];
+#ifdef BATCH_ROWS
+        const uint bound = RP(m), lo = key_lo(bound);
+#else
+        const uint bound = pos + m, lo = key_lo(bound);
+#endif
+        const uint p = p0 + lane;
+#if REL_BIAS
+        const uint distance = bound - p;      // past the bound: wraps, beyond the extent
+        float bias = 0.0f;
+        if (p0 <= bound && bound - p0 < REL_BIAS + WAVE_P - 1u) {   // uniform: a key of the wave within the extent
+          const uint dt = min(distance, REL_BIAS - 1u);
+#pragma unroll
+          for (uint d = 0; d < REL_DIM; ++d)
+            bias = fma(intel_sub_group_shuffle(rq[i], d), relative_table[d * REL_BIAS + dt], bias);
+        }
+        float mine = sc_p[buf][lane][pr] * SSCALE;
+        if (distance < REL_BIAS) mine += bias;
+        if (!(p <= bound && p >= lo)) mine = -INFINITY;
+#else
+        const float mine = (p <= bound && p >= lo) ? sc_p[buf][lane][pr] * SSCALE : -INFINITY;
+#endif
+        const float nmx = fmax(mxp, sub_group_reduce_max(mine));
+        float resc, wl;
+        if (nmx > -INFINITY) {
+          resc = exp(mxp - nmx);
+          wl = exp(mine - nmx);
+        } else {
+          resc = 1.0f;
+          wl = 0.0f;
+        }
+        float ssum = 0.0f;
+        for (uint s2 = 0; s2 < WAVE_P; ++s2) ssum += intel_sub_group_shuffle(wl, s2);   // ascending s
+        intel_sub_group_block_write2(swr[buf][pr], (uint2)(as_uint(wl), as_uint(resc)));
+        if (nmx > -INFINITY) {
+          osm[i] = fma(osm[i], resc, ssum);
+          omx[i] = nmx;
+        }
+      }
+      // the next wave's K and its scores, before the barrier
+      if (w + 1 < nwaves) {
+#ifdef KV_PAGED
+        const uint q0 = p0 + WAVE_P;
+        if (q0 / KV_PAGED != pgv) {   // uniform: the next wave starts a page
+          pgv = q0 / KV_PAGED;
+          delta = row_pages[pgv] * KV_PAGED - pgv * KV_PAGED;
+          lastr = min(last, pgv * KV_PAGED + KV_PAGED - 1u) + delta;
+        }
+        for (uint pp = 0; pp < PPS; ++pp) {
+          const uint p = q0 + sgid + NSG * pp;
+          load_k(kv_k, KV8_ARG(k_scale) p + delta, j, p <= last && p >= first, kreg[pp]);
+        }
+#else
+        for (uint pp = 0; pp < PPS; ++pp) {
+          const uint p = p0 + WAVE_P + sgid + NSG * pp;
+          load_k(kv_k, KV8_ARG(k_scale) p, j, p <= last && p >= first, kreg[pp]);
+        }
+#endif
+        PIPE_SCORES(buf ^ 1u)
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+      for (uint pr = 0; pr < LPR; ++pr) {
+        const uint m = PAIR_M(pr);
+        if (m < mlo || m >= mhi) continue;    // uniform
+        const uint2 wr = intel_sub_group_block_read2((__local const uint*)swr[buf][pr]);
+        const float wl = as_float(wr.s0);     // lane s: the weight of position p0 + s
+        float tsum = 0.0f;
+        for (uint s2 = 0; s2 < WAVE_P; ++s2)   // ascending s
+          tsum = fma(intel_sub_group_shuffle(wl, s2), KVAL(vreg[s2]), tsum);
+        acc[pr] = fma(acc[pr], as_float(wr.s1), tsum);
+      }
+      if (w + 1 < nwaves) {   // the next wave's V, once this wave's is used (its page is the K's above)
+#ifdef KV_PAGED
+        load_v(kv_v, KV8_VARG(v_scale) p0 + WAVE_P + delta, j, sgid, 0u, lastr, vreg);
+#else
+        load_v(kv_v, KV8_VARG(v_scale) p0 + WAVE_P, j, sgid, first, last, vreg);
+#endif
+      }
+#else
 #pragma unroll
       for (uint pr = 0; pr < LPR; ++pr) {
         const uint m = PAIR_M(pr);
@@ -557,6 +713,7 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
         load_v(kv_v, KV8_VARG(v_scale) p0 + WAVE_P, j, sgid, first, last, vreg);
 #endif
       }
+#endif  // ATTN_SPLIT == 2
     }
 #pragma unroll
     for (uint pr = 0; pr < LPR; ++pr) {
@@ -564,12 +721,25 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
       if (m < mlo || m >= mhi) continue;
       __global float* restrict out = attn_part + (((size_t)(j * GQA + qhl) * TGT + blk) * M + ROW_ABS(m)) * PART;
       out[2 + lid] = acc[pr];
-#if ATTN_SPLIT
+#if ATTN_SPLIT == 2
+#elif ATTN_SPLIT
       if (lid == 0) { out[0] = smx[pr]; out[1] = ssm[pr]; }
 #else
       if (lid == 0) { out[0] = mx[pr]; out[1] = sm[pr]; }
 #endif
     }
+#if ATTN_SPLIT == 2
+#pragma unroll
+    for (uint i = 0; i < OPR; ++i) {          // each pair's max and sum from its owner
+      const uint pr = sgid + NSG * i;
+      if (pr >= LPR) break;
+      const uint m = PAIR_M(pr), qhl = pr % GQA;
+      if (m < mlo || m >= mhi || lane != 0) continue;
+      __global float* restrict out = attn_part + (((size_t)(j * GQA + qhl) * TGT + blk) * M + ROW_ABS(m)) * PART;
+      out[0] = omx[i];
+      out[1] = osm[i];
+    }
+#endif
   }
 }
 

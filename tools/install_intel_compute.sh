@@ -2,8 +2,8 @@
 # Installs Intel's newest compute-runtime release from GitHub (the Dockerfile's stages run it): the .deb packages its
 # release notes list - compute-runtime, gmmlib and the IGC it was built with - checked against the release's sha256
 # file where it covers them. The engine needs 26.44.40734 or newer (ocloc 26.40 miscompiles the int8 KV cache's sign
-# flips). The Docker image and the host take the same release: the Dockerfile's INTEL_COMPUTE_TAG, passed here as the
-# tag. Without a tag the newest release.
+# flips). For a GitHub release newer than the graphics PPA's: the Dockerfile pins the PPA's packages by version
+# (INTEL_COMPUTE_VERSION and the rest), and the host takes those same versions. Without a tag the newest release.
 #   install_intel_compute.sh all [tag]       ocloc, OpenCL and Level Zero drivers, IGC (the build)
 #   install_intel_compute.sh runtime [tag]   the Level Zero driver and what it needs (running the engine)
 set -eu

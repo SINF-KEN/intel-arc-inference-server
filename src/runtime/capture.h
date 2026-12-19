@@ -337,6 +337,10 @@ struct TpLink {
   uint32_t spin_limit = 0;
   uint32_t vocab_used = 0;          // the real rows of this card's head half (its first id: rank x rows)
   const model::ModelDesc* head = nullptr;   // the MTP head's descriptor (the one-card one), or null
+  // `--deterministic` (folded only): one form at every row count, so a row's bits do not depend on the list that
+  // computes it - the crossing's wire in bf16 at every M (at M <= 8 the linear plain and tp_send after it, not its
+  // fold-send tail), gate||up at the shape's S at 32 rows too, and one sequence's lists on the pool's attention form
+  bool deterministic = false;
 };
 // `slot` (every tp builder): the sequence slot's state on this card, SlotBind's contract - all null binds exactly the
 // list a one-sequence TpEngine captures; set, the slot's Control, GDN states, conv ring, head Control, hh rows and KV

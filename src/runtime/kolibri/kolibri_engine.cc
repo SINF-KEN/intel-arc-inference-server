@@ -103,7 +103,7 @@ void KolibriEngine::ingest(const std::vector<uint32_t>& ids) {
   }
 }
 
-std::vector<uint32_t> KolibriEngine::generate(uint32_t n, const std::function<void(uint32_t)>& on_token) {
+std::vector<uint32_t> KolibriEngine::generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   st_->ctl->n_active = 1;
@@ -120,7 +120,7 @@ std::vector<uint32_t> KolibriEngine::generate(uint32_t n, const std::function<vo
     }
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;

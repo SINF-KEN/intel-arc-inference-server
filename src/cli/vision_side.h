@@ -34,6 +34,13 @@ inline void check_tower_width(const std::string& flag, uint32_t tower_width, uin
                              "; give --vision the served model's own release, whose tower writes its width");
 }
 
+// WebP images decode through libwebp7, opened at run time (vision::webp_available): a server without it starts and
+// refuses WebP images alone, and says so once when its tower is loaded.
+inline void warn_without_webp() {
+  if (!vision::webp_available())
+    std::print(stderr, "vision: libwebp7 not found: WebP images will fail, install libwebp7 (libwebp.so.7)\n");
+}
+
 class VisionSide : public server::VisionIface {
  public:
   // `max_pixels`: the largest image the processor sizes to (--vision-max-pixels; it lowers preprocessor_config.json's
@@ -115,7 +122,9 @@ class VisionSide : public server::VisionIface {
                                   std::to_string(g.w * cfg_.patch) + " pixels, over --vision-max-pixels " +
                                   std::to_string(cfg_.max_pixels) + ": send a smaller image or lower " +
                                   "--vision-min-pixels");
-    return {g.tokens(cfg_.merge), uint64_t(info.width) * info.height};
+    return {g.tokens(cfg_.merge),
+            std::max(info.peak_bytes, vision::preprocess_peak_bytes(info.height, info.width, cfg_)),
+            uint64_t(info.width) * info.height};
   }
   Decoded decode(const std::string& url) override {
     vision::Patches p = vision::preprocess(vision::decode_image(vision::decode_data_url(url)), cfg_);

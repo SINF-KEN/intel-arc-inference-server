@@ -193,11 +193,12 @@ uint32_t pool_table_pages(const PoolShape& s);
 // drafter session -
 // plus the further sequences' state (MemoryPlan::slot_state), the page table at pool_table_pages. With a drafter (MTP
 // off), plan() counts slot 0's drafter and the tap staging; every further sequence adds its drafter session
-// (DrafterPlan::session) and its GDN state, its committed rows pending. Throws
-// std::invalid_argument outside [2, SlotDims::kMaxSeqs] sequences (one is plan()) or for a cap off the grid or past
-// the pool.
+// (DrafterPlan::session) and its GDN state, its committed rows pending. 2..SlotDims::kMaxSeqs sequences (one is
+// plan()) and a cap on the grid within the pool: the CLI bounds --max-num-seqs and pool_that_fits makes the shape.
 MemoryPlan plan_pool(const model::ModelDesc& desc, const PoolShape& s, bool mtp, size_t model_bytes,
-                     const PrefillPath& path = {}, KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {});
+                     const PrefillPath& path = {}, KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {})
+  pre(s.seqs >= 2 && s.seqs <= SlotDims::kMaxSeqs)
+  pre(s.cap != 0 && s.cap % kMaxLenQuantum == 0 && uint64_t(s.cap) <= s.positions());
 // The largest pool whose plan_pool total + `reserve_bytes` <= `device_bytes`: the most pages - no more than `seqs`
 // requests at the cap can use - with the cap min(pages x kKvPage, `limit` on the quantum grid). `limit` is the trained
 // context under --max-len auto, or the explicit --max-len. pages 0 when not even a pool of

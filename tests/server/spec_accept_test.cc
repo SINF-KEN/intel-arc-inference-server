@@ -82,10 +82,11 @@ std::vector<float> random_rows(uint32_t rows, uint32_t v, uint64_t seed, float s
   return out;
 }
 
-// M4: the full procedure (sample drafts from q, accept against p) 1e6 times; the
-// first emitted token must be distributed as filtered p_0, and the second emitted
-// token, given d_1 was kept, as filtered p_1 (the synthetic rows are fixed, so
-// p_1 does not depend on the first token).
+using server::Noise;
+
+// The full procedure (drafts drawn from q, kept by the target's draws) over 1e6 keys: the first emitted token is
+// distributed as filtered p_0, the second, given d_1 was kept, as filtered p_1 (the synthetic rows are fixed, so p_1
+// does not depend on the first token); and every emitted id is the plain step's draw at its row.
 void chi_square_case(const Sampling& s, const char* name) {
   constexpr uint32_t V = 50, K = 2;
   constexpr int kDraws = 1000000;
@@ -93,27 +94,44 @@ void chi_square_case(const Sampling& s, const char* name) {
   // The draft head approximates the main model: q_i = p_i + noise.
   std::vector<float> q = random_rows(K, V, 23, 0.8f);
   for (size_t i = 0; i < q.size(); ++i) q[i] += p[i];
-  std::mt19937_64 rng(2026);
+  const server::FilteredProbs f0 = server::filter_probs(p.data(), V, s), f1 = server::filter_probs(p.data() + V, V, s);
   std::vector<uint64_t> first(V, 0), second(V, 0);
+  uint64_t kept = 0;
   for (int it = 0; it < kDraws; ++it) {
+    const Noise n{2026u + uint64_t(it), 100};
     uint32_t d[K];
-    for (uint32_t i = 0; i < K; ++i) d[i] = server::sample_draft(q.data() + i * V, V, s, rng);
-    const server::AcceptResult r = server::accept_sampled(p.data(), q.data(), d, K, V, V, s, rng);
+    for (uint32_t i = 0; i < K; ++i) d[i] = server::sample_draft(q.data() + i * V, V, s, n.at(i));
+    const server::AcceptResult r = server::accept_sampled(p.data(), d, K, V, V, s, n);
     CHECK(r.accepted <= K);
-    ++first[r.accepted >= 1 ? d[0] : r.next_token];
-    if (r.accepted >= 1) ++second[r.accepted >= 2 ? d[1] : r.next_token];
+    const uint32_t t0 = r.accepted >= 1 ? d[0] : r.next_token;
+    CHECK_EQ(t0, server::draw(f0, n));
+    ++first[t0];
+    kept += r.accepted >= 1;
+    if (r.accepted >= 1) {
+      const uint32_t t1 = r.accepted >= 2 ? d[1] : r.next_token;
+      CHECK_EQ(t1, server::draw(f1, n.at(1)));
+      ++second[t1];
+    }
   }
   const std::string n0 = std::string(name) + " first token vs p_0";
   const std::string n1 = std::string(name) + " second token | d_1 kept vs p_1";
-  CHECK(chi2_pvalue(first, server::filter_probs(p.data(), V, s), n0.c_str()) >= 0.01);
-  CHECK(chi2_pvalue(second, server::filter_probs(p.data() + V, V, s), n1.c_str()) >= 0.01);
+  CHECK(chi2_pvalue(first, f0, n0.c_str()) >= 0.01);
+  CHECK(chi2_pvalue(second, f1, n1.c_str()) >= 0.01);
+  // the drafts drawn with the target's noise: kept more often than an independent draw from q would be (sum q p), and
+  // less than the best any rule keeps them (sum min(p, q), the rule that draws fresh noise for the correction)
+  const server::FilteredProbs fq = server::filter_probs(q.data(), V, s);
+  double independent = 0, best = 0;
+  for (uint32_t id = 0; id < V; ++id) {
+    independent += fq.prob(id) * f0.prob(id);
+    best += std::min(fq.prob(id), f0.prob(id));
+  }
+  std::printf("%s: d_1 kept %.4f (independent %.4f, at best %.4f)\n", name, double(kept) / kDraws, independent, best);
+  CHECK(double(kept) / kDraws > independent);
 }
 
-// deterministic drafts (prompt lookup, q a point mass).
-// 1e6 iterations whose drafts cycle through a likely id, an unlikely one, one the filter
-// drops (p = 0) and the argmax; the emitted tokens must be distributed as filtered p_0 and,
-// given d_1 kept, p_1 - the drafts never move the distribution. The kept rate of a draft d
-// is p(d).
+// Deterministic drafts (prompt lookup): drafts cycling through a likely id, an unlikely one, one the filter drops
+// (p = 0) and the argmax; the emitted tokens are distributed as filtered p_0 and, given d_1 kept, p_1 - the drafts
+// never move the distribution. The kept rate of a draft d is p(d).
 void point_mass_case(const Sampling& s, const char* name) {
   constexpr uint32_t V = 50, K = 2;
   constexpr int kDraws = 1000000;
@@ -128,16 +146,15 @@ void point_mass_case(const Sampling& s, const char* name) {
                                  {f0.ids[std::min<size_t>(1, f0.ids.size() - 1)], f1.ids.back()},
                                  {f0.ids.back(), f1.ids[0]},
                                  {dropped0, f1.ids[std::min<size_t>(1, f1.ids.size() - 1)]}};
-  std::mt19937_64 rng(2028);
   std::vector<uint64_t> first(V, 0), second(V, 0);
   uint64_t tried[4] = {}, kept[4] = {};
   for (int it = 0; it < kDraws; ++it) {
     const uint32_t* d = choice[it % 4];
-    const server::AcceptResult r = server::accept_point_mass(p.data(), d, K, V, V, s, rng);
+    const server::AcceptResult r = server::accept_sampled(p.data(), d, K, V, V, s, Noise{2028u + uint64_t(it), 7});
     CHECK(r.accepted <= K && r.next_token < V);
     ++tried[it % 4];
     kept[it % 4] += r.accepted >= 1;
-    if (r.accepted == 0) CHECK(r.next_token != d[0]);   // the rejected id is never resampled
+    if (r.accepted == 0) CHECK(r.next_token != d[0]);   // a rejected id is never the correction
     ++first[r.accepted >= 1 ? d[0] : r.next_token];
     if (r.accepted >= 1) ++second[r.accepted >= 2 ? d[1] : r.next_token];
   }
@@ -231,76 +248,45 @@ void candidate_rows_case() {
       }
     }
     for (uint64_t seed = 0; seed < 100; ++seed) {
-      // a plain step's draw from each row (the k = 0 row, the first id): sample()'s id and the next RNG word
+      const Noise n{seed, uint32_t(seed * 37)};
+      // a plain step's draw from each row (the k = 0 row, the first id)
       for (uint32_t r = 0; r < R; ++r) {
-        std::mt19937_64 a(seed);
-        const uint32_t id = server::draw(server::filter_probs(p.data() + size_t(r) * V, used, s), a);
-        const uint64_t na = a();
-        for (const server::TopRows* t : {&one, &two}) {
-          std::mt19937_64 b(seed);
-          CHECK_EQ(server::draw(*t, r, used, s, b), id);
-          CHECK_EQ(na, b());
-        }
+        const uint32_t id = server::draw(server::filter_probs(p.data() + size_t(r) * V, used, s), n.at(r));
+        for (const server::TopRows* t : {&one, &two}) CHECK_EQ(server::draw(*t, r, used, s, n), id);
       }
       std::mt19937_64 dg(seed * 7919 + 1);
       uint32_t d[K];
       std::vector<uint32_t> hist{ids1[0]};
       // drafts: the drafter's sparse q over each row's 16 best (a skewed q), a draw from it
-      server::SparseQ sq[K];
       for (uint32_t i = 0; i < K; ++i) {
         float sc[16];
         for (uint32_t c = 0; c < 16; ++c) sc[c] = float(dg() % 1000) / 200.0f;
-        sq[i] = server::dflash_q(&ids1[(i + 1) * C], sc, 16, server::dflash_temperature(s));
-        std::discrete_distribution<uint32_t> pick(sq[i].probs, sq[i].probs + 16);
-        d[i] = sq[i].ids[pick(dg)];
+        const server::SparseQ sq = server::dflash_q(&ids1[(i + 1) * C], sc, 16, server::dflash_temperature(s));
+        std::discrete_distribution<uint32_t> pick(sq.probs, sq.probs + 16);
+        d[i] = sq.ids[pick(dg)];
         hist.push_back(d[i]);
       }
       // MTP's rule: drafts drawn from the head's whole rows q
-      std::mt19937_64 qa(seed + 1);
       uint32_t dq[K];
-      for (uint32_t i = 0; i < K; ++i) dq[i] = server::sample_draft(q.data() + size_t(i) * V, used, s, qa);
-      // the whole rows' results and each one's next RNG word
-      std::mt19937_64 a(seed);
-      const server::AcceptResult ra = server::accept_sparse(p.data(), sq, d, K, used, V, s, a, hist);
-      const uint64_t na = a();
-      a.seed(seed);
-      const server::AcceptResult pa = server::accept_point_mass(p.data(), d, K, used, V, s, a, hist);
-      const uint64_t npa = a();
-      a.seed(seed);
-      const server::AcceptResult sa = server::accept_sampled(p.data(), q.data(), dq, K, used, V, s, a, hist);
-      const uint64_t nsa = a();
+      for (uint32_t i = 0; i < K; ++i) dq[i] = server::sample_draft(q.data() + size_t(i) * V, used, s, n.at(i));
+      const server::AcceptResult ra = server::accept_sampled(p.data(), d, K, used, V, s, n, hist);
+      const server::AcceptResult sa = server::accept_sampled(p.data(), dq, K, used, V, s, n, hist);
       for (const server::TopRows* t : {&one, &two}) {
-        std::mt19937_64 b(seed);
-        const server::AcceptResult rb = server::accept_sparse(*t, sq, d, K, used, s, b);
+        const server::AcceptResult rb = server::accept_sampled(*t, d, K, used, s, n);
         CHECK_EQ(ra.accepted, rb.accepted);
         CHECK_EQ(ra.next_token, rb.next_token);
-        CHECK_EQ(na, b());
-        b.seed(seed);
-        const server::AcceptResult pb = server::accept_point_mass(*t, d, K, used, s, b);
-        CHECK_EQ(pa.accepted, pb.accepted);
-        CHECK_EQ(pa.next_token, pb.next_token);
-        CHECK_EQ(npa, b());
-        b.seed(seed);
-        const server::AcceptResult sb = server::accept_sampled(*t, q.data(), dq, K, used, V, s, b);
+        const server::AcceptResult sb = server::accept_sampled(*t, dq, K, used, s, n);
         CHECK_EQ(sa.accepted, sb.accepted);
         CHECK_EQ(sa.next_token, sb.next_token);
-        CHECK_EQ(nsa, b());
       }
-      // the head's draft rows as candidates too: the same drafts drawn, the same acceptance
-      for (const auto& [t, tq] : {std::pair{&one, &qone}, std::pair{&two, &qtwo}}) {
-        std::mt19937_64 qb(seed + 1);
-        for (uint32_t i = 0; i < K; ++i) CHECK_EQ(server::sample_draft(*tq, i, used, s, qb), dq[i]);
-        std::mt19937_64 b(seed);
-        const server::AcceptResult sb = server::accept_sampled(*t, *tq, dq, K, used, s, b);
-        CHECK_EQ(sa.accepted, sb.accepted);
-        CHECK_EQ(sa.next_token, sb.next_token);
-        CHECK_EQ(nsa, b());
-      }
+      // the head's draft rows as candidates too: the same drafts drawn
+      for (const server::TopRows* tq : {&qone, &qtwo})
+        for (uint32_t i = 0; i < K; ++i) CHECK_EQ(server::sample_draft(*tq, i, used, s, n), dq[i]);
     }
   }
-  std::printf("candidate rows: filter_top == filter_probs bit for bit, accept_sparse / accept_point_mass / "
-              "accept_sampled the same results and RNG use over 100 seeds x 4 samplings, one card and tp halves; the head's "
-              "draft rows as candidates: the same drafts and acceptance; a plain step's draw the same id\n");
+  std::printf("candidate rows: filter_top == filter_probs bit for bit, accept_sampled the same results over 100 keys x "
+              "4 samplings, one card and tp halves, for the drafter's and the head's drafts; the head's draft rows as "
+              "candidates: the same drafts; a plain step's draw the same id\n");
 }
 
 // Inkling 2 Mini's candidate rows: the device ranks the raw head rows (200064 a row, 200058 live) and the host caps the
@@ -349,29 +335,21 @@ void capped_candidate_rows_case() {
   for (uint64_t seed = 0; seed < 100; ++seed) {
     std::mt19937_64 dg(seed * 7919 + 1);
     uint32_t d[K];
-    server::SparseQ sq[K];
     for (uint32_t i = 0; i < K; ++i) {
       float sc[16];
       for (uint32_t c = 0; c < 16; ++c) sc[c] = float(dg() % 1000) / 200.0f;
-      sq[i] = server::dflash_q(&ids[(i + 1) * C], sc, 16, server::dflash_temperature(s));
-      std::discrete_distribution<uint32_t> pick(sq[i].probs, sq[i].probs + 16);
-      d[i] = sq[i].ids[pick(dg)];
+      const server::SparseQ sq = server::dflash_q(&ids[(i + 1) * C], sc, 16, server::dflash_temperature(s));
+      std::discrete_distribution<uint32_t> pick(sq.probs, sq.probs + 16);
+      d[i] = sq.ids[pick(dg)];
     }
-    std::mt19937_64 a(seed), b(seed);
-    const server::AcceptResult ra = server::accept_sparse(p.data(), sq, d, K, used, used, s, a);
-    const server::AcceptResult rb = server::accept_sparse(top, sq, d, K, used, s, b);
+    const Noise n{seed, 11};
+    const server::AcceptResult ra = server::accept_sampled(p.data(), d, K, used, used, s, n);
+    const server::AcceptResult rb = server::accept_sampled(top, d, K, used, s, n);
     CHECK_EQ(ra.accepted, rb.accepted);
     CHECK_EQ(ra.next_token, rb.next_token);
-    CHECK_EQ(a(), b());
-    a.seed(seed), b.seed(seed);
-    const server::AcceptResult pa = server::accept_point_mass(p.data(), d, K, used, used, s, a);
-    const server::AcceptResult pb = server::accept_point_mass(top, d, K, used, s, b);
-    CHECK_EQ(pa.accepted, pb.accepted);
-    CHECK_EQ(pa.next_token, pb.next_token);
-    CHECK_EQ(a(), b());
   }
   std::printf("capped candidate rows (Inkling): filter_top == filter_probs bit for bit on the capped values, "
-              "accept_sparse / accept_point_mass the same results and RNG use over 100 seeds\n");
+              "accept_sampled the same results over 100 keys\n");
 }
 
 // The candidate count sized from the model's default top-k (runtime::TopLogits' C): a request with top-k at most C takes
@@ -428,28 +406,24 @@ void kolibri_candidate_rows_case() {
     CHECK(t.mass == f.mass);
   }
   for (uint64_t seed = 0; seed < 50; ++seed) {
-    for (uint32_t r = 0; r < R; ++r) {
-      std::mt19937_64 a(seed), b(seed);
-      CHECK_EQ(server::draw(top, r, used, s, b), server::draw(server::filter_probs(p.data() + size_t(r) * V, used, s), a));
-      CHECK_EQ(a(), b());
-    }
-    // DSpark's sparse q over each row's 16 best, a draw from it, then accept_sparse on the whole rows and the candidates
+    const Noise n{seed, 3};
+    for (uint32_t r = 0; r < R; ++r)
+      CHECK_EQ(server::draw(top, r, used, s, n), server::draw(server::filter_probs(p.data() + size_t(r) * V, used, s),
+                                                              n.at(r)));
+    // DSpark's sparse q over each row's 16 best, a draw from it, then the acceptance on the whole rows and the candidates
     std::mt19937_64 dg(seed + 77);
     uint32_t d[K];
-    server::SparseQ sq[K];
     for (uint32_t i = 0; i < K; ++i) {
       float sc[16];
       for (uint32_t c = 0; c < 16; ++c) sc[c] = float(dg() % 1000) / 200.0f;
-      sq[i] = server::dflash_q(&ids[(i + 1) * C], sc, 16, server::dflash_temperature(s));
-      std::discrete_distribution<uint32_t> pick(sq[i].probs, sq[i].probs + 16);
-      d[i] = sq[i].ids[pick(dg)];
+      const server::SparseQ sq = server::dflash_q(&ids[(i + 1) * C], sc, 16, server::dflash_temperature(s));
+      std::discrete_distribution<uint32_t> pick(sq.probs, sq.probs + 16);
+      d[i] = sq.ids[pick(dg)];
     }
-    std::mt19937_64 a(seed), b(seed);
-    const server::AcceptResult ra = server::accept_sparse(p.data(), sq, d, K, used, V, s, a);
-    const server::AcceptResult rb = server::accept_sparse(top, sq, d, K, used, s, b);
+    const server::AcceptResult ra = server::accept_sampled(p.data(), d, K, used, V, s, n);
+    const server::AcceptResult rb = server::accept_sampled(top, d, K, used, s, n);
     CHECK_EQ(ra.accepted, rb.accepted);
     CHECK_EQ(ra.next_token, rb.next_token);
-    CHECK_EQ(a(), b());
   }
   std::printf("candidate count: top-k <= C takes the candidate path (C 64 and 128), above C / none / a penalty the "
               "whole rows; Kolibri's 128 candidates at its default sampling: the same filter, draws and acceptance\n");
@@ -494,7 +468,8 @@ int main() {
     chi_square_case(s, "top_k 12, top_p 0.8, T 0.7");
     ++cases;
   }
-  // 4. One candidate left after filtering, and q(d) = 0.
+  // 4. One candidate left after filtering: a draft off it is always refused and the correction is that candidate; on
+  // it, always kept.
   {
     constexpr uint32_t V = 20;
     Sampling s;
@@ -504,32 +479,21 @@ int main() {
     std::vector<float> p(3 * V, 0.0f), q(2 * V, 0.0f);
     for (uint32_t r = 0; r < 3; ++r) p[r * V + 5] = 3.0f;   // p one-hot on 5
     for (uint32_t r = 0; r < 2; ++r) q[r * V + 9] = 3.0f;   // q one-hot on 9
-    std::mt19937_64 rng(1);
-    for (int it = 0; it < 1000; ++it) {
-      uint32_t d[2] = {server::sample_draft(q.data(), V, s, rng),
-                       server::sample_draft(q.data() + V, V, s, rng)};
+    for (uint64_t key = 0; key < 1000; ++key) {
+      const Noise n{key, 0};
+      uint32_t d[2] = {server::sample_draft(q.data(), V, s, n), server::sample_draft(q.data() + V, V, s, n.at(1))};
       CHECK_EQ(d[0], 9u);
-      const server::AcceptResult r = server::accept_sampled(p.data(), q.data(), d, 2, V, V, s, rng);
-      CHECK_EQ(r.accepted, 0u);        // p(9) = 0: always rejected
-      CHECK_EQ(r.next_token, 5u);      // residual = p
-    }
-    // p == q, one-hot: always kept, bonus from p_2.
-    for (uint32_t r = 0; r < 2; ++r) q[r * V + 9] = 0.0f, q[r * V + 5] = 3.0f;
-    for (int it = 0; it < 1000; ++it) {
-      uint32_t d[2] = {5, 5};
-      const server::AcceptResult r = server::accept_sampled(p.data(), q.data(), d, 2, V, V, s, rng);
+      server::AcceptResult r = server::accept_sampled(p.data(), d, 2, V, V, s, n);
+      CHECK_EQ(r.accepted, 0u);
+      CHECK_EQ(r.next_token, 5u);
+      d[0] = d[1] = 5;
+      r = server::accept_sampled(p.data(), d, 2, V, V, s, n);
       CHECK_EQ(r.accepted, 2u);
       CHECK_EQ(r.next_token, 5u);
+      r = server::accept_sampled(p.data(), nullptr, 0, V, V, s, n);   // k = 0: the plain step
+      CHECK_EQ(r.accepted, 0u);
+      CHECK_EQ(r.next_token, 5u);
     }
-    // A draft q never proposes: a logic error, not a division by zero.
-    bool threw = false;
-    try {
-      uint32_t d[1] = {9};
-      (void)server::accept_sampled(p.data(), q.data(), d, 1, V, V, s, rng);
-    } catch (const std::logic_error&) {
-      threw = true;
-    }
-    CHECK(threw);
     // top_p leaving one candidate (a dominant logit), unfiltered by top_k.
     s.top_k = 0;
     s.top_p = 0.5f;
@@ -537,46 +501,65 @@ int main() {
     p2[3] = 20.0f;
     p2[V + 4] = 20.0f;
     q2[3] = 20.0f;
-    for (int it = 0; it < 1000; ++it) {
-      uint32_t d[1] = {server::sample_draft(q2.data(), V, s, rng)};
+    for (uint64_t key = 0; key < 1000; ++key) {
+      const Noise n{key, 9};
+      uint32_t d[1] = {server::sample_draft(q2.data(), V, s, n)};
       CHECK_EQ(d[0], 3u);
-      const server::AcceptResult r =
-          server::accept_sampled(p2.data(), q2.data(), d, 1, V, V, s, rng);
+      const server::AcceptResult r = server::accept_sampled(p2.data(), d, 1, V, V, s, n);
       CHECK_EQ(r.accepted, 1u);
       CHECK_EQ(r.next_token, 4u);
     }
     ++cases;
   }
-  // 5. Seeded reproducibility of whole iterations (drafts, then
-  // uniforms, then the correction/bonus), over varying k.
+  // 5. The emitted ids of a request whatever its rounds: rows that depend on the position only, a plain step a row
+  // against rounds of 1..4 drafts (drawn from a head q, or the lookup's fixed ids, or the target's own draws): the same
+  // ids. The same key gives the same ids, another key others; the draw at one position is the same at any k.
   {
-    constexpr uint32_t V = 40;
+    constexpr uint32_t V = 40, kRows = 7, kIds = 3000;
     Sampling s;
     s.greedy = false;
     s.temperature = 0.9f;
     s.top_k = 20;
     s.top_p = 0.95f;
-    const std::vector<float> p = random_rows(4, V, 77, 1.0f), q = random_rows(3, V, 78, 1.0f);
-    const auto run = [&](uint64_t seed) {
-      std::mt19937_64 rng(seed);
+    const std::vector<float> rows = random_rows(kRows, V, 77, 1.0f), q = random_rows(kRows, V, 78, 1.0f);
+    const auto row = [&](uint32_t pos) { return rows.data() + size_t(pos % kRows) * V; };
+    const auto plain = [&](uint64_t key) {
       std::vector<uint32_t> out;
-      for (int it = 0; it < 2000; ++it) {
-        const uint32_t k = 1 + it % 3;
-        uint32_t d[3];
-        for (uint32_t i = 0; i < k; ++i) d[i] = server::sample_draft(q.data() + i * V, V, s, rng);
-        const server::AcceptResult r = server::accept_sampled(p.data(), q.data(), d, k, V, V, s, rng);
-        for (uint32_t i = 0; i < r.accepted; ++i) out.push_back(d[i]);
-        out.push_back(r.next_token);
-      }
+      for (uint32_t pos = 0; pos < kIds; ++pos) out.push_back(server::draw(server::filter_probs(row(pos), V, s), {key, pos}));
       return out;
     };
-    const std::vector<uint32_t> a = run(4242), b = run(4242), c = run(4243);
-    CHECK(a == b);
-    CHECK(a != c);
+    // drafts: 0 the head's draws at the rows' noise, 1 fixed ids, 2 the target's own draws (all kept)
+    const auto rounds = [&](uint64_t key, int form) {
+      std::vector<uint32_t> out;
+      std::vector<float> p(5 * V);
+      for (uint32_t pos = 0, it = 0; out.size() < kIds; ++it) {
+        const uint32_t k = 1 + it % 4;
+        const Noise n{key, pos};
+        uint32_t d[4];
+        for (uint32_t i = 0; i < k; ++i)
+          d[i] = form == 0   ? server::sample_draft(q.data() + size_t((pos + i) % kRows) * V, V, s, n.at(i))
+                 : form == 1 ? uint32_t(it * 7 + i) % V
+                             : server::draw(server::filter_probs(row(pos + i), V, s), n.at(i));
+        for (uint32_t i = 0; i <= k; ++i) std::copy(row(pos + i), row(pos + i) + V, p.begin() + size_t(i) * V);
+        const server::AcceptResult r = server::accept_sampled(p.data(), d, k, V, V, s, n);
+        if (form == 2) CHECK_EQ(r.accepted, k);
+        for (uint32_t i = 0; i < r.accepted; ++i) out.push_back(d[i]);
+        out.push_back(r.next_token);
+        pos += r.accepted + 1;
+      }
+      out.resize(kIds);
+      return out;
+    };
+    const std::vector<uint32_t> a = plain(4242);
+    CHECK(a == plain(4242));
+    CHECK(a != plain(4243));
+    for (int form = 0; form < 3; ++form) CHECK(rounds(4242, form) == a);
+    CHECK(rounds(4243, 0) == plain(4243));
+    std::printf("keyed draws: a request's ids the same over plain steps and rounds of 1..4 drafts (the head's, fixed, "
+                "the target's own), %u ids\n", kIds);
     ++cases;
   }
-  // 6. a point-mass proposal (prompt lookup), without and with the filter; the
-  // one-hot edges; seeded reproducibility.
+  // 6. a point-mass proposal (prompt lookup), without and with the filter; the one-hot edges.
   {
     Sampling s;
     s.greedy = false;
@@ -592,36 +575,15 @@ int main() {
     std::vector<float> p(3 * V, 0.0f);
     for (uint32_t r = 0; r < 3; ++r) p[r * V + 5] = 30.0f;   // p (numerically) one-hot on 5
     s.top_k = 1;
-    std::mt19937_64 rng(3);
-    for (int it = 0; it < 1000; ++it) {
+    for (uint64_t key = 0; key < 1000; ++key) {
       const uint32_t right[2] = {5, 5}, wrong[2] = {9, 5};
-      server::AcceptResult r = server::accept_point_mass(p.data(), right, 2, V, V, s, rng);
+      server::AcceptResult r = server::accept_sampled(p.data(), right, 2, V, V, s, {key, 0});
       CHECK_EQ(r.accepted, 2u);
       CHECK_EQ(r.next_token, 5u);
-      r = server::accept_point_mass(p.data(), wrong, 2, V, V, s, rng);
+      r = server::accept_sampled(p.data(), wrong, 2, V, V, s, {key, 0});
       CHECK_EQ(r.accepted, 0u);
       CHECK_EQ(r.next_token, 5u);
     }
-    // k = 0 is a plain sampled step.
-    const server::AcceptResult r0 = server::accept_point_mass(p.data(), nullptr, 0, V, V, s, rng);
-    CHECK_EQ(r0.accepted, 0u);
-    CHECK_EQ(r0.next_token, 5u);
-    const std::vector<float> q = random_rows(4, 40, 79, 1.0f);
-    s.top_k = 20;
-    s.top_p = 0.95f;
-    const auto run = [&](uint64_t seed) {
-      std::mt19937_64 g(seed);
-      std::vector<uint32_t> out;
-      for (int it = 0; it < 2000; ++it) {
-        const uint32_t k = 1 + it % 3, d[3] = {uint32_t(it % 40), 7, 11};
-        const server::AcceptResult r = server::accept_point_mass(q.data(), d, k, 40, 40, s, g);
-        for (uint32_t i = 0; i < r.accepted; ++i) out.push_back(d[i]);
-        out.push_back(r.next_token);
-      }
-      return out;
-    };
-    CHECK(run(5) == run(5));
-    CHECK(run(5) != run(6));
     ++cases;
   }
   // Case 8: the repetition penalty (HF's rule): a seen id's positive logit is divided, a negative one multiplied; an id
@@ -676,16 +638,16 @@ int main() {
     a.repetition_penalty = 2.0f;
     const uint32_t history[] = {1, 2, 0};
     const uint32_t drafts[] = {2, 0};
-    std::mt19937_64 rng(1);
-    server::AcceptResult r = server::accept_point_mass(rows.data(), drafts, 2, 3, 3, a, rng, history);
+    const Noise n{1, 0};
+    server::AcceptResult r = server::accept_sampled(rows.data(), drafts, 2, 3, 3, a, n, history);
     CHECK_EQ(r.accepted, 2u);   // d_1 = 2 is row 0's penalised leader, d_2 = 0 row 1's
     CHECK_EQ(r.next_token, 1u);   // row 2 after x, d_1, d_2: ids 1, 2, 0 all penalised -> 2.5, 2, 0.5
     const uint32_t wrong[] = {1, 0};   // the unpenalised leader of row 0
-    r = server::accept_point_mass(rows.data(), wrong, 2, 3, 3, a, rng, history);
+    r = server::accept_sampled(rows.data(), wrong, 2, 3, 3, a, n, history);
     CHECK_EQ(r.accepted, 0u);
     CHECK_EQ(r.next_token, 2u);
     a.repetition_penalty = 1.0f;
-    r = server::accept_point_mass(rows.data(), wrong, 2, 3, 3, a, rng, history);
+    r = server::accept_sampled(rows.data(), wrong, 2, 3, 3, a, n, history);
     CHECK_EQ(r.accepted, 2u);   // penalty 1.0: the rows as given, the history unused
     ++cases;
   }
@@ -773,12 +735,12 @@ int main() {
     a.frequency_penalty = 1.0f;
     const uint32_t history[] = {1, 2, 2};
     const uint32_t drafts[] = {2, 2};
-    std::mt19937_64 rng(3);
-    server::AcceptResult r = server::accept_point_mass(rows.data(), drafts, 2, 3, 3, a, rng, history);
+    const Noise n{3, 0};
+    server::AcceptResult r = server::accept_sampled(rows.data(), drafts, 2, 3, 3, a, n, history);
     CHECK_EQ(r.accepted, 2u);
     CHECK_EQ(r.next_token, 0u);
     a.frequency_penalty = 0.0f;
-    r = server::accept_point_mass(rows.data(), drafts, 2, 3, 3, a, rng, history);
+    r = server::accept_sampled(rows.data(), drafts, 2, 3, 3, a, n, history);
     CHECK_EQ(r.accepted, 0u);   // no penalty: the history unused, row 0's leader is id 1 and d_1 = 2 is refused
     CHECK_EQ(r.next_token, 1u);
     ++cases;
@@ -817,7 +779,7 @@ int main() {
     CHECK_EQ(server::filter_probs(row.data(), 5, s).ids.size(), size_t(2));
     ++cases;
   }
-  // 11. Exactness with the new filters: accept_sparse over rows filtered with presence 1.5 / frequency 0.3 / min_p 0.05
+  // 11. Exactness with the new filters: accept_sampled over rows filtered with presence 1.5 / frequency 0.3 / min_p 0.05
   // (and top-k, top-p, temperature), the request already holding generated ids, x = 3 a draft candidate so a draft
   // id repeats inside the run: the first token follows row 0 given {x}, the second - given d_1 kept - row 1 given
   // {x, d_1}, whatever d_1 was.
@@ -859,7 +821,8 @@ int main() {
       }
       repeats += d[0] == x || d[1] == d[0];
       const uint32_t history[] = {x, d[0], d[1]};
-      const server::AcceptResult r = server::accept_sparse(p.data(), q, d, K, V, V, s, rng, history);
+      const server::AcceptResult r =
+          server::accept_sampled(p.data(), d, K, V, V, s, Noise{2030u + uint64_t(it), 5}, history);
       ++first[r.accepted >= 1 ? d[0] : r.next_token];
       if (r.accepted >= 1) ++second[d[0]][r.accepted >= 2 ? d[1] : r.next_token];
     }
@@ -877,7 +840,7 @@ int main() {
     ++cases;
   }
   // 12. The same penalties through the other two paths: the plain step (draw over filter_probs with the pending id as
-  // the tail) and the MTP rule (sample_draft + accept_sampled, dense q rows), each first token and second token given
+  // the tail) and the MTP round (sample_draft + accept_sampled, dense q rows), each first token and second token given
   // d_1 kept against the penalised filtered rows.
   {
     constexpr uint32_t V = 12, K = 2;
@@ -904,14 +867,15 @@ int main() {
     std::vector<uint64_t> plain(V, 0), first(V, 0);
     std::vector<std::vector<uint64_t>> second(V, std::vector<uint64_t>(V, 0));
     for (int it = 0; it < kDraws; ++it) {
-      ++plain[server::draw(server::filter_probs(p.data(), V, s, one), rng)];
+      const Noise n{2031u + uint64_t(it), 0};
+      ++plain[server::draw(server::filter_probs(p.data(), V, s, one), Noise{n.key + kDraws, 0})];
       std::vector<uint32_t> hist{x};
       uint32_t d[K];
       for (uint32_t i = 0; i < K; ++i) {
-        d[i] = server::sample_draft(q.data() + i * V, V, s, rng, hist);
+        d[i] = server::sample_draft(q.data() + i * V, V, s, n.at(i), hist);
         hist.push_back(d[i]);
       }
-      const server::AcceptResult r = server::accept_sampled(p.data(), q.data(), d, K, V, V, s, rng, hist);
+      const server::AcceptResult r = server::accept_sampled(p.data(), d, K, V, V, s, n, hist);
       ++first[r.accepted >= 1 ? d[0] : r.next_token];
       if (r.accepted >= 1) ++second[d[0]][r.accepted >= 2 ? d[1] : r.next_token];
     }

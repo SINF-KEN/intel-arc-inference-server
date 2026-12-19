@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
       if (i == 0 || p.ids[i - 1] != kPad) {
         const size_t k = at.size();
         CHECK_EQ(p.media->rows[k].at, uint32_t(i));
-        CHECK(p.media->rows[k].bf16 == *images[k].features);
+        CHECK(p.media->rows[k].held == images[k].features);   // shared, not copied
         at.push_back({uint32_t(i), images[k].digest});
       }
       const uint32_t n = uint32_t(at.size());   // the image's number fills its digest
@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(p.media->rows.size(), size_t(2));
     CHECK_EQ(p.media->rows[0].at, 3u);
     CHECK_EQ(p.media->rows[1].at, 13u);   // after the first image's tokens, its end, text, a user token, the marker
-    CHECK(p.media->rows[0].bf16 == *image(1, 6, 4, 3).features);
+    CHECK(std::ranges::equal(p.media->rows[0].bf16, *image(1, 6, 4, 3).features));
     std::vector<uint32_t> keys;
     for (size_t i = 0; i < p.ids.size(); ++i) {
       const uint32_t n = i < 3 + 6 ? 3 : 5;   // the image's number fills its digest

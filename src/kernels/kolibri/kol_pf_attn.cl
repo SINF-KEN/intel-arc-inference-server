@@ -95,6 +95,20 @@
 #if KV8 && (SLIDING || !INK_PREFILL)
 #error "kol_pf_attn KV8: Inkling's full layers (INK_PREFILL, WINDOW 0, the default path)"
 #endif
+// OUT_F32 1 (Inkling's prompt forms, the int8 prompt pass's operands from fp32): `out` is fp32 [C][Q_HEADS x 128], the
+// gated output w / (1 + exp(-gate)) stored without its bf16 rounding (each value rounds to the bf16 form's word) -
+// ink_int8.cl's ink_quant_rot QUANT_F32 reads the rows (a rotation block is two q heads, more than a work-group
+// holds of a row).
+#ifndef OUT_F32
+#define OUT_F32 0
+#endif
+#if OUT_F32
+#define OUT_T float
+#define OUT_GATED(v) (v)
+#else
+#define OUT_T ushort
+#define OUT_GATED(v) rne_bf16(v)
+#endif
 #ifndef PAIR
 #define PAIR 0
 #endif
@@ -151,7 +165,7 @@
 #if PV_ONE && !PAIR && !QLANE
 #error "kol_pf_attn PV_ONE: the PAIR and QLANE forms"
 #endif
-// SPLIT=1: the split-K form for short chunks deep in the cache, on the full layers' PAIR form.
+// SPLIT=1: the split-K form of the full layers' PAIR form, built only as VERIFY (below).
 // Grid (ceil(C / 16), KV_HEADS, (GQA / HPW) x n): work-group span i walks keys [i span, i span + span) only, the
 // last span to its rows' causal end, so every span but the last holds keys below pos, which every row sees. Each
 // span starts from no key (m -INF, l 0, no sink) and writes its unnormalised O, m and l to `part` [n][C][Q_HEADS]
@@ -159,6 +173,9 @@
 // reduce rule), un-rotates (KV8) and gates. Not bitwise the unsplit walk: the f32 judge.
 #ifndef SPLIT
 #define SPLIT 0
+#endif
+#if OUT_F32 && (!INK_PREFILL || SPLIT)
+#error "kol_pf_attn OUT_F32: Inkling's prompt forms (INK_PREFILL; not the verify forms' spans)"
 #endif
 #if SPLIT && (!PAIR || (SLIDING && !defined(BATCH_ROWS)) || EXP2)
 #error "kol_pf_attn SPLIT: the full layers' PAIR form (a row step's: the window visits too), natural exp"
@@ -172,6 +189,9 @@
 #endif
 #if VERIFY && (!SPLIT || !defined(CTRL_POS) || !defined(CTRL_NACT))
 #error "kol_pf_attn VERIFY: the SPLIT form, with CTRL_POS and CTRL_NACT"
+#endif
+#if SPLIT && !VERIFY
+#error "kol_pf_attn SPLIT: the VERIFY form only"
 #endif
 // KV_PAGED (Inkling's full visits, the bound PAIR forms; the KV page in positions, runtime::kKvPage; undefined on every
 // other command line): Kc / Vc (and KV8's Ks / Vs) are the visit's whole page pool and `pages` (the last argument) the
@@ -293,7 +313,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if KV8
                                 __global const ushort* restrict Ks, __global const ushort* restrict Vs,
 #endif
-                                __global ushort* restrict out,
+                                __global OUT_T* restrict out,
 #if VERIFY
                                 __global const uint* restrict ctrl,
 #else
@@ -306,8 +326,6 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #ifdef BATCH_ROWS
                                 , __global const uint* restrict rows, uint ring_stride
 #endif
-#elif SPLIT
-                                , uint span, __global float* restrict part
 #endif
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
@@ -593,7 +611,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
         const uint row = rr + r;
         if (row >= C) break;
         const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * (4u * k + dd) + l;
-        out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+        out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
       }
     }
   }
@@ -612,7 +630,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
         const uint row = rr + r;
         if (row >= C) break;
         const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * (4u * k + dd) + l;
-        out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+        out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
       }
     }
   }
@@ -791,7 +809,7 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 #if KV8
                                 __global const ushort* restrict Ks, __global const ushort* restrict Vs,
 #endif
-                                __global ushort* restrict out, uint pos,
+                                __global OUT_T* restrict out, uint pos,
 #if INK_PREFILL
                                 uint C, __global const float* restrict relative,
                                 __global const float* restrict table, __global const float* restrict sinks,
@@ -1170,7 +1188,7 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
       const uint row = r0 + r;
       if (row >= C) break;
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
-      out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+      out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
     }
   }
 #else
@@ -1185,7 +1203,7 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
       if (row >= C) break;
 #if INK_PREFILL
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
-      out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+      out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
 #elif LFM3
       out[((size_t)row * Q_HEADS + h) * HD + 16u * dd + l] =
           rne_bf16(bf16f(rne_bf16(wv[r])) * gate[(size_t)row * Q_HEADS + h]);
@@ -1204,17 +1222,11 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 // no key (m -INF) skipped; rne(O / l) gated (KV8: un-rotated first).
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void kol_pf_flash_merge(__global const float* restrict part, __global ushort* restrict out,
-#if VERIFY
-                                 __global const uint* restrict ctrl,
-#else
-                                 uint C,
-#endif
-                                 uint spans, __global const float* restrict sinks, __global const float* restrict gate) {
+                                 __global const uint* restrict ctrl, uint spans, __global const float* restrict sinks,
+                                 __global const float* restrict gate) {
   const uint h = get_group_id(0), row = get_group_id(1), d = get_local_id(0);
-#if VERIFY
   const uint C = min(ctrl[CTRL_NACT], 16u);
   if (row >= C) return;
-#endif
   float mx = sinks[(size_t)row * 64 + h], sm = 1.0f, acc = 0.0f;
   for (uint sp = 0; sp < spans; ++sp) {
     const __global float* p = part + (((size_t)sp * C + row) * Q_HEADS + h) * (HD + 2);

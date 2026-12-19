@@ -30,10 +30,10 @@ struct DraftBuffers {
 };
 struct PrefillBuffers {
   std::unique_ptr<l0::Mem> ids, residual, block_bank, messages, controller, inputs, projections, conv, full_taps,
-      attention, split_parts, linear_slab, linear_tail_input, linear_tail_output, route_logits, routes, expert_counts,
+      attention, linear_slab, linear_tail_input, linear_tail_output, route_logits, routes, expert_counts,
       expert_header, expert_rows, expert_pairs,
       expert_items, expert_inputs, expert_hidden, expert_output, draft_taps, draft_projection, prelude_trace,
-      int8_rows, int8_scales, tp_part, tp_landing;
+      int8_rows, int8_scales, int8_f32, tp_part, tp_landing;
   PrefillBuffers(l0::Context& ctx, const PrefillSizes& sizes);
 };
 struct ShadowBuffers {

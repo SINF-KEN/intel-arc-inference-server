@@ -100,13 +100,13 @@ class TapDrafter : public TapSink {
   // the draft readback after that fence.
   virtual void attach_target(l0::Context& ctx, const loader::LoadedModel& target, const l0::Mem& control,
                              uint32_t max_len) = 0;
-  virtual const dflash::DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k,
+  virtual const dflash::DFlashDraftOut& draft_with(std::function_ref<void(l0::CmdList&)> replay, uint32_t k,
                                                   float temperature, uint64_t seed) = 0;
   // The draft split over two cards (runtime::dflash::DFlashDrafter::attach_split): `layers` runs the layers' list on
   // the drafter's card, `head` the head's list on the other, each waiting for it. split() says which form is attached.
   virtual bool split() const { return false; }
-  virtual const dflash::DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& layers,
-                                                  const std::function<void(l0::CmdList&)>& head, uint32_t k,
+  virtual const dflash::DFlashDraftOut& draft_with(std::function_ref<void(l0::CmdList&)> layers,
+                                                  std::function_ref<void(l0::CmdList&)> head, uint32_t k,
                                                   float temperature, uint64_t seed) {
     (void)layers, (void)head, (void)k, (void)temperature, (void)seed;
     throw std::logic_error("runtime::TapDrafter: this drafter has no split form");
@@ -179,16 +179,16 @@ class TapDrafter : public TapSink {
   struct SlotAt {
     uint32_t pos = 0, len = 0, anchor = 0;
   };
-  virtual void draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
-                               const std::function<void(l0::CmdList&)>& replay) {
+  virtual void draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
+                               std::function_ref<void(l0::CmdList&)> replay) {
     (void)runs, (void)at, (void)replay;
     throw std::logic_error("runtime::TapDrafter: this drafter has no batched draft beside this target");
   }
   // the same split over two cards (split(), after attach_split_rows): `layers` runs the layers' list, then `head` the
   // head's, each waiting for it
-  virtual void draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
-                               const std::function<void(l0::CmdList&)>& layers,
-                               const std::function<void(l0::CmdList&)>& head) {
+  virtual void draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
+                               std::function_ref<void(l0::CmdList&)> layers,
+                               std::function_ref<void(l0::CmdList&)> head) {
     (void)runs, (void)at, (void)layers, (void)head;
     throw std::logic_error("runtime::TapDrafter: this drafter has no split batched draft");
   }

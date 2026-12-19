@@ -54,6 +54,7 @@ struct TpServe {
   bool dflash_lookup = false;   // lookup inside DFlash (policy under TP)
   uint32_t max_num_seqs = 1;    // above 1: the requests on one KV page pool over both cards
   uint32_t pp_asked = 0;        // --prefill-chunk's rows, 0 for auto
+  bool deterministic = false;   // --deterministic (runtime::TpOptions::deterministic)
 };
 
 struct TpPair {
@@ -84,7 +85,7 @@ struct TpPair {
           loader::load_tp(d0, a.snapshot_dir, loader::TpSlice{0, crossing}, load_len, a.lm_head, head),
           loader::load_tp(d1, a.snapshot_dir, loader::TpSlice{1, crossing}, load_len, a.lm_head, head)};
     }();
-    for (loader::LoadedModel& c : cards) c.mrope = !a.vision.dir.empty();   // --vision: the M-RoPE writers
+    for (loader::LoadedModel& c : cards) c.mrope = mrope_builds(a.vision.dir);   // --vision: the M-RoPE writers
     card = cards[0].desc;
     const std::array<size_t, 2> weights{cards[0].report.total() - cards[0].report.rope_bytes,
                                         cards[1].report.total() - cards[1].report.rope_bytes};
@@ -104,7 +105,6 @@ struct TpPair {
     len = planned.len;
     pool = planned.pool;
     const runtime::PrefillPath& path = planned.path;
-    const std::array<size_t, 2>& dev = planned.dev;
     if (pool.pages != 0) {
       std::print(stderr, "{}kv pool: {:d} pages of {:d} ({:d} tokens, half the kv heads on each card) shared by {:d} "
                          "requests; one request up to {:d}{}\n",
@@ -121,7 +121,6 @@ struct TpPair {
         std::print(stderr, "max_len: card 0 keeps {:.3f} GB more for the vision tower\n", a.vision.bytes / 1e9);
       for (uint32_t r = 0; r < 2; ++r) loader::set_max_len(r == 0 ? d0 : d1, cards[r], len);
     }
-    std::array<size_t, 2> spare{};   // what the plan leaves free: the prompt pass's resident slabs
     for (uint32_t r = 0; r < 2; ++r) {
       const runtime::MemoryPlan p =
           pool.pages != 0
@@ -130,14 +129,14 @@ struct TpPair {
       std::print(stderr, "{}", runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
                                                     a.mem_reserve + (r == 0 ? a.vision.bytes : 0), card_bytes[r]},
                                                    r, 2, runtime::vram_utf8()));
-      spare[r] = p.total() + a.mem_reserve < dev[r] ? dev[r] - p.total() - a.mem_reserve : 0;
     }
     if (halves)
       drafter = std::make_unique<runtime::dflash::TpDFlashDrafter>(
           std::array<l0::Context*, 2>{&d0, &d1}, std::move(halves->halves), len, a.dflash.max_k,
           runtime::CaptureOptions{}, pool.pages != 0 ? a.max_num_seqs : 1);
     engine = std::make_unique<runtime::TpEngine>(
-        d0, d1, std::move(cards), len, runtime::TpOptions{}, a.kv_cache, drafter.get(),
+        d0, d1, std::move(cards), len, runtime::TpOptions{.deterministic = a.deterministic}, a.kv_cache,
+        drafter.get(),
         pool.pages != 0 ? std::vector<uint32_t>(a.max_num_seqs, pool.cap) : std::vector<uint32_t>{}, pool.pages);
     if (drafter) drafter->attach(*engine);
     layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
@@ -148,7 +147,7 @@ struct TpPair {
                  tag, engine->slots(), layout.c_str(), engine->capture_ms());
     engine->set_prefill_backend(a.backend);
     engine->set_prefill_chunk_cap(path.chunk_cap);
-    engine->set_prefill_resident_budget(spare);
+    engine->set_prefill_resident_budget(planned.spare);
     engine->prepare_prefill();   // the two cards' prefill scratch, crossings and head rows at load, not in a request
     for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", engine->memory_line(r).c_str());
     adapter = std::make_unique<cli::pp::PipelineEngineAdapterT<runtime::TpEngine>>(

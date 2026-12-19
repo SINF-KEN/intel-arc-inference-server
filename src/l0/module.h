@@ -9,8 +9,8 @@ class Module {
  public:
   Module(Context& ctx, const std::string& bin_path);
   ~Module();
-  Module(const Module&) = delete;
-  Module& operator=(const Module&) = delete;
+  Module(const Module&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  Module& operator=(const Module&) = delete("owns a Level Zero handle it destroys; pass it by reference");
   Kernel kernel(const char* name);
   ze_module_handle_t handle() const { return m_; }
 

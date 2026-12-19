@@ -102,8 +102,8 @@ class Qwen4ExpEngine {
                  CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off, TapDrafter* drafter = nullptr,
                  const CpuExperts* cpu_pool_of = nullptr);
   ~Qwen4ExpEngine();
-  Qwen4ExpEngine(const Qwen4ExpEngine&) = delete;
-  Qwen4ExpEngine& operator=(const Qwen4ExpEngine&) = delete;
+  Qwen4ExpEngine(const Qwen4ExpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
+  Qwen4ExpEngine& operator=(const Qwen4ExpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
 
   // The request every other call acts on (0 after construction); each request's verify pending its commit, its
   // position and its pending id stay its own.
@@ -153,7 +153,7 @@ class Qwen4ExpEngine {
   void ingest(const std::vector<uint32_t>& ids);
   // Greedy-generates n ids (Engine::generate's contract: id i is the previous fence's, the (n+1)-th is left
   // pending in cur_token).
-  std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
+  std::vector<uint32_t> generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token = {});
   void set_token(uint32_t id);
   uint32_t pending() const;
   uint32_t vocab() const { return model_.desc.vocab; }
@@ -182,8 +182,6 @@ class Qwen4ExpEngine {
   std::vector<uint32_t> read_routes();
   // of the last plain step's routed experts, those read from host memory (step_misses) - a sample off the timed path.
   uint32_t read_step_misses();
-  // Of the last verify's rows: the distinct routed experts summed over the layers, and those read from host memory.
-  std::pair<uint32_t, uint32_t> read_verify_misses();
   // QSA layer `layer`'s selection of the last replay: positions [0, count) then the count (count + 1 words).
   std::vector<uint32_t> read_selection(uint32_t layer);
   // fp32 [qsa layers][2]: the 512th / 513th block scores of the last replay (+INF / -INF without a cut).
@@ -199,8 +197,6 @@ class Qwen4ExpEngine {
   // bf16 [count][2][256] of QSA layer `layer`'s K (or V) for positions [first, first + count) (--kv-cache int8: the
   // int8 codes, two a word).
   std::vector<uint16_t> read_kv(uint32_t layer, uint32_t first, uint32_t count, bool v);
-  // bf16 [count][128] of QSA layer `layer`'s compressed indexer keys for blocks [first_block, + count).
-  std::vector<uint16_t> read_idx_keys(uint32_t layer, uint32_t first_block, uint32_t count);
   // Every persistent byte of layer `layer` (QSA: K, V, the indexer keys and the tail ring; GDN: the state and
   // the conv ring) and, on the PLE layer, the PLE rings after them (the comparisons).
   std::vector<uint8_t> read_layer_state(uint32_t layer);
@@ -248,14 +244,18 @@ class Qwen4ExpEngine {
   // each before the next prefill_runs. Each slot at most once, together at most the scratch's rows a pass; no block
   // hook (the caller cuts each run at its snapshot points and stores after the call), no injected selection. One run
   // followed by its prefill_head is prefill() of the same ids at one chunk, bitwise; a run in a pass is bitwise its prefill() where its rows and the pass's are on the same side of
-  // prefill::kPfSmallMaxRows.
+  // prefill::kPfSmallMaxRows. `snap` (0: none), a position inside the run: the run goes in as two parts split there and
+  // the request's state at `snap` is copied into its host shadow between them (the prompt's grid point, whose tail
+  // then needs no pass of its own); snap_view(true) makes save_state read that shadow until snap_view(false).
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
+    uint32_t snap = 0;
   };
   void prefill_runs(std::span<const PrefillRunIn> runs);
+  void snap_view(bool on);
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);
@@ -377,8 +377,8 @@ class Qwen4ExpEngine {
   static constexpr uint32_t kMaxDraftRows = runtime::qwen4exp::kVerifyRows;
   bool mtp() const { return q().mtp != nullptr; }
   uint32_t max_verify_k() const;
-  void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
-             const std::function<bool(uint32_t i, float p)>& more = {});
+  void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t i)>> pick = {},
+             std::optional<std::function_ref<bool(uint32_t i, float p)>> more = {});
   bool draft_probs() const { return mtp(); }   // every draft step ends with its probability (cli::pp's step-K choice)
   const std::vector<uint32_t>& draft_ids() const { return q().draft_ids; }
   void verify(uint32_t k);
@@ -418,7 +418,7 @@ class Qwen4ExpEngine {
   // drafting in one list - each request's head step on its own buffers, the head GEMV once over their rows - then each
   // request's draft id from pick(the request's index in `runs`, s, its argmax) (the argmax for greedy). Each request's
   // draft_ids() as its own draft(k)'s. Without the rows' lists, or for a lone request, each its own draft(k).
-  void draft_rows(const std::vector<Run>& runs, const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick);
+  void draft_rows(const std::vector<Run>& runs, std::function_ref<uint32_t(size_t, uint32_t, uint32_t)> pick);
   // request m of the last draft_rows' head row at its current step (pick's sampled path), fp32 [vocab]
   void read_draft_row_logits_into(float* host, uint32_t m);
   // ... that row as candidates (read_draft_top_logits_into's layout)
@@ -490,8 +490,7 @@ class Qwen4ExpEngine {
   std::vector<uint32_t> read_verify_selection(uint32_t layer, uint32_t r);
   // fp32 [48][128][128] of GDN layer `layer`'s committed state (the rows the last commit left replayed first).
   std::vector<float> read_gdn_state(uint32_t layer);
-  // u32 [count + 1] of draft step 0's selection (positions, then the count) and step i's route row (the head's MoE).
-  std::vector<uint32_t> read_draft_selection();
+  // u32: draft step i's route row (the head's MoE).
   std::vector<uint32_t> read_draft_routes(uint32_t i);
   // bf16 [10240] of the head's R row 0 (R_{pos-1}) and of the last draft step's pre-mixer H (the next step's R).
   std::vector<uint16_t> read_mtp_R();
@@ -578,6 +577,9 @@ class Qwen4ExpEngine {
     bool pending = false;   // its last list submitted and not yet waited for
     bool broken = false;
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
+    std::unique_ptr<l0::Mem> snap_sh;   // the state at snap_at of its last prefill_runs' run (PrefillRunIn::snap)
+    uint32_t snap_at = 0;
+    bool snap_view = false;
     uint32_t wide_x0 = 0;     // the 16-row list's row 0 id (the commit list's PLE ring reads wide_cur[0])
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' list while its logits are read from there

@@ -32,7 +32,9 @@
 //       random:0.5:7) bitwise tp's "all" run of the same kind, the first difference named; and every run's ids the one-card
 //       reference run's (the same flow on Qwen4ExpEngine) - tp's rule against one card - through the 4-row verifies
 //       (the 16-row list's MoE and linears are not one card's arithmetic under tp: past them the ids are printed). With `cpu` every host-memory
-//       half expert is computed on the CPU (each card's partial, the all-reduce unchanged).
+//       half expert is computed on the CPU (each card's partial, the all-reduce unchanged). An int3 checkpoint
+//       (make_synth.py --int3: the routed experts int3, their inputs rotated; one card refuses it) has no one-card run:
+//       each placement against tp's "all" run only, and no `cpu` (int3 has no CPU route).
 // Exit 77 (SKIP) without the checkpoint or, for tp2, with one GPU.
 #include <algorithm>
 #include <cstdio>
@@ -281,8 +283,12 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, 0);
   ::setenv("B70_Q4_EXPERT_CHECK", "off", 1);   // as residency(): nothing flagged runs before the lists
   const Ids fed(prompt.begin(), prompt.begin() + kTpPrompt);
+  // an int3 export (Flash-Next's int3 routed experts) runs under tp only: tp's "all" run is the one reference
+  const bool int3 = d.forms.any_int3();
+  if (int3) std::printf("tp2: int3 routed experts - no one-card reference (an int3 export runs under tp only)\n");
   Ids one_ids[2];
   for (const bool mtp : {false, true}) {
+    if (int3) break;
     o.mtp = mtp;
     build(rig, snap, o, nullptr);
     Rec unused;
@@ -310,10 +316,11 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
       const size_t host = size_t(d.layers) * d.experts - std::count(tier.vram.begin(), tier.vram.end(), uint8_t(1));
       const bool same_ids = ids == one_ids[mtp];
       const size_t gate = mtp ? size_t(rq::kMaxDraft) * (rq::kMaxDraft + 3) / 2 : ids.size();   // M = 2, 3, 4's ids
-      const bool gated = ids.size() >= gate && one_ids[mtp].size() >= gate &&
-                         std::equal(ids.begin(), ids.begin() + gate, one_ids[mtp].begin());
+      const bool gated = int3 || (ids.size() >= gate && one_ids[mtp].size() >= gate &&
+                                  std::equal(ids.begin(), ids.begin() + gate, one_ids[mtp].begin()));
       bad += !gated;
-      const char* how = same_ids ? "the one-card reference run's"
+      const char* how = int3       ? "not compared (no one-card run)"
+                        : same_ids ? "the one-card reference run's"
                         : gated  ? "the one-card reference run's through the 4-row verifies, then differ"
                                  : "DIFFER from the one-card reference run's";
       if (name == "all") {

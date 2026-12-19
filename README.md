@@ -23,7 +23,7 @@ API built for long coding-agent sessions.
 - **Fast writing, on by default.** Every model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
   writes code at **380 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
   15 tokens at a time: JSON at **230 t/s** and file edits at 212 t/s on one card.
-- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **18,072 t/s** on two cards, a 4k prompt at 11,763 t/s on one card.
+- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **17,431 t/s** on two cards, a 4k prompt at 11,537 t/s on one card.
 - **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
   1M tokens on two cards.
 - **Several requests at once.** A coding agent and its subagents share the cards, up to 4 requests a card.
@@ -42,14 +42,14 @@ fast a prompt is read: 4k / 32k.
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **One card** | **323** | **380** | 342 | 479 | 230 | 297 | 184 | 294 | 414 | 11,763 (4k, int8) |
-| Two cards, `tp` | 372 | 433 | 394 | 571 | 277 | 313 | 205 | 370 | 501 | 18,072 (32k, int8) |
+| **One card** | **323** | **380** | 342 | 479 | 230 | 297 | 184 | 294 | 414 | 11,537 (4k, int8) |
+| Two cards, `tp` | 372 | 433 | 394 | 571 | 277 | 313 | 205 | 370 | 501 | 17,431 (32k, int8) |
 
 ### Qwen3.8-Flash-Next
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Two cards, `tp`** | **160** | **215** | 192 | 185 | 109 | 112 | 105 | 108 | 206 | 8,535 (32k, int8) |
+| **Two cards, `tp`** | **160** | **215** | 192 | 185 | 109 | 112 | 105 | 108 | 206 | 7,578 (32k, int8) |
 
 <details>
 <summary><b>Several requests at once</b></summary>
@@ -69,13 +69,13 @@ Total tokens per second across all requests, Qwen4-35B-A3B. One request is the s
 
 | Model | Setup | Score | Code | Prose | Prompt |
 |---|---|---:|---:|---:|---:|
-| Inkling 2 Mini | one card | 191 | 216 | 131 | 5,641 (4k, int8) |
+| Inkling 2 Mini | one card | 191 | 216 | 131 | 5,417 (4k, int8) |
 | Inkling 2 Mini | two cards, `tp` | 249 | 276 | 171 | 8,514 (4k, int8) |
-| Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 5,641 (4k, int8) |
+| Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 5,417 (4k, int8) |
 | Inkling 2 Mini | two cards, `tp`, DSpark drafter | 187 | 207 | 115 | 8,514 (4k, int8) |
-| Qwen3.8-27B | one card | 136 | 169 | 71 | 3,401 (4k, int8) |
-| Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,401 (4k, int8) |
-| Qwen3.8-27B | two cards, `tp` | 180 | 216 | 106 | 5,052 (4k, int8) |
+| Qwen3.8-27B | one card | 136 | 169 | 71 | 3,329 (4k, int8) |
+| Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,329 (4k, int8) |
+| Qwen3.8-27B | two cards, `tp` | 180 | 216 | 106 | 5,146 (4k, int8) |
 
 Inkling 2 Mini's own DSpark drafter (`--spec mtp`) is slower than DFlash 2 in every category, so DFlash 2 is the
 default when it is downloaded.
@@ -114,8 +114,9 @@ d1-Omni-2B its own release or our W8A8 export for the faster pass.
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
 `--n-gram-location ram`).
 
-Every chat model above reads images in chat requests with `--vision on` (its vision tower on card 0; see
-[images](docs/17-running-models.md#images) and [Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini)).
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and Qwen3.8-27B read images in chat requests with `--vision on`
+(their vision tower on card 0; see [images](docs/17-running-models.md#images) and
+[Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini)); d1 reads text only.
 
 ---
 
@@ -126,7 +127,7 @@ and the cards' GuC firmware 70.83.0 or newer: older versions hang a card now and
 ([how to check and update](docs/guc-firmware.md)).
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.9.2
+docker pull urakozz/intel-arc-inference-server:1.10.0
 ```
 
 The engine never downloads models. Fetch the one you want into the Hugging Face cache once:
@@ -161,14 +162,20 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound
 <br>
 
 `intel-inference-server-<version>-linux-x86_64.tar.gz` holds `bin/b70-serve`, `bin/b70-decode` and the compiled
-kernels. The host also needs Intel's compute runtime 26.44.40734.8 with its IGC 2.43.9, the release the Docker image
-and the kernels are built with, from [Intel's releases](https://github.com/intel/compute-runtime/releases):
-`sudo tools/install_intel_compute.sh runtime 26.44.40734.8` installs it, the Level Zero loader (`libze1`
-1.34.0 or newer), libwebp 7 (`libwebp7`, WebP image input) and glibc 2.43 or newer.
+kernels. The host also needs the GPU packages the Docker image and the kernels are built with - compute runtime
+26.44.40734.11, IGC 2.43.10, gmmlib 22.10.2 and the Level Zero loader 1.34.0, from Intel's graphics PPA (the
+command below) - and glibc 2.43 or newer; libwebp 7 (`libwebp7`) for WebP image input (without it b70-serve starts,
+says so, and refuses WebP images).
 
 ```sh
-tar -xzf intel-inference-server-1.9.2-linux-x86_64.tar.gz
-./intel-inference-server-1.9.2/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
+sudo apt install libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.44.40734.11-1~26.04~ppa1 \
+  libigc2=2.43.10-1~26.04 libigdfcl2=2.43.10-1~26.04 libigdgmm12=22.10.2-1~26.04~ppa1
+```
+
+```sh
+tar -xzf intel-inference-server-1.10.0-linux-x86_64.tar.gz
+./intel-inference-server-1.10.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 ```
 
 </details>
@@ -178,8 +185,7 @@ tar -xzf intel-inference-server-1.9.2-linux-x86_64.tar.gz
 <br>
 
 With the [Dockerfile](Dockerfile) (`docker build -t urakozz/intel-arc-inference-server .`), or directly with Intel's
-compute runtime and `ocloc`, the Level Zero loader, GCC 16, CMake, libwebp (`libwebp-dev`, for WebP image input) and
-Rust (for the tokenizer):
+compute runtime and `ocloc`, the Level Zero loader, GCC 16, CMake and Rust (for the tokenizer):
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -195,7 +201,7 @@ ctest --test-dir build
 
 ```sh
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.9.2"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.10.0"
 
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --prefix-split-last
 ```

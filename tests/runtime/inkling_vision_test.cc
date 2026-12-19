@@ -12,13 +12,14 @@
 //      token's row first), held to the oracle by the gap bf16 itself has to the fp32 run. With e = 1 - mean row cosine
 //      of the bf16 oracle to the fp32 run (its own rounding noise; tools/probe/inkling_vision_pocl.py `tower` ran this
 //      plan on the CPU with fp32 sums standing in for pf_gemm, and prints it next to ours):
-//        1 - mean cos(ours, fp32)  <= 2 e + 1e-4     (no worse than the bf16 run, with margin)
+//        1 - mean cos(ours, fp32)  <= 1.5 e + 1e-4   (no worse than the bf16 run, with margin)
 //        1 - mean cos(ours, bf16)  <= 3 e + 1e-4     (the oracle's noise e, ours, and margin)
 //        max |ours - fp32|         <= 3 max |bf16 - fp32| + 1e-3
-//      A wrong layout, a missing term or a wrong kernel moves the cosines far more than bf16 noise does. The errors of
-//      the rows are heavy-tailed (a few fragile rows, 0.88 in ours and 0.98 in the oracle's on one 80-token grid, are
-//      a third of the mean of the hidden rows over 320), which is why the margin is 2 and not tighter. The minimum row
-//      cosine is printed, not gated.
+//        1 - min cos(ours, fp32)   <= 2 (1 - min cos(bf16, fp32)) + 1e-3
+//      A wrong layout, a missing term or a wrong kernel moves the cosines far more than bf16 noise does. On the five
+//      cases ours is at most 1.43 e from the fp32 run on average (the small grid's hidden rows) and its worst row at
+//      most 1.9 times as far as the oracle's (the mid grid's hidden rows: 0.965 against 0.981); one wrong row is a
+//      cosine near 0.
 //   4. determinism: the second encode is bitwise the first
 //
 // Prints the encode time of each case (the first call includes the kernels' first launch). Exit 77 (SKIP) without a
@@ -88,8 +89,8 @@ bool judge(const char* what, const std::string& name, const std::vector<uint16_t
   const std::vector<float> g = widen(ours), b = widen(bf);
   const Gap bf_f = gap(b, f32, rows, cols), ours_f = gap(g, f32, rows, cols), ours_b = gap(g, b, rows, cols);
   const double e = 1.0 - bf_f.mean_cos;
-  const bool ok = 1.0 - ours_f.mean_cos <= 2 * e + 1e-4 && 1.0 - ours_b.mean_cos <= 3 * e + 1e-4 &&
-                  ours_f.max_abs <= 3 * bf_f.max_abs + 1e-3;
+  const bool ok = 1.0 - ours_f.mean_cos <= 1.5 * e + 1e-4 && 1.0 - ours_b.mean_cos <= 3 * e + 1e-4 &&
+                  ours_f.max_abs <= 3 * bf_f.max_abs + 1e-3 && 1.0 - ours_f.min_cos <= 2 * (1.0 - bf_f.min_cos) + 1e-3;
   std::printf("  %-8s %-7s bf16 oracle vs fp32: cos mean %.6f min %.6f max|d| %.4g | ours vs fp32: cos mean %.6f "
               "min %.6f max|d| %.4g | ours vs bf16: cos mean %.6f min %.6f max|d| %.4g  %s\n",
               what, name.c_str(), bf_f.mean_cos, bf_f.min_cos, bf_f.max_abs, ours_f.mean_cos, ours_f.min_cos,

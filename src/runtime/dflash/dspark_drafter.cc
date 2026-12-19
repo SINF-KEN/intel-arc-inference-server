@@ -303,7 +303,7 @@ void DSparkDrafter::attach(l0::Context& ctx, const l0::Mem& embed, const loader:
   draft_ = std::make_unique<CapturedStep>(build_dspark_draft(ctx, w_, embed, head, b_, control));
 }
 
-const DFlashDraftOut& DSparkDrafter::draft(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
+const DFlashDraftOut& DSparkDrafter::draft(std::function_ref<void(l0::CmdList&)> replay, uint32_t k, float temperature,
                                            uint64_t seed) {
   require(draft_ != nullptr, "draft before attach");
   require(k >= 1 && k <= max_k_, "k " + std::to_string(k) + " is outside 1.." + std::to_string(max_k_));

@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -190,6 +191,13 @@ struct Q4TpPrefill {
   Control* pctl = nullptr;
   void* ple_ring = nullptr;
   void* peer_ple_ring = nullptr;
+  // An int3 layer's SwiGLU rotation (q4_exp_rot.cl ROT_TP): the block across the cut crosses through this chunk's
+  // mailbox, u32 [routed rows][64] - each card puts into the peer's and takes (and zeroes) its own; `state` the card's
+  // first-failure record, `spin_limit` a wait's flag loads (the decode crossings' own)
+  uint32_t* rot_box = nullptr;
+  uint32_t* peer_rot_box = nullptr;
+  uint32_t* state = nullptr;
+  uint32_t spin_limit = 0;
 };
 
 // The host-memory experts read ahead. With the expert tier a layer's missed experts
@@ -235,8 +243,8 @@ struct Q4PfRing {
 struct Q4PfRingState {
   Q4PfRingState(l0::Context& ctx, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card);
   ~Q4PfRingState();
-  Q4PfRingState(const Q4PfRingState&) = delete;
-  Q4PfRingState& operator=(const Q4PfRingState&) = delete;
+  Q4PfRingState(const Q4PfRingState&) = delete("owns card memory and Level Zero objects; pass it by reference");
+  Q4PfRingState& operator=(const Q4PfRingState&) = delete("owns card memory and Level Zero objects; pass it by reference");
   Q4PfRing view(bool issue_first, bool issue_rest, bool deferred = false);
   void reset();
   void read_all();   // every layer's copies into its buffer on the list, no events (the caller waits)
@@ -252,7 +260,7 @@ struct Q4PfRingState {
   l0::Context& ctx;
   std::vector<const void*> mirror;    // each layer's mirror (null: none)
   std::vector<size_t> mirror_bytes;
-  size_t gu = 0, dn = 0;              // a gate||up and a down block's bytes
+  std::vector<size_t> gu, dn;         // each layer's gate||up and down block bytes (an int3 layer's are smaller)
   uint32_t E = 0;
   std::array<std::vector<uint64_t>, 5> rows_at;                 // host: the staged rows over each level's table
   std::array<std::vector<std::vector<Q4PfRingSeg>>, 5> segs_at;   // each level's copies, a layer each
@@ -473,6 +481,9 @@ struct Q4TpChunk {
   // pos / C / ctl / ids / mtp / ple_stage / taps are then the pass's (C its rows, ctl its Control, ids from its first
   // row) or the runs' own, media the runs' own; each run's state on its own buffers (Q4PfRun::b, this card's)
   std::span<const Q4PfRun> runs = {};
+  // the runs' prefill_pass `before` (run h, layer l, ple) on this card: one request's prompt in two runs, the prefix
+  // cache's snapshot between them (Qwen4ExpTpEngine::prefill's grid tail)
+  std::function<void(uint32_t h, uint32_t l, bool ple)> before = {};
 };
 // `n` (1 to kTpPfChunks) consecutive chunks in flight on both cards - Qwen3.8's TP prefill
 // wavefront: each card appends, for unit u, chunk A's unit then chunk B's, each preceded by the wait for that
@@ -497,7 +508,7 @@ struct Q4TpChunk {
 // (the prefix cache's snapshot at a block end inside the set).
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,
                      const uint32_t* pos, const uint32_t* C, uint32_t n,
-                     const std::function<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>& before = {});
+                     std::optional<std::function_ref<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>> before = {});
 // A chunk of C rows whose gated residuals can be split by rows (Q4TpChunk::rsplit): at least 1024 rows. Card 0's rows
 // are whole 256-row tiles (tp_rows_cut: the up-mix GEMM pads its M, card 0's padding would write card 1's x rows);
 // card 1's may be ragged (a prefix-cache walk's last chunk ends at the prompt), its padding past C in the chunk's x.

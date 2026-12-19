@@ -311,10 +311,29 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 #define SHARED_SLOT MOE_K
 #define G_UP (HIDDEN / GROUP)
 #define NT_UP (2 * INTER / SG)
-#define UP_BLK_U32 ((size_t)NT_UP * G_UP * TILE_U32)
 #define G_DN (INTER / GROUP)
 #define NT_DN (HIDDEN / SG)
+// EXP_BITS 3 (the `_X3` binaries, Flash-Next's int3 routed experts): the routed blocks are int3 tiles (TILE3_U32,
+// loader/qwen4exp_layout.h); the shared expert stays int4. EXP_ROT 1 with it: the routed slots read x_rot (x times the
+// block-diagonal Hadamard-128, q4_exp_rot.cl) - the shared slot x - and the down reads h whose routed slots
+// q4_exp_rot.cl rotated in place. Every other binary leaves both unset.
+#ifndef EXP_BITS
+#define EXP_BITS 4
+#endif
+#ifndef EXP_ROT
+#define EXP_ROT 0
+#endif
+#if EXP_BITS == 3
+#if !EXP_ROT
+#error "q4_moe EXP_BITS 3: the int3 experts are stored rotated (EXP_ROT 1)"
+#endif
+#include "q4_exp3.h"
+#define UP_BLK_U32 ((size_t)NT_UP * G_UP * TILE3_U32)
+#define DN_BLK_U32 ((size_t)NT_DN * G_DN * TILE3_U32)
+#else
+#define UP_BLK_U32 ((size_t)NT_UP * G_UP * TILE_U32)
 #define DN_BLK_U32 ((size_t)NT_DN * G_DN * TILE_U32)
+#endif
 #define WG_UP (4 * SG * UP_KS)
 #define WG_DN (SG * SLOTS * DN_KS)
 #define O_UP (HIDDEN / 8)          /* the bf16 shared gate||up tiles' k-octets */
@@ -353,6 +372,9 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 #if CPU_ROUTE
 #if !Q4_EXPERT_TABLE || M != 1
 #error "q4_moe CPU_ROUTE: the table form at M 1 (q4_moe_union.cl takes M >= 2)"
+#endif
+#if EXP_BITS != 4
+#error "q4_moe CPU_ROUTE: the CPU computes int4 experts only"
 #endif
 #define CPU_ARGS , ulong mlo, ulong msz, __global const uint* restrict dec
 inline bool q4_on_host(__global const uint* restrict w_gu, uint e, ulong mlo, ulong msz) {
@@ -412,6 +434,22 @@ inline float tile_dot(const __global uint* restrict tile, const __global ushort*
   }
   return acc;
 }
+#if EXP_BITS == 3
+// tile_dot over int3 tiles: the same nibble words (load_tile3), products and sums as tile_dot's.
+inline float tile_dot3(const __global uint* restrict tile, const __global ushort* restrict xr,
+                       uint g0, uint g1, uint lane) {
+  float acc = 0.f;
+  for (uint g = g0; g < g1; ++g, tile += TILE3_U32) {
+    uint wv[8];
+    load_tile3(tile, wv);
+    const float scale = vload_half(lane, (const __global half*)(tile + TILE3_SCALES));
+    float gacc = 0.f;
+    for (uint j = 0; j < 8; ++j) gacc += dot8(wv[j], vload8(0, xr + g * GROUP + j * 8));
+    acc += gacc * scale;
+  }
+  return acc;
+}
+#endif
 #if SHARED_BF16
 // The bf16 shared slot: one gemv_bf16 tile column over k-octets [o0, o1) (kol_moe.cl's bf16_dot).
 inline float bf16_dot(const __global ushort* restrict tile, const __global ushort* restrict xr,
@@ -437,8 +475,14 @@ inline float bf16_dot(const __global ushort* restrict tile, const __global ushor
 // 32 blk + 32)); sub-group (tile_idx, q): one 16-column tile, K slice q, merged by the pairwise tree.
 __attribute__((reqd_work_group_size(WG_UP, 1, 1)))
 Q4_SG16
+#if EXP_ROT
+#define XROT_ARG , __global const ushort* restrict x_rot
+#else
+#define XROT_ARG
+#endif
 __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const ushort* restrict x,
-                             __global const uint* restrict w, SH_T restrict w_sh, __global ushort* restrict h CPU_ARGS) {
+                             __global const uint* restrict w, SH_T restrict w_sh, __global ushort* restrict h CPU_ARGS
+                             XROT_ARG) {
   __local float red[4 * UP_KS][SG];
   const uint lid = get_local_id(0);
   const uint lane = lid % SG;
@@ -458,8 +502,13 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
     uint e = route[(size_t)m * RW + R_IDS + slot];
     e = min(e, (uint)(MOE_E - 1));   // never past the allocation, whatever the row holds
     const uint g0 = q * (G_UP / UP_KS);
+#if EXP_BITS == 3
+    const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * TILE3_U32;
+    acc = tile_dot3(tile, x_rot + (size_t)m * HIDDEN, g0, g0 + G_UP / UP_KS, lane);
+#else
     const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * TILE_U32;
     acc = tile_dot(tile, xr, g0, g0 + G_UP / UP_KS, lane);
+#endif
   } else {
 #if SHARED_BF16
     const uint o0 = q * (O_UP / UP_KS);
@@ -523,8 +572,13 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
     uint e = rr[R_IDS + slot];
     e = min(e, (uint)(MOE_E - 1));
     const uint g0 = q * (G_DN / DN_KS);
+#if EXP_BITS == 3
+    const __global uint* restrict tile = Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * TILE3_U32;
+    acc = tile_dot3(tile, hr, g0, g0 + G_DN / DN_KS, lane);
+#else
     const __global uint* restrict tile = Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * TILE_U32;
     acc = tile_dot(tile, hr, g0, g0 + G_DN / DN_KS, lane);
+#endif
   } else {
 #if SHARED_BF16
     const uint o0 = q * (O_DN / DN_KS);

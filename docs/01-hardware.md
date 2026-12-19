@@ -235,8 +235,8 @@ The likeliest cause is a hardware monitoring tool left open during that measurem
 | | version |
 |---|---|
 | kernel | Linux 7.4.0-rc2 (mainline) |
-| IGC (Intel Graphics Compiler, which turns OpenCL C into GPU code) | 2.43.9 |
-| compute runtime (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`) | 26.44.40734.8 |
+| IGC (Intel Graphics Compiler, which turns OpenCL C into GPU code) | 2.43.10 |
+| compute runtime (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`) | 26.44.40734.11 |
 | Level Zero loader | 1.34 |
 | GuC firmware (`xe/bmg_guc_70.bin`) | 70.83.0 for two cards ([guc-firmware.md](guc-firmware.md)) |
 

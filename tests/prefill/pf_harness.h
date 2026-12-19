@@ -5,9 +5,12 @@
 // tests grade their outputs on exactly the scale the decode tests do, and a
 // number printed by `pf_prep_test` means what the same number means in
 // `prep_test`.
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <random>
 #include <vector>
@@ -113,6 +116,48 @@ struct Dev {
     list.close();
     q.execute(list, &fence);
     fence.wait();
+  }
+
+  // A and B timed in turn (A B, B A, A B ...: lists of 10 launches each, three warm-up pairs, then `pairs` pairs):
+  // the medians in us a list's pass (`add` once) and the median of the pairs' B / A.
+  struct Pair {
+    double a, b, ratio;
+  };
+  Pair time_pair(const std::function<void(l0::CmdList&)>& add_a, const std::function<void(l0::CmdList&)>& add_b,
+                 int pairs = 15) {
+    l0::CmdList la = l0::CmdList::regular(ctx), lb = l0::CmdList::regular(ctx);
+    for (int i = 0; i < 10; ++i) {
+      add_a(la);
+      add_b(lb);
+    }
+    la.close();
+    lb.close();
+    const auto one = [&](l0::CmdList& l) {
+      const auto t0 = std::chrono::steady_clock::now();
+      q.execute(l, &fence);
+      fence.wait();
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10;
+    };
+    std::vector<double> ta, tb, tr;
+    for (int p = 0; p < 3 + pairs; ++p) {
+      double x, y;
+      if (p % 2 == 0) {
+        x = one(la);
+        y = one(lb);
+      } else {
+        y = one(lb);
+        x = one(la);
+      }
+      if (p < 3) continue;
+      ta.push_back(x);
+      tb.push_back(y);
+      tr.push_back(y / x);
+    }
+    const auto med = [](std::vector<double>& v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    return {med(ta), med(tb), med(tr)};
   }
 
   // The SiLU table the SILU_SIG binaries read (their last argument), written by pf_gemm.cl's pf_silu_table

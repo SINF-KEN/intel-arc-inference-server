@@ -131,9 +131,9 @@ class Q4Checkpoint {
   void dense(const model::Qwen4ExpDesc& d, const std::string& lp, model::Q4LinearId id, Q4HostWeight& out,
              Q4HostLayer& L);
   void hc(const std::string& base, bool inject, std::vector<uint8_t>& out, Q4HostLayer& L);
-  void moe(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L);
+  void moe(const model::Qwen4ExpDesc& d, uint32_t layer, const std::string& lp, bool mtp, Q4HostLayer& L);
   // the dense MLP or the MoE
-  void ffn(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L);
+  void ffn(const model::Qwen4ExpDesc& d, uint32_t layer, const std::string& lp, bool mtp, Q4HostLayer& L);
   void qsa(const model::Qwen4ExpDesc& d, const std::string& lp, Q4HostLayer& L);
 
   model::Qwen4ExpDesc d_;
@@ -141,7 +141,10 @@ class Q4Checkpoint {
   std::set<std::string> consumed_;
 };
 
-// The checks load_qwen4exp runs on config.json before any tensor is read: QuantConfig::parse.
+// The checks load_qwen4exp runs on config.json before any tensor is read: QuantConfig::parse, after taking out the
+// int3 export's routed-expert rule - `<prefix>layers.*.mlp.experts.*` at {bits 3, group_size 64, sym true}, accepted
+// only with quantization_config.expert_rotation {type hadamard, block 128, dims input, norm orthonormal} (the experts'
+// stored weights are W x blockdiag(H128); the card rotates their inputs). Any other bits-3 rule or rotation throws.
 QuantConfig check_qwen4exp_checkpoint_config(const common::json::Value& config);
 
 }  // namespace loader

@@ -29,7 +29,7 @@ size_t compare_rows(const Q4PleHost& h, uint32_t head, const int8_t* q, const ui
     std::vector<uint8_t> fs(sb);
     h.read_row(head, r, fq.data(), fs.data());
     if ((q && std::memcmp(q + r * h.dim(), fq.data(), h.dim()) != 0) || std::memcmp(s + r * sb, fs.data(), sb) != 0)
-      throw std::runtime_error("load_q4_ple: head " + std::to_string(head) + " row " + std::to_string(r) +
+      throw std::runtime_error("q4_ple_fill: head " + std::to_string(head) + " row " + std::to_string(r) +
                                " reads back different from the file after the copy into host USM");
   });
   const size_t checked = rows.size();
@@ -92,7 +92,7 @@ void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
       uint64_t got = 0;
       std::memcpy(&got, static_cast<const uint8_t*>(m.ptr()) + p * kQ4PlePage, 8);
       if (got != q4_ple_tag(r, p))
-        throw std::runtime_error("load_q4_ple: host range " + std::to_string(r) + " page " + std::to_string(p) +
+        throw std::runtime_error("q4_ple_fill: host range " + std::to_string(r) + " page " + std::to_string(p) +
                                  " reads back another tag - two pinned allocations alias");
       t.tag_checksum += got;
     }
@@ -120,13 +120,6 @@ void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
   }
   t.mem_after = q4_mem_available();
   t.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
-
-Q4PleTable load_q4_ple(l0::Context& ctx, const model::Qwen4ExpDesc& d, const std::string& ple_dir) {
-  const Q4PleHost h(ple_dir);
-  Q4PleTable t = q4_ple_alloc(ctx, d, h);
-  q4_ple_fill(t, h);
-  return t;
 }
 
 }  // namespace loader

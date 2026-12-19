@@ -1,11 +1,13 @@
 #pragma once
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "kernels/linear_kind.h"
 #include "kernels/xe_cores.h"
 #include "kernels/shape_suffix.h"
+#include "kernels/table_text.h"
 
 namespace kernels {
 // Absolute path of the build's compiled device binaries, as compiled in; defined in the build's generated
@@ -167,7 +169,8 @@ struct SmallMTuning {
   // kSmAll: M 2..8 and 16; kSmVerify4: 2..4; kSmDraft8: 8 (the DFlash drafter's block); kSmDraft7: 7 (its draft head);
   // kSmVerify8: 2..8 (a TP card's verify rows with a DFlash drafter). kSmAll also 32 and 64.
   // kSmVerify16: 2..8 and 16 (Qwen3.8-Flash-Next's verify lists, its 8-row DFlash verify lists and its 16-row lookup
-  // verify). kSmWide16: 5..8 and 16 (a tp card's 8-row DFlash verify lists and its 16-row lookup verify).
+  // verify). kSmWide16: 1..8 and 16 (a qwen4_exp tp card's every list: the plain step, the verify lists, the 8-row
+  // DFlash verify lists and its 16-row lookup verify, so a row's bits do not depend on the list that computes it).
   // kSmWide16W32: kSmWide16's and 32 (q4m's card: also its 32-row list over eight requests).
   // kSmDraft8W / kSmDraft7W: the drafter's 8 / 7 and its batched pass of four blocks, 32 / 31; kSmDraft8W16 /
   // kSmDraft7W15: also DSpine's 16-row block's 16 / its candidate head's 15 rows (Qwen3.8-27B's drafter rows).
@@ -361,10 +364,13 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2560, 248320, 1, 2, true, false, false, false, kSmVerify16},    // the int8 lm_head
     // the int8 head's vocabulary half on a tp card (Flash-Next's, q4m's) at the verify lists' 2..8 and 16 rows: the
     // one-card head's knobs (gemv_i8w_M16 on q4m's half took 1,569 us at 16 rows, 584 at 8)
-    {2560, 124160, 1, 2, true, false, false, false, kSmVerify16},
-    {2048, 124160, 1, 2, false, false, false, false, kSmTpRows, 32},   // q4m's also at its 32-row list, 256 GRF
-    // its tp card's halves in the 16-row list alone (the card's narrow verify rows stay gemv): the one-card rows' knobs,
-    // 256 GRF on both (bitwise: qkv||z 38.5 -> 35.5 us at 8 rows, 57.2 -> 37.9 at 16; q||gate||k||v 18.4 -> 17.9,
+    // and at one row (the plain step's: gemv_i8w's sum order parted every verify list's logits rows from the plain
+    // step's)
+    {2560, 124160, 1, 2, true, false, false, false, kSmVerify16Pool},
+    {2048, 124160, 1, 2, false, false, false, false, kSmTpPool, 32},   // q4m's also at its 32-row list, 256 GRF
+    // its tp card's halves at every row count (kSmWide16: gemv's sum order at the plain step and the 2..4-row lists
+    // parted their rows from the 8-row lists', up to 0.013 cosine distance on Qwen4-35B-A3B's prose): the one-card
+    // rows' knobs, 256 GRF on both (bitwise: qkv||z 38.5 -> 35.5 us at 8 rows, 57.2 -> 37.9 at 16; q||gate||k||v 18.4 -> 17.9,
     // 28.4 -> 18.9); qkv||z at 5..8 rows the ordered split over 8 K sub-groups and the 2D read at 128 GRF, 16 rows
     // as before (probe_gemv --sm, card 1, byte-identical main's: 35.5 / 35.3 / 35.7 / 35.7 -> 21.3 / 21.4 / 21.5 /
     // 21.6 us at 5 / 6 / 7 / 8 rows, 256 GRF 23.1-23.4, without the 2D read 21.1-27.1; at 16 the 2D read 37.5 -> 41.9,
@@ -462,25 +468,35 @@ inline constexpr unsigned gemm_sm_cols(unsigned M, const SmallMTuning& t) {
   if (gemm_sm_wide_arm(M, t)) return t.wg ? 32 : 64;   // gemm_sm_wide has no ordered split (its grid split is bitwise it)
   return t.wg || gemm_sm_ordered(M, t) ? gemm_sm_cols(t) : 16u * (t.cols_sg ? t.cols_sg : 4u) * t.nt;
 }
+// Every row keeps the rules below or the build stops, the error naming the row (its index, K, N, S, layout) and the rule.
 inline constexpr bool small_m_table_ok() {
-  for (const SmallMTuning& t : kSmallMTuning) {
+  for (size_t i = 0; i < std::size(kSmallMTuning); ++i) {
+    const SmallMTuning& t = kSmallMTuning[i];
+    const auto bad = [&](const char* rule) {
+      throw std::logic_error("kSmallMTuning[" + decimal(i) + "] (K " + decimal(t.K) + ", N " + decimal(t.N) + ", S " +
+                             decimal(t.S) + ", layout " + decimal(t.layout) + "): " + rule);
+    };
     // wg writes one slice: only where gemv's S is 1, Qwen3.8's gate||up (the SiLU has an _S1 build) or a
     // tp card's 16-row out_proj / o_proj (Flash-Next's, q4m's: its crossing sums the one slice)
     if (t.wg && t.S != 1 && !(t.layout == 0 && t.K == 5120 && t.N == 2 * 17408) &&
         !(t.layout == 0 && (t.mset == kSmWide16 || t.mset == kSmWide16W32)))
-      return false;
-    if (t.layout == 2 && (t.S != 1 || t.magic || t.blk2d)) return false;
-    if (t.blk2d && t.layout != 0) return false;
-    if (t.K % 64 != 0 || (t.K / 64) % t.S != 0 || (t.wg && (t.K / 64) % t.wg_ksl != 0)) return false;
-    if (t.wg_ksl != 8 && (!(t.wg || t.ordered) || t.wg_ksl == 0 || 32u * t.wg_ksl > 1024)) return false;
-    if (t.ordered && (t.wg || t.layout > 1 || (t.K / 64 / t.S) % t.wg_ksl != 0)) return false;
-    if (t.ordered_to && (!t.ordered || t.S != 1)) return false;   // the grid form past it: S 1, the same grid y
-    if (t.N % gemm_sm_cols(t) != 0) return false;
-    if ((t.wide_32 || t.wide_64) && t.layout > 1) return false;   // gemm_sm_wide is int4 layouts 0 / 1
+      bad("wg writes one slice: S 1, Qwen3.8's gate||up or a tp card's 16-row out_proj / o_proj only");
+    if (t.layout == 2 && (t.S != 1 || t.magic || t.blk2d)) bad("layout 2 takes S 1, no magic and no 2D read");
+    if (t.blk2d && t.layout != 0) bad("the 2D read is layout 0's");
+    if (t.K % 64 != 0 || (t.K / 64) % t.S != 0 || (t.wg && (t.K / 64) % t.wg_ksl != 0))
+      bad("K's 64-blocks do not split evenly over S (with wg, over wg_ksl)");
+    if (t.wg_ksl != 8 && (!(t.wg || t.ordered) || t.wg_ksl == 0 || 32u * t.wg_ksl > 1024))
+      bad("a wg_ksl other than 8 needs wg or ordered and is 1..32");
+    if (t.ordered && (t.wg || t.layout > 1 || (t.K / 64 / t.S) % t.wg_ksl != 0))
+      bad("ordered is not wg, is layout 0 / 1, and splits a slice's 64-blocks evenly over wg_ksl");
+    if (t.ordered_to && (!t.ordered || t.S != 1))   // the grid form past it: S 1, the same grid y
+      bad("ordered_to needs ordered at S 1");
+    if (t.N % gemm_sm_cols(t) != 0) bad("N is not whole work-groups of columns");
+    if ((t.wide_32 || t.wide_64) && t.layout > 1) bad("gemm_sm_wide is int4 layouts 0 / 1");
     // gemm_sm.cl's guards: cols_sg / nt the int4 grid and in-work-group forms, wpf layout 1; a whole work-group a WG
-    if ((t.cols_sg || t.nt != 1) && (t.layout > 1 || t.ordered)) return false;
-    if (t.wpf && (t.layout != 1 || t.ordered)) return false;
-    if (t.nt == 0 || gemm_sm_wg_size(t) > 1024) return false;
+    if ((t.cols_sg || t.nt != 1) && (t.layout > 1 || t.ordered)) bad("cols_sg / nt are the int4 grid and in-work-group forms'");
+    if (t.wpf && (t.layout != 1 || t.ordered)) bad("wpf is layout 1's, not ordered");
+    if (t.nt == 0 || gemm_sm_wg_size(t) > 1024) bad("nt is 0 or the work-group is over 1024");
   }
   return true;
 }
@@ -525,8 +541,8 @@ inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
     case kSmVerify4: return {2, 3, 4};
     case kSmVerify16: return {2, 3, 4, 5, 6, 7, 8, 16};
     case kSmVerify16Pool: return {1, 2, 3, 4, 5, 6, 7, 8, 16};
-    case kSmWide16: return {5, 6, 7, 8, 16};
-    case kSmWide16W32: return {5, 6, 7, 8, 16, 32};
+    case kSmWide16: return {1, 2, 3, 4, 5, 6, 7, 8, 16};
+    case kSmWide16W32: return {1, 2, 3, 4, 5, 6, 7, 8, 16, 32};
     case kSmVerify8: return {2, 3, 4, 5, 6, 7, 8};
     case kSmRows16: return {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     case kSmRows16Pool: return {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};

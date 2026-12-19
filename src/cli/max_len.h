@@ -319,6 +319,19 @@ inline uint32_t served_chunk_cap(const model::ModelDesc& d, bool mtp, size_t wei
              : runtime::PrefillScratchDims::kCDefault;
 }
 
+// The device memory the plan at `at`'s chunk cap leaves free on `device` beside the reserve and the vision tower's
+// `vision_bytes` (device-free, as served_chunk_cap): the prompt pass's resident slabs' budget
+// (Engine::set_prefill_resident_budget). `max_len` and `pool` as served_chunk_cap's.
+inline size_t served_spare(const model::ModelDesc& d, bool mtp, size_t weights, size_t device, size_t reserve_bytes,
+                           uint32_t max_len, const runtime::PrefillPath& at, runtime::KvCache kv,
+                           const runtime::DrafterPlan& drafter, const runtime::PoolShape* pool = nullptr,
+                           size_t vision_bytes = 0) {
+  const runtime::MemoryPlan p = pool ? runtime::plan_pool(d, *pool, mtp, weights, at, kv, drafter)
+                                     : runtime::plan(d, max_len, mtp, weights, at, kv, drafter);
+  const size_t used = p.total() + reserve_bytes + vision_bytes;
+  return used < device ? device - used : 0;
+}
+
 // `max_len`: one request's, as settle() gave it (the pool's positions beside `pool`).
 // Prints the card's VRAM chart (runtime/vram_bars.h) at the cap chosen; `card` of `cards` names it (--parallel replica
 // settles each card on its own).
@@ -335,7 +348,6 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
   const size_t weights = m.report.total() - m.report.rope_bytes;
   const uint32_t cap = served_chunk_cap(*m.desc, m.mtp != nullptr, weights, ctx.memory_bytes(), reserve_bytes, max_len,
                                         path, kv, drafter, asked, pool, vision_bytes);
-  reserve_bytes += vision_bytes;
   const char* why = asked != 0 ? "--prefill-chunk" : nullptr;
   if (path.prefill && why == nullptr) {
     // planned_chunk_cap's 2026-11-24 rule: auto sized the context for 4096 (so it fits), and says so.
@@ -355,10 +367,11 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
                                      : runtime::plan(*m.desc, max_len, m.mtp != nullptr, weights, at, kv, drafter);
   std::print(stderr, "{}",
              runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
-                                  reserve_bytes, ctx.memory_bytes()},
+                                  reserve_bytes + vision_bytes, ctx.memory_bytes()},
                                  card, cards, runtime::vram_utf8()));
   if (spare)
-    *spare = p.total() + reserve_bytes < ctx.memory_bytes() ? ctx.memory_bytes() - p.total() - reserve_bytes : 0;
+    *spare = served_spare(*m.desc, m.mtp != nullptr, weights, ctx.memory_bytes(), reserve_bytes, max_len, at, kv,
+                          drafter, pool, vision_bytes);
   return at;
 }
 

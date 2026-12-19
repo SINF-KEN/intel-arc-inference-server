@@ -11,13 +11,15 @@
 //      the printed precision. Int8 prefill's raw widening scratch is at the cap in both (3j: one sequence prefills
 //      at a time, so the engine sizes it at PrefillScratch::kv8_len; 3e had it at the pool's positions);
 //   3. the pool (plan_pool, pool_that_fits): check_pool's comment.
-//   4. every combination with the MTP head starts: check_mtp_combinations' comment.
+//   4. every combination with the MTP head starts: check_mtp_combinations' comment - and plans the split flash's
+//      partials at its depth (check_split_planned).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
 #include "check.h"
+#include "contract_death.h"
 #include "model/model_desc.h"
 #include "model/qwen35.h"
 #include "runtime/batch_rows.h"
@@ -35,6 +37,18 @@ constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;       
 constexpr size_t kDevice = 32530000000ull;
 constexpr size_t kReserve = size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
+
+// The split flash's partials planned at one sequence's depth `len` (PrefillScratchDims::sizes' pf_split, beside the slab,
+// the a||b slabs and int8 KV's widening): every span of its deepest chunk of kSplitMaxRows rows, so the split never
+// turns off for room at any depth the plan reaches.
+void check_split_planned(const runtime::MemoryPlan& p, const model::ModelDesc& d, uint32_t len, uint32_t chunk_cap,
+                         runtime::KvCache kv) {
+  using D = runtime::PrefillScratchDims;
+  const runtime::PrefillScratchSizes s = D::sizes(len, d, chunk_cap);
+  CHECK(s.pf_split >= size_t{(len - 1) / D::kFoldSpan + 1} * d.fa_q_heads * D::kSplitMaxRows * (256 + 2) * 4);
+  CHECK_EQ(p.prefill_lazy, s.slab + runtime::route_slab_bytes(d, 0, d.layers) +
+                               (kv == runtime::KvCache::Int8 ? s.kv8_raw : 0) + s.pf_split);
+}
 
 void check_one_sequence() {
   const model::ModelDesc& q = model::qwen38();
@@ -69,10 +83,12 @@ void check_decided_layout() {
   const size_t deep4 = runtime::EngineDims::sizes(q, KvCache::Int8, 4, true, false).gdn_pend;
   CHECK_EQ(deep4, 4 * deep);
   CHECK_EQ(p.total(), size_t(int64_t(b.total() + rope + ctl + pages - deep + deep4 + wide) + hh));
-  // 3e sized the widening scratch at the pool's positions: 384 MiB (98304 positions x 4 KiB) more than the cap needs.
+  // 3e sized the widening scratch at the pool's positions: 384 MiB (98304 positions x 4 KiB) more than the cap needs;
+  // the split flash's partials are at the cap too (48 spans fewer than the pool's 112).
+  const size_t split_extra = size_t{48} * 24 * 128 * 258 * 4;
   CHECK_EQ(runtime::plan(q, 229376, true, kQwenInt8Weights + kMtpWeights, {}, KvCache::Int8).prefill_lazy -
                p.prefill_lazy,
-           size_t{402653184});
+           size_t{402653184} + split_extra);
   CHECK_EQ(p.kv, b.kv - (runtime::MtpDims::sizes(229376, q, KvCache::Int8).kv_k * 2));   // the head's KV is MTP's
   // The further slots' state: 3 x (a GDN state + a ring) + the hh rows + the controls - one state a sequence, as
   // without MTP: its lists keep the rows pending (the deferred rows are plan()'s `deep`, not the slots' state).
@@ -83,8 +99,11 @@ void check_decided_layout() {
   // snapshot staging.
   const size_t stage = runtime::EngineDims::sizes(q, KvCache::Int8, 4, true, false).snap_stage;
   const size_t raw128 = size_t{131072} * 4 * 256 * 2 * 2;
+  // the split flash's partials at the cap: 64 spans x 24 q-heads x 128 rows x 258 floats
+  const size_t split128 = runtime::PrefillScratchDims::sizes(131072, q, runtime::PrefillScratchDims::kCDefault).pf_split;
+  CHECK_EQ(split128, size_t{64} * 24 * 128 * 258 * 4);
   CHECK_NEAR(p.total() / kGB,
-             29.119 + double(raw128 + runtime::route_slab_bytes(q, 0, q.layers) + deep4 + wide + stage) / kGB -
+             29.119 + double(raw128 + split128 + runtime::route_slab_bytes(q, 0, q.layers) + deep4 + wide + stage) / kGB -
                  double(size_t{12} * 150994944) / kGB,
              0.01);   // + the four sequences' deferred GDN rows
   std::printf("plan_pool 4 up to 131072 in 229376 positions, int8 KV, MTP: %.3f GB (batch_memory %.3f + RoPE %.3f + hh %.6f + "
@@ -94,12 +113,15 @@ void check_decided_layout() {
   // Without MTP: one GDN state a further sequence (SlotDims' states), no head KV, no hh rows.
   const runtime::MemoryPlan n = runtime::plan_pool(q, s, false, kQwenInt8Weights, {}, KvCache::Int8);
   CHECK_EQ(n.slot_state, size_t{3} * (size_t{150994944} + 31457280) + ctl + pages);
-  // ... less the widening scratch's further 98304 positions (3j: at the cap, not the pool's positions).
+  // ... less the widening scratch's further 98304 positions (3j: at the cap, not the pool's positions) and the split's
+  // further spans.
   CHECK_EQ(n.total() - n.slot_state,
-           runtime::plan(q, 229376, false, kQwenInt8Weights, {}, KvCache::Int8).total() - size_t{402653184});
-  // bf16 KV widens nothing: plan() at the sum, unchanged by 3j.
+           runtime::plan(q, 229376, false, kQwenInt8Weights, {}, KvCache::Int8).total() - size_t{402653184} -
+               split_extra);
+  // bf16 KV widens nothing: plan() at the sum less the split's further spans.
   const runtime::MemoryPlan nb = runtime::plan_pool(q, s, false, kQwenInt8Weights, {}, KvCache::Bf16);
-  CHECK_EQ(nb.total() - nb.slot_state, runtime::plan(q, 229376, false, kQwenInt8Weights, {}, KvCache::Bf16).total());
+  CHECK_EQ(nb.total() - nb.slot_state,
+           runtime::plan(q, 229376, false, kQwenInt8Weights, {}, KvCache::Bf16).total() - split_extra);
 }
 
 // the KV page pool. Its KV is plan()'s at the pool's positions; the pool that fits is the
@@ -137,7 +159,8 @@ void check_pool() {
   const std::string line = runtime::describe(runtime::plan_pool(q, {4, 70, 143360}, true, w, {}, KvCache::Bf16), kDevice,
                                              kReserve);
   CHECK(line.find("4 requests sharing a KV pool of 70 pages of 2048, one up to 143360") != std::string::npos);
-  // Refusals: one sequence (plan() itself), five, a cap off the grid or past the pool; a limit below one quantum.
+  // Caller bugs: one sequence (plan() itself), five, a cap off the grid or past the pool. Refused: a limit below one
+  // quantum.
   const auto throws = [](auto f) {
     try {
       f();
@@ -146,10 +169,10 @@ void check_pool() {
     }
     return false;
   };
-  CHECK(throws([&] { runtime::plan_pool(q, {1, 64, 131072}, true, w); }));
-  CHECK(throws([&] { runtime::plan_pool(q, {5, 64, 131072}, true, w); }));
-  CHECK(throws([&] { runtime::plan_pool(q, {4, 64, 131000}, true, w); }));
-  CHECK(throws([&] { runtime::plan_pool(q, {4, 64, 131072 + 256}, true, w); }));
+  CHECK(dies([&] { runtime::plan_pool(q, {1, 64, 131072}, true, w); }));
+  CHECK(dies([&] { runtime::plan_pool(q, {5, 64, 131072}, true, w); }));
+  CHECK(dies([&] { runtime::plan_pool(q, {4, 64, 131000}, true, w); }));
+  CHECK(dies([&] { runtime::plan_pool(q, {4, 64, 131072 + 256}, true, w); }));
   CHECK(throws([&] { runtime::pool_that_fits(q, 4, true, w, kDevice, kReserve, 255); }));
   // An explicit --max-len caps a request: the pool stops at seqs requests of it.
   const runtime::PoolShape capped = runtime::pool_that_fits(q, 2, true, w, kDevice, kReserve, 32768, {}, KvCache::Int8);
@@ -189,6 +212,7 @@ void check_mtp_combinations() {
             if (s.pages == 0) continue;
             const runtime::MemoryPlan pp = runtime::plan_pool(q, s, true, w, path, kv);
             CHECK(pp.total() + kReserve <= kDevice);
+            check_split_planned(pp, q, s.cap, path.chunk_cap, kv);   // at the per-request cap
             // the head's buffers hold no GDN slot; every further sequence's state is SlotBuffers' one
             CHECK_EQ(pp.mtp_buffers,
                      runtime::MtpDims::sizes(pp.max_len, q, kv, runtime::MtpDims::kSlots, n, true).total());
@@ -213,6 +237,7 @@ void check_mtp_combinations() {
           if (L2 == 0) std::fprintf(stderr, "refused: MTP %s %s limit %u\n", be, runtime::kv_cache_name(kv), limit);
           CHECK(L2 >= std::min(runtime::kMinAutoMaxLen, limit));
           if (limit == 32768) CHECK_EQ(L2, 32768u);   // the explicit default fits
+          check_split_planned(runtime::plan(q, L2, true, w, path, kv), q, L2, path.chunk_cap, kv);
           if (limit != kTrained) continue;
           const uint32_t old2 = runtime::max_len_that_fits(q, true, w, kDevice, kReserve + freed, limit, path, kv);
           runtime::PrefillPath wide = path;

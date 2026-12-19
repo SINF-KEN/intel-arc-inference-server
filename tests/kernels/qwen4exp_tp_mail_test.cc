@@ -11,6 +11,11 @@
 // The HC tail (q4_moe_union.cl HC_TAIL, _HCT): q4_moe_finish_mail with the next gated residual's combine and norm in its
 // launch BITWISE the mailbox launch + q4_hc_combine_norm _Y on each card (H and xn, M 5, 8, 16; the boxes empty, the
 // state clear); `--bench` also times the two against the one at M 8 and 16 (40 a list, as above).
+// The int3 experts' SwiGLU rotation across the cut (q4_exp_rot.cl ROT_TP: the 128-block [256, 384) half on each card,
+// its last butterfly stage through the rotation mailbox): each card's 320 columns BITWISE the one-card rotation's
+// (q4_rot_h_M1_I640 over the whole 640) - the decode lists' form at M 1, 4 and 16 (rows (m, slot), the shared slot
+// untouched) and the prompt pass's (_P: rows [0, hdr[1]), the rows past it untouched); the boxes empty and the state
+// clear, twice on the same boxes.
 // Needs two B70s with peer access; exit 77 otherwise.
 #include <algorithm>
 #include <chrono>
@@ -25,6 +30,7 @@
 
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
+#include "kernels/rotq_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -347,6 +353,200 @@ void check_tail(Card* c[2], const qk::Q4Shapes& sh, uint32_t M, bool timed) {
   if (b[0]->state.as<uint32_t>()[tp::kStatus] || b[1]->state.as<uint32_t>()[tp::kStatus]) ++failures;
 }
 
+// ---- the int3 rotation across the cut ----------------------------------------------------------------------------
+constexpr uint32_t kSlots = 11, kRouted = 10, kInter = 640, kHalf = 320;
+
+std::vector<uint16_t> rand_rows(size_t rows, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> u(-2.f, 2.f);
+  std::vector<uint16_t> v(rows * kInter);
+  for (uint16_t& x : v) {
+    const float f = u(rng);
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    x = uint16_t(b >> 16);
+  }
+  return v;
+}
+std::vector<uint16_t> half_of(const std::vector<uint16_t>& full, uint32_t r) {   // card r's columns of [rows][640]
+  const size_t rows = full.size() / kInter;
+  std::vector<uint16_t> v(rows * kHalf);
+  for (size_t i = 0; i < rows; ++i)
+    std::copy_n(full.begin() + i * kInter + r * kHalf, kHalf, v.begin() + i * kHalf);
+  return v;
+}
+
+// one card's rotation over decode's [M][11][640] (rows (m, slot < 10)): the reference, on card 0
+std::vector<uint16_t> one_card_rot(Card& c, const std::vector<uint16_t>& full, uint32_t M) {
+  l0::Kernel& k = c.kernel(qk::rot_h_variant(1, false), "q4_rot_h", 16);
+  l0::Mem h = c.up(full);
+  for (uint32_t m = 0; m < M; ++m) {
+    k.arg_ptr(0, h.as<uint16_t>() + size_t(m) * kSlots * kInter);
+    l0::CmdList l = l0::CmdList::regular(c.ctx);
+    l.launch(k, kInter / 128, kRouted, 1);
+    l.close();
+    c.q.execute(l, &c.f);
+    c.f.wait();
+  }
+  return c.read<uint16_t>(h);
+}
+
+void rot_tp(Card* c[2], uint32_t M) {
+  const bool prompt = M == 0;   // the prompt pass's form: 4 lists' rows (40) routed, 7 shared rows after them
+  const std::string v = prompt ? qk::tp_pf_rot_h_variant() : qk::rot_h_variant(M, true);
+  if (!std::ifstream(kernels::path(v)).good() || !std::ifstream(kernels::path(qk::rot_h_variant(1, false))).good()) {
+    std::printf("%s: not built, skipped\n", v.c_str());
+    return;
+  }
+  std::printf("%s\n", v.c_str());
+  const uint32_t Mr = prompt ? 4 : M;
+  const std::vector<uint16_t> full = rand_rows(size_t(Mr) * kSlots, 77 + M);
+  const std::vector<uint16_t> ref = one_card_rot(*c[0], full, Mr);
+  // the prompt form's rows: the routed (m, slot) rows in order, then the shared rows
+  const uint32_t rows = Mr * kSlots, routed = Mr * kRouted;
+  std::vector<uint16_t> in(size_t(rows) * kInter), want(size_t(rows) * kInter);
+  if (prompt) {
+    size_t o = 0;
+    for (uint32_t pass : {0u, 1u})
+      for (uint32_t m = 0; m < Mr; ++m)
+        for (uint32_t sl = 0; sl < kSlots; ++sl) {
+          if ((sl < kRouted) != (pass == 0)) continue;
+          const size_t at = (size_t(m) * kSlots + sl) * kInter;
+          std::copy_n(full.begin() + at, kInter, in.begin() + o);
+          std::copy_n(ref.begin() + at, kInter, want.begin() + o);
+          o += kInter;
+        }
+  } else {
+    in = full;
+    want = ref;
+  }
+  const std::vector<uint32_t> hdr = {0u, routed, 0u, 0u};
+  std::unique_ptr<l0::Mem> h[2], box[2], st[2], hd[2];
+  l0::Kernel* k[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    h[r] = std::make_unique<l0::Mem>(c[r]->up(half_of(in, r)));
+    box[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(rows) * 64 * 4));
+    st[r] = std::make_unique<l0::Mem>(c[r]->zeros(tp::kStateWords * 4, l0::MemKind::Shared));
+    hd[r] = std::make_unique<l0::Mem>(c[r]->up(hdr));
+    k[r] = &c[r]->kernel(v, "q4_rot_h", 16);
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    uint32_t a = 0;
+    k[r]->arg_ptr(a++, h[r]->ptr());
+    if (prompt) k[r]->arg_ptr(a++, hd[r]->ptr());
+    k[r]->arg_ptr(a++, box[1 - r]->ptr());
+    k[r]->arg_ptr(a++, box[r]->ptr());
+    k[r]->arg_ptr(a++, st[r]->ptr());
+    k[r]->arg<uint32_t>(a++, kSpin);
+    k[r]->arg<uint32_t>(a++, r);
+    k[r]->arg<uint32_t>(a++, 0u);
+  }
+  l0::CmdList l[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    if (prompt)
+      l[r].launch(*k[r], qk::kRotTpGroups, rows, 1);
+    else
+      l[r].launch(*k[r], qk::kRotTpGroups, kRouted, M);
+    l[r].close();
+  }
+  l0::CmdList* lp[2] = {&l[0], &l[1]};
+  for (int call = 1; call <= 2; ++call) {
+    if (call == 2)
+      for (uint32_t r = 0; r < 2; ++r) {
+        const std::vector<uint16_t> hv = half_of(in, r);
+        c[r]->imm.copy(h[r]->ptr(), hv.data(), hv.size() * 2);
+      }
+    report("call " + std::to_string(call) + " finished", run_both(c, lp));
+    for (uint32_t r = 0; r < 2; ++r) {
+      const std::vector<uint16_t> got = c[r]->read<uint16_t>(*h[r]);
+      const std::vector<uint32_t> bx = c[r]->read<uint32_t>(*box[r]);
+      report("card " + std::to_string(r) + ": its 320 columns bitwise the one-card rotation's", got == half_of(want, r));
+      report("card " + std::to_string(r) + ": the box empty after the call",
+             std::all_of(bx.begin(), bx.end(), [](uint32_t w) { return w == 0u; }));
+      report("card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+    }
+  }
+}
+
+// The prompt pass's rotation ending in the 64-column group quantiser (q4_rot_h_quant, ROT_Q64: gate||up's fp32 h of
+// the routed rows in, int8 h and its scales out): each card's 320 columns' words and scales BITWISE
+// tests/kernels/rotq_ref.h's H_128 x kInt3Scale rotation of the whole 640-wide fp32 row then quant_g64, the rows past
+// hdr[1] untouched, the boxes empty and the state clear - twice on the same boxes.
+void rot_tp_quant(Card* c[2]) {
+  const std::string v = qk::tp_pf_rot_h_quant_variant();
+  if (!std::ifstream(kernels::path(v)).good()) {
+    std::printf("%s: not built, skipped\n", v.c_str());
+    return;
+  }
+  std::printf("%s\n", v.c_str());
+  constexpr uint32_t rows = 47, routed = 40, G = kHalf / 64;
+  std::mt19937 rng(91);
+  std::uniform_real_distribution<float> u(-3.f, 3.f);
+  std::vector<float> full(size_t(rows) * kInter);
+  for (float& x : full) x = u(rng);
+  std::vector<uint8_t> want_q[2];
+  std::vector<float> want_s[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    want_q[r].assign(size_t(rows) * kHalf, 0);
+    want_s[r].assign(size_t(rows + 7) / 8 * G * 8, 0.f);
+  }
+  std::vector<int8_t> q(kInter);
+  std::vector<float> sc(kInter / 64);
+  for (uint32_t m = 0; m < routed; ++m) {
+    std::vector<float> row(full.begin() + size_t(m) * kInter, full.begin() + size_t(m + 1) * kInter);
+    rotq_ref::rotate(row, 128, rotq_ref::kInt3Scale, nullptr);
+    rotq_ref::quant_g64(row, q.data(), sc.data());
+    for (uint32_t r = 0; r < 2; ++r) {
+      for (uint32_t k = 0; k < kHalf; ++k) want_q[r][size_t(m) * kHalf + k] = uint8_t(q[r * kHalf + k]);
+      for (uint32_t g = 0; g < G; ++g) want_s[r][(size_t(m / 8) * G + g) * 8 + m % 8] = sc[r * G + g];
+    }
+  }
+  const std::vector<uint32_t> hdr = {0u, routed, 0u, 0u};
+  std::unique_ptr<l0::Mem> h[2], hq[2], hs[2], box[2], st[2], hd[2];
+  l0::Kernel* k[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    std::vector<float> half(size_t(rows) * kHalf);
+    for (uint32_t m = 0; m < rows; ++m)
+      std::copy_n(full.begin() + size_t(m) * kInter + r * kHalf, kHalf, half.begin() + size_t(m) * kHalf);
+    h[r] = std::make_unique<l0::Mem>(c[r]->up(half));
+    hq[r] = std::make_unique<l0::Mem>(c[r]->zeros(want_q[r].size()));
+    hs[r] = std::make_unique<l0::Mem>(c[r]->zeros(want_s[r].size() * 4));
+    box[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(rows) * 64 * 4));
+    st[r] = std::make_unique<l0::Mem>(c[r]->zeros(tp::kStateWords * 4, l0::MemKind::Shared));
+    hd[r] = std::make_unique<l0::Mem>(c[r]->up(hdr));
+    k[r] = &c[r]->kernel(v, "q4_rot_h_quant", 16);
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    uint32_t a = 0;
+    for (const l0::Mem* m : {h[r].get(), hd[r].get(), hq[r].get(), hs[r].get(), box[1 - r].get(), box[r].get(),
+                             st[r].get()})
+      k[r]->arg_ptr(a++, m->ptr());
+    k[r]->arg<uint32_t>(a++, kSpin);
+    k[r]->arg<uint32_t>(a++, r);
+    k[r]->arg<uint32_t>(a++, 0u);
+  }
+  l0::CmdList l[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    l[r].launch(*k[r], qk::kRotTpGroups, rows, 1);
+    l[r].close();
+  }
+  l0::CmdList* lp[2] = {&l[0], &l[1]};
+  for (int call = 1; call <= 2; ++call) {
+    report("call " + std::to_string(call) + " finished", run_both(c, lp));
+    for (uint32_t r = 0; r < 2; ++r) {
+      const std::vector<uint8_t> gq = c[r]->read<uint8_t>(*hq[r]);
+      const std::vector<float> gs = c[r]->read<float>(*hs[r]);
+      const std::vector<uint32_t> bx = c[r]->read<uint32_t>(*box[r]);
+      report("card " + std::to_string(r) + ": its 320 columns' int8 words bitwise rotq_ref's", gq == want_q[r]);
+      report("card " + std::to_string(r) + ": its 5 group scales a row bitwise rotq_ref's",
+             std::memcmp(gs.data(), want_s[r].data(), gs.size() * 4) == 0);
+      report("card " + std::to_string(r) + ": the box empty after the call",
+             std::all_of(bx.begin(), bx.end(), [](uint32_t w) { return w == 0u; }));
+      report("card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+    }
+  }
+}
+
 // q4_moe_finish_mail of the M-row lists (M 1..4) against the wide M 5 one: the same partials, slot-major for the former
 void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
   const std::string nv = qk::tp_moe_mail_variant(false, M, false, false, sh);
@@ -524,6 +724,10 @@ int main(int argc, char** argv) {
     for (uint32_t M : {5u, 8u, 16u}) check(c, *sh, M);
     for (uint32_t M : {5u, 8u, 16u}) check_tail(c, *sh, M, false);
     for (uint32_t M : {1u, 4u}) narrow(c, *sh, M);
+  }
+  if (!do_bench) {
+    for (uint32_t M : {1u, 4u, 16u, 0u}) rot_tp(c, M);   // 0: the prompt pass's form
+    rot_tp_quant(c);
   }
   std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;

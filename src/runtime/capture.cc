@@ -374,7 +374,9 @@ class Capture {
     // the walk's launches: those it made and those the norm folds left out (CapturedStep::folded_launches)
     const size_t walked = step_.kernel_count + step_.folded_launches;
     // require() builds its message before it tests, so the TP count is read only where a TpLink is bound.
-    const size_t tp_want = tp_ ? tp_launches(d_, tp_->folded) : 0;
+    // under --deterministic the lists of up to 8 rows send with their own tp_send too (2 a layer)
+    const size_t det_sends = tp_ && tp_->deterministic && kCapM <= DecodeBuffers::kM ? 2 * size_t(d_.layers) : 0;
+    const size_t tp_want = tp_ ? tp_launches(d_, tp_->folded) + det_sends : 0;
     require(mode_ != Mode::Tp || walked == tp_want,
             "the TP list has " + std::to_string(walked) + " launches, not tp_launches()'s " +
                 std::to_string(tp_want));
@@ -384,13 +386,15 @@ class Capture {
     require(mode_ != Mode::TpVerifyTaps || walked == tp_taps_want,
             "the TP tap verify list has " + std::to_string(walked) + " launches, not tp_launches()'s " +
                 std::to_string(tp_taps_want));
-    require(mode_ != Mode::TpVerify || walked == tp_verify_launches(d_),
+    require(mode_ != Mode::TpVerify || walked == tp_verify_launches(d_) + det_sends,
             "the TP verify list has " + std::to_string(walked) + " launches, not tp_verify_launches()'s " +
-                std::to_string(tp_verify_launches(d_)));
-    require(mode_ != Mode::TpRows || walked == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
+                std::to_string(tp_verify_launches(d_)) + " (+ " + std::to_string(det_sends) + ")");
+    require(mode_ != Mode::TpRows ||
+                walked == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_ + det_sends,
             "the TP row list has " + std::to_string(walked) + " launches, not tp_rows_launches()'s " +
                 std::to_string(tp_rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " +
-                std::to_string(split_launches_) + " for the attention's 8-row groups)");
+                std::to_string(split_launches_) + " for the attention's 8-row groups, + " + std::to_string(det_sends) +
+                " sends)");
     require(mode_ != Mode::Rows || walked == rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
             "the row list has " + std::to_string(walked) + " launches, not rows_launches()'s " +
                 std::to_string(rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " + std::to_string(split_launches_) +
@@ -480,8 +484,10 @@ class Capture {
                             one_form_attn(kCapM, kv8_, d_.fa_q_heads, d_.fa_kv_heads);
       // a tp card's 16-row tap list: the one form's attention at the card's heads (its only 16-row build)
       const bool tp16 = mode_ == Mode::TpVerifyTaps && kCapM == DecodeScratchDims::kWideM;
+      // --deterministic: one sequence's tp lists in the pool's form too, as a slot's (pool_attn's 1..8 rows)
+      const bool pages = sb_.pages || (tp_ && tp_->deterministic);
       pool_attn_ = target && opt_.force_attn == VerifyAttnForce::Auto &&
-                   ((sb_.pages && pool_attn(kCapM, d_.fa_q_heads, d_.fa_kv_heads)) || one_card || tp16);
+                   ((pages && pool_attn(kCapM, d_.fa_q_heads, d_.fa_kv_heads)) || one_card || tp16);
       require(!tree() || pool_attn_, "a draft tree's list binds the one form's attention (no forced kind)");
       vattn_ = pool_attn_ ? VerifyAttn::Dpas
                : !rows()  ? verify_attn_kind(kCapM, vattn_keys_, kv8_, d_.fa_q_heads, d_.fa_kv_heads, opt_.force_attn)
@@ -1227,8 +1233,8 @@ class Capture {
     // gemm_sm TP_FOLD_SEND, kernels::tp_fold_send_variant); the slices form keeps tp_send after it.
     const bool cross = tp_main() && layer != loader::kTopLevel && loader::tp_row_parallel(id);
     // the 16- and 32-row lists send with tp_send after the linear (their landing's 32 rows; the linears at 32 rows
-    // are gemm_sm_wide, which has no send tail).
-    const bool fold_send = cross && tp_->folded && kCapM <= kernels::kTpMRows;
+    // are gemm_sm_wide, which has no send tail); so does every list under --deterministic (the bf16 wire's tp_send).
+    const bool fold_send = cross && tp_->folded && !tp_->deterministic && kCapM <= kernels::kTpMRows;
     if (fold_send)
       require(s.S == tp_s_ && (!t || !t->wg), "the folded tp_send tail is grid split-K at the crossing's " +
                                                    std::to_string(tp_s_) + " slices");
@@ -1260,9 +1266,10 @@ class Capture {
     return silu ? 0 : t ? kernels::gemm_sm_out_s(*t) : s.S;
   }
   // The gemm_sm row a linear binds at this list's M, or null (gemv): a tp card's gate||up by its split
-  // (kernels::tp_gate_up_s).
+  // (kernels::tp_gate_up_s; the shape's S at every M under --deterministic).
   const kernels::SmallMTuning* linear_row(LinearId id, const model::GemvShape& s) const {
-    const uint32_t key_s = tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S) : s.S;
+    const uint32_t key_s =
+        tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S, tp_->deterministic) : s.S;
     return small_m(s.K, s.N, key_s, s.layout);
   }
   // Whether the residual norm before `layer`'s linear `id` folds into it (gemm_sm.cl NORM_X; res_norm's `defer`).
@@ -1300,11 +1307,13 @@ class Capture {
     launch(k, DecodeBuffers::kNormGroups, kCapM);
   }
   // a list past the 8-row landing crosses on the 32-row one (TpLink's landing and counters are then those), its wire
-  // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing).
+  // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing). Under
+  // --deterministic the 8-row landing's wire is bf16 too, so a row's sums are the same at every row count.
   std::string tp_cross() const {
     const bool wide = kCapM > kernels::kTpMRows;
     return kernels::tp_cross_variant(kCapM, d_.hidden, DecodeBuffers::kNormGroups, tp_s_, tp_->folded, tp_->rank,
-                                     wide ? kernels::kTpWideMRows : kernels::kTpMRows, wide && tp_->folded);
+                                     wide ? kernels::kTpWideMRows : kernels::kTpMRows,
+                                     tp_->folded && (wide || tp_->deterministic));
   }
   void check_tp() {
     require(tp_ != nullptr && tp_->peer_land && tp_->land && tp_->send_ctr && tp_->fold_ctr && tp_->state &&

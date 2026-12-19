@@ -72,7 +72,7 @@ Prompts prompts() {
 
 std::shared_ptr<const runtime::PromptMedia> rows_media(std::vector<uint16_t> bf16) {
   auto m = std::make_shared<runtime::PromptMedia>();
-  m->rows.push_back({kAt, std::move(bf16)});
+  m->rows.emplace_back(kAt, std::make_shared<const std::vector<uint16_t>>(std::move(bf16)));
   return m;
 }
 // random rows of rms about 1 (the scale of a normed embedding)
@@ -159,7 +159,7 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
     auto shifted = std::make_shared<runtime::PromptMedia>(*random_rows());
     shifted->shift = 3;
     auto ragged = std::make_shared<runtime::PromptMedia>();
-    ragged->rows.push_back({kAt, std::vector<uint16_t>(D::hidden + 1)});
+    ragged->rows.emplace_back(kAt, std::make_shared<const std::vector<uint16_t>>(D::hidden + 1));
     bool refused = true;
     for (const auto& m : {positions, shifted, ragged}) {
       try {

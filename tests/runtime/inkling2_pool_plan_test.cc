@@ -9,7 +9,8 @@
 //
 // Then the same combinations with the vision tower's bytes (what b70-serve plans at the default --vision-max-pixels,
 // 4,194,304: cli::InklingVisionSide::planned_bytes) kept off card 0 - one card and
-// replica's card 0, tp's first card - at --max-len auto and 1,048,576: every combination that starts without
+// replica's card 0, tp's first card, replica-tp's pool on each pair (3 to 16 requests) - at --max-len
+// auto and 1,048,576: every combination that starts without
 // the tower starts with it at auto, each card's plan fits with the tower on card 0 (and not the next page / 256
 // positions), the context never grows, and 1,048,576 starts wherever it started without the tower or is refused naming
 // what fits; prints the context lost per mode.
@@ -19,8 +20,10 @@
 #include <string>
 
 #include "check.h"
+#include "fp32_operands_env.h"
 #include "cli/inkling2_decode.h"
 #include "cli/inkling_vision_side.h"
+#include "cli/pipeline_args.h"
 #include "runtime/inkling2/inkling2_tp_split.h"
 
 namespace {
@@ -112,6 +115,22 @@ Plan tp_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32_
   });
   return p;
 }
+// --parallel replica-tp's pair with `n` requests in all (3 and up: a pair's pool holds two or more, check_seqs):
+// b70-serve plans one pool shape for both pairs at a pair's requests (cli::per_pair_requests), with the tower's bytes
+// off each pair's first card
+Plan pairs_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32_t n, bool draft, bool kv8,
+                bool int8_pass, size_t vision) {
+  Plan p;
+  p.why = refusal([&] {
+    const auto s = cli::inkling2::served_tp_pool(c.desc(), c.layout(), kCapacity, kReserve, length,
+                                                 cli::per_pair_requests(n, 2), draft, kChunk, kv8, int8_pass, vision);
+    for (uint32_t r = 0; r < 2; ++r)
+      CHECK(ri::pool_sizes(c.desc(), ri::tp_weights(c.desc(), c.layout(), r).layout, s, draft, kChunk, kv8, int8_pass,
+                           ri::Tp{r, 2}).memory().total() <= kCapacity - kReserve - (r == 0 ? vision : 0));
+    p.len = s.cap;
+  });
+  return p;
+}
 // Every combination with and without the tower; the losses at auto by mode, the largest of each
 void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inkling2Checkpoint& dflash,
                   const std::string& snapshot) {
@@ -122,7 +141,7 @@ void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inklin
     uint32_t most = 0;
     uint32_t at_million_refused = 0;
   };
-  std::vector<Loss> loss = {{"one card"}, {"replica"}, {"tp"}};
+  std::vector<Loss> loss = {{"one card"}, {"replica"}, {"tp"}, {"replica-tp"}};
   uint32_t combos = 0;
   for (const bool int8_pass : {false, true})
     for (const bool kv8 : {false, true}) {
@@ -160,6 +179,11 @@ void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inklin
             compare(1, one_card(c, length, card0, draft, kv8, int8_pass, 0),
                     one_card(c, length, card0, draft, kv8, int8_pass, tower), n);
           }
+          for (uint32_t n = 3; n <= 2 * ri::kMaxTpSeqs; ++n) {   // each pair a tp pool, the tower on pair 0's card 0
+            if (drafter == 2) continue;   // DSpark serves one request
+            compare(3, pairs_plan(c, length, n, draft, kv8, int8_pass, 0),
+                    pairs_plan(c, length, n, draft, kv8, int8_pass, tower), n);
+          }
           for (uint32_t n = 1; n <= ri::kMaxTpSeqs; ++n) {
             if (drafter == 2 && n > 1) continue;
             compare(2, tp_plan(c, length, n, draft, kv8, int8_pass, 0),
@@ -176,6 +200,7 @@ void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inklin
 }  // namespace
 
 int main(int argc, char** argv) {
+  fp32_operands_from_env();   // the *_fp32_operands twin: the fp32 forms' plans
   CHECK_EQ(argc, 3);
   const loader::Inkling2Checkpoint dspark(argv[1]);
   const loader::Inkling2Checkpoint dflash(argv[1], argv[2]);

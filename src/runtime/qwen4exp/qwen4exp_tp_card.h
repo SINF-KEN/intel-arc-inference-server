@@ -41,7 +41,7 @@ struct Qwen4ExpTpEngine::Card {
         imm(l0::CmdList::immediate(c)),
         ctl_host(c, l0::MemKind::Host, sizeof(Control)),
         ctl(ctl_host.as<Control>()),
-        lo{one.hidden, kTpOutSlices, kernels::qwen4exp::tp_out_fold_g(kernels::qwen4exp::shapes(one))},
+        lo(tp_out_layout(one)),
         lm(tp_moe_layout(one)),
         land_o(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_o, 4096),
         land_m(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_m, 4096),
@@ -69,6 +69,8 @@ struct Qwen4ExpTpEngine::Card {
       ctr_smw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_smw);
       ctr_fmw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_fmw);
     }
+    if (const size_t n = tp_card_sizes(one, mtp, false).rot_box)
+      rot_box = std::make_unique<l0::Mem>(c, l0::MemKind::Device, n, 4096);
   }
   l0::Context& ctx;
   const model::Qwen4ExpDesc desc;
@@ -87,6 +89,7 @@ struct Qwen4ExpTpEngine::Card {
   l0::CmdList ctl_in, ctl_out;   // the two copies run() puts around a list
   // the wide-form lists' crossings (mtp: the head or the drafter)
   std::unique_ptr<l0::Mem> land_ow, land_mw, ctr_sow, ctr_fow, ctr_smw, ctr_fmw;
+  std::unique_ptr<l0::Mem> rot_box;   // an int3 layer's SwiGLU rotation mailbox (Q4TpBinding::rot_box)
   TpLink link, moe;
   TpLink link_w, moe_w;     // the wide-form lists'
   Q4TpBinding binding;

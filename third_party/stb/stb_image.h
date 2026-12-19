@@ -5293,8 +5293,34 @@ static int stbi__parse_png_file(stbi__png *z, int scan, int req_comp)
             // initial guess for decoded data size to avoid unnecessary reallocs
             bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component
             raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;
-            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !z->is_iphone);
-            if (z->expanded == NULL) return 0; // zlib should set error
+            // b70 patch: the image data inflates into a buffer of exactly raw_len, the length the header implies (an
+            // interlaced picture's: its seven passes' rows, each with its filter byte), which does not grow (upstream
+            // doubled it for as long as the stream went on: a 1x1 picture whose stream holds 2 MB of zeros, 2 KB of
+            // file, allocated and inflated all of it). A stream that holds more is refused.
+            if (interlace) {
+               static const int xorig[7] = {0,4,0,2,0,1,0}, yorig[7] = {0,0,4,0,2,0,1};
+               static const int xspc[7] = {8,8,4,4,2,2,1}, yspc[7] = {8,8,8,4,4,2,2};
+               int p;
+               raw_len = 0;
+               for (p = 0; p < 7; ++p) {
+                  stbi__uint32 px = (s->img_x - xorig[p] + xspc[p] - 1) / xspc[p];
+                  stbi__uint32 py = (s->img_y - yorig[p] + yspc[p] - 1) / yspc[p];
+                  if (s->img_x > (stbi__uint32) xorig[p] && s->img_y > (stbi__uint32) yorig[p])
+                     raw_len += ((px * s->img_n * z->depth + 7) / 8 + 1) * py;
+               }
+            }
+            {
+               stbi__zbuf a;
+               z->expanded = (stbi_uc *) stbi__malloc(raw_len);
+               if (z->expanded == NULL) return stbi__err("outofmem", "Out of memory");
+               a.zbuffer = z->idata;
+               a.zbuffer_end = z->idata + ioff;
+               if (!stbi__do_zlib(&a, (char *) z->expanded, (int) raw_len, 0, !z->is_iphone)) {
+                  STBI_FREE(z->expanded); z->expanded = NULL;
+                  return 0; // zlib set the error ("output buffer limit" for a stream longer than raw_len)
+               }
+               raw_len = (stbi__uint32) (a.zout - a.zout_start);
+            }
             STBI_FREE(z->idata); z->idata = NULL;
             if ((req_comp == s->img_n+1 && req_comp != 3 && !pal_img_n) || has_trans)
                s->img_out_n = s->img_n+1;

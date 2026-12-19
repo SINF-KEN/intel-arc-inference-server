@@ -123,6 +123,14 @@ void test_format() {
   CHECK(std::isnan(value(t, "vllm:spec_decode_num_accepted_tokens_per_pos_total" + l + ",position=\"3\"}")));
   CHECK(t.find("b70:info" + l + ",mode=\"tp\",parallel=\"tp - every layer split over two cards\",version=\"") !=
         std::string::npos);
+  // the whole exposition, byte for byte: every name, HELP / TYPE line and sample in its order (the version masked)
+  static constexpr char kGolden[] = {
+#embed "metrics_text.golden"
+      , 0};
+  std::string whole = m.text({1, 2, 0.5}, 3);
+  const size_t v = whole.rfind("version=\"") + 9;
+  whole.replace(v, whole.find('"', v) - v, "@VERSION@");
+  CHECK_EQ(whole, std::string(kGolden));
   std::printf("format: HELP / TYPE, cumulative buckets with +Inf, _count and _sum, escaping, vLLM's buckets\n");
 }
 

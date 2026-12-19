@@ -23,8 +23,11 @@
 //        1 - mean cos(ours, fp32)  <= 1.5 e + 1e-4   (no worse than the bf16 run, with margin)
 //        1 - mean cos(ours, bf16)  <= 3 e + 1e-4     (the oracle's noise e, ours, and margin)
 //        max |ours - fp32|         <= 3 max |bf16 - fp32| + 1e-3
-//      A wrong layout, a missing term or a wrong kernel moves the cosines far more than bf16 noise does. The minimum
-//      row cosine is printed, not gated: a few rows of a screenshot sit far from the fp32 run in the bf16 oracle too.
+//        1 - min cos(ours, fp32)   <= 4 (1 - min cos(bf16, fp32)) + 1e-3
+//      A wrong layout, a missing term or a wrong kernel moves the cosines far more than bf16 noise does. The worst row
+//      is gated loosely: a few rows of a screenshot sit far from the fp32 run in the bf16 oracle too, and ours lands
+//      up to 3.6 times as far on them (Qwen4-35B-A3B's tall page: 0.955 against the oracle's 0.987; Flash-Next's
+//      screenshot 0.43 against 0.81), while one wrong row (a dropped or misplaced merge) is a cosine near 0.
 //   4. determinism: the second encode is bitwise the first
 //
 // Prints the encode time of each case (the first call includes the kernels' first launch). Exit 77 (SKIP) without a
@@ -95,7 +98,7 @@ bool judge(const char* what, const std::string& name, const std::vector<uint16_t
   const Gap bf_f = gap(b, f32, rows, cols), ours_f = gap(g, f32, rows, cols), ours_b = gap(g, b, rows, cols);
   const double e = 1.0 - bf_f.mean_cos;
   const bool ok = 1.0 - ours_f.mean_cos <= 1.5 * e + 1e-4 && 1.0 - ours_b.mean_cos <= 3 * e + 1e-4 &&
-                  ours_f.max_abs <= 3 * bf_f.max_abs + 1e-3;
+                  ours_f.max_abs <= 3 * bf_f.max_abs + 1e-3 && 1.0 - ours_f.min_cos <= 4 * (1.0 - bf_f.min_cos) + 1e-3;
   std::printf("  %-8s %-7s bf16 oracle vs fp32: cos mean %.6f min %.6f max|d| %.4g | ours vs fp32: cos mean %.6f min %.6f "
               "max|d| %.4g | ours vs bf16: cos mean %.6f min %.6f max|d| %.4g  %s\n",
               what, name.c_str(), bf_f.mean_cos, bf_f.min_cos, bf_f.max_abs, ours_f.mean_cos, ours_f.min_cos, ours_f.max_abs,

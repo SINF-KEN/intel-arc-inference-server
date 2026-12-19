@@ -268,6 +268,12 @@ def main():
             continue
         if mb != 4 or mg not in (64, 128) or ms is not True:
             fails.append(f"config: extra_config[{mod!r}] bits={mb} group_size={mg} sym={ms}")
+    if a.bits == 3:
+        rot = qc.get("expert_rotation") or {}
+        if rot != {"type": "hadamard", "block": 128, "dims": "input", "norm": "orthonormal"}:
+            fails.append(f"config: --bits 3 needs expert_rotation "
+                         f"{{'type': 'hadamard', 'block': 128, 'dims': 'input', 'norm': 'orthonormal'}}, "
+                         f"got {rot!r}")
 
     # --- tensors, as classify + assert_quant_invariants read them ---
     ts = index_dir(d)
@@ -292,7 +298,7 @@ def main():
         if len(qw["shape"]) != 2 or len(sc["shape"]) != 2 or len(qz["shape"]) != 2:
             fails.append(f"{p}: non rank-2 qweight/scales/qzeros")
             continue
-        b, g = (a.bits, eg) if EXPERT.search(p) else (db, a.group)
+        b, g = (a.bits, eg) if EXPERT.search(p) and not p.startswith("mtp.") else (db, a.group)
         K, N = qw["shape"][0] * 32 // b, qw["shape"][1]
         if sc["shape"] != [K // g, N] or qz["shape"] != [K // g, N * b // 32] or K % g:
             fails.append(f"{p}: K={K} N={N}: scales {sc['shape']} qzeros {qz['shape']}, "

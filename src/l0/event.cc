@@ -39,10 +39,6 @@ EventPool::EventPool(Context& ctx, uint32_t capacity)
 EventPool::~EventPool() {
   if (p_) zeEventPoolDestroy(p_);
 }
-EventPool::EventPool(EventPool&& o) noexcept : p_(o.p_), cap_(o.cap_), calib_(o.calib_) {
-  o.p_ = nullptr;
-  o.cap_ = 0;
-}
 
 Event::Event(EventPool& pool, uint32_t index) : calib_(pool.calib()) {
   if (index >= pool.capacity())

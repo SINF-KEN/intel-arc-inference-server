@@ -121,12 +121,14 @@ int main() {
                         "attn_prep_M3_S1_ROWS_PG2048"})
     CHECK(decode[1]->contains(n));
   for (const char* n : {"pf_tp_res_fold_K5120_G20", "pf_gdn_scan_GK8V24_OB_V16",
-                        "pf_flash_attn_kv8_raw_split_own_Q12KV2", "pf_dequant_slab_K8704_N5120_L0_BS",
-                        "pf_attn_prep_q16_Q12KV2", "pf_attn_prep_kv8_I8S_Q12KV2", "pf_attn_prep_kv8_own_Q12KV2",
-                        "pf_attn_prep_q16_Q12KV2_PG2048"})
+                        "pf_flash_attn_kv8_raw_split_I8S_Q12KV2_FOLD", "pf_dequant_slab_K8704_N5120_L0_BS",
+                        "pf_attn_prep_q16_Q12KV2", "pf_attn_prep_kv8_I8S_Q12KV2", "pf_flash_merge_Q12KV2_FOLD",
+                        "pf_attn_prep_q16_Q12KV2_PG2048", "pf_flash_attn_split_Q12KV2_PG2048_FOLD"})
     CHECK(prefill[0]->contains(n));
+  for (const char* n : {"pf_flash_attn_Q12KV2", "pf_flash_attn_kv8_raw_split_own_Q12KV2", "pf_attn_prep_kv8_own_Q12KV2"})
+    CHECK(!prefill[0]->contains(n));   // the plain flash forms are flash_split_test's references; no own-rows reads
   for (const char* n : {"pf_attn_prep_q16_Q12KV2_MR", "pf_attn_prep_kv8_I8S_Q12KV2_MR",
-                        "pf_attn_prep_kv8_own_Q12KV2_MR", "pf_attn_prep_q16_Q12KV2_MR_PG2048"})
+                        "pf_attn_prep_q16_Q12KV2_MR_PG2048"})
     CHECK(prefill[1]->contains(n));
   std::printf("qwen38_tp_names_test OK: %zu decode and %zu prompt-pass names bound without a vision tower, %zu M-RoPE "
               "writers with one, %zu tp table rows (%zu unbound by name)\n",

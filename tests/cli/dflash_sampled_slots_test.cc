@@ -7,16 +7,15 @@
 // no kernel runs.
 //   D1  four requests in one row step - T 0.6 / top-k 20 / top-p 0.95, T 1.0 / min-p 0.05, greedy, T 1.3 / top-k 3 -
 //       each request's transitions a -> b match its own filtered row (chi-square), the greedy one is the argmax;
-//   D2  the walk is called at each request's own temperature (0 for the greedy one) with a seed no earlier walk used,
-//       and every row step drafts every request;
-//   D3  one request alone (its adapter's own rounds) is distributed the same.
+//   D2  the walk is called at each request's own temperature (0 for the greedy one) with its request's key (the
+//       target's draws use the same one), and every row step drafts every request;
+//   D3  one request alone (its adapter's own rounds) emits the same ids as in D1's row steps.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
 #include <inplace_vector>
 #include <map>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -101,7 +100,7 @@ struct MockInk {
     runtime::dflash::DFlashDraftOut out{};
     uint32_t cur[kRows] = {};
   };
-  explicit MockInk(l0::Context& c, uint32_t n) : ctx(c), seqs(n), want_t(n, 0.f) {}
+  explicit MockInk(l0::Context& c, uint32_t n) : ctx(c), seqs(n), want_t(n, 0.f), want_seed(n, 0) {}
   l0::Context& ctx;
   std::vector<Seq> seqs;
   uint32_t cur = 0;
@@ -109,8 +108,8 @@ struct MockInk {
   uint64_t row_steps = 0, lone_verifies = 0;
   // what the walks were called with
   std::vector<float> want_t;                  // the temperature each slot's walk must be called at
-  std::set<uint64_t> seeds;                   // every sampled walk's seed
-  uint64_t walks = 0, sampled_walks = 0, repeated_seeds = 0, wrong_t = 0;
+  std::vector<uint64_t> want_seed;            // the key each slot's sampled walks must be called with
+  uint64_t walks = 0, sampled_walks = 0, wrong_seeds = 0, wrong_t = 0;
   std::map<uint32_t, uint64_t> walks_of;     // by slot
 
   // the drafter, as df_select.cl walks: 16 candidates a row (the last one never drawn: -inf), scores that follow
@@ -123,7 +122,7 @@ struct MockInk {
     if (T != want_t[slot]) ++wrong_t;
     if (T > 0.f) {
       ++sampled_walks;
-      if (!seeds.insert(seed).second) ++repeated_seeds;
+      if (seed != want_seed[slot]) ++wrong_seeds;
     }
     const uint32_t pos = uint32_t(q.h.size());
     q.out = {};
@@ -329,6 +328,7 @@ int main() {
   const uint32_t iters = 2500;
 
   // D1 / D2: four requests, every step one batched row step
+  std::vector<Stream> out(4);
   {
     MockInk m(ctx, 4);
     cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
@@ -336,9 +336,9 @@ int main() {
     for (uint32_t s = 0; s < 4; ++s) {
       e.prefill({{s, prompt.data(), uint32_t(prompt.size()), true}});
       m.want_t[s] = cfg[s].greedy ? 0.f : server::dflash_temperature(cfg[s]);
+      m.want_seed[s] = cfg[s].seed;
     }
     std::mt19937_64 unused;
-    std::vector<Stream> out(4);
     for (uint32_t i = 0; i < iters; ++i) {
       std::vector<server::BatchEngineIface::SpecRow> rows;
       for (uint32_t s = 0; s < 4; ++s) rows.push_back({s, &cfg[s], &unused, 3});
@@ -350,9 +350,9 @@ int main() {
     std::printf("D1: four requests' row steps: each request's ids follow its own filtered rows\n");
     CHECK(m.walks == uint64_t(4) * iters && m.sampled_walks == uint64_t(3) * iters);
     for (uint32_t s = 0; s < 4; ++s) CHECK(m.walks_of[s] == iters);
-    CHECK(m.wrong_t == 0 && m.repeated_seeds == 0);
-    std::printf("D2: %llu walks at each request's own temperature, %llu sampled ones with %zu distinct seeds\n",
-                (unsigned long long)m.walks, (unsigned long long)m.sampled_walks, m.seeds.size());
+    CHECK(m.wrong_t == 0 && m.wrong_seeds == 0);
+    std::printf("D2: %llu walks at each request's own temperature, %llu sampled ones with their request's key\n",
+                (unsigned long long)m.walks, (unsigned long long)m.sampled_walks);
   }
   // D3: one request alone
   {
@@ -361,15 +361,18 @@ int main() {
     std::vector<uint32_t> prompt{5, 6, 7, kFirst + 1};
     e.prefill({{0, prompt.data(), uint32_t(prompt.size()), true}});
     m.want_t[0] = server::dflash_temperature(cfg[0]);
+    m.want_seed[0] = cfg[0].seed;
     std::mt19937_64 unused;
-    Stream out;
+    Stream alone;
     for (uint32_t i = 0; i < iters; ++i) {
       const auto runs = e.step_spec({{0, &cfg[0], &unused, 3}});
-      out.insert(out.end(), runs[0].begin(), runs[0].end());
+      alone.insert(alone.end(), runs[0].begin(), runs[0].end());
     }
-    CHECK(m.row_steps == 0 && m.wrong_t == 0 && m.repeated_seeds == 0);
-    check_stream(out, cfg[0], name[0]);
-    std::printf("D3: one request alone: its ids follow its filtered rows\n");
+    CHECK(m.row_steps == 0 && m.wrong_t == 0 && m.wrong_seeds == 0);
+    check_stream(alone, cfg[0], name[0]);
+    const size_t n = std::min(alone.size(), out[0].size());
+    CHECK(n > 0 && std::equal(alone.begin(), alone.begin() + n, out[0].begin()));
+    std::printf("D3: one request alone: its ids follow its filtered rows, the same %zu ids as beside three others\n", n);
   }
   std::printf("dflash_sampled_slots_test OK\n");
   return 0;

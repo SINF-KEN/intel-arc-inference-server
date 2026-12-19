@@ -8,6 +8,7 @@
 #include "l0/memory.h"
 #include "loader/loader.h"
 #include "runtime/buffers.h"
+#include "runtime/prefill/attn.h"
 #include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
@@ -219,9 +220,8 @@ void step_mtp_kv(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::
 // step_mtp_kv's step 1 alone: the final norm of the pass's rows [row0, row0 + C) into hid rows 1..C.
 void step_mtp_norm(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t row0,
                    uint32_t C, uint16_t* hid);
-// Rows step_mtp_kv runs the head over, and its L0 launches (for the arithmetic).
+// Rows step_mtp_kv runs the head over.
 inline uint32_t mtp_kv_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
-size_t step_mtp_kv_launches(uint32_t pos, uint32_t C);
 
 // The launch arithmetic, derived from the walk itself rather than restated:
 // what `Context::launches()` advances by. `C` is the chunk width: since the parity
@@ -247,10 +247,13 @@ inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
 // bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. The probe's one layer's MLP,
 // h8 against bf16 (ms, 2026-11-19, card 0, two interleaved runs): 16 rows 3.81 / 0.72, 128 3.62 / 1.49, 256 3.68 /
 // 2.07, 384 4.00 / 2.79, 512 4.01-4.18 / 3.74-4.01, 640 4.99 / 4.11, 768 4.58-5.09 / 4.74-4.77, 1024 5.16 / 5.59,
-// 2048 6.26 / 8.82: the bf16 walk wins through 640 in both runs, and 768 is a tie.
+// 2048 6.26 / 8.82: the bf16 walk wins through 640 in both runs, and 768 is a tie. Under prefill_row_invariant
+// (`--deterministic`) every chunk keeps the h8 walk: a request's rows fall in chunks of other sizes alone, beside other
+// requests in one pass and on a prefix cache hit, and the bf16 rule would give the same rows bf16 math in one and int8
+// in another.
 inline constexpr uint32_t kInt8Bf16MlpMaxRows = 640;
 inline PrefillBackend dense_mlp_backend(PrefillBackend b, uint32_t C) {
-  return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows ? PrefillBackend::L0 : b;
+  return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows && !prefill_row_invariant() ? PrefillBackend::L0 : b;
 }
 
 }  // namespace runtime::prefill

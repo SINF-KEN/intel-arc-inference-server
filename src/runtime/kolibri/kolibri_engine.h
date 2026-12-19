@@ -47,8 +47,8 @@ class KolibriEngine {
   KolibriEngine(l0::Context& ctx, loader::KolLoadedModel model, uint32_t max_len, DebugTap tap,
                 const PipelineOptions& opt = {});
   ~KolibriEngine();
-  KolibriEngine(const KolibriEngine&) = delete;
-  KolibriEngine& operator=(const KolibriEngine&) = delete;
+  KolibriEngine(const KolibriEngine&) = delete("an engine owns card memory and lists; pass it by reference");
+  KolibriEngine& operator=(const KolibriEngine&) = delete("an engine owns card memory and lists; pass it by reference");
 
   // Zeroes the persistent group (control, full KV, rings); clears a failed prefill.
   void reset();
@@ -56,7 +56,7 @@ class KolibriEngine {
   void ingest(const std::vector<uint32_t>& ids);
   // Greedy-generates n ids (Engine::generate's contract: id i is the previous fence's, the (n+1)-th is
   // left pending in cur_token).
-  std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
+  std::vector<uint32_t> generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token = {});
   // The pending id.
   void set_token(uint32_t id);
   // the pending id (cur_token[0]: the argmax of the last replay or prefill, or what set_token wrote) and the

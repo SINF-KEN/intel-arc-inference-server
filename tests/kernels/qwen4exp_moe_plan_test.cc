@@ -3,7 +3,8 @@
 // random int4 expert blocks (layout 1), random rows and routes: q4_moe_plan, gate||up, the down into fp32 partials and
 // the combine (one card: q4_moe_finish into y; a tp card: q4_moe_finish_part into the card's sums).
 //   default    every 5..8-row list's y / sums bitwise the 16-row list's first rows on the same routes (each pair's
-//              gate||up is its own row of the DPAS, each slot's partial its own row's)
+//              gate||up is its own row of the DPAS, or of the scalar chain where qk::wide_moe_scalar, each slot's
+//              partial its own row's)
 //   --ref DIR  every binary also bitwise the same-named binary in DIR (another build's kernel directory: a build
 //              change against main's); with --time each binary's MoE block timed against DIR's on the random routes
 //              (their union of experts well past the L2 at every row count) and on every row's same experts: a list of
@@ -129,7 +130,7 @@ std::vector<uint32_t> routes(const qk::Q4Shapes& sh, uint32_t rows, bool same, u
 struct Form {
   std::string name;
   unsigned M;
-  bool tp, tbl, rows;   // rows: the several-request list (_PLR, its grids' y x kRowsMoeChunks)
+  bool tp, tbl, rows;   // rows: the rows form (_PLR, or a wide_moe_scalar set's _PL: its grids' y x kRowsMoeChunks)
 };
 
 // One binary's launches of a MoE block, bound to its buffers.
@@ -253,7 +254,7 @@ int main(int argc, char** argv) {
     for (bool tp : {false, true})
       for (bool tbl : {false, true})
         forms.push_back({tp ? qk::tp_wide_moe_variant(M, tbl, false, sh) : qk::wide_moe_variant(M, tbl, false, sh), M,
-                         tp, tbl, false});
+                         tp, tbl, qk::wide_moe_scalar(sh)});
   for (bool tbl : {false, true}) forms.push_back({qk::rows_moe_variant(16, tbl, sh), 16, false, tbl, true});
 
   const Weights one(d, sh, sh.inter, 900), half(d, sh, qk::tp_inter(sh), 950);
@@ -271,12 +272,12 @@ int main(int argc, char** argv) {
       for (bool tbl : {false, true}) {
         const Weights& W = tp ? half : one;
         const Form wide{tp ? qk::tp_wide_moe_variant(16, tbl, false, sh) : qk::wide_moe_variant(16, tbl, false, sh), 16, tp,
-                        tbl, false};
+                        tbl, qk::wide_moe_scalar(sh)};
         const Out w = run(d, dir, wide, sh, W, rb, xb);
         std::string bad;
         for (unsigned M : {5u, 6u, 7u, 8u}) {
           const Form f{tp ? qk::tp_wide_moe_variant(M, tbl, false, sh) : qk::wide_moe_variant(M, tbl, false, sh), M, tp, tbl,
-                       false};
+                       qk::wide_moe_scalar(sh)};
           const Out o = run(d, dir, f, sh, W, rb, xb);
           if (!written(o) || !rows_match(o, w)) bad += " " + f.name;
         }

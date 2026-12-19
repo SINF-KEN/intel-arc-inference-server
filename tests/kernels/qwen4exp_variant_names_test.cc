@@ -19,10 +19,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <fstream>
 #include <map>
 #include <set>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -118,12 +116,17 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   return b;
 }
 
+constexpr char kQ4dConfig[] = {
+#embed "../../tools/quantize/qwen4exp/shapes/q4d.config.json" suffix(, 0)
+};
+constexpr char kQ4mConfig[] = {
+#embed "../../tools/quantize/qwen4exp/shapes/q4m.config.json" suffix(, 0)
+};
+
 model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
-  std::ifstream f(std::string(B70_SOURCE_DIR) + "/tools/quantize/qwen4exp/shapes/" + sh.name + ".config.json");
-  std::stringstream ss;
-  ss << f.rdbuf();
-  CHECK(!ss.str().empty());
-  return model::qwen4exp_desc(common::json::parse(ss.str()), model::Q4Forms{});
+  const std::string name = sh.name;
+  CHECK(name == "q4d" || name == "q4m");
+  return model::qwen4exp_desc(common::json::parse(name == "q4d" ? kQ4dConfig : kQ4mConfig), model::Q4Forms{});
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
@@ -147,7 +150,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
         add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
     }
-  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh));
+  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1 || kq::moe_union_one_row(sh), true, sh));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
     std::vector<unsigned> rows{kq::kWideRows};
     if (kq::is_set(sh, kq::kQwen4Moe))

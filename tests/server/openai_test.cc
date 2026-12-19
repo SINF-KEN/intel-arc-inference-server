@@ -60,8 +60,32 @@ void reasoning_budget_fields() {
   }
 }
 
+// The `thinking` object of other OpenAI-shaped APIs: "disabled" turns thinking off, "enabled" on, budget_tokens is
+// the budget; chat_template_kwargs.enable_thinking and the budget fields above win over it.
+void thinking_object() {
+  const auto parse = [](nlohmann::json thinking, nlohmann::json extra = nlohmann::json::object()) {
+    nlohmann::json b = chat_request();
+    b["thinking"] = std::move(thinking);
+    b.update(extra);
+    return server::parse_request(b.dump(), true);
+  };
+  CHECK(!parse({{"type", "disabled"}}).enable_thinking);
+  CHECK(parse({{"type", "enabled"}}).enable_thinking);
+  CHECK(!parse({{"type", "enabled"}}).reasoning_budget.has_value());
+  const server::Request r = parse({{"type", "enabled"}, {"budget_tokens", 64}});
+  CHECK(r.enable_thinking);
+  CHECK_EQ(*r.reasoning_budget, int64_t(64));
+  CHECK(parse({{"type", "disabled"}}, {{"chat_template_kwargs", {{"enable_thinking", true}}}}).enable_thinking);
+  CHECK_EQ(*parse({{"type", "enabled"}, {"budget_tokens", 64}}, {{"thinking_token_budget", 9}}).reasoning_budget,
+           int64_t(9));
+  nlohmann::json b = chat_request();
+  b["thinking"] = {{"type", "enabled"}, {"budget_tokens", -1}};
+  CHECK(rejects(b.dump(), true));
+}
+
 int main() {
   reasoning_budget_fields();
+  thinking_object();
   nlohmann::json body = chat_request();
   body["max_tokens"] = 5;
   body["stop"] = nlohmann::json::array({"\n"});

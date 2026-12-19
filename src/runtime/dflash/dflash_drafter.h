@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -67,7 +68,7 @@ class DFlashDrafter final : public TapDrafter {
   // blocks packed into the block's rows (draft_rows_with), and with the scratch at four blocks (`seqs` > 1, seqs_rows)
   // the list of four blocks too. Once.
   void attach_rows(l0::Context& ctx, const DFlashTarget& target, const std::vector<const l0::Mem*>& controls);
-  const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
+  const DFlashDraftOut& draft_with(std::function_ref<void(l0::CmdList&)> replay, uint32_t k, float temperature,
                                    uint64_t seed) override;
   // the draft split over two cards (`--parallel tp`): the drafter built on `layers`' card (its weights, ring,
   // taps and projection there), the selector's codebooks and projection moved to `head`'s card; the layers' list over
@@ -82,8 +83,8 @@ class DFlashDrafter final : public TapDrafter {
                     uint32_t max_len, std::array<const loader::DeviceWeight*, 2> halves);
   // the split draft: `layers` submits the layers' list on its card, then `head` the head's list on the other, which
   // waits on the device for the layers' rows - so `layers` returns at once and `head` waits for both lists
-  const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& layers,
-                                   const std::function<void(l0::CmdList&)>& head, uint32_t k, float temperature,
+  const DFlashDraftOut& draft_with(std::function_ref<void(l0::CmdList&)> layers,
+                                   std::function_ref<void(l0::CmdList&)> head, uint32_t k, float temperature,
                                    uint64_t seed) override;
   bool split() const override { return head_ != nullptr; }
   // after attach_split, beside several requests (add_turn_sessions): the batched draft's two lists - its layers' over
@@ -99,11 +100,11 @@ class DFlashDrafter final : public TapDrafter {
 
   // the batched draft and the row steps (runtime/tap_drafter.h): the lists over DFlashBuffers' tables.
   void draft_rows(Engine& e, const std::vector<DraftRun>& runs) override;
-  void draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
-                       const std::function<void(l0::CmdList&)>& replay) override;
-  void draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
-                       const std::function<void(l0::CmdList&)>& layers,
-                       const std::function<void(l0::CmdList&)>& head) override;
+  void draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
+                       std::function_ref<void(l0::CmdList&)> replay) override;
+  void draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
+                       std::function_ref<void(l0::CmdList&)> layers,
+                       std::function_ref<void(l0::CmdList&)> head) override;
   // beside several slots, the scratch's rows (the wide lists: rows projection at add_sessions, the draft at attach)
   // the eight-block list: when both session groups' runs need their four-block list (past 8 rows each), one pass of
   // 64 rows takes the place of two of 32
@@ -152,7 +153,7 @@ class DFlashDrafter final : public TapDrafter {
  private:
   // the batched draft's row table (DFlashBuffers::seqs) for `runs`; true where it takes the kSeqsRows list
   // `eight`: the eight-block list's table (every session's block, kSeqsRowsWide rows)
-  bool rows_table(uint32_t z0, const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
+  bool rows_table(uint32_t z0, const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
                   bool eight = false);
   void check_rows(const std::vector<DraftRun>& runs);   // each run drafted its k
   loader::DFlashWeights w_;

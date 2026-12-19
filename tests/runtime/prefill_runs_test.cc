@@ -22,6 +22,11 @@
 // One engine of 4 sequences built with the vision tower (LoadedModel::mrope), 2,048-row chunks:
 //   B6  a call whose second run ends inside an image's last 4-token group is refused before any run takes pages: the
 //       pool's free pages and slot 0's position are what they were.
+//   B7  two requests with different images (slot 0 media_prompt.h's two images, shift -56; slot 1 a 4 x 16 grid at
+//       100, shift -48) in one pass: each slot's record bitwise its alone prefill (the _RUNS4 writers read each run's
+//       positions); then a verify of 2 drafts each in one row step (verify_rows: the _ROWS forms, each row at its own
+//       slot's shift) - every row's logits and argmax bitwise the slot's row step alone and its own verify(2) from the
+//       prompt again (the verify list's attention prep, not the row build).
 // Without a proposer every pass's launches are step_pass_launches' (and the ending runs' head norms).
 #include <algorithm>
 #include <array>
@@ -43,6 +48,7 @@
 #include "loader/dflash_repack.h"
 #include "loader/loader.h"
 #include "loader/snapshot.h"
+#include "media_prompt.h"
 #include "model/qwen35.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_drafter.h"
@@ -408,6 +414,86 @@ bool b6(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
   e.reset();
   return ok;
 }
+bool b7(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
+  Engine& e = *r.e;
+  const uint32_t hidden = e.model().desc->hidden;
+  const media_prompt::Prompt a = media_prompt::two_images(cut(prompts[1], 0, 200), hidden);
+  // slot 1: a 4 x 16 grid over tokens 100..163 of 300, the text after it at 116 + i
+  std::vector<uint32_t> b = cut(prompts[2], 0, 300);
+  auto m = std::make_shared<runtime::PromptMedia>();
+  for (uint32_t t = 0; t < 164; ++t) {
+    m->pos.push_back(t < 100 ? std::array<uint32_t, 3>{t, t, t}
+                             : std::array<uint32_t, 3>{100, 100 + (t - 100) / 16, 100 + (t - 100) % 16});
+    if (t >= 100) b[t] = media_prompt::kPad;
+  }
+  m->shift = 116 - 164;
+  m->rows.push_back({100, std::make_shared<const std::vector<uint16_t>>(media_prompt::random_rows(64, hidden, 777))});
+  const std::shared_ptr<const runtime::PromptMedia> media[2] = {a.media, m};
+  const std::vector<uint32_t>* ids[2] = {&a.ids, &b};
+  for (uint32_t q = 0; q < 2; ++q) {
+    e.select(q);
+    e.set_media(media[q]);
+  }
+  const Rig::Record alone0 = r.alone(0, {a.ids}), alone1 = r.alone(1, {b});
+  for (uint32_t q = 0; q < 2; ++q) {
+    e.select(q);
+    e.reset();
+  }
+  const std::vector<Rig::Record> got = pass(r, {{0, ids[0]}, {1, ids[1]}}, {true, true});
+  bool ok = true;
+  for (uint32_t q = 0; q < 2; ++q) {
+    const bool same = got[q] == (q ? alone1 : alone0);
+    std::printf("B7 two requests with different images in one pass, slot %u: %s\n", q,
+                same ? "bitwise its alone prefill (PASS)" : "DIFFERS - FAIL");
+    if (!same) {
+      print("alone", q ? alone1 : alone0);
+      print("batched", got[q]);
+    }
+    ok &= same;
+  }
+  // each slot's verify of 2 drafts (its pending id twice: any ids, the bits are compared) in a row step of its own,
+  // then both in one step (pool_test's S3 with images); then each slot's own verify(2) from its prompt again
+  constexpr uint32_t k = 2;
+  std::vector<float> single(2 * (k + 1) * V), rows(2 * (k + 1) * V), own((k + 1) * V);
+  std::vector<uint32_t> single_ids;
+  for (uint32_t q = 0; q < 2; ++q) {
+    runtime::Control* c = e.slot_view(q).control;
+    for (uint32_t i = 1; i <= k; ++i) c->cur_token[i] = c->cur_token[0];
+    e.select(q);
+    e.verify_rows({{q, k}});
+    r.imm.copy(single.data() + q * (k + 1) * V, e.rows_logits_device(), (k + 1) * V * 4);
+    single_ids.insert(single_ids.end(), e.rows_ids(), e.rows_ids() + k + 1);
+  }
+  e.verify_rows({{0, k}, {1, k}});
+  r.imm.copy(rows.data(), e.rows_logits_device(), rows.size() * 4);
+  const std::vector<uint32_t> rows_ids(e.rows_ids(), e.rows_ids() + 2 * (k + 1));
+  const auto bits = [&](const float* x, const float* y) {   // one row's logits below vocab_used, bit for bit
+    return std::memcmp(x, y, size_t(r.VU) * 4) == 0;
+  };
+  for (uint32_t q = 0; q < 2; ++q) {
+    r.alone(q, {*ids[q]});   // the prompt again: the verify below starts where the row steps did
+    runtime::Control* c = e.slot_view(q).control;
+    for (uint32_t i = 1; i <= k; ++i) c->cur_token[i] = c->cur_token[0];
+    e.verify(k);
+    r.imm.copy(own.data(), e.verify_logits_device(), own.size() * 4);
+    bool alone = true, list = true;
+    for (uint32_t row = 0; row <= k; ++row) {
+      const size_t i = size_t(q) * (k + 1) + row, at = i * V;
+      alone &= bits(rows.data() + at, single.data() + at) && rows_ids[i] == single_ids[i];
+      list &= bits(rows.data() + at, own.data() + size_t(row) * V) && rows_ids[i] == e.verify_ids()[row];
+    }
+    std::printf("B7 slot %u's verify of %u drafts in one row step beside the other: %s its row step alone, %s its own "
+                "verify list - %s\n", q, k, alone ? "bitwise" : "NOT bitwise", list ? "bitwise" : "NOT bitwise",
+                alone && list ? "PASS" : "FAIL");
+    ok &= alone && list;
+  }
+  for (uint32_t q = 0; q < 2; ++q) {
+    e.select(q);
+    e.set_media(nullptr);
+    e.reset();
+  }
+  return ok;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -461,6 +547,7 @@ int main(int argc, char** argv) {
   {
     Rig r(ctx, o, 2048, /*tower=*/true);
     ok &= b6(r, prompts);
+    if (r.e->mtp()) ok &= b7(r, prompts);
   }
   std::printf("prefill_runs_test: %s\n", ok ? "PASS" : "FAIL");
   return spec_judge::exit_code(ok, "prefill_runs_test");

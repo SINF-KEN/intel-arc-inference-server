@@ -19,8 +19,8 @@ class SideThread {
     go_.notify_one();
     t_.join();
   }
-  SideThread(const SideThread&) = delete;
-  SideThread& operator=(const SideThread&) = delete;
+  SideThread(const SideThread&) = delete("runs its own threads; pass it by reference");
+  SideThread& operator=(const SideThread&) = delete("runs its own threads; pass it by reference");
 
   // `f` runs on the side thread; join() waits for it and rethrows what it threw.
   void start(std::function<void()> f) {

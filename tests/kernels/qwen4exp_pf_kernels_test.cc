@@ -39,6 +39,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,7 @@
 #include "kernels/qwen4exp_kernels.h"
 #include "kernels/qwen4exp_pf_ref.h"
 #include "kernels/qwen4exp_ref.h"
+#include "kernels/rotq_ref.h"
 #include "kernels/slab_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -1442,10 +1444,172 @@ int bench_hc(Dev& dv) {
   return 0;
 }
 
+// --fp32-fin [--time] (alone): the hyper-connection fin's fp32-operand forms (runtime/prefill/fp32_operands.h) in each
+// of its three binaries - pf_gemm_i8 HC8_FIN (the resident int8 up slab), pf_gemm HC_FIN (the bf16 slab; the NA form
+// where the model folds the norm into the load) and q4_hc_up_fin (up to kPfSmallMaxRows rows) - against the form
+// without them, the same random inputs: x's bf16 rows bitwise the plain form's in _F32 and _F32_Q64, the fp32 rows
+// equal in both and each rounding to x's word, and _F32_Q64's int8 rows and scales tests/kernels/rotq_ref.h's
+// quant_g64 of the fp32 row (pf_moe_i8_quant's layout), every row the binary writes. Spill 0. `--time`: the fin +
+// pf_moe_i8_quant over x (main's experts' operand) against _F32_Q64 alone, and the fin + pf_quant_had over x (the
+// mixer's) against _F32 + pf_quant_had _F32 over its fp32 rows - interleaved, medians.
+uint32_t spill_of(Dev& dv, const std::string& v, const char* entry) {
+  ze_kernel_properties_t pr{};
+  pr.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+  zeKernelGetProperties(dv.kc(v, entry).handle(), &pr);
+  return pr.spillMemSize;
+}
+int fp32_fin(Dev& dv, bool timing) {
+  constexpr uint32_t R = 20;
+  for (const kq::Q4Shapes* sh : {&kq::kQwen4Moe, &kq::kFlashNext}) {
+    const uint32_t D = sh->hidden, HN = sh->hc_n(), LOW = sh->hc_low, G = D / 64, Kq = (D + 1023) / 1024 * 1024;
+    std::vector<uint16_t> sigt(65536);
+    for (uint32_t i = 0; i < 65536; ++i) sigt[i] = rne(1.0f / (1.0f + std::exp(-f32(uint16_t(i)))));
+    const l0::Mem sig = dv.up(sigt);
+    // forms: 0 pf_gemm_i8 HC8_FIN, 1 pf_gemm HC_FIN (_R), 2 its NA form, 3 q4_hc_up_fin, 4 the int8 form with the norm
+    // in its load (H in xn's place, the rstd and the norm weights after)
+    for (uint32_t form = 0; form < 5; ++form) {
+      if ((form == 2 || form == 4) && !kq::pf_hc_norm_load(*sh)) continue;
+      const bool i8 = form == 0 || form == 4;
+      const uint32_t M = form == 3 ? 1000u : 4096u, Mp = (M + 255) / 256 * 256;
+      dv.set_ctl(0, M);
+      const uint32_t K = i8 ? LOW : 2 * LOW;
+      const l0::Mem a = i8 ? dv.up(rf32(size_t(Mp) * K / 4, -1e30f, 1e30f, 1001))   // int8 words, any bits
+                                  : dv.up(rbf16(size_t(Mp) * K, -1.f, 1.f, 1002));
+      std::vector<uint8_t> w8(size_t(K) * HN);
+      Rng rw(1003);
+      for (uint8_t& e : w8) e = uint8_t(rw.u32());
+      const l0::Mem w = i8 ? dv.up(w8) : dv.up(rbf16(size_t(K) * HN, -0.05f, 0.05f, 1004));
+      const l0::Mem ws = dv.up(rf32(HN, 0.001f, 0.003f, 1005)), xs = dv.up(rf32(Mp, 0.01f, 0.02f, 1006));
+      const l0::Mem xn = dv.up(rbf16(size_t(Mp) * HN, -2.f, 2.f, 1007)), rs = dv.up(rf32(size_t(Mp) * 4, 0.5f, 1.5f, 1008));
+      const l0::Mem nw = dv.up(rf32(HN, 0.5f, 1.5f, 1009)), sums = dv.up(rf32(size_t(Mp) * HN, -4.f, 4.f, 1010));
+      l0::Mem x = dv.zeros(size_t(Mp) * D * 2), xf = dv.zeros(size_t(Mp) * D * 4), gq = dv.zeros(size_t(Mp) * D),
+              gs = dv.zeros(size_t(Mp) * G * 4);
+      std::string v, entry;
+      if (i8) v = kq::pf_hcfin_i8_variant(D), entry = "pf_gemm_i8";
+      if (form == 1) v = kq::pf_hcfin_variant(true, *sh), entry = "pf_gemm";
+      if (form == 2) v = kq::pf_hc_na_variant(true, *sh), entry = "pf_gemm";
+      if (form == 3) v = kq::pf_hc_up_gemm_variant(kC, *sh), entry = "q4_hc_up_fin";
+      // the argument values live in pv / uv (reserved: no reallocation) until the launch has copied them
+      const auto fin = [&](const std::string& sfx) {
+        std::vector<const void*> pv;
+        std::vector<uint64_t> uv;
+        std::vector<KernelArg> g;
+        pv.reserve(24);
+        uv.reserve(24);
+        const auto P = [&](const void* p) {
+          pv.push_back(p);
+          g.push_back(KernelArg{&pv.back(), sizeof(const void*)});
+        };
+        const auto U = [&](uint32_t u) {
+          uv.push_back(u);
+          g.push_back(KernelArg{&uv.back(), 4});
+        };
+        const auto Z = [&] {
+          uv.push_back(0);
+          g.push_back(KernelArg{&uv.back(), 8});
+        };
+        if (i8) {
+          for (const void* p : {a.ptr(), xs.ptr(), w.ptr(), ws.ptr(), x.ptr()}) P(p);
+          for (uint32_t u : {Mp, K, HN, K / 2, HN, D}) U(u);
+          for (const void* p : {xn.ptr(), sig.ptr(), form == 4 ? rs.ptr() : xn.ptr(), form == 4 ? nw.ptr() : nullptr})
+            P(p);
+        } else if (form == 3) {
+          for (const void* p : {dv.ctrl.ptr(), sums.ptr(), xn.ptr(), x.ptr()}) P(p);
+        } else {
+          for (const void* p : {a.ptr(), w.ptr(), x.ptr()}) P(p);
+          for (uint32_t u : {Mp, K, HN, K, HN, D}) U(u);
+          Z();
+          Z();
+          Z();
+          P(xn.ptr());
+          P(sig.ptr());
+          if (form == 2) {
+            P(rs.ptr());
+            P(nw.ptr());
+          }
+        }
+        if (!sfx.empty()) P(xf.ptr());
+        if (sfx == "_F32_Q64") {
+          P(gq.ptr());
+          P(gs.ptr());
+        }
+        l0::Kernel& k = dv.kc(v + sfx, entry.c_str());
+        if (form == 3)
+          dv.cx.launch(k, D / 64, M, 1, std::span<const KernelArg>(g));
+        else
+          dv.cx.launch(k, Mp / kernels::kPfGemmHcFinM, HN / 256, 1, std::span<const KernelArg>(g));
+      };
+      const uint32_t rows = form == 3 ? M : Mp;   // the rows the binary writes
+      fin("");
+      dv.cx.wait();
+      const std::vector<uint16_t> x0 = dv.rd<uint16_t>(x, size_t(rows) * D);
+      fin("_F32");
+      dv.cx.wait();
+      const std::vector<uint16_t> x1 = dv.rd<uint16_t>(x, size_t(rows) * D);
+      const std::vector<float> f1 = dv.rd<float>(xf, size_t(rows) * D);
+      dv.imm.fill(xf.ptr(), 0u, xf.size());
+      fin("_F32_Q64");
+      dv.cx.wait();
+      const std::vector<uint16_t> x2 = dv.rd<uint16_t>(x, size_t(rows) * D);
+      const std::vector<float> f2 = dv.rd<float>(xf, size_t(rows) * D);
+      const std::vector<int8_t> q2 = dv.rd<int8_t>(gq, size_t(rows) * D);
+      const std::vector<float> s2 = dv.rd<float>(gs, size_t(rows) * G);
+      size_t bad_r = 0, bad_q = 0, bad_s = 0, finite = 0;
+      std::vector<int8_t> q(D);
+      std::vector<float> sc(G), row(D);
+      for (uint32_t m = 0; m < rows; ++m) {
+        for (uint32_t c = 0; c < D; ++c) {
+          const size_t i = size_t(m) * D + c;
+          bad_r += rne(f1[i]) != x0[i];
+          finite += std::isfinite(f1[i]);
+          row[c] = f2[i];
+        }
+        rotq_ref::quant_g64(row, q.data(), sc.data());
+        for (uint32_t c = 0; c < D; ++c) bad_q += q[c] != q2[size_t(m) * D + c];
+        for (uint32_t g = 0; g < G; ++g) bad_s += std::memcmp(&sc[g], &s2[size_t(m) * G + g], 4) != 0;
+      }
+      const uint32_t sp1 = spill_of(dv, v + "_F32", entry.c_str()), sp2 = spill_of(dv, v + "_F32_Q64", entry.c_str());
+      std::printf("fp32-fin %s %s%s M %u: x %s / %s, xf equal %s, rne(xf) != x %zu, finite %zu of %zu, int8 %zu / scales "
+                  "%zu differ from quant_g64; spill _F32 %u _F32_Q64 %u B\n",
+                  sh->name, (v + "/" + entry).c_str(), form == 4 ? " (norm in the load)" : "", rows, x1 == x0 ? "equal" : "DIFFER", x2 == x0 ? "equal" : "DIFFER",
+                  f1 == f2 ? "yes" : "NO", bad_r, finite, f1.size(), bad_q, bad_s, sp1, sp2);
+      CHECK(x1 == x0 && x2 == x0 && f1 == f2);
+      CHECK_EQ(bad_r + bad_q + bad_s, size_t(0));
+      CHECK_EQ(sp1 + sp2, 0u);
+      if (!timing || form == 2 || form == 3) continue;
+      // the experts' operand: main's fin + pf_moe_i8_quant over x against the fin's _F32_Q64; the mixer's: main's fin
+      // + pf_quant_had over x against _F32 + pf_quant_had _F32 over xf
+      const std::string mq = "pf_moe_i8gu_K" + std::to_string(D) + "_N" + std::to_string(2 * (sh == &kq::kFlashNext ? 640 : 512));
+      const l0::Mem sg = dv.up(std::vector<float>(Kq, 1.0f)), hq = dv.zeros(size_t(Mp) * Kq), hs = dv.zeros(size_t(Mp) * G * 4);
+      const auto moe_q = [&] {
+        dv.cx.launch(dv.kc(mq, "pf_moe_i8_quant"), (Mp + 3) / 4, 1, 1,
+                     {PtrArg(x.ptr()), PtrArg(hq.ptr()), PtrArg(hs.ptr()), arg_val(Mp)});
+      };
+      const auto had = [&](bool f32) {
+        dv.cx.launch(dv.kc(kernels::fp32_form(kernels::pf_quant_had_variant(D), f32), "pf_quant_had"), Mp, 1, 1,
+                     {PtrArg(f32 ? xf.ptr() : x.ptr()), PtrArg(sg.ptr()), PtrArg(hq.ptr()), PtrArg(hs.ptr()), arg_val(D)});
+      };
+      std::vector<double> e0, e1, m0, m1;
+      for (int p = 0; p < 15; ++p) {
+        e0.push_back(bench_us(dv, R, [&] { fin(""); moe_q(); }));
+        e1.push_back(bench_us(dv, R, [&] { fin("_F32_Q64"); }));
+        m0.push_back(bench_us(dv, R, [&] { fin(""); had(false); }));
+        m1.push_back(bench_us(dv, R, [&] { fin("_F32"); had(true); }));
+      }
+      for (auto* t : {&e0, &e1, &m0, &m1}) std::sort(t->begin(), t->end());
+      std::printf("fp32-fin time %s %s %u rows: experts' x fin + pf_moe_i8_quant %.1f -> _F32_Q64 %.1f us (x%.3f); "
+                  "mixer's x fin + pf_quant_had %.1f -> _F32 + _F32 quant %.1f us (x%.3f)\n",
+                  sh->name, v.c_str(), Mp, e0[7], e1[7], e1[7] / e0[7], m0[7], m1[7], m1[7] / m0[7]);
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   Dev dv;
+  if (argc > 1 && std::string(argv[1]) == "--fp32-fin") return fp32_fin(dv, argc > 2 && std::string(argv[2]) == "--time");
   if (argc > 1 && std::string(argv[1]) == "--bench-hc") return bench_hc(dv);
   if (argc > 1 && std::string(argv[1]) == "--bench-hc-down") return bench_hc_down(dv);
   if (argc > 1 && std::string(argv[1]) == "--bench-hc-seq") return bench_hc_seq(dv);

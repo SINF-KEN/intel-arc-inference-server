@@ -49,7 +49,7 @@ struct Card : StateMockEngine {
     ++steps;
     return StateMockEngine::step(s);
   }
-  // The sampler re-arms per request, as EngineAdapter's does (seed_rng after prefill / ingest).
+  // The sampler re-arms per request, as EngineAdapter's does (seed_key after prefill / ingest).
   void prefill(const std::vector<uint32_t>& ids) override {
     if (prefill_us_per_id != 0)
       std::this_thread::sleep_for(std::chrono::microseconds(int64_t(prefill_us_per_id.load()) * int64_t(ids.size())));

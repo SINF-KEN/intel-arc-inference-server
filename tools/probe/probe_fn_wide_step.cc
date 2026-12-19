@@ -60,7 +60,6 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
     };
     std::vector<double> plain, ver2, ver, ver16;
     std::vector<std::vector<double>> ver8(rq::kDfRows - rq::kVerifyRows);   // the 8-row lists at M = 5..8
-    double distinct16 = 0, host16 = 0, distinct4 = 0, host4 = 0;
     std::printf("%s depth %u:\n", mode, D);
     for (const uint32_t C : widths) {
       const uint32_t p0 = e.pos();
@@ -85,38 +84,20 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
         t = Clock::now();
         e.verify(rq::kMaxDraft);
         ver.push_back(since(t));
-        if constexpr (requires { e.read_verify_misses(); }) {
-          if (profile) {
-            const auto m = e.read_verify_misses();
-            distinct4 += m.first;
-            host4 += m.second;
-          }
-        }
         e.commit(0, e.verify_ids()[0]);
-        if constexpr (requires { e.max_wide_k(); }) {
-          if (e.max_wide_k() > 0) {
-            for (uint32_t i = 0; i < rq::kWideK; ++i) e.set_draft_input(i, text[at + i]);
-            t = Clock::now();
-            e.verify(rq::kWideK);
-            ver16.push_back(since(t));
-            if constexpr (requires { e.read_verify_misses(); }) {
-              if (profile) {
-                const auto m = e.read_verify_misses();
-                distinct16 += m.first;
-                host16 += m.second;
-              }
-            }
-            e.commit(0, e.verify_ids()[0]);
-          }
+        if (e.max_wide_k() > 0) {
+          for (uint32_t i = 0; i < rq::kWideK; ++i) e.set_draft_input(i, text[at + i]);
+          t = Clock::now();
+          e.verify(rq::kWideK);
+          ver16.push_back(since(t));
+          e.commit(0, e.verify_ids()[0]);
         }
-        if constexpr (requires { e.eight_built(); }) {
-          for (uint32_t M = rq::kVerifyRows + 1; e.eight_built() && M <= rq::kDfRows; ++M) {
-            for (uint32_t i = 0; i + 1 < M; ++i) e.set_draft_input(i, text[at + i]);
-            t = Clock::now();
-            e.verify(M - 1);
-            ver8[M - rq::kVerifyRows - 1].push_back(since(t));
-            e.commit(0, e.verify_ids()[0]);
-          }
+        for (uint32_t M = rq::kVerifyRows + 1; e.eight_built() && M <= rq::kDfRows; ++M) {
+          for (uint32_t i = 0; i + 1 < M; ++i) e.set_draft_input(i, text[at + i]);
+          t = Clock::now();
+          e.verify(M - 1);
+          ver8[M - rq::kVerifyRows - 1].push_back(since(t));
+          e.commit(0, e.verify_ids()[0]);
         }
       }
       std::printf("  C %2u at pos %u: 1 chunk %.2f ms, %u ids %.1f ms = %.2f ms a chunk (slope %.2f ms a chunk)\n", C,
@@ -131,43 +112,33 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
         std::printf("  %u-row verify (an 8-row list) %.2f ms (x%.2f), median of %zu\n", rq::kVerifyRows + 1 + i,
                     median(ver8[i]), median(ver8[i]) / median(plain), ver8[i].size());
     if (!ver16.empty())
-      std::printf("  16-row verify %.2f ms (x%.2f), median of %zu; %.1f distinct experts a layer, %.1f of them in host "
-                  "memory (profile only)\n", median(ver16), median(ver16) / median(plain), ver16.size(),
-                  distinct16 / ver16.size() / e.model().desc.layers, host16 / ver16.size() / e.model().desc.layers);
-    if (profile && !ver16.empty())
-      std::printf("  4-row verify: %.1f distinct experts a layer, %.1f of them in host memory\n",
-                  distinct4 / ver.size() / e.model().desc.layers, host4 / ver.size() / e.model().desc.layers);
-    if constexpr (requires { e.profile_wide(1u); }) {
-      for (const uint32_t PM : {rq::kWideRows, rq::kDfRows, rq::kVerifyRows}) {
-        if (!profile || e.max_wide_k() == 0) break;
-        if constexpr (requires { e.eight_built(); }) {
-          if (PM == rq::kDfRows && !e.eight_built()) continue;
-        } else if (PM == rq::kDfRows) {
+      std::printf("  16-row verify %.2f ms (x%.2f), median of %zu\n", median(ver16), median(ver16) / median(plain),
+                  ver16.size());
+    for (const uint32_t PM : {rq::kWideRows, rq::kDfRows, rq::kVerifyRows}) {
+      if (!profile || e.max_wide_k() == 0) break;
+      if (PM == rq::kDfRows && !e.eight_built()) continue;
+      std::map<std::string, std::pair<double, int>> by;   // "d<dev> <entry>" -> us, launches
+      double total = 0;
+      for (const auto& [label, us] : e.profile_wide(4, PM)) {
+        if (label == "host wall ms") {
+          std::printf("  %u-row list: %.2f ms wall\n", PM, us / 1000);
           continue;
         }
-        std::map<std::string, std::pair<double, int>> by;   // "d<dev> <entry>" -> us, launches
-        double total = 0;
-        for (const auto& [label, us] : e.profile_wide(4, PM)) {
-          if (label == "host wall ms") {
-            std::printf("  %u-row list: %.2f ms wall\n", PM, us / 1000);
-            continue;
-          }
-          if (label.ends_with(" span")) continue;
-          std::istringstream in(label);
-          std::string dev, where, entry;
-          in >> dev >> where >> entry;
-          auto& b = by[dev + " " + entry];
-          b.first += us;
-          ++b.second;
-          total += us;
-        }
-        std::vector<std::pair<double, std::string>> rows;
-        for (const auto& [k, v] : by) rows.emplace_back(v.first, k + " x" + std::to_string(v.second));
-        std::sort(rows.rbegin(), rows.rend());
-        std::printf("  %u-row list on the devices: %.2f ms of launches (sum), by kernel:\n", PM,
-                    total / 1000);
-        for (size_t i = 0; i < rows.size() && i < 14; ++i) std::printf("    %8.3f ms  %s\n", rows[i].first / 1000, rows[i].second.c_str());
+        if (label.ends_with(" span")) continue;
+        std::istringstream in(label);
+        std::string dev, where, entry;
+        in >> dev >> where >> entry;
+        auto& b = by[dev + " " + entry];
+        b.first += us;
+        ++b.second;
+        total += us;
       }
+      std::vector<std::pair<double, std::string>> rows;
+      for (const auto& [k, v] : by) rows.emplace_back(v.first, k + " x" + std::to_string(v.second));
+      std::sort(rows.rbegin(), rows.rend());
+      std::printf("  %u-row list on the devices: %.2f ms of launches (sum), by kernel:\n", PM,
+                  total / 1000);
+      for (size_t i = 0; i < rows.size() && i < 14; ++i) std::printf("    %8.3f ms  %s\n", rows[i].first / 1000, rows[i].second.c_str());
     }
     std::fflush(stdout);
   }

@@ -88,8 +88,14 @@ struct BatchEngineIface {
     // The request's sampling: a chunk that ends the prompt draws the first generated id from the prompt's last
     // logits row with it (EngineAdapter::sample_first), as the serial server does. Null: the argmax.
     const Sampling* sampling = nullptr;
+    // A snapshot point inside the chunk (0: none; only where pass_snaps()): the prompt's grid point, its state copied
+    // during the call (the tail after it needs no call of its own); save_state reads it between snap_view(slot, true)
+    // and snap_view(slot, false).
+    uint32_t snap = 0;
   };
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
+  virtual bool pass_snaps() { return false; }
+  virtual void snap_view(uint32_t /*slot*/, bool /*on*/) {}
   // An engine that runs one call's chunks as ONE prompt pass (runtime::Engine::prefill_runs: the linears once over
   // every chunk's rows): the rows a pass carries, and the passes one call runs. 0 (the default): no pass - the
   // scheduler's Interleave, one chunk of the oldest prefilling request a call. With a pass the scheduler shares a
@@ -141,8 +147,8 @@ struct BatchEngineIface {
   // (distinct slots, each with an id pending): row r drafts up to rows[r].k ids (<= spec_k(); 0 = a plain step; the
   // engine may draft fewer near max_len) from ITS SLOT'S proposer state alone - a DFlash drafter's ring per slot,
   // which no other slot's row reads or writes - verifies them, and keeps the longest acceptable prefix (greedy: the
-  // target's argmax; sampled: the lossless rule with the row's own *rng, so a seeded request draws the same ids
-  // whatever shares the step). It returns per row the pending id then the kept drafts (1 .. k + 1 ids); pos(slot)
+  // target's argmax; sampled: the target's own draws keyed by the request at the rows' positions (server::Noise), so
+  // a seeded request draws the same ids whatever shares the step and whatever was drafted). It returns per row the pending id then the kept drafts (1 .. k + 1 ids); pos(slot)
   // counts them all and the next id is pending. truncate_to(slot, pos) keeps fewer of the slot's last run (an EOS,
   // a stop or max_tokens inside it): the slot is then exactly what that many plain steps leave - EngineIface's
   // truncate_to, per slot. The slot's snapshots (save_state) carry its ring, keyed by drafter_key().
@@ -264,6 +270,7 @@ struct BatchEngineIface {
   // state blob of state_bytes(), KV in save_kv's layout, kv_bytes(n) for n positions.
   // Defaults throw, so an engine without them runs with the prefix cache off only.
   virtual uint32_t block() { return 2048; }
+  virtual uint32_t restore_grid() { return 1; }   // EngineIface::restore_grid's twin
   virtual size_t state_bytes() { return unsupported<size_t>(); }
   virtual size_t kv_bytes(uint32_t) { return unsupported<size_t>(); }
   // the KV cache's form (0 = bf16, 1 = int8), which keys the prefix cache so a

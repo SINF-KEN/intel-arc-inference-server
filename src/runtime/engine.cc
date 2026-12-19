@@ -621,7 +621,7 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
 }
 
 void Engine::draft_rows(const std::vector<Run>& runs,
-                        const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick) {
+                        std::optional<std::function_ref<uint32_t(size_t, uint32_t, uint32_t)>> pick) {
   require_mtp("draft_rows");
   const uint32_t M = static_cast<uint32_t>(runs.size());
   if (M < 2 || M - 2 >= draft_rows_steps_.size())
@@ -664,7 +664,7 @@ void Engine::draft_rows(const std::vector<Run>& runs,
       Seq& s = seqs_[runs[m].slot];
       uint32_t d = hc->out_token[m];
       if (pick) {
-        d = pick(m, i, d);
+        d = (*pick)(m, i, d);
         if (d >= Qwen35::kVocab)
           throw std::runtime_error("runtime::Engine::draft_rows: picked id " + std::to_string(d) +
                                    " is outside the vocabulary");
@@ -894,7 +894,7 @@ void Engine::ingest(const std::vector<uint32_t>& ids) {
 }
 
 std::vector<uint32_t> Engine::generate(uint32_t n,
-                                       const std::function<void(uint32_t)>& on_token) {
+                                       std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   control_->n_active = 1;
@@ -910,7 +910,7 @@ std::vector<uint32_t> Engine::generate(uint32_t n,
       replay();
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;
@@ -1036,8 +1036,8 @@ const CapturedStep& Engine::draft_step(uint32_t i) const {
   return seq().draft_steps.at(i);
 }
 
-void Engine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
-                   const std::function<bool(uint32_t, float)>& more) {
+void Engine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick,
+                   std::optional<std::function_ref<bool(uint32_t, float)>> more) {
   require_mtp("draft");
   Seq& s = seq();
   if (more && s.draft_prob_steps.empty())
@@ -1060,7 +1060,7 @@ void Engine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     fence_.wait();
     uint32_t d = hctl_->out_token[0];
     if (pick) {
-      d = pick(i);
+      d = (*pick)(i);
       if (d >= Qwen35::kVocab)
         throw std::runtime_error("runtime::Engine::draft: picked id " + std::to_string(d) +
                                  " is outside the vocabulary");
@@ -1071,7 +1071,7 @@ void Engine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     if (more) {
       float norm;
       std::memcpy(&norm, &hctl_->draft_stat[1], 4);
-      if (!more(i, 1.0f / norm)) break;
+      if (!(*more)(i, 1.0f / norm)) break;
     }
   }
 }

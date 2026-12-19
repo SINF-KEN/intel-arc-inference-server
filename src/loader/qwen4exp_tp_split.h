@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_repack.h"
 #include "model/qwen4exp.h"
 
@@ -18,6 +19,7 @@
 //   the experts      gate||up     the 16-column interleave's first / second half: gate and up columns [320r, + 320) -
 //                                 layout-1 n-tiles [40r, + 40), one contiguous half of each block    2560 x 640
 //                    down         K groups [5r, + 5) of every n-tile (its 320 of the 640)               320 x 2560
+//                                 (an int3 layer's routed experts: the same cuts of their 104-word tiles)
 //                    shared       the same two cuts (int4 layout-1 blocks)
 //   the GDN small    conv taps of its q, k, v channels (5120), -exp(A_log) / dt_bias of its v-heads; the gated norm
 //   whole            both hyper-connections, the router, the indexer, the QSA small block, the PLE block
@@ -39,8 +41,11 @@ Q4HostLayer q4_tp_layer(const model::Qwen4ExpDesc& one, uint32_t layer, const Q4
 std::vector<uint16_t> q4_tiles_cols(const std::vector<uint16_t>& tiles, uint32_t K, uint32_t N,
                                     const std::vector<uint32_t>& cols, uint32_t n_out);
 std::vector<uint16_t> q4_tiles_krows(const std::vector<uint16_t>& tiles, uint32_t K, uint32_t N, uint32_t k0, uint32_t k);
-// int4 layout-1 blocks of {K, N}: n-tiles [t0, t0 + nt) / K groups [g0, g0 + ng) of every n-tile.
-std::vector<uint32_t> q4_l1_ntiles(const uint32_t* block, uint32_t K, uint32_t N, uint32_t t0, uint32_t nt);
-std::vector<uint32_t> q4_l1_kgroups(const uint32_t* block, uint32_t K, uint32_t N, uint32_t g0, uint32_t ng);
+// layout-1 blocks of {K, N} (int4's 136-word tiles, or int3's 104): n-tiles [t0, t0 + nt) / K groups [g0, g0 + ng) of
+// every n-tile.
+std::vector<uint32_t> q4_l1_ntiles(const uint32_t* block, uint32_t K, uint32_t N, uint32_t t0, uint32_t nt,
+                                   uint32_t tile_u32 = kQ4TileU32);
+std::vector<uint32_t> q4_l1_kgroups(const uint32_t* block, uint32_t K, uint32_t N, uint32_t g0, uint32_t ng,
+                                    uint32_t tile_u32 = kQ4TileU32);
 
 }  // namespace loader

@@ -58,6 +58,11 @@ inline uint32_t served_max_len(const model::Inkling2Desc& d, const loader::Inkli
 inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::string& spec) {
   namespace ri = runtime::inkling2;
   const std::string n = "--max-num-seqs " + std::to_string(seqs) + ": ";
+  // a pair's requests share its KV page pool (served_tp_pool: two or more), so one a pair is not a replica-tp plan
+  if (parallel == "replica-tp" && seqs < 3)
+    throw std::runtime_error(n + "--parallel replica-tp serves each pair's requests on its KV page pool, two or more a "
+                             "pair, so 3 to " + std::to_string(2 * ri::kMaxTpSeqs) + " requests; for " +
+                             std::to_string(seqs) + ", --parallel tp or replica");
   if (seqs <= 1) return;
   if (parallel == "tp" && seqs > ri::kMaxTpSeqs)
     throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) + " requests at once");

@@ -537,10 +537,19 @@ void probe_sizes() {
 
 // ---------------------------------------------------------------- memory
 
-// A buffer an image needs that cannot be allocated is refused as the image's fault (std::invalid_argument, which the
-// server answers with 400), not left to escape as std::bad_alloc: each case runs with the address space capped 100 MB
-// above what the process maps.
+// A buffer an image needs that cannot be allocated is std::bad_alloc (the server's 503: its host memory, not the image,
+// is at fault - the image's peak is charged from its header within the size limits), stb_image's own allocation
+// failure included: each case runs with the address space capped 100 MB above what the process maps.
 void memory_cases() {
+  const auto expect_no_memory = [](const std::function<void()>& fn) {
+    try {
+      fn();
+    } catch (const std::bad_alloc&) {
+      return;
+    }
+    std::fprintf(stderr, "expected std::bad_alloc\n");
+    std::exit(1);
+  };
   const auto capped = [](const std::function<void()>& fn) {
     rlimit old{};
     CHECK(getrlimit(RLIMIT_AS, &old) == 0);
@@ -552,22 +561,24 @@ void memory_cases() {
     fn();
     CHECK(setrlimit(RLIMIT_AS, &old) == 0);
   };
-  // a 12 KB PNG claiming 10,000 x 10,000, within every header limit: its 300 MB picture is the decode's first buffer
+  // a 12 KB PNG claiming 10,000 x 10,000, within every header limit: the 300 MB its stream inflates to is the decode's
+  // first large buffer (IHDR, one IDAT of 12,300 bytes, IEND)
   std::vector<uint8_t> png = png_header_claiming(10000, 10000);
-  png.resize(12300);
-  capped([&] { expect_refusal([&] { vision::decode_image(png); }, "host memory to decode"); });
+  png.resize(33);
+  png.insert(png.end(), {0, 0, 0x30, 0x0c, 'I', 'D', 'A', 'T', 0x78, 0x01});
+  png.resize(png.size() + 12300 - 2 + 4);
+  png.insert(png.end(), {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0, 0, 0, 0});
+  capped([&] { expect_no_memory([&] { vision::decode_image(png); }); });
   // 4,096 x 4,096 at 16,777,216 pixels is not resized, and its 201 MB of patches are the first large buffer
   const vision::Image big{4096, 4096, std::vector<uint8_t>(size_t(4096) * 4096 * 3, 7)};
   vision::ProcessorConfig cfg = vision::processor_config(g_dir);
   cfg.min_pixels = cfg.max_pixels = 4096 * 4096;
-  capped([&] { expect_refusal([&] { vision::preprocess(big, cfg); }, "host memory to preprocess"); });
+  capped([&] { expect_no_memory([&] { vision::preprocess(big, cfg); }); });
   // Inkling: 8,000 x 4,000 is 20,000 tokens of 9,600 bytes, 192 MB of patches
   const vision::Picture wide{vision::Image{8000, 4000, std::vector<uint8_t>(size_t(8000) * 4000 * 3, 7)}, {}};
   const vision::InklingProcessorConfig ink{40, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, "<|unused_200054|>"};
-  capped([&] {
-    expect_refusal([&] { vision::preprocess_inkling(wide, ink, 20, 1u << 20); }, "host memory to preprocess");
-  });
-  std::printf("memory: a decode or preprocess buffer that cannot be allocated is refused as the image's fault\n");
+  capped([&] { expect_no_memory([&] { vision::preprocess_inkling(wide, ink, 20, 1u << 20); }); });
+  std::printf("memory: a decode or preprocess buffer that cannot be allocated is std::bad_alloc\n");
 }
 
 }  // namespace

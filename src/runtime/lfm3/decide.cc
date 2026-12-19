@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <set>
 
 #include "runtime/lfm3/written.h"
@@ -682,7 +683,7 @@ Plan Decider::plan(const json& request) const {
       if (k == "set_size") {
         if (!v.is_number_integer() || v.get<int64_t>() < 1)
           throw Refused("set_size must be a whole number from 1, not " + v.dump());
-        set_size = uint32_t(std::min<int64_t>(v.get<int64_t>(), std::numeric_limits<uint32_t>::max()));
+        set_size = std::saturating_cast<uint32_t>(v.get<int64_t>());
       } else if (k == "score_readout") {
         if (!v.is_string() || !std::set<std::string>{"mean", "median", "argmax"}.contains(v.get<std::string>()))
           throw Refused("score_readout " + v.dump() + ": one of mean, median, argmax");

@@ -83,10 +83,26 @@ void read_layer(const WeightsCache& c, const std::string& piece, Q4HostLayer& h)
   r.close();
 }
 
+// The routed experts' form for the cache key and the startup line: int4 g64, or the int3 layers named as ranges.
+std::string routed_form(const model::Qwen4ExpDesc& d) {
+  if (!d.forms.any_int3()) return "routed experts int4 g64";
+  std::string layers;
+  uint32_t n = 0;
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    if (!d.forms.int3(l) || (l > 0 && d.forms.int3(l - 1))) continue;
+    uint32_t e = l;
+    while (e + 1 < d.layers && d.forms.int3(e + 1)) ++e;
+    layers += (layers.empty() ? "" : ",") + (e == l ? std::to_string(l) : std::format("{:d}-{:d}", l, e));
+    n += e - l + 1;
+  }
+  return std::format("routed experts int3 g64 (GPTQ, Hadamard-128 rotation), lossy, layers {}{}", layers,
+                     n == d.layers ? "" : "; int4 g64 in the other layers");
+}
+
 // The cache's layout text and line (load_qwen4exp's --weights-cache).
 std::string cache_layout(const model::Qwen4ExpDesc& d, const char* form) {
-  return std::format("{} {:d} layers, dense {}, shared {}, routed experts int4 g64", form, d.layers,
-                     model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared));
+  return std::format("{} {:d} layers, dense {}, shared {}, {}", form, d.layers, model::q4_form_name(d.forms.dense),
+                     model::q4_form_name(d.forms.shared), routed_form(d));
 }
 
 std::string cache_line(const WeightsCache& c, double s) {
@@ -597,7 +613,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     }
     size_t host_experts = 0;
     for (uint32_t l = 0; l < d.layers; ++l)
-      host_experts += size_t(d.experts - T[r].n_vram(l)) * (q4_gate_up_block_bytes(card[r]) + q4_down_block_bytes(card[r]));
+      host_experts += size_t(d.experts - T[r].n_vram(l)) * q4_expert_bytes(card[r], l);
     const size_t want = q4_device_weight_bytes(card[r], model::Q4Placement::one(card[r]), 0, int8, false) - host_experts +
                         (head ? q4_mtp_bytes(d) : 0);
     if (P.bytes != want)
@@ -615,9 +631,12 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   m.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const double gb = 1e9;
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers, tensor parallel over two cards (the "
-             "embedding in host RAM), dense {}, hyper-connections int8, routed experts int4 g64; {:d} tensors, 0 "
+             "embedding in host RAM), dense {}, hyper-connections int8, {}; {:d} tensors, 0 "
              "unconsumed\n", o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers,
-             model::q4_form_name(d.forms.dense), set.tensors().size());
+             model::q4_form_name(d.forms.dense), routed_form(d), set.tensors().size());
+  if (d.forms.any_int3() && T[0].all() && T[1].all())
+    std::print("  experts     every routed expert half resident on both cards (int3): the expert tier has nothing more "
+               "to take, so the idle prefill scratch is not lent and stays scratch\n");
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards{}\n", visual, shards,
              mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
   for (const Q4DevicePart& P : m.parts) {
@@ -644,12 +663,6 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
 }
 
 }  // namespace
-
-size_t Q4LoadedModel::total_bytes() const {
-  size_t t = 0;
-  for (const Q4DevicePart& p : parts) t += p.bytes + p.rope_bytes;
-  return t;
-}
 
 bool is_qwen4exp_checkpoint(const std::string& snapshot_dir) {
   return model::is_qwen4exp_model_type(model_type_of(read_json(snapshot_dir + "config.json")));
@@ -712,6 +725,14 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
   full.kv8 = kv8;
   full.pf_int8 = pf_int8;
+  if (full.forms.any_int3() && qc.extra_int3 == 0)
+    throw std::runtime_error("load_qwen4exp: the checkpoint's routed experts are 3-bit in some layers but its "
+                             "quantization_config has no int3 experts rule and expert_rotation - refusing to guess "
+                             "their basis");
+  if (full.forms.any_int3() && !placement.tp)
+    throw std::runtime_error(full.name + ": int3 routed experts run under --parallel tp only (the int3 export does "
+                             "not fit one 32 GB card with every expert resident, and the CPU route computes int4 "
+                             "experts only)");
   if (full.dense() && full.forms.dense != model::Q4Form::Int4)
     throw std::runtime_error(full.name + ": its dense MLP is bf16 - this engine serves the int4 export of a dense model; "
                              "quantise it with tools/quantize/quantize_qwen4exp.sh");
@@ -941,7 +962,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     }
     size_t host_experts = 0;
     for (uint32_t l = P.first; l < P.end; ++l)
-      host_experts += size_t(d.experts - T.n_vram(l)) * (q4_gate_up_block_bytes(d) + q4_down_block_bytes(d));
+      host_experts += size_t(d.experts - T.n_vram(l)) * q4_expert_bytes(d, l);
     const size_t want = q4_device_weight_bytes(d, placement, dev, int8, mtp) - host_experts;
     if (P.bytes != want)
       throw std::logic_error("load_qwen4exp: device " + std::to_string(dev) + " allocated " + std::to_string(P.bytes) +
@@ -965,10 +986,10 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
 
   const double gb = 1e9;
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers ({:d} QSA), dense {}, shared {}, "
-             "hyper-connections int8, routed experts int4 g64, {:d} subnormal f16 scales; {:d} tensors, every name "
+             "hyper-connections int8, {}, {:d} subnormal f16 scales; {:d} tensors, every name "
              "accounted for, 0 unconsumed\n",
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers, d.qsa_before(d.layers),
-             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared),
+             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared), routed_form(d),
              scan.subnormal_scales, set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());

@@ -1,5 +1,5 @@
 {
- "transformers": "5.26.0",
+ "transformers": "5.26.0.dev0",
  "torch": "2.15.0+cpu",
  "pillow": "13.0.0",
  "cases": [
@@ -445,16 +445,16 @@
    },
    "width": 80,
    "height": 48,
-   "rgb_sha256": "ace9aa9015b0da177a0dea058d6abb64cd5de38bfebeba7da2e9d70702cf6f52",
+   "rgb_sha256": "6e43e29b3e308db89f67937229fcef4084e49661286d01ffb01ca51193470769",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "4eaf5b82c2d900a253bb46e1a9217822287d7fe4f97adfe71473449f9cee4603",
-   "bf16_sha256": "27301170b5c4eca574ede494e45c2713b148f3cd118dc2cf57ca393e98584503",
-   "digest": "1a070168e154d25574623fb7d2f4ee5966720f2f6ffc87fb46c785c68fc9ff87",
+   "f32_sha256": "074f39f1ec72937c12c6ef20404001280922bb262310a99f2fa8975babb8b9f8",
+   "bf16_sha256": "1635b11dae9eb5625fb9997eb9dc3ce4eb98b03e8e19279b8bb0fd852056b450",
+   "digest": "a6956413a536baecd8094d9724251d35920c151337d9b5638b30153b2d5ae37e",
    "bf16_file": "rgba_alpha_ramp.bf16"
   },
   {
@@ -467,16 +467,16 @@
    },
    "width": 80,
    "height": 48,
-   "rgb_sha256": "990cd5afbb7c7201c526783bd450826ab466dd72235bcefe0fbab686f033c429",
+   "rgb_sha256": "c3050f7f0b2f53ca6f424282d10fa352652fde14078cbb5ef5ee8c55e9e7b3c7",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "209935e86dd0888e6a3671cf9fdb9c9cb041f1c936571478e3c2abe61e26e7c2",
-   "bf16_sha256": "b0ca053f95cce38064d41d999790525123fbce8ffc15d62d8bb68241a0be2ab3",
-   "digest": "51565798133281a24bb55ab5f2548bb29a9e13011e14d0b221d0b5d3de6140d0",
+   "f32_sha256": "c05f90636a8755435f130e4ea42df7b8c0fa89f9c23488f6af881571d5a33583",
+   "bf16_sha256": "04af8f0e2c32729bed6eb0e98b54d329abff4e4e225f944a466a2f61942aad3d",
+   "digest": "1234c6c4d3486efddc4ed84657e6bdca4a4957c0351bdcb49599a59e8c93315c",
    "bf16_file": "rgba_transparent_band.bf16"
   },
   {
@@ -819,16 +819,16 @@
    },
    "width": 70,
    "height": 50,
-   "rgb_sha256": "02c31a7c52a52d8b8b2855c57bd241ca5f6d58aa30c45893f780fbfd196fa20f",
+   "rgb_sha256": "fb55cab1a18b828664eaaca90e02925c5cd2e684738eb7d79964fcb104a418ae",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "77abc99cce96e1f0868d60150b86cfe3fb0199a48351177e90d8119d0c0333a4",
-   "bf16_sha256": "1b89a0f5f57fa49644289c57f46123274e52fba7cc1bf9a579bd0f4721f8d45a",
-   "digest": "98a5e9a6e60b352f4e6d01e2e63a3fedebdda3cc2815e2cb2a82b2fdb0e589f6",
+   "f32_sha256": "1813babb8f01d3a2e5f7f1e2d7d0016211aed48937531ae7e61c56e6d5c51e77",
+   "bf16_sha256": "22a0b92111bb2a5afb6652a12358747b0dc3b72f0575c077ed77795fbf905637",
+   "digest": "c6d58ed761122cb05c885c1a91b112c17851f4a736ba1201b0f5c81597686684",
    "bf16_file": "gray_alpha16.bf16"
   },
   {
@@ -863,16 +863,16 @@
    },
    "width": 70,
    "height": 50,
-   "rgb_sha256": "5b2e0cffc03dd29d37a5f8ebb09770bbfded97fa6e01cee2cfa91afff4d16b60",
+   "rgb_sha256": "ea0337fdf7f384390d8324c594fdae81fe3fe4381d2d90b2530a90d9004060bb",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "48b61bd1faecaab78b825e2511d670644dd71a93f308a006fc42fe7a3e652322",
-   "bf16_sha256": "38dd5d26e4cac7b3430415257466d252b09db571558b9acf29cfff15449bfba8",
-   "digest": "2585403d4a1b986ee1f0fdd76b8a8ae6686de9b4797449c0aecfe1c5382f92cd",
+   "f32_sha256": "95862909c5d97581d65a4003eb4ca9a4036efebf1ea2b8d101e9ef0b2906326c",
+   "bf16_sha256": "cd904edb27f75c2a8fbf308d11122b8d343967d4477bb050e67b8953cc1bd895",
+   "digest": "e49a92a42e44e63bdd7c94ee629a6306859a28c397daaf0dd7255d52f2f6c447",
    "bf16_file": "rgba16.bf16"
   },
   {
@@ -1039,16 +1039,16 @@
    },
    "width": 37,
    "height": 29,
-   "rgb_sha256": "2438d85daf3c7a7cbf1840cb3fe11ee9730ff45b76ac6bebfe21f0fb4952a5e8",
+   "rgb_sha256": "145dcd641a3973a8cc82e7908c508e1059944bde83622a920d11374f6c27a908",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "890bba8775bc9ad7981a152df7cd8595b51e82578be6481d09f11369c0a50277",
-   "bf16_sha256": "368a74b4952df612299ceab07c0d4da297c738e1dd514fa34797ede5b3d0855f",
-   "digest": "d9fd37ff3a9f4e8558ce978bf85156eaa10db9f1f960c7326c5bff33704807a9",
+   "f32_sha256": "901a5e4cf83e7979372d7f11f01e502ff2abd88000c9cd53309689c3a3bff4fa",
+   "bf16_sha256": "b6f21c7271ad5478aba2978df352b0cab89c7440c5af296f0d8060806d843a63",
+   "digest": "dd7c51015c85c70e5fd7850499a7d1a983d00e5b0e9649f889a1b000345ee5c0",
    "bf16_file": "rgba_interlaced.bf16"
   },
   {
@@ -1516,16 +1516,16 @@
    },
    "width": 80,
    "height": 48,
-   "rgb_sha256": "ac646e336ede46e8c34bfe263213372af2bbb189d62873f6a78d67a0e080cfde",
+   "rgb_sha256": "6dcd523485cdb2a2fcdb43485900f4b83ddc4f1ab6cda6ecdd16b4044efe7191",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "7688356d1bb78e5c101af5466a450f95553aa81ab77c970e46047d7e50d89994",
-   "bf16_sha256": "2a5c68e9cb813391714ee11252b14f6dfb4681e151abc557453f24fdb0671a06",
-   "digest": "007430c0201465ec5cf1e5a5e2083cac804b6552d1ca9e15efe1c82cc8573a8e",
+   "f32_sha256": "e13b7fede87049f80a4cb809edf2da1bcec03127a96a9bc93609cb88a4625505",
+   "bf16_sha256": "b1b2a5d73a516d10b374a92ee620d3fd6984bbb24715ea4382579e08d29e1f38",
+   "digest": "9a7cf184548ccd0bee52893235c3d427ac25f368099a2b0c7bf36b5468cb49f1",
    "bf16_file": "webp_lossy_alpha.bf16"
   },
   {
@@ -1560,16 +1560,16 @@
    },
    "width": 80,
    "height": 48,
-   "rgb_sha256": "990cd5afbb7c7201c526783bd450826ab466dd72235bcefe0fbab686f033c429",
+   "rgb_sha256": "c3050f7f0b2f53ca6f424282d10fa352652fde14078cbb5ef5ee8c55e9e7b3c7",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "209935e86dd0888e6a3671cf9fdb9c9cb041f1c936571478e3c2abe61e26e7c2",
-   "bf16_sha256": "b0ca053f95cce38064d41d999790525123fbce8ffc15d62d8bb68241a0be2ab3",
-   "digest": "51565798133281a24bb55ab5f2548bb29a9e13011e14d0b221d0b5d3de6140d0",
+   "f32_sha256": "c05f90636a8755435f130e4ea42df7b8c0fa89f9c23488f6af881571d5a33583",
+   "bf16_sha256": "04af8f0e2c32729bed6eb0e98b54d329abff4e4e225f944a466a2f61942aad3d",
+   "digest": "1234c6c4d3486efddc4ed84657e6bdca4a4957c0351bdcb49599a59e8c93315c",
    "bf16_file": "webp_lossless_alpha.bf16"
   },
   {

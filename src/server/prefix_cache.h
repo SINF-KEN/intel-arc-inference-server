@@ -25,10 +25,14 @@
 // last prompt id goes through decode's kernels, not prefill's, so a near-tie first token
 // can differ from a cold run's, and on the synthetic C3 replay two such differences fail
 // the tie rule. Without it (the default) the
-// tail is one prefill and the prompt-end snapshot is at len; a restore at a block end the
-// prompt pass wrote then reproduces a cold run bitwise. A restore of state decode wrote (the
-// blocks of an earlier reply, its request-end snapshot, a resident session) carries decode's
-// numerics, so the next turn can part from a cold run at a near tie.
+// tail is one prefill and the prompt-end snapshot is at len. The prompt pass also stores a
+// snapshot at the grid point, the last multiple of the engine's grid at least runtime::kGridMargin ids before the
+// prompt's end (EngineIface::restore_grid, runtime::restore_grid_point: before a chat prompt's generation prompt),
+// and a prompt-pass snapshot is a restore point for a longer prompt only on that grid: the prefill from there computes
+// the rest as a cold run does (at most grid - 1 + kGridMargin positions again), so the hit reproduces a cold run bitwise. A restore of state decode
+// wrote (the blocks of an earlier reply, its request-end snapshot, a resident session) carries
+// decode's numerics, so the next turn can part from a cold run at a near tie: the one hit that
+// keeps no such promise.
 //
 // The disk tier (prefix_disk.h; PrefixCache::enable_disk, off by default) keeps every committed entry in a directory as
 // well: a writer thread copies it out after commit(), an entry evicted from RAM stays in the tree as a stub that only
@@ -69,8 +73,11 @@ class PrefixCache {
   // root of every hash chain - an entry's bytes are save_kv's host layout IN THAT FORM, so
   // the same ids under another form are another key and never a hit. 0 leaves every hash
   // what it was.
+  // `grid`: EngineIface::restore_grid - a snapshot the prompt pass wrote is a restore point that a prefill continues
+  // from only at a multiple of it (or as a whole-prompt restore, which prefills nothing); one written with
+  // `anywhere` (reserve) at any position. 1: every snapshot anywhere.
   PrefixCache(size_t budget_bytes, size_t state_bytes, size_t kv_bytes_per_pos, uint32_t block,
-              HostAlloc& alloc, HashFn hash = {}, uint64_t kv_form = 0);
+              HostAlloc& alloc, HashFn hash = {}, uint64_t kv_form = 0, uint32_t grid = 1);
   // `kv_bytes(n)`: the bytes save_kv writes for n positions from a block start - the engine's own
   // kv_bytes(n), which need not be n x kv_bytes(1): Qwen3.8-Flash-Next's blocks carry one compressed
   // indexer key every 4 positions (kv_bytes(1) holds none), so sizing by kv_bytes(1) x n under-allocates
@@ -79,7 +86,8 @@ class PrefixCache {
   // `head_bytes`: EngineIface::head_bytes, the image a prompt-end snapshot may keep beside its state and
   // KV (0: none).
   PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_bytes, uint32_t block,
-              HostAlloc& alloc, HashFn hash = {}, uint64_t kv_form = 0, size_t head_bytes = 0);
+              HostAlloc& alloc, HashFn hash = {}, uint64_t kv_form = 0, size_t head_bytes = 0, uint32_t grid = 1)
+    pre(block != 0 && grid != 0 && kv_bytes != nullptr);
   ~PrefixCache();
   // Turns the disk tier on, before the first use: creates cfg.dir's namespace for this cache's sizes and chain root,
   // rebuilds the tree's disk-only entries from the files' headers and says what it found. Throws std::runtime_error
@@ -110,9 +118,12 @@ class PrefixCache {
   // store lacks (as many as the budget fits, in order) and a snapshot at `end` (if it is
   // not present and its blocks are). Entries reserved here are pinned until release().
   // `head`: the snapshot keeps the engine's head image too (head_bytes > 0 only) - the
-  // prompt end's, so a later plan() may restore all of ids[0:end]. A snapshot already present
-  // at `end` is kept as it is.
-  Slot reserve(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false);
+  // prompt end's, so a later plan() may restore all of ids[0:end]. `anywhere`: the snapshot is a restore point off the
+  // grid too - decode wrote its last rows (a request end), or --prefix-split-last's prompt end; neither is a cold run's
+  // state, so neither restore promises a cold run's ids. A snapshot already present at `end` is kept as it is.
+  // `is_block_end`: whether `end` is a multiple of the block.
+  Slot reserve(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false,
+               bool anywhere = false);
   void commit(const Slot& slot);         // after the engine has filled it
   // An engine may land a block hook's copies only as its prefill returns (Qwen4ExpEngine puts save_kv's copies on the
   // prefill's own lists and waits for them at its end), so the entries committed meanwhile get no file until then:
@@ -138,18 +149,25 @@ class PrefixCache {
   // `resident` = the ids whose state and KV the card holds (resident.size() == pos),
   // `resident_valid` false after a failure. Pins the entries it returns until release().
   // `whole`: a snapshot at len that keeps a head image may be the restore point
-  // (restart == len); otherwise restart <= len - 1.
+  // (restart == len); otherwise restart <= len - 1. Below len a snapshot is a restore point at a multiple of the grid,
+  // or anywhere when it was stored so (reserve's `anywhere`). `continues`: the resident session may be continued where
+  // it ends; without it only its KV counts (the rows below a restore point it shares are not copied in again).
   Plan plan(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& resident,
-            bool resident_valid, bool whole = false);
+            bool resident_valid, bool whole = false, bool continues = true);
+  // Only snapshots the prompt pass wrote are restore points: one stored `anywhere` (decode wrote its last rows, or
+  // --prefix-split-last's replay) never is (PrefixSession / PrefixSlots' `recompute_answers`).
+  void prompt_pass_only(bool on) { prompt_pass_only_ = on; }
   // Unpins everything plan() and reserve() pinned; drops reserved entries never committed.
   void release();
   // an evicted session's entries - the blocks of ids[0:end) and the snapshot at `end`, as far as the store
   // has them - held until unkeep(handle), never evicted meanwhile, so its next turn restores them. release() leaves
   // them held. Returns the handle (0: nothing held); `restore_at` gets the position a later plan() can restore it to
   // from what is held - the snapshot's end, 0 when the store has none for it (its blocks alone restore nothing).
-  uint64_t keep(const std::vector<uint32_t>& ids, uint32_t end, uint32_t* restore_at = nullptr);
+  uint64_t keep(const std::vector<uint32_t>& ids, uint32_t end, uint32_t* restore_at = nullptr)
+    pre(end <= ids.size());
   // What the store holds of ids[0:end): its blocks from the start (how many) and whether the snapshot at `end`.
-  uint32_t holds(const std::vector<uint32_t>& ids, uint32_t end, bool* snapshot) const;
+  uint32_t holds(const std::vector<uint32_t>& ids, uint32_t end, bool* snapshot) const
+    pre(end <= ids.size() && snapshot != nullptr);
   void unkeep(uint64_t handle);
 
   size_t bytes_used() const { return used_; }
@@ -158,6 +176,7 @@ class PrefixCache {
   size_t entries() const;                // in RAM
   size_t disk_entries();                 // with a complete file (in RAM as well, or only on disk)
   uint32_t block() const { return block_; }
+  uint32_t grid() const { return grid_; }
 
  private:
   uint64_t hash(uint64_t parent, const uint32_t* ids, size_t n) const;
@@ -183,7 +202,8 @@ class PrefixCache {
 
   size_t budget_, state_bytes_, head_bytes_;
   KvBytesFn kv_bytes_;
-  uint32_t block_;
+  uint32_t block_, grid_;
+  bool prompt_pass_only_ = false;
   HostAlloc& alloc_;
   HashFn hash_;
   std::unique_ptr<Entry> root_;
@@ -207,8 +227,12 @@ class PrefixCache {
 // reset() and a full prefill.
 class PrefixSession {
  public:
-  // `disk`: the disk tier's directory and cap (null: no disk tier).
-  PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk = nullptr);
+  // `disk`: the disk tier's directory and cap (null: no disk tier). `recompute_answers`: a hit never resumes from state
+  // decode wrote - a prompt that runs into an earlier answer restores the last prompt-pass snapshot before it and the
+  // prompt pass computes the answer's ids again, so every restore is the state a cold prompt pass leaves; the request
+  // end stores nothing decode wrote.
+  PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk = nullptr,
+                bool recompute_answers = false);
   ~PrefixSession();
   bool enabled() const { return cache_ != nullptr; }
 
@@ -252,13 +276,21 @@ class PrefixSession {
   PrefixCache* cache() { return cache_.get(); }
 
  private:
-  void store(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false);
+  void store(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false,
+             bool anywhere = false);
   void fill(const PrefixCache::Slot& slot);   // the engine's state and KV into a reserved slot, then commit
 
   EngineIface& engine_;
   std::unique_ptr<PrefixCache> cache_;
   std::vector<uint32_t> resident_;
   bool valid_ = false;
+  // decode wrote the resident session's last rows (an id fed, or --prefix-split-last's replay): a prompt that extends
+  // it continues there (not with recompute_answers), the one hit that cannot promise a cold run's ids. Off the grid a
+  // resident prompt alone (no id fed yet) is not continued: the prompt restores its grid snapshot instead.
+  bool decoded_ = false;
+  bool recompute_ = false;              // the constructor's recompute_answers
+  size_t pass_end_ = 0;                 // resident_[0:pass_end_) the prompt pass wrote (the rest decode)
+  bool split_ = false;                  // begin()'s split_last, during its prefill
   const std::vector<uint32_t>* prompt_ = nullptr;   // the prompt being prefilled
   size_t head_at_ = 0;                  // the prompt-end hook's pos whose snapshot keeps the head (0: none)
   double store_ms_ = 0;
