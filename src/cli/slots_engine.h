@@ -415,6 +415,15 @@ class SlotsEngineT : public server::BatchEngineIface {
       e_.snap_view(v);
     }
   }
+  void snap_view_at(uint32_t slot, uint32_t at) override {
+    if constexpr (requires { e_.snap_view_at(0u); }) {
+      on(slot);
+      e_.snap_view_at(at);
+    } else if constexpr (kSnaps) {
+      on(slot);
+      e_.snap_view(at != 0);
+    }
+  }
   uint32_t pass_rows() override {
     if constexpr (kPass) return Traits::pass_rows(e_);
     return 0;
@@ -444,7 +453,10 @@ class SlotsEngineT : public server::BatchEngineIface {
       for (const Chunk& c : chunks) {
         if (c.replay) continue;
         on(c.slot).prefill_begin();
-        if constexpr (kSnaps) runs.push_back({c.slot, c.ids, c.n, c.last, c.snap});
+        if constexpr (requires(typename E::PrefillRunIn r) { r.snaps; })
+          runs.push_back({c.slot, c.ids, c.n, c.last, c.snap, c.snaps, c.n_snaps});
+        else if constexpr (kSnaps)
+          runs.push_back({c.slot, c.ids, c.n, c.last, c.snap});
         else runs.push_back({c.slot, c.ids, c.n, c.last});
       }
       if (!runs.empty()) {

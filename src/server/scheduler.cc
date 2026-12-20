@@ -133,7 +133,8 @@ void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pas
   // a block end, the grid point, and --prefix-split-last's prompt end (len - 1, restored there wherever it sits); a
   // prompt end off the grid is never a restore point here (no head image), so it is not stored
   const bool split_end = last && end != s.prompt.size();
-  if (end % cache_.block() == 0 || end == runtime::restore_grid_point(pass_end, g) || split_end)
+  const bool sub_snap = runtime::is_tail_sub_block(end, pass_end, cache_.block(), g);
+  if (end % cache_.block() == 0 || sub_snap || end == runtime::restore_grid_point(pass_end, g) || split_end)
     store(slot, end, split_end && !recompute_);
 }
 
@@ -832,21 +833,36 @@ BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   const uint32_t engine_cut = engine_.prefill_cut(slot, j.prefilled, n);
   if (engine_cut != 0) n = std::min(n, engine_cut);
   else if (cut && opts_.chunk != 0) n = std::min(n, engine_.interleave_rows(opts_.chunk));
-  // a cut at the prompt's grid point, where the engine copies the state inside a pass: the chunk goes on to the next
-  // cut after it, the point's snapshot taken during the call (the tail's few ids no call of their own)
-  uint32_t snap = 0;
-  if (const uint32_t at = j.prefilled + n; engine_cut != 0 && cache_ && engine_.pass_snaps() &&
-                                           engine_.restore_grid() > 1 && at < end &&
-                                           at == runtime::prefill_grid_point(end)) {
-    snap = at;
-    const uint32_t more = engine_.prefill_cut(slot, at, end - at);
-    n += more != 0 ? more : end - at;
+  // Snapshot cuts inside the final partial block (optional sub-block checkpoints + the prompt's restore grid point):
+  // merge them into one pass so weights and host experts stream once while each mid-pass state is copied into a shadow.
+  std::array<uint32_t, BatchEngineIface::Chunk::kMaxSnaps> snaps{};
+  uint32_t n_snaps = 0;
+  const uint32_t pass_cap = opts_.prefill_rows != 0 && engine_.pass_rows() != 0
+                                ? std::min(opts_.prefill_rows, engine_.pass_rows())
+                                : (opts_.prefill_rows != 0 ? opts_.prefill_rows : engine_.pass_rows());
+  while (engine_cut != 0 && cache_ && engine_.pass_snaps() && engine_.restore_grid() > 1 &&
+         j.prefilled + n < end && n_snaps < BatchEngineIface::Chunk::kMaxSnaps) {
+    const uint32_t at = j.prefilled + n;
+    const bool is_grid = (at == runtime::prefill_grid_point(end));
+    const bool is_sub = runtime::is_tail_sub_block(at, end, engine_.block(), engine_.restore_grid());
+    if (!is_grid && !is_sub) break;
+    const uint32_t more_cut = engine_.prefill_cut(slot, at, end - at);
+    const uint32_t more = more_cut != 0 ? more_cut : end - at;
+    if (pass_cap != 0 && n + more > pass_cap) break;
+    snaps[n_snaps++] = at;
+    n += more;
+    if (is_grid) break;
   }
   if (opts_.prefill_rows != 0) n = std::min(n, opts_.prefill_rows);
-  if (j.prefilled + n <= snap) snap = 0;
+  uint32_t kept = 0;
+  for (uint32_t s = 0; s < n_snaps; ++s)
+    if (snaps[s] < j.prefilled + n) snaps[kept++] = snaps[s];
+  n_snaps = kept;
   BatchEngineIface::Chunk c{slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false,
                             &j.req.sampling};
-  c.snap = snap;
+  c.snap = n_snaps > 0 ? snaps[n_snaps - 1] : 0;
+  c.snaps = snaps;
+  c.n_snaps = n_snaps;
   c.masked = masked;
   c.rng = &j.rng;
   return c;
@@ -971,7 +987,12 @@ void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
     BatchEngineIface::Chunk c = cuts[i];
     c.n = std::min(c.n, share[i]);
     if (c.n == 0) continue;   // waits for a later pass
-    if (j.prefilled + c.n <= c.snap) c.snap = 0;
+    uint32_t kept = 0;
+    for (uint32_t s = 0; s < c.n_snaps; ++s)
+      if (c.snaps[s] < j.prefilled + c.n) c.snaps[kept++] = c.snaps[s];
+    c.n_snaps = kept;
+    if (kept > 0) c.snap = c.snaps[kept - 1];
+    else if (j.prefilled + c.n <= c.snap) c.snap = 0;
     c.last = !j.split && j.prefilled + c.n == j.req.prompt.size();
     if (pooled(c.slot) && !engine_.take_pages(c.slot, j.prefilled + c.n)) continue;   // sits out this call
     call.jobs.push_back(jobs[i]);
@@ -1027,15 +1048,22 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
         if (cache_) cache_->fed(c.slot, c.ids[0]);
       } else {
         j->prefilled += c.n;
-        if (cache_ && c.snap) {   // the grid point inside the chunk: its state from the call's copy
-          engine_.snap_view(c.slot, true);
-          try {
-            cache_->prefilled(c.slot, c.snap, false, j->split ? len - 1 : len);
-          } catch (...) {
-            engine_.snap_view(c.slot, false);
-            throw;
+        if (cache_ && (c.n_snaps > 0 || c.snap)) {   // mid-chunk snapshot points: state from each call shadow
+          const auto store_mid = [&](uint32_t at) {
+            engine_.snap_view_at(c.slot, at);
+            try {
+              cache_->prefilled(c.slot, at, false, j->split ? len - 1 : len);
+            } catch (...) {
+              engine_.snap_view_at(c.slot, 0);
+              throw;
+            }
+            engine_.snap_view_at(c.slot, 0);
+          };
+          if (c.n_snaps > 0) {
+            for (uint32_t s = 0; s < c.n_snaps; ++s) store_mid(c.snaps[s]);
+          } else {
+            store_mid(c.snap);
           }
-          engine_.snap_view(c.slot, false);
         }
         // The prompt-end snapshot: at len, or at len - 1 under split-last.
         const bool prompt_end = c.last || (j->split && j->prefilled == len - 1);

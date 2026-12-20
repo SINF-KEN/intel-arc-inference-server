@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 // Where a prefill cuts a prompt into chunks - Engine::prefill's rule, header-only and
 // dependency-free so every engine's planner cuts a prompt with the SAME function one card does. The chunk boundaries
@@ -20,6 +21,7 @@ namespace runtime {
 // l0-int8's short chunks run their MLP in bf16 by default (prefill/step.h dense_mlp_backend), so there a cut would make
 // a cached server's cold run part from an uncached one's.
 inline constexpr uint32_t kRestoreGrid = 64;
+inline constexpr uint32_t kMaxRunSnaps = 4;
 // A chat prompt ends in its format's generation prompt, which the next turn's prompt does not repeat: it shares the
 // prompt up to the last message's end only. Qwen's thinking-off "<|im_start|>assistant\n<think>\n\n</think>\n\n" is 7
 // ids, Qwen4's "<|im_start|>assistant\n<think></think>" 5, Inkling's open answer 2. The grid point is therefore the
@@ -36,8 +38,27 @@ inline uint64_t restore_grid_point(uint64_t end, uint32_t grid) {
 inline uint64_t prefill_grid_point(uint64_t end) { return restore_grid_point(end, kRestoreGrid); }
 // Whether a hooked prefill's chunk that ends at `at`, inside a call that ends at `end`, ends at a snapshot point: a
 // block end or the call's grid point.
+// Optional sub-block snapshot stride inside the final partial block (B70_PREFIX_SUB_BLOCK, default 0 = off).
+// Must be a multiple of kRestoreGrid and strictly divide block.
+inline uint32_t prefix_sub_block(uint32_t block, uint32_t grid = kRestoreGrid) {
+  if (grid <= 1 || block < 2 * grid) return 0;
+  static const uint32_t sb = []() -> uint32_t {
+    const char* v = std::getenv("B70_PREFIX_SUB_BLOCK");
+    if (!v || !*v) return 0;
+    const unsigned long n = std::strtoul(v, nullptr, 10);
+    return (n >= kRestoreGrid && n % kRestoreGrid == 0) ? uint32_t(n) : 0;
+  }();
+  return (sb != 0 && sb < block && block % sb == 0) ? sb : 0;
+}
+inline bool is_tail_sub_block(uint64_t at, uint64_t end, uint32_t block, uint32_t grid = kRestoreGrid) {
+  const uint32_t sb = prefix_sub_block(block, grid);
+  if (sb == 0 || at == 0 || at >= end) return false;
+  const uint64_t last_block = (end / block) * block;
+  return at > last_block && at % sb == 0 && at < restore_grid_point(end, grid);
+}
 inline bool prefill_hook_point(uint64_t at, uint64_t end, uint32_t block, bool grid = true) {
-  return at % block == 0 || (grid && at == prefill_grid_point(end));
+  return at % block == 0 || (grid && at == prefill_grid_point(end)) ||
+         (grid && is_tail_sub_block(at, end, block, kRestoreGrid));
 }
 
 // The hook's stride for a prefill unit of `rows` (one chunk, or a TP pair of two): the block - the rule of every
@@ -72,7 +93,17 @@ inline uint64_t prefill_snapshot_point(const uint32_t pos, const uint64_t end, u
     if (pos >= from) next = std::min<uint64_t>(end, (uint64_t(pos) / block + 1) * block);
     else next = std::min(next, from);
   }
-  if (const uint64_t g = prefill_grid_point(end); grid && pos < g) next = std::min(next, g);
+  if (grid) {
+    const uint64_t g = prefill_grid_point(end);
+    if (pos < g) next = std::min(next, g);
+    if (const uint32_t sb = prefix_sub_block(block, kRestoreGrid); sb != 0) {
+      const uint64_t last_block = (end / block) * block;
+      if (pos >= last_block) {
+        const uint64_t sub_next = (uint64_t(pos) / sb + 1) * sb;
+        if (sub_next < g) next = std::min(next, sub_next);
+      }
+    }
+  }
   return next;
 }
 

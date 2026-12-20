@@ -899,9 +899,10 @@ void Qwen4ExpTpEngine::save_state(void* host) {
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
   // a hook beside the prefill's next chunks, or a pass's point inside a run (snap_view): the image copied there
-  if (pf_shadow_ || q().snap_view) {
-    const uint8_t* sh = pf_shadow_ ? pf_shadow_ : q().snap_sh->as<uint8_t>();
-    const uint32_t at = pf_shadow_ ? pos() : q().snap_at;
+  const bool sv = q().snap_view_idx != UINT32_MAX;
+  if (pf_shadow_ || sv) {
+    const uint8_t* sh = pf_shadow_ ? pf_shadow_ : q().snap_sh[q().snap_view_idx]->as<uint8_t>();
+    const uint32_t at = pf_shadow_ ? pos() : q().snap_at[q().snap_view_idx];
     for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), at, mtp())) {
       if (r.pad || r.zero) {
         std::memset(h, 0, r.bytes);
@@ -933,9 +934,22 @@ void Qwen4ExpTpEngine::save_state(void* host) {
 }
 
 void Qwen4ExpTpEngine::snap_view(bool on) {
-  if (on && q().snap_at == 0)
+  if (on && q().snap_count == 0)
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::snap_view: the last pass took no snapshot inside a run");
-  q().snap_view = on;
+  q().snap_view_idx = on ? (q().snap_count - 1) : UINT32_MAX;
+}
+
+void Qwen4ExpTpEngine::snap_view_at(uint32_t at) {
+  if (at == 0) {
+    q().snap_view_idx = UINT32_MAX;
+    return;
+  }
+  for (uint32_t i = 0; i < q().snap_count; ++i)
+    if (q().snap_at[i] == at) {
+      q().snap_view_idx = i;
+      return;
+    }
+  throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::snap_view_at: no snapshot at " + std::to_string(at));
 }
 
 void Qwen4ExpTpEngine::load_state(const void* host, uint32_t p) {

@@ -994,9 +994,22 @@ size_t Qwen4ExpEngine::state_bytes() const {
 size_t Qwen4ExpEngine::kv_bytes(uint32_t n_pos) const { return kv_snapshot_bytes(model_.desc, 0, n_pos, mtp()); }
 
 void Qwen4ExpEngine::snap_view(bool on) {
-  if (on && q().snap_at == 0)
+  if (on && q().snap_count == 0)
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::snap_view: the last pass took no snapshot inside a run");
-  q().snap_view = on;
+  q().snap_view_idx = on ? (q().snap_count - 1) : UINT32_MAX;
+}
+
+void Qwen4ExpEngine::snap_view_at(uint32_t at) {
+  if (at == 0) {
+    q().snap_view_idx = UINT32_MAX;
+    return;
+  }
+  for (uint32_t i = 0; i < q().snap_count; ++i)
+    if (q().snap_at[i] == at) {
+      q().snap_view_idx = i;
+      return;
+    }
+  throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::snap_view_at: no snapshot at " + std::to_string(at));
 }
 
 void Qwen4ExpEngine::save_state(void* host) {
@@ -1007,9 +1020,10 @@ void Qwen4ExpEngine::save_state(void* host) {
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
   // a hook beside the prefill's next chunks, or a pass's point inside a run (snap_view): the image copied there
-  const uint8_t* const shadow = pf_shadow_ ? pf_shadow_ : q().snap_view ? q().snap_sh->as<uint8_t>() : nullptr;
+  const bool sv = q().snap_view_idx != UINT32_MAX;
+  const uint8_t* const shadow = pf_shadow_ ? pf_shadow_ : sv ? q().snap_sh[q().snap_view_idx]->as<uint8_t>() : nullptr;
   if (shadow) {
-    const uint32_t at = pf_shadow_ ? pos() : q().snap_at;
+    const uint32_t at = pf_shadow_ ? pos() : q().snap_at[q().snap_view_idx];
     const uint8_t* sh = shadow;
     for (const SnapRun& r : state_runs(model_.desc, model_.placement, at, mtp())) {
       if (r.pad || r.zero) {
