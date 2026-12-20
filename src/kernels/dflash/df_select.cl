@@ -129,6 +129,8 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
   __local float folded[RANK];
 #endif
   __local float part[TOPK * QS];
+  __local uint cand_l[(MAXR - 1) * TOPK];
+  __local float unary_l[(MAXR - 1) * TOPK];
   __local uint prev_l;
   const uint lid = get_local_id(0);
 #ifdef SEQS
@@ -170,39 +172,34 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
     out[OUT_ANCHOR] = anchor;
     out[OUT_POS] = p;
   }
-  // before the walk: the picking lane's candidate and unary a row; V2: lane (c, q)'s slice of candidate c's
-  // successor row a row (0 past the codebooks: the walk's 0.0f), and candidate c's predecessor row prefetched for the
-  // row after (its pick's)
+  // Stage each row's candidates and unary logits in SLM (avoiding private register arrays that spill on Xe2),
+  // and stream successor rows per step with next-row prefetch.
   const uint c = lid / QS, q = lid % QS;
-  uint pc[MAXR - 1];
-  float pu[MAXR - 1];
-#if V2
-#define PER (RANK / QS)
-  ushort sv[MAXR - 1][PER];
-#endif
-#pragma unroll
   for (uint j = 0; j < MAXR - 1; ++j) {
-    pc[j] = 0;
-    pu[j] = 0.0f;
-    if (j < K) {
-      if (lid < TOPK) {
-        pc[j] = cand[(size_t)RJ(j) * TOPK + lid];
-        pu[j] = unary[(size_t)RJ(j) * TOPK + lid];
-      }
-#if V2
-      const uint id = cand[(size_t)RJ(j) * TOPK + c];
-#pragma unroll
-      for (uint k = 0; k < PER; ++k) sv[j][k] = id >= VROWS ? (ushort)0 : succ[(size_t)id * RANK + q * PER + k];
-      if (j + 1 < K && id < VROWS) prefetch(pred + (size_t)id * RANK + q * PER, PER);
-#endif
+    if (j < K && lid < TOPK) {
+      cand_l[j * TOPK + lid] = cand[(size_t)RJ(j) * TOPK + lid];
+      unary_l[j * TOPK + lid] = unary[(size_t)RJ(j) * TOPK + lid];
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-#pragma unroll
+#if V2
+#define PER (RANK / QS)
+  if (K > 0) {
+    const uint id0 = cand_l[c];
+    if (id0 < VROWS) prefetch(succ + (size_t)id0 * RANK + q * PER, PER);
+    if (anchor < VROWS) prefetch(pred + (size_t)anchor * RANK + q * PER, PER);
+  }
+#endif
   for (uint j = 0; j < MAXR - 1; ++j) {
     if (j >= K) break;   // uniform
     const uint prev = prev_l;
 #if V2
+    const uint cid = cand_l[j * TOPK + c];
+    if (j + 1 < K) {
+      const uint next_cid = cand_l[(j + 1) * TOPK + c];
+      if (next_cid < VROWS) prefetch(succ + (size_t)next_cid * RANK + q * PER, PER);
+      if (cid < VROWS) prefetch(pred + (size_t)cid * RANK + q * PER, PER);
+    }
 #ifdef FOLD
     for (uint r = lid; r < RANK; r += WG) {
       float a = 0.0f;
@@ -219,32 +216,34 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
 #endif
       float a = 0.0f;
       if (prev < VROWS)   // an engine bug (an id past the codebooks) scores 0, never reads past them
-#pragma unroll
         for (uint k = 0; k < PER; ++k) {
           const uint r = q * PER + k;
           const float P = bf16f(pred[(size_t)prev * RANK + r]) * hr[r];
-          a = a + P * bf16f(sv[j][k]);
+          const ushort sv_k = cid >= VROWS ? (ushort)0 : succ[(size_t)cid * RANK + r];
+          a = a + P * bf16f(sv_k);
         }
       part[c * QS + q] = a;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 #endif
     if (lid < TOPK) {   // sub-group 0, lane lid = candidate lid
+      const uint pc_j = cand_l[j * TOPK + lid];
+      const float pu_j = unary_l[j * TOPK + lid];
 #if V2
       float t = 0.0f;
       for (uint w = 0; w < QS; ++w) t = t + part[lid * QS + w];
 #ifdef SEL_CAP   // the softcap after the correction (Inkling's drafter; its unary arrives raw)
-      const float sc = SEL_CAP * tanh((pu[j] + t) / SEL_CAP);
+      const float sc = SEL_CAP * tanh((pu_j + t) / SEL_CAP);
 #else
-      const float sc = pu[j] + t;
+      const float sc = pu_j + t;
 #endif
 #else
-      const float sc = pu[j];
+      const float sc = pu_j;
 #endif
       float x = sc;
 #if V2
       if (T != 0.0f) {
-        const float u = murmur3_uniform(seed_lo, seed_hi, p + j + SALT, pc[j]);
+        const float u = murmur3_uniform(seed_lo, seed_hi, p + j + SALT, pc_j);
         x = x / T - log(-log1p(-u));
       }
 #endif
@@ -253,9 +252,9 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
       const float m = sub_group_reduce_max(isnan(x) ? -INFINITY : x);
       const uint low = sub_group_reduce_min(!isnan(x) && x == m ? lid : (uint)TOPK);
       const uint best = low == TOPK ? 0 : low;
-      const uint id = sub_group_broadcast(pc[j], best);
-      out[OUT_CAND + j * TOPK + lid] = pc[j];
-      out[OUT_UNARY + j * TOPK + lid] = as_uint(pu[j]);
+      const uint id = sub_group_broadcast(pc_j, best);
+      out[OUT_CAND + j * TOPK + lid] = pc_j;
+      out[OUT_UNARY + j * TOPK + lid] = as_uint(pu_j);
       out[OUT_SCORES + j * TOPK + lid] = as_uint(sc);
       if (lid == 0) {
         out[OUT_IDS + j] = id;
