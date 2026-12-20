@@ -456,7 +456,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const uint32_t N = base + uint32_t(ids.size());
   const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
-    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true);
+    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true, 0, true,
+                                          /*sub_blocks=*/true);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
   struct Chunk {
@@ -496,10 +497,11 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   std::vector<std::vector<Snap>> snaps(nunit);
   for (uint32_t u = 0; hooked && u < nunit; ++u) {
     const uint32_t j0 = u0[u], m = unit_n(u), end = chunks[j0 + m - 1].pos + chunks[j0 + m - 1].C;
-    for (uint32_t h = 1; h < m; ++h)   // a chunk end at a block end or the grid point is a snapshot point
-      if (prefill_hook_point(chunks[j0 + h].pos, N, kBlock))
+    for (uint32_t h = 1; h < m; ++h)   // a chunk end at a block end, sub-block, or grid point is a snapshot point
+      if (prefill_hook_point(chunks[j0 + h].pos, N, kBlock, true, /*sub_blocks=*/true))
         snaps[u].push_back({chunks[j0 + h].pos, h, nullptr, {}});
-    if (end < N && prefill_hook_point(end, N, kBlock)) snaps[u].push_back({end, m, nullptr, {}});
+    if (end < N && prefill_hook_point(end, N, kBlock, true, /*sub_blocks=*/true))
+      snaps[u].push_back({end, m, nullptr, {}});
     for (uint32_t k = 0; k < snaps[u].size(); ++k) {   // unit u's at shadows 2 (u % 2) + k: never a pending hook's
       std::unique_ptr<l0::Mem>& b = P.shadow[5 * (u % 2) + k];
       if (!b) b = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());

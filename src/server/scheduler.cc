@@ -133,7 +133,7 @@ void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pas
   // a block end, the grid point, and --prefix-split-last's prompt end (len - 1, restored there wherever it sits); a
   // prompt end off the grid is never a restore point here (no head image), so it is not stored
   const bool split_end = last && end != s.prompt.size();
-  const bool sub_snap = runtime::is_tail_sub_block(end, pass_end, cache_.block(), g);
+  const bool sub_snap = engine_.pass_snaps() && runtime::is_tail_sub_block(end, pass_end, cache_.block(), g);
   if (end % cache_.block() == 0 || sub_snap || end == runtime::restore_grid_point(pass_end, g) || split_end)
     store(slot, end, split_end && !recompute_);
 }
@@ -837,9 +837,13 @@ BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   // merge them into one pass so weights and host experts stream once while each mid-pass state is copied into a shadow.
   std::array<uint32_t, BatchEngineIface::Chunk::kMaxSnaps> snaps{};
   uint32_t n_snaps = 0;
-  const uint32_t pass_cap = opts_.prefill_rows != 0 && engine_.pass_rows() != 0
-                                ? std::min(opts_.prefill_rows, engine_.pass_rows())
-                                : (opts_.prefill_rows != 0 ? opts_.prefill_rows : engine_.pass_rows());
+  uint32_t pass_cap = opts_.prefill_rows != 0 && engine_.pass_rows() != 0
+                          ? std::min(opts_.prefill_rows, engine_.pass_rows())
+                          : (opts_.prefill_rows != 0 ? opts_.prefill_rows : engine_.pass_rows());
+  if (const uint32_t dw = engine_.dflash_window(); dw != 0) {
+    const uint32_t df_cap = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(std::max<uint32_t>(1u, engine_.slots())) * dw));
+    pass_cap = pass_cap != 0 ? std::min(pass_cap, df_cap) : df_cap;
+  }
   while (engine_cut != 0 && cache_ && engine_.pass_snaps() && engine_.restore_grid() > 1 &&
          j.prefilled + n < end && n_snaps < BatchEngineIface::Chunk::kMaxSnaps) {
     const uint32_t at = j.prefilled + n;

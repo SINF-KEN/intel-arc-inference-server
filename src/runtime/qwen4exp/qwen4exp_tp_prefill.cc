@@ -173,7 +173,7 @@ struct Q4TpPrefillState {
   // with a block hook (host, lazy): the state at a snapshot point, save_state's image; a set has up to three points
   // (the tail's chunk start, the last block end, the grid point) and its hooks run beside the next set, which writes
   // the next three
-  std::unique_ptr<l0::Mem> shadow[6];
+  std::unique_ptr<l0::Mem> shadow[2 * kTpPfChunks];
   // prefill_runs' Controls a card (host, lazy): a part's and its head's a part
   [[=gs::Outside("host memory: the passes' parts' Controls")]] std::unique_ptr<l0::Mem> run_ctl[2];
 };
@@ -702,7 +702,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   const uint32_t N = base + uint32_t(ids.size());
   const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
-    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true);
+    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true, 0, true,
+                                          /*sub_blocks=*/true);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
   uint32_t tail_at = 0;   // the last chunk start at or below N - kPrefillTail (0: none)
@@ -790,7 +791,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     uint8_t* sh;
     std::vector<ShadowCopy> sc;
   };
-  uint32_t shadows = 0;   // snapshot points so far (a set's use the next three of six shadows)
+  uint32_t shadow_set = 0;   // snapshot points so far (a set's use the next three of six shadows)
   std::vector<std::pair<uint32_t, const uint8_t*>> hooks;   // the last set's points whose hooks have not run
   bool kv_queued = false;   // a hook's KV copies on the crossing lists
   // the pending hooks, beside the cards' work appended since: a hook that throws leaves the cards past its point, so
@@ -935,16 +936,19 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     const uint32_t end = pos[n - 1] + C[n - 1];
     std::vector<Snap> snaps;
     for (uint32_t h = 1; hooked && h < n; ++h)
-      if (pos[h] == tail_at || pos[h] == last_end || pos[h] == prefill_grid_point(N) || prefill_hook_point(pos[h], N, kBlock))
+      if (pos[h] == tail_at || pos[h] == last_end || pos[h] == prefill_grid_point(N) ||
+          prefill_hook_point(pos[h], N, kBlock, true, /*sub_blocks=*/true))
         snaps.push_back({pos[h], h, nullptr, {}});
-    if (hooked && end < N && prefill_hook_point(end, N, kBlock)) snaps.push_back({end, n, nullptr, {}});
-    for (Snap& m : snaps) {
-      std::unique_ptr<l0::Mem>& b = P.shadow[shadows++ % 6];
+    if (hooked && end < N && prefill_hook_point(end, N, kBlock, true, /*sub_blocks=*/true))
+      snaps.push_back({end, n, nullptr, {}});
+    contract_assert(snaps.size() <= kTpPfChunks);
+    for (uint32_t k = 0; k < snaps.size(); ++k) {
+      std::unique_ptr<l0::Mem>& b = P.shadow[kTpPfChunks * shadow_set + k];
       if (!b) b = std::make_unique<l0::Mem>(q().cards[0]->ctx, l0::MemKind::Host, state_bytes());
-      m.sh = b->as<uint8_t>();
-      m.sc = shadow_copies(m.at);
+      snaps[k].sh = b->as<uint8_t>();
+      snaps[k].sc = shadow_copies(snaps[k].at);
     }
-    shadows += 3 - uint32_t(snaps.size());   // the next set's three after this set's: never a shadow a pending hook reads
+    shadow_set ^= 1u;   // alternate ping-pong shadow bank so pending async hooks are never overwritten
     const bool inside = !snaps.empty() && snaps.front().h < n;
     // the grid tail's walk: [the chunk before it, the tail] on each card, the ids back to back in the first one's slot,
     // the first run's own Control in its row split's slot (a walk of runs is not split), the walk's at the walk's rows;

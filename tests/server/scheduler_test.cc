@@ -2011,6 +2011,87 @@ void test_pass_snap() {
               "by a follow-up, both served as alone\n");
 }
 
+void test_pass_sub_block_snaps() {
+  struct EnvGuard {
+    std::string prev;
+    bool had = false;
+    EnvGuard() {
+      if (const char* v = std::getenv("B70_PREFIX_SUB_BLOCK")) {
+        had = true;
+        prev = v;
+      }
+    }
+    ~EnvGuard() {
+      if (had) setenv("B70_PREFIX_SUB_BLOCK", prev.c_str(), 1);
+      else unsetenv("B70_PREFIX_SUB_BLOCK");
+    }
+  } guard;
+
+  // Invalid B70_PREFIX_SUB_BLOCK values are refused.
+  for (const char* bad : {"foo", "100", "64x"}) {
+    setenv("B70_PREFIX_SUB_BLOCK", bad, 1);
+    bool threw = false;
+    try {
+      (void)runtime::prefix_sub_block(2048);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+  // Sub-block cuts stay off unless the caller opts in (sub_blocks=true).
+  setenv("B70_PREFIX_SUB_BLOCK", "512", 1);
+  CHECK_EQ(runtime::prefill_chunk_rows(2048, 1726, 2048, true, 2048, true, 0, true, false), 1664u);
+  CHECK_EQ(runtime::prefill_chunk_rows(2048, 1726, 2048, true, 2048, true, 0, true, true), 512u);
+
+  // One pass captures all 4 mid-chunk snapshots (2560, 3072, 3584, 3712) in the final partial block [2048, 3774),
+  // and a follow-up matching 3600 ids restores from 3584 instead of 2048.
+  MockBatchEngine eng(4, 8192);
+  configure(eng);
+  eng.blk = 2048;
+  eng.cut = 2048;
+  eng.pass = 2048;
+  eng.grid = 64;
+  eng.snaps = true;
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 16 << 20, alloc);
+  Scheduler s(eng, opts(), &cache);
+  const std::vector<uint32_t> pa = P(229, 3774);
+  std::vector<uint32_t> pb(pa.begin(), pa.begin() + 3600);
+  for (uint32_t i = 0; i < 40; ++i) pb.push_back(8000 + i);
+  Out a, b;
+  CHECK(s.submit(make({pa, 8, {}}, a, eng)) != nullptr);
+  drain(s);
+  size_t calls = 0;
+  bool seen_all = false;
+  uint32_t saved_mask = 0;
+  for (const std::string& e : eng.events) {
+    if (e.rfind("prefill ", 0) == 0) {
+      ++calls;
+      if (e.find("@2560@3072@3584@3712") != std::string::npos) seen_all = true;
+    }
+    if (e.rfind("save_state ", 0) == 0) {
+      if (e.ends_with(" @2560")) saved_mask |= 1u;
+      if (e.ends_with(" @3072")) saved_mask |= 2u;
+      if (e.ends_with(" @3584")) saved_mask |= 4u;
+      if (e.ends_with(" @3712")) saved_mask |= 8u;
+    }
+  }
+  CHECK_EQ(calls, size_t(2));   // [0, 2048) + single merged tail pass [2048, 3774)
+  CHECK(seen_all);
+  CHECK_EQ(saved_mask, 0xFu);
+
+  eng.events.clear();
+  CHECK(s.submit(make({pb, 8, {}}, b, eng)) != nullptr);
+  drain(s);
+  bool restored_3584 = false;
+  for (const std::string& e : eng.events)
+    restored_3584 = restored_3584 || (e.rfind("load_state ", 0) == 0 && e.ends_with(" @3584"));
+  CHECK(restored_3584);
+  same_as_alone("pass sub-block snaps, A", {pa, 8, {}}, a, 8192);
+  same_as_alone("pass sub-block snaps, B", {pb, 8, {}}, b, 8192);
+  std::printf("pass sub-block snapshots: 4 mid-chunk shadows in one pass, restore at sub-block, strict env validation\n");
+}
+
 void test_pass_packing() {
   // one prefilling request: the same chunks as the engine without a pass
   for (const uint32_t pass : {0u, 2048u}) {
@@ -2506,6 +2587,7 @@ int main() {
   test_pass_packing();
   test_pass_burst_hold();
   test_pass_snap();
+  test_pass_sub_block_snaps();
   test_replica_busy_card(true);
   test_replica_pass();
   test_row_groups();

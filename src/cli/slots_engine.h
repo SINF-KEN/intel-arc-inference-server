@@ -403,7 +403,8 @@ class SlotsEngineT : public server::BatchEngineIface {
   // it).
   uint32_t prefill_cut(uint32_t /*slot*/, uint32_t pos, uint32_t remaining) override {
     return runtime::prefill_chunk_rows(pos, remaining, Traits::prefill_cap(e_), hooked_, E::kBlock,
-                                       /*wide_stride=*/true, Traits::prefill_tail(e_), restore_grid() > 1);
+                                       /*wide_stride=*/true, Traits::prefill_tail(e_), restore_grid() > 1,
+                                       /*sub_blocks=*/kSnaps);
   }
   // An engine with prompt passes: a call's rows shared by the scheduler, at most its chunk cap a pass.
   // the engine copies a run's state at a point inside it during the pass (PrefillRunIn::snap)
