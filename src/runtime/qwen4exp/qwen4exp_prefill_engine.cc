@@ -113,17 +113,31 @@ void retarget_lend_from_routes(l0::CmdList& imm, const Qwen4ExpPrefillScratch& s
   if (!L.dynamic_on() || nrows == 0) return;
   const uint32_t take = std::min(nrows, std::min(wrows, 512u));
   const uint32_t r0 = nrows > take ? nrows - take : 0;
-  std::vector<uint32_t> buf(size_t(take) * kRouteWords);
-  std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);
-  for (uint32_t l = 0; l < d.layers; ++l) {
-    const size_t off = pf_route_at(l, wrows) + size_t(r0) * kRouteWords * 4;
-    imm.copy(buf.data(), static_cast<const uint8_t*>(s.routes.ptr()) + off, buf.size() * 4);
-    uint32_t* lc = counts.data() + size_t(l) * d.experts;
-    for (uint32_t r = 0; r < take; ++r) {
-      const uint32_t* row = buf.data() + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
-      for (uint32_t k = 0; k < d.top_k; ++k) {
-        const uint32_t e = row[k];
-        if (e < d.experts) ++lc[e];
+  thread_local std::vector<uint32_t> buf;
+  thread_local std::vector<uint32_t> counts;
+  counts.assign(size_t(d.layers) * d.experts, 0);
+  if (r0 == 0 && take == wrows) {
+    buf.resize(size_t(d.layers) * wrows * kRouteWords);
+    imm.copy(buf.data(), s.routes.ptr(), buf.size() * 4);
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      uint32_t* lc = counts.data() + size_t(l) * d.experts;
+      const uint32_t* lb = buf.data() + size_t(l) * wrows * kRouteWords;
+      for (uint32_t r = 0; r < take; ++r) {
+        const uint32_t* row = lb + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
+        for (uint32_t k = 0; k < d.top_k; ++k)
+          if (row[k] < d.experts) ++lc[row[k]];
+      }
+    }
+  } else {
+    buf.resize(size_t(take) * kRouteWords);
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      const size_t off = pf_route_at(l, wrows) + size_t(r0) * kRouteWords * 4;
+      imm.copy(buf.data(), static_cast<const uint8_t*>(s.routes.ptr()) + off, buf.size() * 4);
+      uint32_t* lc = counts.data() + size_t(l) * d.experts;
+      for (uint32_t r = 0; r < take; ++r) {
+        const uint32_t* row = buf.data() + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
+        for (uint32_t k = 0; k < d.top_k; ++k)
+          if (row[k] < d.experts) ++lc[row[k]];
       }
     }
   }
@@ -252,26 +266,38 @@ void Qwen4ExpEngine::prepare_prefill() {
     return due;
   };
   if (ps->dev->lend && ps->dev->lend->dynamic_on()) {
-    pf_decode_route_ = [this, ps](l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows) {
+    pf_decode_route_ = [this, ps](l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows, uint32_t cut_rows) {
       Q4LendState* const L = ps->dev->lend.get();
       if (!L || model_.desc.dense() || !L->sample_decode_step(rows)) return;
       const model::Qwen4ExpDesc& d = model_.desc;
-      std::vector<uint32_t> buf(size_t(rows) * kRouteWords);
-      std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);
+      uint32_t live_rows = 0;
+      for (uint32_t r = 0; r < rows; ++r)
+        if (r >= 32 || (cut_rows & (1u << r)) == 0) ++live_rows;
+      if (live_rows == 0) return;
+      thread_local std::vector<uint32_t> buf;
+      thread_local std::vector<uint32_t> counts;
+      const size_t total_words = bufs.routes.size() / 4;
+      buf.resize(total_words);
+      counts.assign(size_t(d.layers) * d.experts, 0);
+      // Single contiguous readback across all layers (e.g. 6 KiB for M=1) instead of L synchronous copies.
+      imm.copy(buf.data(), bufs.routes.ptr(), total_words * 4);
       for (uint32_t l = 0; l < d.layers; ++l) {
-        imm.copy(buf.data(), static_cast<const uint8_t*>(bufs.routes.ptr()) + bufs.route_off(l), buf.size() * 4);
+        const size_t loff = bufs.route_off(l) / 4;
         uint32_t* lc = counts.data() + size_t(l) * d.experts;
         for (uint32_t r = 0; r < rows; ++r) {
-          const uint32_t* rw = buf.data() + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
+          if (r < 32 && (cut_rows & (1u << r)) != 0) continue;
+          const uint32_t* rw = buf.data() + loff + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
           for (uint32_t k = 0; k < d.top_k; ++k)
             if (rw[k] < d.experts) ++lc[rw[k]];
         }
       }
-      L->observe_decode(counts, rows);
+      L->observe_decode(counts, live_rows);
     };
   }
   pf_unlend_ = [this, ps] {   // as the load left them: every lent expert's row back, then the fill the load ran
     if (Q4LendState* L = ps->dev->lend.get()) {
+      L->reset_to_load();
+      if (ps->dev->ring) replan_levels(*L, *ps->dev->ring);
       L->reclaim(true, kPfCMax);
       L->fill_now();
       for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows

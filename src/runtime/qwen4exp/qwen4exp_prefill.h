@@ -329,6 +329,7 @@ struct Q4LendState {
   bool sample_decode_step(uint32_t rows);
   void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
   bool retarget(std::span<const uint32_t> counts, uint32_t sample_rows = 1, uint32_t max_swaps = 0);
+  void reset_to_load();
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
   // Several requests: an idle request's own buffers lent too - add_request places the next-ranked missed experts past
   // every expert already placed (the scratch's, earlier requests') into `regions` and returns the group;
@@ -409,7 +410,18 @@ struct Q4LendState {
   uint32_t dec_step_ = 0;            // single-row decode sampling stride counter
   std::vector<uint32_t> dec_counts_; // [layer][expert]: accumulated decode-step routing hits since last retarget
   uint32_t dec_rows_ = 0;            // decode rows sampled into dec_counts_
-  std::unique_ptr<l0::Mem> swap_stage_;   // lazy pinned host staging buffer for in-place VRAM <-> host swaps
+  struct SwapPair {
+    float gain;
+    uint32_t vc, hh;
+  };
+  bool shared_mirror(uint32_t layer) const;
+  void execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap);
+  std::array<std::unique_ptr<l0::Mem>, 2> swap_stage_;   // double-buffered lazy pinned host staging for BCS swaps
+  const loader::Q4DevicePart* part_ = nullptr;
+  std::vector<uint8_t> orig_perm_;
+  std::vector<float> orig_dyn_score_;
+  std::vector<Copy> orig_copies_;
+  bool shared_warned_ = false;
   bool dynamic_ = false;
   bool dynamic_lru_ = false;
   const ExpertTier* tier_ = nullptr;
