@@ -191,6 +191,8 @@ void require(bool ok, const std::string& what) {
 }
 }  // namespace
 
+bool Qwen4ExpTpEngine::layer_sliced() const { return prefill_layer_slice() > 0; }
+
 void Qwen4ExpTpEngine::prepare_prefill() {
   if (pf_) return;
   const model::Qwen4ExpDesc& d = model_.desc;
@@ -1116,7 +1118,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     q().snap_at = 0;
     q().snap_view = false;
   }
-  if (K == 1) {   // one run: prefill() of its ids, its head with it; a snapshot point: prefill() up to it, its state
+  if (K == 1 && !(pf_yield_ && prefill_layer_slice() > 0)) {   // one run: prefill() of its ids, its head with it; a snapshot point: prefill() up to it, its state
                   // saved into the shadow, then the rest (two calls cut there)
     use(runs[0].slot);
     const PrefillRunIn& r = runs[0];
@@ -1132,7 +1134,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     if (r.last) pass_heads_.push_back({r.slot, 0, kHeadRan, 0});
     return;
   }
-  const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
+  std::unique_lock running(run_mu_);   // another request's lists are not on the cards
   std::vector<uint32_t> base(K);
   for (uint32_t k = 0; k < K; ++k) {   // every run checked before any takes pages, so a refused call holds none
     use(runs[k].slot);
@@ -1351,10 +1353,42 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
           if (c.card == r && c.unit == u && c.ple == ple) P.dev[r]->cx.copy(m.sh + c.at, c.dev, c.bytes);
   };
   const bool at_start = std::any_of(snaps.begin(), snaps.end(), [](const Snap& m) { return m.i == 0; });
+  const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
+  std::function<void()> on_yield;
+  if (ys > 0) {
+    on_yield = [&] {
+      for (uint32_t r = 0; r < 2; ++r)
+        if (!P.dev[r]->cx.wait_for(tmo)) {
+          P.release();
+          P.dev[1 - r]->cx.wait_for(tmo);
+          P.dev[r]->cx.wait_for(tmo);
+          fail("card " + std::to_string(r) + "'s prefill slice did not finish within " +
+               std::to_string(opt_.timeout_ms) + " ms");
+        }
+      const uint64_t s_ser = bound_serial_;
+      const uint32_t s_seq = bound_seq_;
+      bound_serial_ = 0;
+      running.unlock();
+      struct Relock {
+        std::unique_lock<std::recursive_mutex>& lk;
+        uint64_t& ser;
+        uint32_t& seq;
+        uint64_t os;
+        uint32_t oq;
+        ~Relock() {
+          lk.lock();
+          ser = os;
+          seq = oq;
+        }
+      } guard{running, bound_serial_, bound_seq_, s_ser, s_seq};
+      pf_yield_();
+    };
+  }
   try {
     prefill_pair_tp(model_, k, pos, C, n,
                     at_start ? std::optional<std::function_ref<void(uint32_t, uint32_t, uint32_t, bool)>>(before)
-                             : std::nullopt);
+                             : std::nullopt,
+                    ys, on_yield);
   } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
     P.release();
     for (auto& dv : P.dev) dv->cx.wait_for(tmo);

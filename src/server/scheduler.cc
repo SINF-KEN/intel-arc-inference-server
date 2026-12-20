@@ -289,6 +289,7 @@ struct Scheduler::Impl {
   std::vector<double> call_t0;
   std::vector<uint32_t> call_rows;
   bool step_log = false;   // B70_STEP_LOG=1: each tick's prefill call and decode step on stderr
+  bool in_prefill_yield = false;
   std::atomic<double> kv_usage{0};            // SchedulerOptions::kv_usage: written by the tick thread
   PoolStatus pool_status;                     // SchedulerOptions::pool_status: written by the tick thread under mu
   double pool_status_at = -1;                 // ... when (now()): every 0.1 s at most (a replica card's figures wait
@@ -888,8 +889,11 @@ void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
   uint32_t room = rows * passes;
   // the engine's floor: a run the budget cuts keeps at least that many rows, and leaves none fewer before its cut's
   // end (a snapshot point), so no pass of the floor's other form comes from the budget
-  const uint32_t floor = decoding && opts_.stall_ms > 0 ? engine_.min_pass_rows() : 0;
-  if (decoding && opts_.stall_ms > 0)   // at least one minimum run, or a prompt would never get a share
+  // When layer-sliced prefill is active, keep full chunk width (preserving MoE efficiency) and bound decode
+  // stutter by yielding to decode every N layers inside the pass.
+  const bool slice_budget = decoding && opts_.stall_ms > 0 && !engine_.layer_sliced();
+  const uint32_t floor = slice_budget ? engine_.min_pass_rows() : 0;
+  if (slice_budget)   // at least one minimum run, or a prompt would never get a share
     room = std::min(room, std::max({kMinPassRun, floor, impl_->cost[card].rows_beside(opts_.stall_ms)}));
   const bool cut = room < rows * passes;
   const uint32_t used = (room + rows - 1) / rows;   // the passes the call's room fills
@@ -1817,7 +1821,7 @@ bool Scheduler::borrow(uint32_t slot) {
 }
 
 void Scheduler::give_back(uint32_t card) {
-  if (engine_.pages_borrowed(card) == 0) return;
+  if (impl_->in_prefill_yield || engine_.pages_borrowed(card) == 0) return;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     bool waits = !impl_->waiting.empty();
@@ -2037,6 +2041,29 @@ bool Scheduler::tick() {
     const bool prefill = prefill_plan(call);
     double pf_ms = 0;
     if (prefill) {
+      const bool has_decoding = std::any_of(impl_->slots.begin(), impl_->slots.end(),
+                                            [](const auto& j) { return j && j->state == Job::State::Decoding; });
+      const bool sliced = has_decoding && engine_.layer_sliced();
+      double yield_ms = 0;
+      if (sliced) {
+        engine_.set_prefill_yield([&] {
+          const double yt0 = now();
+          impl_->in_prefill_yield = true;
+          struct ClearFlag {
+            bool& f;
+            ~ClearFlag() { f = false; }
+          } clr{impl_->in_prefill_yield};
+          decode_round();
+          yield_ms += (now() - yt0) * 1e3;
+        });
+      }
+      struct ClearYield {
+        BatchEngineIface& e;
+        bool on;
+        ~ClearYield() {
+          if (on) e.set_prefill_yield({});
+        }
+      } clear_yield{engine_, sliced};
       std::exception_ptr error;
       const double t0 = now();
       try {
@@ -2045,7 +2072,7 @@ bool Scheduler::tick() {
       } catch (...) {
         error = std::current_exception();
       }
-      pf_ms = (now() - t0) * 1e3;
+      pf_ms = std::max(0.0, (now() - t0) * 1e3 - yield_ms);
       if (!error) prefill_timed(0, call, pf_ms);
       prefill_done(call, error);
       did = true;

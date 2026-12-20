@@ -109,6 +109,8 @@ void require(bool ok, const std::string& what) {
 }
 }  // namespace
 
+bool Qwen4ExpEngine::layer_sliced() const { return prefill_layer_slice() > 0; }
+
 void Qwen4ExpEngine::prepare_prefill() {
   if (pf_) return;
   const model::Qwen4ExpDesc& d = model_.desc;
@@ -372,7 +374,7 @@ std::vector<float> Qwen4ExpEngine::read_prefill_last_qsa_scores() {
 void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   claim();
   q().rows_at = kNoRows;   // the prompt's head writes its own logits
-  const std::unique_lock alone(run_mu_);   // no other request's step while the scratch is the prefill's
+  std::unique_lock alone(run_mu_);   // no other request's step while the scratch is the prefill's
   prefilling_ = this;                      // the block hook's snapshots on this thread: already held
   const struct Done {
     ~Done() { prefilling_ = nullptr; }
@@ -630,13 +632,45 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     for (uint32_t h = 0; h < m; ++h) fill(j0 + h);
     if (D.ring) D.ring->reset();   // the device's lists are idle: its previous unit has finished
     const Q4PfRing ring = D.ring ? D.ring->view(true, true) : Q4PfRing{};
+    const uint32_t ys = (pf_yield_ && !inj) ? prefill_layer_slice() : 0u;
+    std::function<void()> on_yield;
+    if (ys > 0) {
+      on_yield = [&] {
+        if (!D.cx.wait_for(tmo))
+          fail("a prefill slice did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
+        const uint64_t s_ser = bound_serial_;
+        const uint32_t s_seq = bound_seq_;
+        const uint32_t s_cur = seq_;
+        bound_serial_ = 0;
+        prefilling_ = nullptr;
+        alone.unlock();
+        struct Relock {
+          std::unique_lock<std::shared_mutex>& lk;
+          Qwen4ExpEngine* self;
+          uint64_t& ser;
+          uint32_t& bseq;
+          uint32_t& cur;
+          uint64_t os;
+          uint32_t ob;
+          uint32_t oc;
+          ~Relock() {
+            lk.lock();
+            prefilling_ = self;
+            ser = os;
+            bseq = ob;
+            cur = oc;
+          }
+        } guard{alone, this, bound_serial_, bound_seq_, seq_, s_ser, s_seq, s_cur};
+        pf_yield_();
+      };
+    }
     if (m == 1) {
       const bool staged = D.ring && pf_ring_staged(chunks[j0].C, 0);   // a short chunk reads its experts in place
       runtime::qwen4exp::prefill_chunk(D.cx, D.kc, D.s, model_, model_.parts[0], stage_buffers(), chunks[j0].pos,
                                        chunks[j0].C, inj ? D.inj[k0].get() : nullptr, head ? &mp[k0] : nullptr,
                                        D.ctl_at(k0), D.ids_at(k0), staged ? &ring : nullptr,
                                        drafter_ ? &ctaps[j0] : nullptr, ple_rows(j0), wrows,
-                                       D.media_at(k0));
+                                       D.media_at(k0), ys, on_yield);
     } else {
       // the runs' ids back to back in the first chunk's slot; each run its chunk's Controls and PLE rows
       std::array<Q4PfRun, 2> pr{};
@@ -671,7 +705,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       const bool staged = D.ring && pf_ring_staged(row0, 0);
       runtime::qwen4exp::prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, std::span(pr.data(), m),
                                       staged ? &ring : nullptr, wrows,
-                                      snaps[u].empty() && !gate ? std::function<void(uint32_t, uint32_t, bool)>() : before);
+                                      snaps[u].empty() && !gate ? std::function<void(uint32_t, uint32_t, bool)>() : before,
+                                      gate ? 0u : ys, gate ? std::function<void()>() : on_yield);
       if (gate) {   // released also when a read failed: the pass drains on the slot's rows, then the error is thrown
         std::exception_ptr err;
         for (uint32_t h = 0; h < m; ++h) try {
@@ -819,7 +854,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     claim();
     q().rows_at = kNoRows;
   }
-  const std::unique_lock alone(run_mu_);
+  std::unique_lock alone(run_mu_);
   prefilling_ = this;
   const struct Done {
     ~Done() { prefilling_ = nullptr; }
@@ -1000,8 +1035,37 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         for (const ShadowCopy& c : sn.sc)
           if (c.layer == l && c.ple == at_ple) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
   };
+  const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
+  std::function<void()> on_yield;
+  if (ys > 0) {
+    on_yield = [&] {
+      if (!D.cx.wait_for(tmo))
+        fail("a prefill slice of " + std::to_string(K) + " runs did not finish within " +
+             std::to_string(opt_.prefill_timeout_ms) + " ms");
+      const uint64_t s_ser = bound_serial_;
+      const uint32_t s_seq = bound_seq_;
+      bound_serial_ = 0;
+      prefilling_ = nullptr;
+      alone.unlock();
+      struct Relock {
+        std::unique_lock<std::shared_mutex>& lk;
+        Qwen4ExpEngine* self;
+        uint64_t& ser;
+        uint32_t& seq;
+        uint64_t os;
+        uint32_t oq;
+        ~Relock() {
+          lk.lock();
+          prefilling_ = self;
+          ser = os;
+          seq = oq;
+        }
+      } guard{alone, this, bound_serial_, bound_seq_, s_ser, s_seq};
+      pf_yield_();
+    };
+  }
   prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
-               snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before);
+               snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before, ys, on_yield);
   if (!D.cx.wait_for(tmo))
     fail("the prefill pass of " + std::to_string(K) + " runs (" + std::to_string(total) +
          " rows) did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
