@@ -28,7 +28,13 @@ Kernel::Kernel(Module& m, const char* name) {
   if (mode != SpillMode::Off) {
     ze_kernel_properties_t kp{};
     kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
-    if (zeKernelGetProperties(k_, &kp) == ZE_RESULT_SUCCESS && kp.spillMemSize > 0) {
+    const ze_result_t res = zeKernelGetProperties(k_, &kp);
+    if (res != ZE_RESULT_SUCCESS) {
+      zeKernelDestroy(k_);
+      k_ = nullptr;
+      ZE_CHECK(res);
+    }
+    if (kp.spillMemSize > 0) {
       if (mode == SpillMode::Error) {
         zeKernelDestroy(k_);
         k_ = nullptr;

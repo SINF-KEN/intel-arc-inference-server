@@ -128,7 +128,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
 #ifdef FOLD   // the int4 selector projection's split-K slices, folded once a row for every candidate
   __local float folded[RANK];
 #endif
-  __local float part[TOPK * QS];
+  __local float part[TOPK * (QS + 1)];
   __local uint cand_l[(MAXR - 1) * TOPK];
   __local float unary_l[(MAXR - 1) * TOPK];
   __local uint prev_l;
@@ -175,11 +175,11 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
   // Stage each row's candidates and unary logits in SLM (avoiding private register arrays that spill on Xe2),
   // and stream successor rows per step with next-row prefetch.
   const uint c = lid / QS, q = lid % QS;
-  for (uint j = 0; j < MAXR - 1; ++j) {
-    if (j < K && lid < TOPK) {
-      cand_l[j * TOPK + lid] = cand[(size_t)RJ(j) * TOPK + lid];
-      unary_l[j * TOPK + lid] = unary[(size_t)RJ(j) * TOPK + lid];
-    }
+  const uint total_c = K * TOPK;
+  for (uint idx = lid; idx < total_c; idx += WG) {
+    const uint row = idx / TOPK, col = idx % TOPK;
+    cand_l[idx] = cand[(size_t)RJ(row) * TOPK + col];
+    unary_l[idx] = unary[(size_t)RJ(row) * TOPK + col];
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 #if V2
@@ -187,7 +187,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
   if (K > 0) {
     const uint id0 = cand_l[c];
     if (id0 < VROWS) prefetch(succ + (size_t)id0 * RANK + q * PER, PER);
-    if (anchor < VROWS) prefetch(pred + (size_t)anchor * RANK + q * PER, PER);
+    if (c == 0 && anchor < VROWS) prefetch(pred + (size_t)anchor * RANK + q * PER, PER);
   }
 #endif
   for (uint j = 0; j < MAXR - 1; ++j) {
@@ -222,7 +222,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
           const ushort sv_k = cid >= VROWS ? (ushort)0 : succ[(size_t)cid * RANK + r];
           a = a + P * bf16f(sv_k);
         }
-      part[c * QS + q] = a;
+      part[c * (QS + 1) + q] = a;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 #endif
@@ -231,7 +231,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
       const float pu_j = unary_l[j * TOPK + lid];
 #if V2
       float t = 0.0f;
-      for (uint w = 0; w < QS; ++w) t = t + part[lid * QS + w];
+      for (uint w = 0; w < QS; ++w) t = t + part[lid * (QS + 1) + w];
 #ifdef SEL_CAP   // the softcap after the correction (Inkling's drafter; its unary arrives raw)
       const float sc = SEL_CAP * tanh((pu_j + t) / SEL_CAP);
 #else
