@@ -155,6 +155,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mdspan>
 #include <vector>
 
 #include "common/bf16.h"
@@ -215,19 +216,21 @@ inline float asc_dot(const float* a, const float* b_stride_base, size_t b_stride
 //   xb    bf16 [C][10240]     conv + SiLU output
 inline void conv(uint32_t pos, uint32_t C, const float* qkvz, const float* small,
                  uint16_t* ring, uint16_t* xb) {
+  const std::mdspan in(qkvz, C, kQkvzN), taps(small, kConvRows, kConvTaps);
+  const std::mdspan rg(ring, kRing, kConvRows), out(xb, C, kConvRows);
   for (uint32_t ch = 0; ch < kConvRows; ++ch) {
-    const float* w = small + size_t(ch) * kConvTaps;
+    const float* w = &taps[ch, 0];
     float win[kConvTaps];
     for (uint32_t j = 3; j >= 1; --j) {          // window slots 0,1,2 = pos-3,-2,-1
       const int64_t p = int64_t(pos) - int64_t(j);
-      win[3 - j] = p < 0 ? 0.0f : f32(ring[size_t(uint64_t(p) % kRing) * kConvRows + ch]);
+      win[3 - j] = p < 0 ? 0.0f : f32(rg[uint64_t(p) % kRing, ch]);
     }
     for (uint32_t m = 0; m < C; ++m) {
-      const uint16_t raw_b = rne(qkvz[size_t(m) * kQkvzN + ch]);                     // P1
+      const uint16_t raw_b = rne(in[m, ch]);                                          // P1
       win[3] = f32(raw_b);
       float acc = 0.0f;
       for (uint32_t t = 0; t < kConvTaps; ++t) acc = std::fma(w[t], win[t], acc);    // P2
-      xb[size_t(m) * kConvRows + ch] = rne(silu_f32(acc));                           // P3
+      out[m, ch] = rne(silu_f32(acc));                                                // P3
       win[0] = win[1];
       win[1] = win[2];
       win[2] = win[3];
@@ -235,8 +238,7 @@ inline void conv(uint32_t pos, uint32_t C, const float* qkvz, const float* small
     for (uint32_t t = 0; t < 3; ++t) {           // the ring writeback
       const int64_t m = int64_t(C) - 3 + int64_t(t);
       if (m >= 0)
-        ring[size_t((uint64_t(pos) + uint64_t(m)) % kRing) * kConvRows + ch] =
-            rne(qkvz[size_t(m) * kQkvzN + ch]);
+        rg[(uint64_t(pos) + uint64_t(m)) % kRing, ch] = rne(in[m, ch]);
     }
   }
 }
@@ -247,12 +249,13 @@ inline void conv(uint32_t pos, uint32_t C, const float* qkvz, const float* small
 // consumers in fp32, which is what makes it decode's `qf_s`.
 // ---------------------------------------------------------------------------
 inline void l2norm(uint32_t C, uint16_t* xb) {
+  const std::mdspan rows(xb, C, kConvRows);
   std::vector<float> red(kDim);
   for (uint32_t m = 0; m < C; ++m) {
     for (uint32_t wg = 0; wg < 2 * kKHeads; ++wg) {
       const uint32_t kh = wg < kKHeads ? wg : wg - kKHeads;
       const uint32_t base = (wg < kKHeads ? kQOff : kKOff) + kh * kDim;
-      uint16_t* row = xb + size_t(m) * kConvRows + base;
+      uint16_t* row = &rows[m, base];
       for (uint32_t i = 0; i < kDim; ++i) {
         const float t = f32(row[i]);
         red[i] = t * t;                          // one term per lane: plain multiply (P4)
@@ -272,6 +275,8 @@ inline void l2norm(uint32_t C, uint16_t* xb) {
 // ---------------------------------------------------------------------------
 inline void gate(uint32_t C, const float* ab, const float* small, float* g_cum,
                  float* beta) {
+  const std::mdspan abm(ab, C, kAbStride);
+  const std::mdspan gc(g_cum, C, kHeads), bt(beta, C, kHeads);
   for (uint32_t h = 0; h < kHeads; ++h) {
     const float negA = small[kNegAOff + h], dt_bias = small[kDtBiasOff + h];
     for (uint32_t t = 0; t < nchunks(C); ++t) {
@@ -279,11 +284,11 @@ inline void gate(uint32_t C, const float* ab, const float* small, float* g_cum,
       float acc = 0.0f;                          // restarts every 64-chunk
       for (uint32_t i = 0; i < L; ++i) {
         const uint32_t m = t * kCT + i;
-        const uint16_t a_b = rne(ab[size_t(m) * kAbStride + h]);                     // P8
-        const uint16_t b_b = rne(ab[size_t(m) * kAbStride + kBOff + h]);
+        const uint16_t a_b = rne(abm[m, h]);                                         // P8
+        const uint16_t b_b = rne(abm[m, kBOff + h]);
         acc += negA * softplus_f32(f32(a_b) + dt_bias);
-        g_cum[size_t(m) * kHeads + h] = acc;
-        beta[size_t(m) * kHeads + h] = 1.0f / (1.0f + std::exp(-f32(b_b)));
+        gc[m, h] = acc;
+        bt[m, h] = 1.0f / (1.0f + std::exp(-f32(b_b)));
       }
     }
   }
@@ -300,21 +305,28 @@ inline void stage(uint32_t C, uint32_t h, uint32_t t, const uint16_t* xb, const 
                   const float* beta, Tile& s) {
   const uint32_t kh = h / 3;                     // repeat_interleave(., 3)
   s.L = std::min(kCT, C - t * kCT);
+  const std::mdspan rows(xb, C, kConvRows);
+  const std::mdspan gc(g_cum, C, kHeads), bt(beta, C, kHeads);
   for (uint32_t i = 0; i < s.L; ++i) {
     const uint32_t m = t * kCT + i;
-    const uint16_t* row = xb + size_t(m) * kConvRows;
+    const uint16_t* row = &rows[m, 0];
     for (uint32_t d = 0; d < kDim; ++d) {
       s.q[i][d] = f32(row[kQOff + kh * kDim + d]) * kQScale;
       s.k[i][d] = f32(row[kKOff + kh * kDim + d]);
       s.v[i][d] = f32(row[kVOff + h * kDim + d]);
     }
-    if (g_cum) s.gc[i] = g_cum[size_t(m) * kHeads + h];
-    if (beta) s.beta[i] = beta[size_t(m) * kHeads + h];
+    if (g_cum) s.gc[i] = gc[m, h];
+    if (beta) s.beta[i] = bt[m, h];
   }
 }
 
 inline size_t tri_base(uint32_t t, uint32_t h) {
   return ((size_t(t) * kHeads + h) * kCT) * kCT;
+}
+// A / T / A2 fp32 [nchunks][48][64][64]: tri_base(t, h) is [t, h, 0, 0]
+template <class F>
+auto tri(F* A, uint32_t C) {
+  return std::mdspan(A, nchunks(C), kHeads, kCT, kCT);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,17 +335,17 @@ inline size_t tri_base(uint32_t t, uint32_t h) {
 inline void mat_A(uint32_t C, const uint16_t* xb, const float* g_cum, const float* beta,
                   float* A) {
   Tile s;
+  const auto At = tri(A, C);
   for (uint32_t t = 0; t < nchunks(C); ++t)
     for (uint32_t h = 0; h < kHeads; ++h) {
       stage(C, h, t, xb, g_cum, beta, s);
-      float* At = A + tri_base(t, h);
       for (uint32_t i = 0; i < kCT; ++i)
         for (uint32_t j = 0; j < kCT; ++j) {
           float val = 0.0f;
           if (i < s.L && j < s.L && i > j)
             val = s.beta[i] * band_dot(s.k[i], &s.k[j][0], 1) *
                   std::exp(s.gc[i] - s.gc[j]);
-          At[size_t(i) * kCT + j] = val;
+          At[t, h, i, j] = val;
         }
     }
 }
@@ -349,27 +361,27 @@ inline void mat_A(uint32_t C, const uint16_t* xb, const float* g_cum, const floa
 // ---------------------------------------------------------------------------
 inline void solve(uint32_t C, float* A) {
   float row[kCT];
+  const auto At = tri(A, C);
   for (uint32_t t = 0; t < nchunks(C); ++t)
     for (uint32_t h = 0; h < kHeads; ++h) {
-      float* T = A + tri_base(t, h);
+      const auto T = std::submdspan(At, t, h, std::full_extent, std::full_extent);
       const uint32_t L = std::min(kCT, C - t * kCT);
       // -A on the strictly-lower half, +0.0f elsewhere (solve_tril.py:82).
       for (uint32_t i = 0; i < kCT; ++i)
         for (uint32_t j = 0; j < kCT; ++j)
-          T[size_t(i) * kCT + j] = i > j ? -T[size_t(i) * kCT + j] : 0.0f;
+          T[i, j] = i > j ? -T[i, j] : 0.0f;
       for (uint32_t i = 0; i < L; ++i) {
         for (uint32_t j = 0; j < L; ++j) {
           row[j] = 0.0f;
           if (j < i) {
-            float acc = T[size_t(i) * kCT + j];
-            for (uint32_t l = j + 1; l < i; ++l)
-              acc = std::fma(T[size_t(i) * kCT + l], T[size_t(l) * kCT + j], acc);
+            float acc = T[i, j];
+            for (uint32_t l = j + 1; l < i; ++l) acc = std::fma(T[i, l], T[l, j], acc);
             row[j] = acc;
           } else if (j == i) {
             row[j] = 1.0f;
           }
         }
-        for (uint32_t j = 0; j <= i; ++j) T[size_t(i) * kCT + j] = row[j];
+        for (uint32_t j = 0; j <= i; ++j) T[i, j] = row[j];
       }
     }
 }
@@ -381,18 +393,20 @@ inline void solve(uint32_t C, float* A) {
 inline void wu(uint32_t C, const uint16_t* xb, const float* T, const float* g_cum,
                const float* beta, uint16_t* w, uint16_t* u) {
   Tile s;
-  std::vector<float> vb(size_t(kCT) * kDim), kb(size_t(kCT) * kDim);
+  std::vector<float> vb_data(size_t(kCT) * kDim), kb_data(size_t(kCT) * kDim);
+  const std::mdspan vb(vb_data.data(), kCT, kDim), kb(kb_data.data(), kCT, kDim);
+  const std::mdspan uo(u, C, kHeads, kDim), wo(w, C, kHeads, kDim);
+  const auto Tt = tri(T, C);
   for (uint32_t t = 0; t < nchunks(C); ++t)
     for (uint32_t h = 0; h < kHeads; ++h) {
       stage(C, h, t, xb, g_cum, beta, s);
-      const float* Tt = T + tri_base(t, h);
       for (uint32_t j = 0; j < s.L; ++j) {
         const float eg = std::exp(s.gc[j]);
         for (uint32_t d = 0; d < kDim; ++d) {
           // Round ONCE, at the end of each expression, as wy_fast.py:88 and
           // :110 do with `.to(dtype)`.
-          vb[size_t(j) * kDim + d] = f32(rne(s.v[j][d] * s.beta[j]));                // Q1
-          kb[size_t(j) * kDim + d] = f32(rne(s.k[j][d] * s.beta[j] * eg));           // Q2
+          vb[j, d] = f32(rne(s.v[j][d] * s.beta[j]));                                // Q1
+          kb[j, d] = f32(rne(s.k[j][d] * s.beta[j] * eg));                           // Q2
         }
       }
       for (uint32_t i = 0; i < s.L; ++i) {
@@ -400,11 +414,11 @@ inline void wu(uint32_t C, const uint16_t* xb, const float* T, const float* g_cu
         for (uint32_t d = 0; d < kDim; ++d) {
           float au = 0.0f, aw = 0.0f;
           for (uint32_t j = 0; j <= i; ++j) {                       // j ascending
-            au = std::fma(Tt[size_t(i) * kCT + j], vb[size_t(j) * kDim + d], au);
-            aw = std::fma(Tt[size_t(i) * kCT + j], kb[size_t(j) * kDim + d], aw);
+            au = std::fma(Tt[t, h, i, j], vb[j, d], au);
+            aw = std::fma(Tt[t, h, i, j], kb[j, d], aw);
           }
-          u[(size_t(m) * kHeads + h) * kDim + d] = rne(au);                          // Q3
-          w[(size_t(m) * kHeads + h) * kDim + d] = rne(aw);                          // Q4
+          uo[m, h, d] = rne(au);                                                     // Q3
+          wo[m, h, d] = rne(aw);                                                     // Q4
         }
       }
     }
@@ -416,16 +430,16 @@ inline void wu(uint32_t C, const uint16_t* xb, const float* T, const float* g_cu
 // ---------------------------------------------------------------------------
 inline void mat_A2(uint32_t C, const uint16_t* xb, const float* g_cum, float* A2) {
   Tile s;
+  const auto At = tri(A2, C);
   for (uint32_t t = 0; t < nchunks(C); ++t)
     for (uint32_t h = 0; h < kHeads; ++h) {
       stage(C, h, t, xb, g_cum, nullptr, s);
-      float* At = A2 + tri_base(t, h);
       for (uint32_t i = 0; i < kCT; ++i)
         for (uint32_t j = 0; j < kCT; ++j) {
           float val = 0.0f;
           if (i < s.L && j < s.L && j <= i)
             val = band_dot(s.q[i], &s.k[j][0], 1) * std::exp(s.gc[i] - s.gc[j]);
-          At[size_t(i) * kCT + j] = val;
+          At[t, h, i, j] = val;
         }
     }
 }
@@ -448,45 +462,44 @@ inline void mat_A2(uint32_t C, const uint16_t* xb, const float* g_cum, float* A2
 inline void scan(uint32_t C, const uint16_t* xb, const uint16_t* w, const uint16_t* u,
                  const float* A2, const float* g_cum, float* state, float* o) {
   Tile s;
-  std::vector<float> vn(size_t(kCT) * kDim), wf(kDim), expg(kCT);
+  std::vector<float> vn_data(size_t(kCT) * kDim), wf(kDim), expg(kCT);
+  const std::mdspan vn(vn_data.data(), kCT, kDim);
+  const std::mdspan st(state, kHeads, kDim, kDim);
+  const std::mdspan wi(w, C, kHeads, kDim), ui(u, C, kHeads, kDim);
+  const std::mdspan oo(o, C, kHeads, kDim);
+  const auto At = tri(A2, C);
   for (uint32_t h = 0; h < kHeads; ++h) {
-    float* S = state + size_t(h) * kDim * kDim;      // S[k * 128 + x]
+    const auto S = std::submdspan(st, h, std::full_extent, std::full_extent);   // S[k][x]
     for (uint32_t t = 0; t < nchunks(C); ++t) {
       stage(C, h, t, xb, g_cum, nullptr, s);
-      const float* At = A2 + tri_base(t, h);
       for (uint32_t i = 0; i < s.L; ++i) expg[i] = std::exp(s.gc[i]);
       const float gl = s.gc[s.L - 1];
 
       // vn[i][x] = f32(u[i][x]) - SUM_k f32(w[i][k]) * S[k][x]
       for (uint32_t i = 0; i < s.L; ++i) {
         const uint32_t m = t * kCT + i;
-        for (uint32_t d = 0; d < kDim; ++d)
-          wf[d] = f32(w[(size_t(m) * kHeads + h) * kDim + d]);
-        for (uint32_t x = 0; x < kDim; ++x)
-          vn[size_t(i) * kDim + x] =
-              f32(u[(size_t(m) * kHeads + h) * kDim + x]) - asc_dot(wf.data(), S + x, kDim);
+        for (uint32_t d = 0; d < kDim; ++d) wf[d] = f32(wi[m, h, d]);
+        for (uint32_t x = 0; x < kDim; ++x) vn[i, x] = f32(ui[m, h, x]) - asc_dot(wf.data(), &S[0, x], kDim);
       }
       // o[i][x] = (SUM_k q[i][k]*S[k][x]) * exp(gc[i]) + SUM_{j<=i} A2[i][j]*vn[j][x]
       for (uint32_t i = 0; i < s.L; ++i) {
         const uint32_t m = t * kCT + i;
         for (uint32_t x = 0; x < kDim; ++x) {
-          float acc = asc_dot(s.q[i], S + x, kDim) * expg[i];
+          float acc = asc_dot(s.q[i], &S[0, x], kDim) * expg[i];
           for (uint32_t j = 0; j <= i; ++j)                          // j ascending
-            acc = std::fma(At[size_t(i) * kCT + j], vn[size_t(j) * kDim + x], acc);
-          o[(size_t(m) * kHeads + h) * kDim + x] = acc;              // P10: fp32
+            acc = std::fma(At[t, h, i, j], vn[j, x], acc);
+          oo[m, h, x] = acc;                                         // P10: fp32
         }
       }
       // S <- S * exp(gl) + SUM_i k_i (x) (vn_i * exp(gl - gc[i])), i ascending
       const float dl = std::exp(gl);
       for (uint32_t k = 0; k < kDim; ++k)
-        for (uint32_t x = 0; x < kDim; ++x) S[size_t(k) * kDim + x] *= dl;
+        for (uint32_t x = 0; x < kDim; ++x) S[k, x] *= dl;
       for (uint32_t i = 0; i < s.L; ++i) {
         const float sc = std::exp(gl - s.gc[i]);
         for (uint32_t k = 0; k < kDim; ++k) {
           const float kfv = s.k[i][k];
-          for (uint32_t x = 0; x < kDim; ++x)
-            S[size_t(k) * kDim + x] =
-                std::fma(kfv, vn[size_t(i) * kDim + x] * sc, S[size_t(k) * kDim + x]);
+          for (uint32_t x = 0; x < kDim; ++x) S[k, x] = std::fma(kfv, vn[i, x] * sc, S[k, x]);
         }
       }
     }

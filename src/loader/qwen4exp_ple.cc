@@ -17,8 +17,8 @@
 #include "loader/quant.h"
 
 // The host half of the PLE table (no Level Zero): the file, its checks, the host-memory rule, the
-// directory. load_q4_ple, the pinning, is qwen4exp_ple_usm.cc (Level Zero) - split so the host tests link
-// without a device library.
+// directory. q4_ple_alloc / q4_ple_fill, the pinning, are qwen4exp_ple_usm.cc (Level Zero) - split so the host
+// tests link without a device library.
 namespace loader {
 namespace {
 

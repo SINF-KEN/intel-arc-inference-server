@@ -1,0 +1,42 @@
+{
+  "id": "msg_golden",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20250929",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "build.sh exists, so the project builds with a script. I'll read it and look for f.",
+      "signature": "AWzXCWgNUBOBUwjKN7mCTypESFCJI+pxBYcAu3FTG2yDWfDg4LqHjJ2vF0hyMMuwg3sWJsnIr+NyBxr4h7keJuNypOaSzLEqCDN94SJjEqxi"
+    },
+    {
+      "type": "text",
+      "text": "Let me read build.sh and search for f."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_00000000000000000000a001",
+      "name": "Read",
+      "input": {
+        "file_path": "/workspace/project/build.sh"
+      }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_00000000000000000000a002",
+      "name": "Bash",
+      "input": {
+        "command": "grep -rn 'int f' .",
+        "description": "Search for the definition of f"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 180,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 1024,
+    "output_tokens": 61
+  }
+}

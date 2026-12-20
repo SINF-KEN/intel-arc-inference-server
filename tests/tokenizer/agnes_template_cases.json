@@ -63,5 +63,24 @@
       {"role": "tool", "content": "5 passed, 0 failed"},
       {"role": "tool", "content": "elapsed 2.1 s"}
     ]
+  },
+  {
+    "name": "image_part",
+    "think": false,
+    "tools": null,
+    "messages": [
+      {"role": "system", "content": "You are a terse assistant."},
+      {"role": "user", "content": [{"type": "text", "text": "What is in this picture?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UgMQ=="}}]}
+    ]
+  },
+  {
+    "name": "two_images",
+    "think": true,
+    "tools": null,
+    "messages": [
+      {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UgMQ=="}}, {"type": "text", "text": "Read the number on this sign."}]},
+      {"role": "assistant", "content": "It says 42.", "reasoning_content": "The sign shows the digits 4 and 2."},
+      {"role": "user", "content": [{"type": "text", "text": "And this one?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UgMg=="}}, {"type": "text", "text": "Same question."}]}
+    ]
   }
 ]

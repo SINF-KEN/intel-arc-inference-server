@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -143,9 +145,10 @@ constexpr uint32_t kMinAutoMaxLen = 4096;
 // --mem-reserve-gb): device memory the plan does not count - the driver's
 // own allocations, the kernel modules and command lists (decode, MTP draft / verify,
 // prefill), the int8 sign tables, Int8State's per-weight colmax temporaries, the
+// prompt chunks' rotary positions with a vision tower (12 B a chunk row), the
 // allocator's slack. An estimate, NOT a measurement: the test machine has to confirm or tune
 // it.
-constexpr double kDefaultReserveGb = 1.5;
+constexpr double kDefaultReserveGb = 1;
 
 // The largest multiple of kMaxLenQuantum, at most `cap` (the trained context),
 // whose plan total + `reserve_bytes` <= `device_bytes`. 0 when not even
@@ -159,10 +162,13 @@ uint32_t max_len_that_fits(const model::ModelDesc& desc, bool mtp, size_t model_
 // Context first (since 2026-10-27): the chunk cap a session at
 // `max_len` runs - PrefillScratchDims::kCMax when the model allows it
 // (check_prefill_chunk_cap) and the plan at max_len with that cap still fits with the
-// reserve, else kCDefault. `path.chunk_cap` is ignored (both are tried). Under
+// reserve, else kCDefault; on the int8 prompt pass the 16384 and 8192 caps first, while kWideSlabRoom stays free for
+// its resident slabs. `path.chunk_cap` is ignored (all are tried). Under
 // --max-len auto, max_len is planned at kCDefault first, so 4096 comes only from memory that
 // is there anyway: an explicit --max-len below the auto value, or a model / KV form whose
 // auto value is the trained context with room to spare.
+// What a wide chunk cap leaves free beside its plan (the int8 pass's resident slabs).
+inline constexpr size_t kWideSlabRoom = 4'000'000'000;
 uint32_t prefill_chunk_cap_that_fits(const model::ModelDesc& desc, bool mtp, size_t model_bytes,
                                      size_t device_bytes, size_t reserve_bytes, uint32_t max_len,
                                      const PrefillPath& path = {},
@@ -187,11 +193,12 @@ uint32_t pool_table_pages(const PoolShape& s);
 // drafter session -
 // plus the further sequences' state (MemoryPlan::slot_state), the page table at pool_table_pages. With a drafter (MTP
 // off), plan() counts slot 0's drafter and the tap staging; every further sequence adds its drafter session
-// (DrafterPlan::session) and its GDN state, its committed rows pending. Throws
-// std::invalid_argument outside [2, SlotDims::kMaxSeqs] sequences (one is plan()) or for a cap off the grid or past
-// the pool.
+// (DrafterPlan::session) and its GDN state, its committed rows pending. 2..SlotDims::kMaxSeqs sequences (one is
+// plan()) and a cap on the grid within the pool: the CLI bounds --max-num-seqs and pool_that_fits makes the shape.
 MemoryPlan plan_pool(const model::ModelDesc& desc, const PoolShape& s, bool mtp, size_t model_bytes,
-                     const PrefillPath& path = {}, KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {});
+                     const PrefillPath& path = {}, KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {})
+  pre(s.seqs >= 2 && s.seqs <= SlotDims::kMaxSeqs)
+  pre(s.cap != 0 && s.cap % kMaxLenQuantum == 0 && uint64_t(s.cap) <= s.positions());
 // The largest pool whose plan_pool total + `reserve_bytes` <= `device_bytes`: the most pages - no more than `seqs`
 // requests at the cap can use - with the cap min(pages x kKvPage, `limit` on the quantum grid). `limit` is the trained
 // context under --max-len auto, or the explicit --max-len. pages 0 when not even a pool of
@@ -199,5 +206,15 @@ MemoryPlan plan_pool(const model::ModelDesc& desc, const PoolShape& s, bool mtp,
 PoolShape pool_that_fits(const model::ModelDesc& desc, uint32_t seqs, bool mtp, size_t model_bytes, size_t device_bytes,
                          size_t reserve_bytes, uint32_t limit, const PrefillPath& path = {},
                          KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {});
+
+// The capacities of two cards to plan against when card 0 also runs the vision tower (--vision): its weights and
+// scratch, `vision_bytes`, come off card 0 (the embedding's) before anything else is placed, and the KV, the prompt
+// scratch and (Qwen3.8-Flash-Next, Qwen4-35B-A3B) the expert cache share what is left. Qwen3.8-27B's tp plan and the
+// qwen4exp planner (wherever it takes device_bytes: every pass, KV form and mode) take it. Only card 0 runs the tower;
+// the qwen4exp models' replica copy and further tp pairs load the plan made with it, so they leave the same bytes free.
+inline std::array<size_t, 2> less_vision(std::array<size_t, 2> device_bytes, size_t vision_bytes) {
+  device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
+  return device_bytes;
+}
 
 }  // namespace runtime

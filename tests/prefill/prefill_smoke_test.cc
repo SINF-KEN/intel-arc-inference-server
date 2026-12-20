@@ -28,6 +28,7 @@
 #include "l0/cmdlist.h"
 #include "runtime/engine.h"
 #include "runtime/prefill/attn.h"
+#include "runtime/prefill/fp32_operands.h"
 #include "runtime/prefill/step.h"
 
 namespace {
@@ -180,11 +181,14 @@ int main(int argc, char** argv) {
   // 1 + 48 x 129 + 16 x 121 (derived); at C = 64 (drop 176) L0 is 769 (1 + 48 x 13 + 16 x 9, one
   // pf_gemm_q4 launch a linear). The SLM epilogue keeps L0 at 769 through C = 320 (the SLM gate/up epilogue is one
   // launch); at C = 321 it is 5057 (gate||up's 68 slab launches: 1 + 48 x 80 + 16 x 76). through
-  // C = kInt8Bf16MlpMaxRows l0-int8 runs every linear on the l0 walk, so it counts as L0 there, and above 4065: each
+  // C = kInt8Bf16MlpMaxRows l0-int8 runs every linear on the l0 walk, so it counts as L0 there, and above 3937: each
   // linear is an h8 walk (the quantiser, then as many 1024-column slabs a launch pair as the w8 slab holds,
   // linear_i8_launches) - gate||up 1 + 2 x 12 and down 1 + 2 x 5 against l0's 68 + 10, and qkv||z
   // 1 + 2 x 6, q||k||v 1 + 2 x 5, out_proj / o_proj 1 + 2 x 3 against 32, 28 and 10:
-  // 8129 - 64 x 42 - 48 x 22 - 16 x 20.
+  // 8129 - 64 x 42 - 48 x 22 - 16 x 20 - 128, the 128 the quantisers no layer launches: gate||up's (the
+  // post-attention norm writes its int8 rows), out_proj's (the GDN head writes them) and o_proj's (the gate does);
+  // with the operands from fp32 (fp32_fused_operands()) the input norm writes qkv||z's / q||k||v's int8 rows, one
+  // quantiser less a layer: 3873.
   for (runtime::PrefillBackend b : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
     for (uint32_t C : {kShort, 250u, 300u, 320u, 321u, 1000u, 2048u}) {
       runtime::prefill::set_attn_mode_for_test(AttnMode::Composed);
@@ -198,13 +202,15 @@ int main(int argc, char** argv) {
       CHECK_EQ(composed - flash, drop);
       const bool l0 = b == runtime::PrefillBackend::L0;
       const bool l0_walk = l0 || C <= runtime::prefill::kInt8Bf16MlpMaxRows;
-      CHECK_EQ(flash, size_t(!l0_walk ? 4065 : C <= 320u ? 769 : C == 321u ? 5057 : 8129) + gdn_calls(C));
+      const size_t h8 = runtime::prefill::fp32_fused_operands() ? 3873 : 3937;
+      CHECK_EQ(flash, size_t(!l0_walk ? h8 : C <= 320u ? 769 : C == 321u ? 5057 : 8129) + gdn_calls(C));
       CHECK_EQ(drop, size_t(C <= 256u ? 176 : C <= 321u ? 240 : C == 1000u ? 368 : 624));
     }
   runtime::prefill::set_attn_mode_for_test(env_mode);
-  // A short chunk deep in the cache splits its attention - one merge launch more a FA layer, and with
-  // int8 KV up to 64 rows read in place (no kv8_widen). Live: a 64-row chunk at pos 1024 (kSplitMinPos) after a
-  // 1024-id prefill advances the counter by the count at that pos.
+  // A short chunk deep in the cache splits its attention at any depth (its partials have their own scratch) - one
+  // merge launch more a FA layer, and with int8 KV up to 64 rows read in place (no kv8_widen); 128 rows widen and
+  // merge. Live: a 64-row chunk at pos 1024 (kSplitMinPos) after a 1024-id prefill advances the counter by the count
+  // at that pos.
   if (env_mode == AttnMode::Flash) {
     using runtime::KvCache;
     CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, kShort,
@@ -213,6 +219,8 @@ int main(int argc, char** argv) {
                                                    KvCache::Int8, 32768), size_t(769 + 16));
     CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 128,
                                                    KvCache::Int8, 32768), size_t(769 + 32));
+    CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 128,
+                                                   KvCache::Bf16, 131072), size_t(769 + 16));
     CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 2048, kv, 32768),
              runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 2048, kv));
     eng.reset();
@@ -224,26 +232,44 @@ int main(int argc, char** argv) {
                  head);
     std::printf("split attention: a %u-row chunk at pos 1024 splits: %zu launches (+16 merges%s)\n", kShort,
                 eng.prefill_launches() - before, kv == KvCache::Int8 ? ", no widening" : "");
+    // --deterministic (prefill_row_invariant): the split is the same (the span fold keeps a row's bits in a split chunk),
+    // and l0-int8 keeps the h8 walk at every chunk size.
+    runtime::prefill::set_prefill_row_invariant(true);
+    for (const uint32_t C : {kShort, 128u, 2048u}) {
+      for (const KvCache f : {KvCache::Bf16, KvCache::Int8}) {
+        const size_t inv = runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, C, f, 32768);
+        runtime::prefill::set_prefill_row_invariant(false);
+        CHECK_EQ(inv, runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, C, f, 32768));
+        runtime::prefill::set_prefill_row_invariant(true);
+      }
+      CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0Int8, C),
+               size_t(runtime::prefill::fp32_fused_operands() ? 3873 : 3937) + gdn_calls(C));
+    }
+    runtime::prefill::set_prefill_row_invariant(false);
     eng.reset();
     eng.prefill(ids(kShort));   // section 2's state again, for the handoff below
   }
   // l0-int8 is L0 but for the int4 linears - every one - which are the h8
   // walk: the activation quantiser, then as many 1024-column slabs a launch pair as the w8 slab holds - 42 fewer a
-  // layer in the MLP, 22 in a GDN layer's mixer and 20 in an FA layer's, -4064 a chunk - above
-  // kInt8Bf16MlpMaxRows (at or below, every linear is the l0 walk's and the chunk is L0's).
+  // layer in the MLP, 22 in a GDN layer's mixer and 20 in an FA layer's, and the 64 gate||up and 64 out_proj / o_proj
+  // quantisers whose rows the norm, GDN head and gate write: -4192 a chunk, -4256 with the operands from fp32 (the
+  // input norm writes qkv's int8 rows too) - above kInt8Bf16MlpMaxRows (at or below, every linear is the l0 walk's
+  // and the chunk is L0's).
   {
     runtime::PrefillBackend b{};
     CHECK(runtime::parse_prefill_backend("l0-int8", b) && b == runtime::PrefillBackend::L0Int8);
     CHECK(std::string(runtime::prefill_backend_name(runtime::PrefillBackend::L0Int8)) ==
           "l0-int8");
     CHECK(!runtime::parse_prefill_backend("sycl-tla", b));
+    const size_t h8_less = runtime::prefill::fp32_fused_operands() ? 4256 : 4192;
     for (uint32_t C : {640u, 641u, 1000u, 2048u})
       CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0Int8, C) +
-                   (C > runtime::prefill::kInt8Bf16MlpMaxRows ? 4064 : 0),
+                   (C > runtime::prefill::kInt8Bf16MlpMaxRows ? h8_less : 0),
                runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, C));
-    std::printf("l0-int8 backend: %zu launches at C = %u and %zu at C = 2048 (L0 - 4064)\n",
+    std::printf("l0-int8 backend: %zu launches at C = %u and %zu at C = 2048 (L0 - %zu)\n",
                 runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0Int8, kShort),
-                kShort, runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0Int8, 2048));
+                kShort, runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0Int8, 2048),
+                h8_less);
   }
   std::printf("L0 backend: %zu launches at C = %u and %zu at C = 2048 (8 QK^T row blocks)\n",
               runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, kShort), kShort,
@@ -283,9 +309,9 @@ int main(int argc, char** argv) {
   // ---- 7. the rejections -------------------------------------------------
   throws_naming([&] { eng.prefill({}); }, "no ids", "empty ids");
   throws_naming([&] { eng.prefill(ids(8), 5000); }, "chunk cap", "chunk > the chunk cap");
-  // the cap is 2048 or 4096, and sized once - after the scratch exists another cap
+  // the cap is 2048, 4096, 8192 or 16384, and sized once - after the scratch exists another cap
   // is refused, the same one accepted.
-  throws_naming([&] { eng.set_prefill_chunk_cap(3072); }, "neither", "chunk cap 3072");
+  throws_naming([&] { eng.set_prefill_chunk_cap(3072); }, "is not 2048", "chunk cap 3072");
   if (eng.prefill_chunk_cap() == 2048u) {
     throws_naming([&] { eng.set_prefill_chunk_cap(4096); }, "before prepare_prefill", "cap after the scratch");
     eng.set_prefill_chunk_cap(2048);

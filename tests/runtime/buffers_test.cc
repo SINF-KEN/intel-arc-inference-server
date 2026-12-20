@@ -7,12 +7,12 @@
 // arithmetic explanation rather than as a wrong logit somewhere.
 //
 // Persistent state @ max_len = 16384 (48 GDN layers, 16 FA layers):
-//   control      768 B (twelve cache lines)                =           768
+//   control      832 B (thirteen cache lines)              =           832
 //   gdn_state    48 x 48 v-heads x 128 k x 128 v x 4 B (fp32)     =   150,994,944
 //   conv_ring    48 x 32 slots x 10240 channels x 2 B (bf16)      =    31,457,280
 //   kv_k         16 x 16384 pos x 4 kv-heads x 256 x 2 B (bf16)   =   536,870,912
 //   kv_v         same                                             =   536,870,912
-//                                                           total = 1,240,465,536  (1240.47 MB)
+//                                                           total = 1,240,465,600  (1240.47 MB)
 //
 // Per-step scratch, M = 8:
 //   resid        8 x 5120 x 2 B                                   =        81,920
@@ -183,7 +183,7 @@ static void check_prefill_scratch(l0::Context& ctx) {
 }
 
 int main() {
-  CHECK_EQ(sizeof(runtime::Control), size_t{768});   // the deep lists' ids
+  CHECK_EQ(sizeof(runtime::Control), size_t{832});   // the deep lists' ids, the rope shift
 
   l0::Context ctx(0);
   std::printf("device: %s\n", ctx.name().c_str());
@@ -193,7 +193,7 @@ int main() {
   {
     runtime::PersistentBuffers p(ctx, 16384, model::qwen38());
     runtime::DecodeScratch s(ctx, 16384, model::qwen38());
-    CHECK_EQ(p.bytes(), size_t{1240465536 + 640 + 15728640});   // the ring 32 deep; Control 768 B
+    CHECK_EQ(p.bytes(), size_t{1240465600 + 640 + 15728640});   // the ring 32 deep; Control 832 B
     CHECK_EQ(s.bytes(), size_t{2} * (68652864 - 50724864 + 6340608));   // 16 rows (64 only where the deep lists build)
     runtime::DecodeBuffers view(p, s);
     CHECK_EQ(view.persistent_bytes(), p.bytes());
@@ -232,7 +232,7 @@ int main() {
   CHECK_EQ(b.max_len, 16384u);
   CHECK(size_t{24} * runtime::DecodeScratch::kAttnV2Blocks * runtime::DecodeScratch::kM * 258 * 4 <=
         b.attn_part.size());
-  CHECK_EQ(b.persistent_bytes(), size_t{1240465536 + 640 + 15728640});
+  CHECK_EQ(b.persistent_bytes(), size_t{1240465600 + 640 + 15728640});
   // 68,652,864 B with the removed v1's attn_part (50,724,864 B at 16384); v2's is 6,340,608 B.
   CHECK_EQ(b.scratch_bytes(), size_t{2} * (68652864 - 50724864 + 6340608));
 
@@ -295,7 +295,7 @@ int main() {
     CHECK_EQ(mb.kv_v.size(), size_t{33554432});
     CHECK_EQ(mb.hh.size(), size_t{665600});   // (64 + 1) rows since (the deep verify lists)
     CHECK_EQ(mb.logits.size(), size_t{2979840});
-    CHECK_EQ(mb.bytes(), size_t{523176064 + 573440 + 640});   // the 65 hh rows, Control 768 B
+    CHECK_EQ(mb.bytes(), size_t{523176128 + 573440 + 640});   // the 65 hh rows, Control 832 B
     const uint32_t* hw = mb.hctl.as<uint32_t>();
     for (size_t i = 0; i < sizeof(runtime::Control) / sizeof(uint32_t); ++i) CHECK_EQ(hw[i], 0u);
     CHECK_EQ(runtime::MtpBuffers::kSlots, 4u);
@@ -316,7 +316,7 @@ int main() {
     CHECK_EQ(p.kv_k.size(), size_t{16} * 16384 * 4 * (256 + 2));
     CHECK_EQ(p.kv_k.size(), size_t{270532608});
     CHECK_EQ(p.kv_v.size(), p.kv_k.size());
-    CHECK_EQ(p.bytes() - p.kv_k.size() - p.kv_v.size(), size_t{1240465536 + 640 + 15728640} - 2 * size_t{536870912});
+    CHECK_EQ(p.bytes() - p.kv_k.size() - p.kv_v.size(), size_t{1240465600 + 640 + 15728640} - 2 * size_t{536870912});
     CHECK_EQ(p.kv_lay.scales_offset(0), size_t{16} * 16384 * 1024);
     for (const l0::Mem* m : {&p.kv_k, &p.kv_v}) {
       const size_t off = m->size() - probe;
@@ -331,7 +331,7 @@ int main() {
     runtime::MtpBuffers mb(ctx, 16384, model::qwen38(), i8);
     CHECK_EQ(mb.kv_k.size(), size_t{16384} * 1032);
     CHECK_EQ(mb.kv_lay.layers, 1u);
-    CHECK_EQ(mb.bytes(), size_t{523176064 + 573440 + 640} - 2 * size_t{16384} * (2048 - 1032));
+    CHECK_EQ(mb.bytes(), size_t{523176128 + 573440 + 640} - 2 * size_t{16384} * (2048 - 1032));
   }
 
   std::puts("buffers_test OK");

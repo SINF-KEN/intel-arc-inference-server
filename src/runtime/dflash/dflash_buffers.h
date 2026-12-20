@@ -52,6 +52,7 @@ struct DFlashBuffers {
   [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> out_host;
   l0::Mem rope, ring_k, ring_v, taps, resid, h, x, xa, gout, q, kb, vb, part, kv, logits, tpart, cand, unary;
   std::unique_ptr<l0::Mem> co, hid, candidate;   // DFlash 2 only (hid also Kolibri DSpark's: ones, its Markov walk)
+  std::unique_ptr<l0::Mem> rowsum;               // the candidate head past 8 head rows
   std::unique_ptr<l0::Mem> ds_raw, ds_packed, ds_rms, ds_base, ds_tree;   // DSpine only
   // host_candidates: cand, unary and ds_base stay in device memory; a TP half's draft list copies them here after its
   // last launch and its tail copies them back before its first, so the host's merge touches no shared page (in shared

@@ -128,7 +128,7 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
         return;
       }
       case State::Body: {
-        const size_t i = buf_.find(kCall);
+        const size_t i = parse_calls_ ? buf_.find(kCall) : std::string::npos;
         if (i != std::string::npos) {
           // The whitespace before the call stays held: dropped if the call parses, content if not.
           content(out, buf_.substr(0, i));
@@ -143,7 +143,7 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           held_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kCall);
+        const size_t keep = parse_calls_ ? tag_prefix_suffix(buf_, kCall) : 0;
         content(out, buf_.substr(0, buf_.size() - keep));
         buf_.erase(0, buf_.size() - keep);
         return;

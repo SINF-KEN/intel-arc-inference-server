@@ -35,6 +35,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -83,9 +85,58 @@ nlohmann::json request_template_kwargs(const ChatFormat& format, const nlohmann:
 // otherwise nothing. Every other format: nothing.
 std::string inkling_prompt_end(const ChatFormat& format, const nlohmann::json& kwargs, bool thinking);
 
+// The built-in loop default: the presence penalty of a sampled request when neither --override-generation-config nor
+// the request names presence_penalty (server::with_loop_default), by the model
+// card's recommended settings where it gives them: the Qwen formats (Qwen3.8, Qwen3.8-Flash-Next, Qwen4) 1.5 with
+// thinking off and 0 with it on, as their cards list for the two modes. Kolibri-1's and Inkling 2 Mini's cards name
+// none (Kolibri-1's suggests a penalty against repetition, Inkling's notes reasoning loops): 0.5, a third of the Qwen
+// value, in both modes. `thinking`: the output opens in the model's reasoning (GuardTags::starts_thinking).
+float default_presence_penalty(const ChatFormat& format, bool thinking);
+// b70-serve's startup line for it: the resolved presence default and its source - the override's value when
+// `override_presence` (--override-generation-config names presence_penalty), else the model's built-in one.
+std::string loop_default_line(const ChatFormat& format, bool override_presence, float override_value);
+
+// tool_choice required, or a named tool, without a grammar: the text the server writes where the answer starts, so the
+// model goes on inside a call - the format's call opener and, for a named tool, the call up to its arguments, spelled
+// as the format's output parser reads a call:
+//   Qwen, Qwen4   <tool_call>\n                      named: <tool_call>\n<function=NAME>\n
+//   Kolibri       <tool_call>\n                      named: <tool_call>\n{"name": "NAME", "arguments":
+//   Inkling       <|message_model|>, its markers of a text, thinking or error block masked from there on (banned());
+//                                                    named: <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":
+// The answer starts after the reasoning's close (</think>, Inkling's <|end_message|> of its thinking block) and what
+// the template writes after it (Qwen "\n\n"), or at the first id when there is no reasoning: the prompt closed it
+// (thinking off; Inkling's open text block is closed first), or a model that opens its own reasoning wrote something
+// else first. A named call stops where the arguments begin, so the model writes their first token as it would
+// (" {", "<parameter="). One object per request, fed each generated id's text. Pure host code: no engine, no tokenizer.
+class ToolOpener {
+ public:
+  // `name`: the named tool, empty for required
+  ToolOpener(const ChatFormat& format, const std::string& prompt, const std::string& name);
+  // the text of the next generated id
+  void push(std::string_view piece);
+  // the answer starts here (before the first id when the prompt leaves no reasoning)
+  bool due() const { return state_ == State::Due; }
+  // the text to write now, once; due() is false after
+  std::string take();
+  // the markers the model may not write from the answer start on (each one id: Sampling::banned)
+  const std::vector<std::string>& banned() const { return banned_; }
+
+ private:
+  enum class State { Open, Think, Due, Done };   // Open: the model may still open its reasoning
+  State state_ = State::Done;
+  std::string think_open_, think_close_, after_close_, call_, buf_, prefix_;
+  bool inkling_ = false;
+  std::vector<std::string> banned_;
+};
+
+// tool_choice none: the format's call markers, masked on the logits for the whole request (Qwen, Qwen4, Kolibri
+// <tool_call>; Inkling <|content_invoke_tool_json|>)
+std::vector<std::string> tool_call_markers(const ChatFormat& format);
+
 // The parser of one chat request's output. `prompt` is the rendered prompt (its ending says
 // whether the output opens with reasoning), `kwargs` the request's chat_template_kwargs,
-// `tools` its tools (they type the call arguments).
+// `tools` its tools (they type the call arguments). Tools absent, null or an empty array: no call is parsed, the call
+// markup is content (OutputParser::set_parse_calls), as vLLM reads a request without tools.
 std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const std::string& prompt,
                                                  const nlohmann::json& kwargs,
                                                  const nlohmann::json& tools);

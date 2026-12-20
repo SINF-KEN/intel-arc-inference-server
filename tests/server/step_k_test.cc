@@ -2,7 +2,9 @@
 // learning, the choice from given probabilities and costs (draft on, stop, verify fewer than drafted), the K = 0 run
 // and its probe, the call-order checks, and on a synthetic stream whose drafts are accepted with the head's stated
 // probability: more ids per plain-step cost than the per-request policy (server::AdaptiveK) on the same stream; and the
-// DFlash 2 round's stop (server::dflash_stop) pricing a count at the cheapest list of at least its rows.
+// DFlash 2 round's stop (server::dflash_stop) pricing a count at the cheapest list of at least its rows; a draft
+// whose stated probability is NaN or infinite (non-finite draft logits) is counted in one bin, and every rate stays finite.
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -61,6 +63,25 @@ void test_seed() {
   CHECK_NEAR(u.rate(0, 0.6f), (0.98 + 1.0 + 6.0) / (0.98 + 1.0 + 10.0), 1e-6);
   u.observe(0, 0.6f, false);
   CHECK_NEAR(u.rate(0, 0.6f), (0.98 * 1.98 + 6.0) / (0.98 * 1.98 + 1.0 + 10.0), 1e-6);
+}
+
+// The calibration's state is weighted counts a bin, so a non-finite stated probability (NaN or infinite draft logits)
+// cannot poison it: NaN counts in the lowest bin, +inf in the highest, and every rate read at a finite probability
+// afterwards is finite - the seeded table's and the stated-probability prior's alike.
+void test_non_finite_probability() {
+  CHECK_EQ(DraftCalib::bin(NAN), 0u);
+  CHECK_EQ(DraftCalib::bin(INFINITY), DraftCalib::kBins - 1);
+  DraftCalib::SeedTable seed{};
+  seed[0 * DraftCalib::kBins + DraftCalib::bin(0.1f)] = {0.4f, 100};
+  for (DraftCalib c : {DraftCalib{}, DraftCalib(seed, 30.0, 0.995)}) {
+    for (int n = 0; n < 50; ++n) {
+      c.observe(0, NAN, n % 2 == 0);
+      c.observe(0, INFINITY, n % 2 == 0);
+      c.observe(0, -INFINITY, false);
+    }
+    for (const float p : {0.0f, 0.1f, 0.6f, 0.97f, 1.0f}) CHECK(std::isfinite(c.rate(0, p)));
+    CHECK_NEAR(c.rate(0, 0.6f), 0.6, 1e-6);   // a bin no non-finite draft reached: unchanged
+  }
 }
 
 void test_choice() {
@@ -234,6 +255,7 @@ void test_dflash_stop() {
 int main() {
   test_calib();
   test_seed();
+  test_non_finite_probability();
   test_choice();
   test_low_acceptance_and_probe();
   test_order_checks();

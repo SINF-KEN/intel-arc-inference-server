@@ -1,0 +1,25 @@
+{
+  "id": "msg_golden",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-opus-4-6",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "",
+      "signature": "Aa+h3rThWOz4wUrty9MZoOznFV2V/QBev4JYfLdUnzP9UkGMWt0Gtn+BZw6Bmoxbv0f3F80JQq+NCrvxWkaSmH8uihm8/jWb6uZOUfVbIzWx"
+    },
+    {
+      "type": "text",
+      "text": "Renamed foo to bar in util.py."
+    }
+  ],
+  "stop_reason": "stop_sequence",
+  "stop_sequence": "</done>",
+  "usage": {
+    "input_tokens": 28,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 352,
+    "output_tokens": 12
+  }
+}

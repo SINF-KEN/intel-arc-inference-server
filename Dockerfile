@@ -23,13 +23,17 @@
 #   the image name are the model and its flags.
 
 ARG GCC_VERSION=16.2.0
+# The GCC stage the build copies from: the published build of the gcc-source stage below, so an image build never
+# downloads or compiles GCC. --build-arg GCC_IMAGE=gcc-source builds it from source again; push that stage as
+# urakozz/b70-gcc:<version> (docker build --target gcc-source) when GCC_VERSION changes.
+ARG GCC_IMAGE=urakozz/b70-gcc:16.2
 ARG RUST_VERSION=1.93.1
 
 # ---- GCC 16.2 ------------------------------------------------------------------------------------------------------
 # Built from the GNU source tarball with the configuration of the development box. No distribution ships GCC 16.2
 # yet and the build needs it (C++26 with -freflection and contracts). It installs as /usr/local/bin/g++-16.2, the
 # path the top-level CMakeLists.txt looks for.
-FROM ubuntu:26.04 AS gcc
+FROM ubuntu:26.04 AS gcc-source
 ARG GCC_VERSION
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl xz-utils bzip2 file flex bison texinfo \
@@ -42,21 +46,31 @@ RUN mkdir build && cd build \
            --disable-bootstrap --program-suffix=-16.2 \
     && make -j"$(nproc)" && make install-strip DESTDIR=/gcc-root
 
+FROM ${GCC_IMAGE} AS gcc
+
 # ---- Toolchain -----------------------------------------------------------------------------------------------------
 # Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
+# libwebp7: the host tests decode their WebP images through it, as b70-serve does (the runtime stage installs it too).
 FROM ubuntu:26.04 AS toolchain
 ARG RUST_VERSION
-# Intel's compute stack from the graphics PPA, pinned to what the development box runs: compute runtime
-# 26.40.40196.15 (ocloc and the Level Zero driver, which pull in the matching IGC) and Level Zero loader 1.34.0.
+# Intel's compute stack, the same packages and versions as the machine the engine is tested on, pinned by hand and moved
+# together version by version: compute-runtime (ocloc, the OpenCL and Level Zero drivers), the IGC it is built with,
+# gmmlib and the Level Zero loader, from Intel's graphics PPA (the newest release there; a newer GitHub release is
+# installed with tools/install_intel_compute.sh instead). ocloc 26.40.40196.15 miscompiles the int8 KV cache's sign
+# flips, so the engine needs 26.44.40734 or newer.
+ARG INTEL_COMPUTE_VERSION=26.44.40734.11-1~26.04~ppa1
+ARG INTEL_IGC_VERSION=2.43.10-1~26.04
+ARG INTEL_GMM_VERSION=22.10.2-1~26.04~ppa1
+ARG LEVEL_ZERO_VERSION=1.34.0-1~26.04~ppa1
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         software-properties-common ca-certificates curl git cmake ninja-build pkg-config python3 build-essential ccache \
-        libssl-dev \
+        libssl-dev libwebp7 \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        intel-ocloc=26.40.40196.15-1~26.04~ppa1 \
-        libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 \
-        libze1=1.34.0-1~26.04~ppa1 \
-        libze-dev=1.34.0-1~26.04~ppa1 \
+        libze1=${LEVEL_ZERO_VERSION} libze-dev=${LEVEL_ZERO_VERSION} \
+        intel-ocloc=${INTEL_COMPUTE_VERSION} intel-opencl-icd=${INTEL_COMPUTE_VERSION} \
+        libze-intel-gpu1=${INTEL_COMPUTE_VERSION} \
+        libigc2=${INTEL_IGC_VERSION} libigdfcl2=${INTEL_IGC_VERSION} libigdgmm12=${INTEL_GMM_VERSION} \
     && apt-get clean && find /var/lib/apt/lists -type f -delete
 COPY --from=gcc /gcc-root/usr/local /usr/local
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
@@ -78,13 +92,19 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
 FROM ubuntu:26.04 AS runtime
 # libssl3t64 (libssl.so.3) and ca-certificates: b70-serve's new-version check (HTTPS to api.github.com, verified
 # against the system CA store). ca-certificates already pulls libssl3t64 in through openssl; named so it stays.
+# libwebp7 (libwebp.so.7): WebP image input (b70-serve opens it at run time; without it WebP images are refused).
+# The Level Zero driver: the same packages and versions as the build stage.
+ARG INTEL_COMPUTE_VERSION=26.44.40734.11-1~26.04~ppa1
+ARG INTEL_IGC_VERSION=2.43.10-1~26.04
+ARG INTEL_GMM_VERSION=22.10.2-1~26.04~ppa1
+ARG LEVEL_ZERO_VERSION=1.34.0-1~26.04~ppa1
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        software-properties-common ca-certificates libssl3t64 \
+        software-properties-common ca-certificates curl libssl3t64 libwebp7 \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 \
-        libze1=1.34.0-1~26.04~ppa1 \
-    && apt-get purge -y software-properties-common && apt-get autoremove -y \
+        libze1=${LEVEL_ZERO_VERSION} libze-intel-gpu1=${INTEL_COMPUTE_VERSION} \
+        libigc2=${INTEL_IGC_VERSION} libigdfcl2=${INTEL_IGC_VERSION} libigdgmm12=${INTEL_GMM_VERSION} \
+    && apt-get purge -y software-properties-common curl && apt-get autoremove -y \
     && apt-get clean && find /var/lib/apt/lists -type f -delete
 # GCC 16.2's libstdc++ and libgcc_s are newer than the system's; the binaries find them through the rpath the build
 # links in (/usr/local/lib64).

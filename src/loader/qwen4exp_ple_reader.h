@@ -50,8 +50,8 @@ class Q4PleReader {
   // Opens `h`'s q shards (h may go after). Throws naming the shard when one cannot be opened O_DIRECT.
   Q4PleReader(const Q4PleHost& h, unsigned threads = kQ4PleReaderThreads, size_t cache_rows = kQ4PleCacheRows);
   ~Q4PleReader();
-  Q4PleReader(const Q4PleReader&) = delete;
-  Q4PleReader& operator=(const Q4PleReader&) = delete;
+  Q4PleReader(const Q4PleReader&) = delete("runs its own threads; pass it by reference");
+  Q4PleReader& operator=(const Q4PleReader&) = delete("runs its own threads; pass it by reference");
 
   uint64_t issue(const uint64_t* ids, size_t n, uint8_t* dst);
   void collect(uint64_t ticket);

@@ -47,8 +47,8 @@ class KolibriEngine {
   KolibriEngine(l0::Context& ctx, loader::KolLoadedModel model, uint32_t max_len, DebugTap tap,
                 const PipelineOptions& opt = {});
   ~KolibriEngine();
-  KolibriEngine(const KolibriEngine&) = delete;
-  KolibriEngine& operator=(const KolibriEngine&) = delete;
+  KolibriEngine(const KolibriEngine&) = delete("an engine owns card memory and lists; pass it by reference");
+  KolibriEngine& operator=(const KolibriEngine&) = delete("an engine owns card memory and lists; pass it by reference");
 
   // Zeroes the persistent group (control, full KV, rings); clears a failed prefill.
   void reset();
@@ -56,7 +56,7 @@ class KolibriEngine {
   void ingest(const std::vector<uint32_t>& ids);
   // Greedy-generates n ids (Engine::generate's contract: id i is the previous fence's, the (n+1)-th is
   // left pending in cur_token).
-  std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
+  std::vector<uint32_t> generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token = {});
   // The pending id.
   void set_token(uint32_t id);
   // the pending id (cur_token[0]: the argmax of the last replay or prefill, or what set_token wrote) and the
@@ -220,7 +220,7 @@ class KolibriEngine {
   uint32_t verify_k_ = kNoVerify, verify_pos_ = 0;
   uint32_t verify_ids_[kVerifyRows] = {};
   int logits_row_ = -1;   // -1 the decode scratch's row, j the verify scratch's row j (the last commit's)
-  std::unique_ptr<TopLogits> top_;   // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // read_top_logits_into's kernels (made and warmed at load)
   // set by prepare_prefill (b70_kolibri_prefill) - waits (bounded) for the prefill list to go idle; reset() calls it.
   std::function<bool()> pf_settle_;
   // the prefill state, lazy; declared LAST so it (its Context, kernels and recordings) is

@@ -33,7 +33,8 @@
 //       B7's bar (a slot's own lists against its row steps).
 //   B8  (a drafter with the batched pass at four blocks: the int4 drafter with the candidate head)
 //       four slots at different positions, K = 7 each: (a) every block of the 32-row pass bitwise the same slot's run
-//       through the 8-row batched list alone (ids, candidates, head logits, scores); (b) against each slot's own draft
+//       through the 8-row batched list alone (ids, candidates, head logits, scores), and at mixed K (3 3 1 1: 16 rows,
+//       3 1 5 2: 32, blocks packed into 8-row blocks) every block bitwise the same; (b) against each slot's own draft
 //       (KS 4): equal drafts, the candidates' score differences printed (the batched part's KS 1 sums against the lone
 //       KS 4: up to 0.11 measured, the 8-row list's own - (a) holds the 32-row pass to it); (c) the 32-row step
 //       (verify_rows 4 x K 7, the greedy commits, ONE rows projection at 32 rows) - each slot's ring rows against the
@@ -46,6 +47,7 @@
 // usage: dflash_pool_test <target snapshot> <drafter> [--pool]   (cwd = the source tree; --pool: pool_main below)
 // SKIP (77) when either checkpoint is missing.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -211,6 +213,7 @@ std::string pages_str(const std::vector<uint32_t>& v) {
 //   P2  a sequence's reset gives its pages back, every byte zero, and the next session on them gives A's record;
 //   P4  a prompt over three pages on sequence 1 (two prompt chunks, the drafter's window projected at its end) gives
 //       A's record bitwise; P5 the same prompt in calls of 2048 ids (the scheduler's chunks).
+//   P11 a lone iteration's commit held across another sequence's prompt and split-last replay gives A's record.
 int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsnap, const std::vector<uint32_t>& prompt,
               const std::vector<uint32_t>& longer) {
   constexpr uint32_t P = runtime::kKvPage;
@@ -354,6 +357,34 @@ int pool_main(l0::Context& ctx, const std::string& snap, const std::string& dsna
       request(0, std::vector<uint32_t>(longer.begin(), longer.begin() + 3), 8);
       request(1, std::vector<uint32_t>(longer.begin(), longer.begin() + 3425), 32);
     }
+    // P11: a lone iteration's commit held across another sequence's calls (b70-serve's lone round: the commit waits in
+    // the request's adapter until its next call) - sequence 0 drafts and verifies, sequence 1 prefills 700 ids to its
+    // last one and replays that id (the prefix cache's split-last: a one-row verify), then sequence 0 commits and
+    // iterates on: A's record bitwise (its commit's inputs - its GDN states and its drafter session's taps - its own)
+    reset_all();
+    {
+      start(r, 0, prompt);
+      std::vector<uint32_t> ids{e.control()->cur_token[0]};
+      const uint32_t k = std::min(kK, e.max_verify_k());
+      const runtime::dflash::DFlashDraftOut& o = r.d->draft(e, k, 0.0f, 0);
+      const std::vector<uint32_t> drafts(o.ids, o.ids + k);
+      e.verify(k);
+      const std::vector<uint32_t> v(e.verify_ids(), e.verify_ids() + k + 1);
+      const std::vector<uint32_t> other(longer.begin(), longer.begin() + 700);
+      start(r, 1, std::vector<uint32_t>(other.begin(), other.end() - 1));
+      e.ingest({other.back()});
+      e.select(0);
+      uint32_t j = 0;
+      while (j < k && drafts[j] == v[j]) ++j;
+      ids.insert(ids.end(), drafts.begin(), drafts.begin() + j);
+      e.commit(j, v[j]);
+      for (uint32_t i = 1; i < kIters; ++i) iterate(r, ids);
+      const Record x = finish(r, 0, ids);
+      const bool same = x == ref;
+      std::printf("P11 sequence 0's iteration held across sequence 1's prompt and split-last replay: %s\n",
+                  same ? "bitwise A" : "DIFFERS");
+      ok &= same;
+    }
   }
   std::printf("dflash_pool_test --pool: %s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
@@ -407,9 +438,9 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
     return out;
   };
   using Out = runtime::dflash::DFlashDraftOut;
-  const auto same_rows = [&](const Out& a, const Out& b) {
+  const auto same_rows = [&](const Out& a, const Out& b, uint32_t kk) {
     if (a.k != b.k || a.anchor != b.anchor || a.pos != b.pos) return false;
-    for (uint32_t j = 0; j < K; ++j)
+    for (uint32_t j = 0; j < kk; ++j)
       if (a.ids[j] != b.ids[j] || std::memcmp(a.cand[j], b.cand[j], sizeof a.cand[j]) ||
           std::memcmp(a.unary[j], b.unary[j], sizeof a.unary[j]) || std::memcmp(a.scores[j], b.scores[j], sizeof a.scores[j]))
         return false;
@@ -439,7 +470,7 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
   bool a = true, b = true;
   for (uint32_t q = 0; q < Q; ++q) {
     const Out& o = r.d->readback(q);
-    const bool bit = same_rows(o, one[q]);
+    const bool bit = same_rows(o, one[q], K);
     float worst = 0;
     uint32_t unmatched = 0;
     for (uint32_t j = 0; j < K; ++j)
@@ -458,6 +489,22 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
                 q, pos[q], bit ? "bitwise" : "DIFFERS from", drafts ? "equal" : "differ from", worst, unmatched);
     a &= bit;
     b &= drafts;
+  }
+  // (a') mixed K, the blocks packed into 8-row blocks (16 rows: 4 + 4 | 2 + 2; 32 rows: 4 + 2 | 6 | 3, a block's
+  // first row inside an 8-row block): every slot's block bitwise its run through the 8-row list alone
+  for (const std::array<uint32_t, Q>& ks : {std::array<uint32_t, Q>{3, 3, 1, 1}, std::array<uint32_t, Q>{3, 1, 5, 2}}) {
+    Out alone[Q];
+    for (uint32_t q = 0; q < Q; ++q) {
+      r.d->draft_rows(*r.e, {{q, ks[q], 0.0f, 0}});
+      alone[q] = r.d->readback(q);
+    }
+    r.d->draft_rows(*r.e, {{0, ks[0], 0.0f, 0}, {1, ks[1], 0.0f, 0}, {2, ks[2], 0.0f, 0}, {3, ks[3], 0.0f, 0}});
+    for (uint32_t q = 0; q < Q; ++q) {
+      const bool bit = same_rows(r.d->readback(q), alone[q], ks[q]);
+      std::printf("B8 K %u %u %u %u, slot %u: the packed pass %s the 8-row list alone\n", ks[0], ks[1], ks[2], ks[3], q,
+                  bit ? "bitwise" : "DIFFERS from");
+      a &= bit;
+    }
   }
   // (c) the 32-row step and its rows projection
   r.e->verify_rows({{0, K}, {1, K}, {2, K}, {3, K}});

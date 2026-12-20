@@ -15,13 +15,7 @@
 namespace runtime {
 
 std::vector<std::array<uint32_t, 2>> tp_prefill_chunks(uint32_t pos, size_t n, uint32_t chunk, uint32_t block,
-                                                       uint32_t tail) {
-  if (chunk == 0 || chunk % 64 != 0)
-    throw std::invalid_argument("runtime::tp_prefill_chunks: chunk " + std::to_string(chunk) +
-                                " is not a positive multiple of 64");
-  if (block % 64 != 0)
-    throw std::invalid_argument("runtime::tp_prefill_chunks: block " + std::to_string(block) +
-                                " is not a multiple of 64");
+                                                       uint32_t tail, bool grid) {
   std::vector<std::array<uint32_t, 2>> out;
   size_t off = 0;
   while (off < n) {
@@ -30,10 +24,10 @@ std::vector<std::array<uint32_t, 2>> tp_prefill_chunks(uint32_t pos, size_t n, u
     // the pair's stride).
     const uint32_t p = pos + uint32_t(off);
     size_t r = std::min<size_t>(n - off, size_t(kTpPrefillChunks) * chunk);
-    if (block != 0)
+    if (block != 0)   // Qwen3.8's pass: block ends, the grid point only with `grid` (runtime/prefill_chunks.h)
       r = std::min<uint64_t>(r, prefill_snapshot_point(p, uint64_t(pos) + n,
                                                        prefill_hook_stride(kTpPrefillChunks * chunk, block, true),
-                                                       block, tail) - p);
+                                                       block, tail, grid) - p);
     uint32_t a = uint32_t(r);
     if (r > 64) a = uint32_t(std::min<size_t>(chunk, (r / 2 + 63) / 64 * 64));
     out.push_back({pos + uint32_t(off), a});
@@ -146,16 +140,10 @@ MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint3
 
 MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const PoolShape& s, size_t model_bytes,
                         KvCache kv, const PrefillPath& path, bool mtp, const DrafterPlan& drafter) {
-  if (s.seqs < 2 || s.seqs > SlotDims::kMaxTpSeqs)
-    throw std::invalid_argument("runtime::tp_plan_pool: " + std::to_string(s.seqs) + " sequences (2.." +
-                                std::to_string(SlotDims::kMaxTpSeqs) + " under tp)");
   if (drafter.on() && s.seqs > SlotDims::kMaxTpDflashSeqs)
     throw std::invalid_argument("runtime::tp_plan_pool: --spec dflash under tp serves up to " +
                                 std::to_string(SlotDims::kMaxTpDflashSeqs) + " requests (" + std::to_string(s.seqs) +
                                 " asked) - use --spec mtp for more");
-  if (s.cap == 0 || s.cap % kMaxLenQuantum != 0 || uint64_t(s.cap) > s.positions())
-    throw std::invalid_argument("runtime::tp_plan_pool: a request's cap " + std::to_string(s.cap) + " in a pool of " +
-                                std::to_string(s.positions()) + " positions");
   const uint32_t positions = static_cast<uint32_t>(s.positions());
   MemoryPlan p = tp_card_plan(card, c, positions, model_bytes, kv, path, mtp, drafter);
   // the drafter reaches one request's cap; the int8 prefill widens one sequence's rows (TpEngine sizes it at the cap)
@@ -167,9 +155,10 @@ MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const
     p.prefill_scratch = p.prefill_scratch - p.drafter_taps + taps;
     p.drafter_taps = taps;
   }
-  if (path.prefill && kv == KvCache::Int8) {
-    const size_t extra = PrefillScratchDims::sizes(positions, card, path.chunk_cap).kv8_raw -
-                         PrefillScratchDims::sizes(s.cap, card, path.chunk_cap).kv8_raw;
+  if (path.prefill) {   // and the split flash's partials, one sequence's depth (the cap) too
+    const PrefillScratchSizes all = PrefillScratchDims::sizes(positions, card, path.chunk_cap),
+                              one = PrefillScratchDims::sizes(s.cap, card, path.chunk_cap);
+    const size_t extra = (kv == KvCache::Int8 ? all.kv8_raw - one.kv8_raw : 0) + all.pf_split - one.pf_split;
     p.prefill_lazy -= extra;
     p.prefill_scratch -= extra;
   }
@@ -260,12 +249,21 @@ uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing 
                                 size_t reserve_bytes, KvCache kv, const PrefillPath& path, bool mtp,
                                 const DrafterPlan& drafter) {
   PrefillPath wide = path;
-  wide.chunk_cap = PrefillScratchDims::kCMax;
-  for (uint32_t r = 0; r < model::kTpSize; ++r)
-    if (tp_card_plan(card, c, max_len, model_bytes[r], kv, wide, mtp, drafter).total() + reserve_bytes >
-        device_bytes[r])
-      return PrefillScratchDims::kCDefault;
-  return PrefillScratchDims::kCMax;
+  const auto holds = [&](uint32_t cap, size_t room) {
+    wide.chunk_cap = cap;
+    for (uint32_t r = 0; r < model::kTpSize; ++r)
+      if (tp_card_plan(card, c, max_len, model_bytes[r], kv, wide, mtp, drafter).total() + reserve_bytes + room >
+          device_bytes[r])
+        return false;
+    return true;
+  };
+  // The int8 pass requantises its weights once a chunk: Qwen3.8 tp 32k 4,156 -> 4,215 t/s and 64k 3,517 -> 3,570 with
+  // 16384-row chunks (8192 rows 4,176 / 3,537) at --max-len 131072, ids equal. A wider chunk is taken while
+  // kWideSlabRoom stays free on both cards; the bf16 pass keeps 4096.
+  if (path.backend == PrefillBackend::L0Int8)
+    for (const uint32_t cap : {PrefillScratchDims::kCHuge, PrefillScratchDims::kCLong})
+      if (holds(cap, kWideSlabRoom)) return cap;
+  return holds(PrefillScratchDims::kCMax, 0) ? PrefillScratchDims::kCMax : PrefillScratchDims::kCDefault;
 }
 
 }  // namespace runtime

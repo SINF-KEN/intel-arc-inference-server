@@ -1,18 +1,22 @@
 #include "server/scheduler.h"
 
+#include "runtime/prefill_chunks.h"
 #include "server/prompt_lookup.h"
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <format>
 #include <limits>
 #include <mutex>
 #include <print>
 #include <ranges>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -20,13 +24,17 @@ namespace server {
 
 // ---- PrefixSlots: prefix cache per slot ---------------------------------------------------------
 
-PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk)
+PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk,
+                         bool recompute_answers)
     : engine_(engine),
+      recompute_(recompute_answers),
       cache_(budget_bytes, engine.state_bytes(), PrefixCache::KvBytesFn([this](uint32_t n) {
                return engine_.kv_bytes(n);
              }),
-             engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key())),
+             engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key()), /*head_bytes=*/0,
+             engine.restore_grid()),
       slots_(engine.slots()) {
+  cache_.prompt_pass_only(recompute_);
   if (disk != nullptr) cache_.enable_disk(*disk);
 }
 
@@ -41,7 +49,14 @@ uint32_t PrefixSlots::match(uint32_t slot, const std::vector<uint32_t>& prompt) 
 
 uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) {
   Slot& s = slots_.at(slot);
-  const PrefixCache::Plan plan = cache_.plan(prompt, s.resident, s.valid);
+  // a resident prompt alone (no id fed) off the grid is not continued: the prompt restores its grid snapshot instead;
+  // recompute_answers: neither is a session decode wrote into, and only its prompt-pass rows count as on the card
+  const bool on_grid = s.resident.size() % engine_.restore_grid() == 0;
+  const PrefixCache::Plan plan =
+      recompute_ && s.decoded
+          ? cache_.plan(prompt, std::vector<uint32_t>(s.resident.begin(), s.resident.begin() + s.pass_end), s.valid,
+                        false, false)
+          : cache_.plan(prompt, s.resident, s.valid, false, recompute_ ? on_grid : s.decoded || on_grid);
   if (plan.disk_entries != 0)
     std::print(stderr, "prefix: slot {:d} read {:d} entries ({:.1f} MB) back from disk in {:.1f} ms\n", slot,
                plan.disk_entries, plan.disk_bytes / 1e6, plan.disk_ms);
@@ -91,6 +106,8 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) 
   s.resident.assign(prompt.begin(), prompt.begin() + plan.restart);
   s.prompt = prompt;
   s.valid = true;
+  s.decoded = false;
+  s.pass_end = plan.restart;
   return plan.restart;
 }
 
@@ -98,23 +115,34 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) 
 int PrefixSlots::donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const {
   for (uint32_t q = 0; q < slots_.size(); ++q) {
     const Slot& k = slots_[q];
-    if (q == slot || !k.valid || k.resident.size() < upto || prompt.size() < upto) continue;
+    // recompute_answers: a page the prompt pass wrote, not decode
+    if (q == slot || !k.valid || k.resident.size() < upto || prompt.size() < upto || (recompute_ && k.pass_end < upto))
+      continue;
     if (engine_.overlaps_prefill() && engine_.card_of(q) != engine_.card_of(slot)) continue;   // pages never cross cards
     if (std::equal(prompt.begin(), prompt.begin() + upto, k.resident.begin())) return int(q);
   }
   return -1;
 }
 
-void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last) {
+void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) {
   Slot& s = slots_.at(slot);
   if (!s.valid) return;
   s.resident.assign(s.prompt.begin(), s.prompt.begin() + end);
-  if (last || end % cache_.block() == 0) store(slot, end);
+  s.pass_end = end;
+  const uint32_t g = cache_.grid();
+  // a block end, the grid point, and --prefix-split-last's prompt end (len - 1, restored there wherever it sits); a
+  // prompt end off the grid is never a restore point here (no head image), so it is not stored
+  const bool split_end = last && end != s.prompt.size();
+  if (end % cache_.block() == 0 || end == runtime::restore_grid_point(pass_end, g) || split_end)
+    store(slot, end, split_end && !recompute_);
 }
 
 void PrefixSlots::fed(uint32_t slot, uint32_t id) {
   Slot& s = slots_.at(slot);
-  if (s.valid) s.resident.push_back(id);
+  if (s.valid) {
+    s.resident.push_back(id);
+    s.decoded = true;
+  }
 }
 
 void PrefixSlots::end(uint32_t slot) {
@@ -128,7 +156,8 @@ void PrefixSlots::end(uint32_t slot) {
     s.valid = false;
     return;
   }
-  store(slot, pos);
+  if (recompute_ && s.decoded) return;   // the prompt pass's snapshots are stored already; decode's rows never are
+  store(slot, pos, s.decoded);
   bool snap = false;
   const uint32_t blocks = cache_.holds(s.resident, pos, &snap);
   if (!snap)   // a store that did not fit (or no store at all): say so, a later turn will prefill again
@@ -171,10 +200,10 @@ uint32_t PrefixSlots::held(uint32_t slot) {
   return s.valid ? static_cast<uint32_t>(s.resident.size()) : 0;
 }
 
-void PrefixSlots::store(uint32_t slot, uint32_t end) {
+void PrefixSlots::store(uint32_t slot, uint32_t end, bool anywhere) {
   Slot& s = slots_.at(slot);
   try {
-    const PrefixCache::Slot r = cache_.reserve(s.resident, end, end % cache_.block() == 0);
+    const PrefixCache::Slot r = cache_.reserve(s.resident, end, end % cache_.block() == 0, false, anywhere);
     if (!r.empty()) {
       if (r.state) engine_.save_state(slot, r.state);
       for (const auto& p : r.kv) engine_.save_kv(slot, p.begin, p.end, p.host);
@@ -208,10 +237,13 @@ struct Scheduler::Impl {
     return n;
   }
   size_t active = 0;                          // mu: slots held
+  // mu: a request submitted now would be refused - queue_depth already wait beyond the free slots (a pair's each)
+  bool full(size_t queue_depth) { return queued() >= n_slots - active + queue_depth * n_pairs; }
   uint64_t next_order = 0;                    // mu
   uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
   int incoming = 0;                           // mu: requests received and not yet submitted (incoming())
   bool stopping = false;                      // mu
+  bool cancel_all = false;                    // mu: cancel_all() asked, the next tick cancels every request
   std::thread thread;
   // Tick thread only.
   std::vector<std::shared_ptr<Job>> slots;
@@ -241,6 +273,7 @@ struct Scheduler::Impl {
   std::vector<uint32_t> pool_group;   // per card: the pool its pages come from (BatchEngineIface::pool_group)
   std::vector<uint64_t> ended;
   uint64_t ends = 0;
+  std::vector<bool> media;   // the slot holds its last request's images (BatchEngineIface::set_media)
   // per-card stepping (BatchEngineIface::steps_per_card) - each card's step in flight: its requests and rows.
   bool per_card = false;
   struct CardStep {
@@ -250,11 +283,22 @@ struct Scheduler::Impl {
   };
   std::vector<CardStep> steps;
   size_t steps_inflight = 0;
+  // the stall budget (pack_pass): per card, its prefill calls' measured cost; with overlaps_prefill() each card's
+  // call in flight - its start (now()) and prompt rows (0: none timed)
+  std::vector<PassCost> cost;
+  std::vector<double> call_t0;
+  std::vector<uint32_t> call_rows;
+  bool step_log = false;   // B70_STEP_LOG=1: each tick's prefill call and decode step on stderr
+  std::atomic<double> kv_usage{0};            // SchedulerOptions::kv_usage: written by the tick thread
+  PoolStatus pool_status;                     // SchedulerOptions::pool_status: written by the tick thread under mu
+  double pool_status_at = -1;                 // ... when (now()): every 0.1 s at most (a replica card's figures wait
+                                              // for its thread)
 };
 
 struct Scheduler::PrefillCall {
   std::vector<std::shared_ptr<Job>> jobs;
   std::vector<BatchEngineIface::Chunk> chunks;
+  uint32_t pass_cap = 0;   // BatchEngineIface::set_pass_cap (pack_pass)
 };
 
 Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheIface* cache)
@@ -274,12 +318,20 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     impl_->n_cards = std::max(impl_->n_cards, impl_->slot_card.back() + 1);
   }
   impl_->eos.insert(opts_.eos_ids.begin(), opts_.eos_ids.end());
+  impl_->cost.resize(impl_->n_cards);
+  impl_->call_t0.assign(impl_->n_cards, 0);
+  impl_->call_rows.assign(impl_->n_cards, 0);
+  if (const char* v = std::getenv("B70_STEP_LOG")) {
+    if (std::string(v) != "1") throw std::invalid_argument("B70_STEP_LOG: 1 or unset, got \"" + std::string(v) + "\"");
+    impl_->step_log = true;
+  }
   impl_->pool = engine_.kv_pool_pages() != 0;
   for (uint32_t c = 0; impl_->pool && c < impl_->n_cards; ++c) {   // which cards have a pool, and which one
     impl_->card_pool.push_back(engine_.card_pool_pages(c) != 0);
     impl_->pool_group.push_back(engine_.pool_group(c));
   }
   impl_->ended.assign(impl_->n_slots, 0);
+  impl_->media.assign(impl_->n_slots, opts_.media_held);
   impl_->n_pairs = std::max<uint32_t>(engine_.pairs(), 1);
   if (impl_->n_pairs > 1) {
     impl_->pair_waiting.resize(impl_->n_pairs);
@@ -360,8 +412,7 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   job->req = std::move(r);
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
-    const size_t free = impl_->n_slots - impl_->active;
-    if (impl_->queued() >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
+    if (impl_->full(opts_.queue_depth)) return nullptr;
     job->arrived = now();
     job->order = impl_->next_order++;
     impl_->waiting.push_back(job);
@@ -390,6 +441,20 @@ void Scheduler::cancel(const std::shared_ptr<Job>& job) {
   impl_->cv.notify_all();
 }
 
+void Scheduler::cancel_all() {
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->cancel_all = true;
+    ++impl_->wake;
+  }
+  impl_->cv.notify_all();
+}
+
+bool Scheduler::full() const {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->full(opts_.queue_depth);
+}
+
 size_t Scheduler::waiting() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->queued();
@@ -398,6 +463,45 @@ size_t Scheduler::waiting() const {
 size_t Scheduler::active() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->active;
+}
+
+double Scheduler::kv_usage() const { return impl_->kv_usage.load(std::memory_order_relaxed); }
+
+PoolStatus Scheduler::pool_status() const {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->pool_status;
+}
+
+void Scheduler::publish_pool_status() {
+  PoolStatus st;
+  std::set<uint32_t> groups;   // a pool shared by several cards counted once
+  for (uint32_t c = 0; impl_->pool && c < impl_->n_cards; ++c) {
+    if (!impl_->card_pool[c] || !groups.insert(impl_->pool_group[c]).second) continue;
+    st.pages += engine_.card_pool_pages(c);
+    st.free += engine_.card_pages_free(c);
+    st.borrowed += engine_.pages_borrowed(c);
+    st.ceiling += engine_.kv_pool_ceiling(c);
+    st.page_positions = engine_.block();
+  }
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->pool_status = st;
+}
+
+void Scheduler::publish_kv_usage() {
+  double used = 0, total = 0;
+  if (impl_->pool) {
+    std::set<uint32_t> groups;   // a pool shared by several cards counted once
+    for (uint32_t c = 0; c < impl_->n_cards; ++c)
+      if (impl_->card_pool[c] && groups.insert(impl_->pool_group[c]).second) total += engine_.card_pool_pages(c);
+    for (uint32_t s = 0; s < impl_->n_slots; ++s)
+      if (impl_->slots[s] && pooled(s)) used += engine_.pages_held(s);
+  } else {
+    for (uint32_t s = 0; s < impl_->n_slots; ++s) {
+      total += impl_->slot_len[s];
+      if (impl_->slots[s]) used += engine_.pos(s);
+    }
+  }
+  impl_->kv_usage.store(total > 0 ? std::min(used / total, 1.0) : 0.0, std::memory_order_relaxed);
 }
 
 // Batched admission holds a burst up to burst_hold_s. An engine with prompt passes, while no request holds a slot,
@@ -450,6 +554,10 @@ bool Scheduler::card_busy(uint32_t card) const {
 // with it, so requests sent together prefilled one card after the other: a free slot there counts by
 // its match and its card's running requests only, and when it would win on those the request waits
 // for the next tick; on a tie the idle card takes it.
+// Row groups (BatchEngineIface::row_cost: tp past 4 requests verifies slots 0..3 and 4..7 one group after the
+// other): with no match, among slots equal on the rules above the one whose step with the running requests costs
+// least - a new request joins the group that already runs instead of opening the other one (two batched drafts and
+// two verifies a step: 2-4 requests ran a third slower on 8 slots than on 4); then the one whose session holds least.
 // `avoid`: a slot whose pool is left out (-1: none) - the request's prefix pool had no room for it. `only`: the one
 // pair whose slots are looked at (-1: all). Several pairs (BatchEngineIface::pairs): the running requests and the
 // free slots are counted per pair (pair_of), not per card - a pair's cards are requests of one engine.
@@ -462,13 +570,19 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
   for (uint32_t s = 0; s < impl_->n_slots; ++s) ++(impl_->slots[s] ? running_on : free_on)[pair_of(s)];
   std::vector<bool> busy(impl_->n_cards, false);
   for (uint32_t c = 0; c < impl_->n_cards; ++c) busy[c] = card_busy(c);
+  std::vector<uint32_t> with;   // the running requests' slots and, last, the candidate's (row groups)
+  for (uint32_t s = 0; s < impl_->n_slots; ++s)
+    if (impl_->slots[s]) with.push_back(s);
+  with.push_back(0);
+  const std::vector<uint32_t> no_drafts(with.size(), 0);
+  double best_cost = 0;
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     if (impl_->slots[s] || impl_->slot_len[s] < need) continue;
     if (avoid >= 0 && same_pool(s, static_cast<uint32_t>(avoid))) continue;
     if (only >= 0 && pair_of(s) != static_cast<uint32_t>(only)) continue;
-    uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
+    uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
     if (opts_.reuse_prompt_kv) {
-      m = impl_->prompts[s].match(job.req.prompt);
+      m = impl_->prompts[s].match(cache_ids(job));
       // A shared chat header should not displace a long session while a slot is empty.
       // Still reuse those rows at grant if this slot wins.
       if (m < 32 && m + 1 < job.req.prompt.size() && impl_->prompts[s].ids.size() >= PromptKv::kLong) m = 0;
@@ -486,9 +600,12 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
     // with a pool a card's room is its free pages, not its free slots.
     const uint32_t f = pooled(s) ? engine_.card_pages_free(impl_->slot_card[s]) : free_on[pair_of(s)];
     const uint32_t r = running_on[pair_of(s)];
+    with.back() = s;
+    const double c = m == 0 && with.size() > 1 ? engine_.row_cost(with, no_drafts) : 0;   // 0: no table
     const bool better = best < 0 || m > best_match ||
                         (m == best_match && (m == 0 && r != best_running ? r < best_running
                                              : m == 0 && f != best_free  ? f > best_free
+                                             : m == 0 && c != best_cost  ? c < best_cost
                                                                          : h < best_held));
     if (better) {
       best = static_cast<int>(s);
@@ -496,6 +613,7 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
       best_held = h;
       best_free = f;
       best_running = r;
+      best_cost = c;
     }
   }
   if (best >= 0 && (busy_match > best_match || (busy_match == 0 && best_match == 0 && busy_running < best_running)))
@@ -504,6 +622,7 @@ int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
 }
 
 void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
+  contract_assert(slot < impl_->n_slots && !impl_->slots[slot]);   // a free slot
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     ++impl_->active;
@@ -511,6 +630,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
   impl_->slots[slot] = job;
   job->slot = static_cast<int>(slot);
   job->fin.slot = job->slot;
+  if (job->fin.granted == 0) job->fin.granted = now();   // a paused request's grant again: its first one stands
   job->state = Job::State::Prefilling;
   // a resumed request's prompt holds the ids it kept: the steps it took count against its room as before
   job->max_tokens = std::min(job->max_tokens,
@@ -587,19 +707,22 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     // a slot whose idle session this request does not continue gives that session up as an eviction does,
     // but holds none of its prefix cache entries: this request continues only m of its ids (PrefixSlots::evict).
     if (pooled(slot) && engine_.pages_held(slot) != 0) {
-      const uint32_t m = cache_ ? cache_->match(slot, job->req.prompt) : 0;
+      const uint32_t m = cache_ ? cache_->match(slot, cache_ids(*job)) : 0;
       if (!cache_ || m < cache_held(slot)) evict(slot, m);
     }
     if (cache_) {
-      restart = cache_->begin(slot, job->req.prompt);
+      restart = cache_->begin(slot, cache_ids(*job));
     } else {
       if (opts_.reuse_prompt_kv) {
-        restart = impl_->prompts[slot].begin(job->req.prompt, impl_->slot_len[slot], job->max_tokens,
+        restart = impl_->prompts[slot].begin(cache_ids(*job), impl_->slot_len[slot], job->max_tokens,
                                              [&](uint32_t rows, uint32_t at) { engine_.move_prompt_kv(slot, rows, at); });
       }
       if (restart) engine_.truncate_to(slot, restart);
       else engine_.reset(slot);
     }
+    // the request's positions and image rows - and plain positions again after a request with images on the slot
+    if (job->req.media || impl_->media[slot]) engine_.set_media(slot, job->req.media);
+    impl_->media[slot] = job->req.media != nullptr;
     // the reservation the admission made room for (tick: reserve_upto) - a restore onto shared pages may
     // need one more, its first write's private copy: idle sessions on the card make it.
     const uint32_t upto = reserve_upto(*job, slot);
@@ -663,14 +786,27 @@ void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, s
       }
     }
     if (opts_.reuse_prompt_kv) {
-      if (reason == Finish::Stop || reason == Finish::Length) impl_->prompts[slot].ids = std::move(job->req.prompt);
+      if (reason == Finish::Stop || reason == Finish::Length) impl_->prompts[slot].ids = cache_ids(*job);
       else impl_->prompts[slot] = {};
+    }
+    if (impl_->media[slot]) {   // the request's images go with it: the next request on the slot sets its own
+      try {
+        engine_.set_media(slot, nullptr);
+      } catch (const std::exception& e) {
+        std::print(stderr, "scheduler: slot {:d}'s images could not be dropped at the request's end: {}\n", slot,
+                   e.what());
+      }
+      impl_->media[slot] = false;
     }
     impl_->slots[slot] = nullptr;
     impl_->ended[slot] = ++impl_->ends;
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    --impl_->active;
+    {
+      std::lock_guard<std::mutex> lock(impl_->mu);
+      --impl_->active;
+    }
+    if (pooled(slot)) give_back(impl_->slot_card[slot]);
   }
+  job->req.media.reset();
   job->finished_ = true;
   if (job->req.on_done) {
     try {
@@ -690,14 +826,30 @@ BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   const uint32_t len = static_cast<uint32_t>(j.req.prompt.size());
   const uint32_t slot = static_cast<uint32_t>(j.slot);
   const uint32_t end = j.split ? len - 1 : len;
-  if (j.prefilled >= end) return {slot, j.req.prompt.data() + len - 1, 1, true, true, &j.req.sampling, &j.rng};
+  const Sampling* masked = j.req.masked ? &*j.req.masked : nullptr;
+  if (j.prefilled >= end) return {slot, j.req.prompt.data() + len - 1, 1, true, true, &j.req.sampling, 0, masked, &j.rng};
   uint32_t n = end - j.prefilled;
   const uint32_t engine_cut = engine_.prefill_cut(slot, j.prefilled, n);
   if (engine_cut != 0) n = std::min(n, engine_cut);
   else if (cut && opts_.chunk != 0) n = std::min(n, engine_.interleave_rows(opts_.chunk));
+  // a cut at the prompt's grid point, where the engine copies the state inside a pass: the chunk goes on to the next
+  // cut after it, the point's snapshot taken during the call (the tail's few ids no call of their own)
+  uint32_t snap = 0;
+  if (const uint32_t at = j.prefilled + n; engine_cut != 0 && cache_ && engine_.pass_snaps() &&
+                                           engine_.restore_grid() > 1 && at < end &&
+                                           at == runtime::prefill_grid_point(end)) {
+    snap = at;
+    const uint32_t more = engine_.prefill_cut(slot, at, end - at);
+    n += more != 0 ? more : end - at;
+  }
   if (opts_.prefill_rows != 0) n = std::min(n, opts_.prefill_rows);
-  return {slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false, &j.req.sampling,
-          &j.rng};
+  if (j.prefilled + n <= snap) snap = 0;
+  BatchEngineIface::Chunk c{slot, j.req.prompt.data() + j.prefilled, n, !j.split && j.prefilled + n == len, false,
+                            &j.req.sampling};
+  c.snap = snap;
+  c.masked = masked;
+  c.rng = &j.rng;
+  return c;
 }
 
 bool Scheduler::prefill_plan(PrefillCall& call) {
@@ -710,7 +862,7 @@ bool Scheduler::prefill_plan(PrefillCall& call) {
   if (call.jobs.empty()) return false;
   std::sort(call.jobs.begin(), call.jobs.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
   if (engine_.pass_rows() != 0) {
-    pack_pass(call);
+    pack_pass(call, decoding, 0);
     return !call.chunks.empty();
   }
   if (opts_.admission == Admission::Interleave) call.jobs.resize(1);   // the oldest, one chunk
@@ -726,10 +878,21 @@ bool Scheduler::prefill_plan(PrefillCall& call) {
 // none - more requests than R / kMinPassRun: the oldest that many, the others in a later call. Its chunk is then its cut held to
 // its share, so it still ends at or before its next snapshot point. A request alone gets its whole cut: today's chunk.
 // A request whose pages the pool cannot give sits out this call. A split-last replay is its own chunk after the runs.
-void Scheduler::pack_pass(PrefillCall& call) {
+// While requests decode on the card, R is cut to the rows its measured calls say fit the stall budget
+// (PassCost::rows_beside: the budget, or kStallFixedFactor x the calls' fixed time; at least kMinPassRun and the
+// engine's min_pass_rows): every share then ends on the
+// 64-position grid, as the shares always do.
+void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
   const uint32_t passes = std::max<uint32_t>(1, engine_.passes());
   const uint32_t rows = opts_.prefill_rows != 0 ? std::min(opts_.prefill_rows, engine_.pass_rows()) : engine_.pass_rows();
   uint32_t room = rows * passes;
+  // the engine's floor: a run the budget cuts keeps at least that many rows, and leaves none fewer before its cut's
+  // end (a snapshot point), so no pass of the floor's other form comes from the budget
+  const uint32_t floor = decoding && opts_.stall_ms > 0 ? engine_.min_pass_rows() : 0;
+  if (decoding && opts_.stall_ms > 0)   // at least one minimum run, or a prompt would never get a share
+    room = std::min(room, std::max({kMinPassRun, floor, impl_->cost[card].rows_beside(opts_.stall_ms)}));
+  const bool cut = room < rows * passes;
+  const uint32_t used = (room + rows - 1) / rows;   // the passes the call's room fills
   std::vector<std::shared_ptr<Job>> jobs;
   std::vector<BatchEngineIface::Chunk> cuts;
   PrefillCall replays;
@@ -743,9 +906,10 @@ void Scheduler::pack_pass(PrefillCall& call) {
       cuts.push_back(c);
     }
   }
-  // several runs over passes in flight: the run that crosses from one pass to the next splits on the 64-grid there
-  // (TpEngine::prefill_runs), which may move up to 63 rows into the next pass - room for them
-  if (passes > 1 && jobs.size() > 1) room -= kPassRowAlign;
+  // several runs over passes in flight: a run that crosses from one pass to the next splits on the 64-grid there
+  // (TpEngine::prefill_runs, runtime::qwen4exp::tp_pass_parts), which may move up to 63 rows into the next pass at each
+  // of the passes - 1 crossings - room for them
+  if (used > 1 && jobs.size() > 1) room -= (used - 1) * kPassRowAlign;
   std::vector<uint32_t> share(jobs.size(), 0);
   std::vector<bool> whole(jobs.size(), false);
   uint32_t left = room;
@@ -797,6 +961,8 @@ void Scheduler::pack_pass(PrefillCall& call) {
     }
     for (size_t i : by_rest)   // a run below the minimum waits for a later pass (unless it is its whole cut)
       if (share[i] < kMinPassRun && share[i] != cuts[i].n) share[i] = 0;
+    for (size_t i : by_rest)
+      if (share[i] != 0 && cuts[i].n - share[i] < floor) share[i] = cuts[i].n;
   }
   call.jobs.clear();
   call.chunks.clear();
@@ -805,13 +971,32 @@ void Scheduler::pack_pass(PrefillCall& call) {
     BatchEngineIface::Chunk c = cuts[i];
     c.n = std::min(c.n, share[i]);
     if (c.n == 0) continue;   // waits for a later pass
+    if (j.prefilled + c.n <= c.snap) c.snap = 0;
     c.last = !j.split && j.prefilled + c.n == j.req.prompt.size();
     if (pooled(c.slot) && !engine_.take_pages(c.slot, j.prefilled + c.n)) continue;   // sits out this call
     call.jobs.push_back(jobs[i]);
     call.chunks.push_back(c);
   }
+  // a cut call on passes in flight (tp): its rows in two passes, the first rounded up to the grid, so the call keeps
+  // two in flight where a whole pass would hold every row of it - unless the second would be under a minimum run or
+  // a pass's share of the engine's floor
+  uint32_t total = 0;
+  for (const BatchEngineIface::Chunk& c : call.chunks) total += c.n;
+  const uint32_t first = (total + 2 * kPassRowAlign - 1) / (2 * kPassRowAlign) * kPassRowAlign;
+  call.pass_cap =
+      cut && passes > 1 && total > first && total - first >= std::max(kMinPassRun, floor / passes) ? first : 0;
   call.jobs.insert(call.jobs.end(), replays.jobs.begin(), replays.jobs.end());
   call.chunks.insert(call.chunks.end(), replays.chunks.begin(), replays.chunks.end());
+}
+
+void Scheduler::prefill_timed(uint32_t card, const PrefillCall& call, double ms) {
+  uint32_t rows = 0;
+  for (const BatchEngineIface::Chunk& c : call.chunks) rows += c.replay ? 0 : c.n;
+  impl_->cost[card].add(rows, ms);
+  if (impl_->step_log && impl_->overlap)
+    std::print(stderr, "step log: {:.3f} card {:d} prefill {:.1f} ms {:d} rows of {:d} requests (fit {:.1f} ms + {:.4f} "
+               "a row)\n", now(), card, ms, rows, call.chunks.size(), impl_->cost[card].fixed_ms(),
+               impl_->cost[card].row_ms());
 }
 
 // After the prefill call: `error` null when every chunk went in; a SlotsFailed fails only the
@@ -842,9 +1027,19 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
         if (cache_) cache_->fed(c.slot, c.ids[0]);
       } else {
         j->prefilled += c.n;
+        if (cache_ && c.snap) {   // the grid point inside the chunk: its state from the call's copy
+          engine_.snap_view(c.slot, true);
+          try {
+            cache_->prefilled(c.slot, c.snap, false, j->split ? len - 1 : len);
+          } catch (...) {
+            engine_.snap_view(c.slot, false);
+            throw;
+          }
+          engine_.snap_view(c.slot, false);
+        }
         // The prompt-end snapshot: at len, or at len - 1 under split-last.
         const bool prompt_end = c.last || (j->split && j->prefilled == len - 1);
-        if (cache_) cache_->prefilled(c.slot, j->prefilled, prompt_end);
+        if (cache_) cache_->prefilled(c.slot, j->prefilled, prompt_end, j->split ? len - 1 : len);
       }
     } catch (const std::exception& e) {
       finish(j, Finish::Error, e.what());
@@ -865,6 +1060,7 @@ void Scheduler::peek_pending(const std::shared_ptr<Job>& j, bool first) {
     if (j->finished_ || j->state != Job::State::Decoding) return;
   }
   try {
+    if (j->req.masked) engine_.redraw_banned(static_cast<uint32_t>(j->slot), *j->req.masked);
     const auto pending = engine_.pending_id(static_cast<uint32_t>(j->slot), j->req.sampling);
     if (first) j->first = pending;
     if (!pending) return;
@@ -900,7 +1096,8 @@ void Scheduler::force(const std::shared_ptr<Job>& j, bool at_start) {
       finish(j, Finish::Length);
       return;
     }
-    engine_.prefill({BatchEngineIface::Chunk{slot, ids.data(), n, true, true, &j->req.sampling, &j->rng}});
+    engine_.prefill({BatchEngineIface::Chunk{slot, ids.data(), n, true, true, &j->req.sampling, 0,
+                                             j->req.masked ? &*j->req.masked : nullptr, &j->rng}});
     (void)engine_.pending_id(slot, j->req.sampling);   // a sampled request draws its next id from the replay's row now
     // before the first id the peek that follows is the first step: the steps taken before it grow with the close
     if (at_start) j->granted_steps += n;
@@ -928,7 +1125,7 @@ void Scheduler::force(const std::shared_ptr<Job>& j, bool at_start) {
 // With prompt lookup each row carries its request's proposer; a SlotsFailed fails only the rows it names.
 // One speculative step's rows: every decoding request whose card `take` accepts (and has no chunk in flight), its K from
 // its own policy, dealt within the card's (or the engine's) row budget.
-void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::vector<std::shared_ptr<Job>>& jobs,
+void Scheduler::spec_rows(std::function_ref<bool(uint32_t card)> take, std::vector<std::shared_ptr<Job>>& jobs,
                           std::vector<BatchEngineIface::SpecRow>& rows) {
   const uint32_t cap = impl_->cap;
   std::vector<uint32_t> ks;
@@ -937,6 +1134,7 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
     if (!j || j->state != Job::State::Decoding) continue;
     const uint32_t card = impl_->slot_card[static_cast<uint32_t>(j->slot)];
     if (busy[card] || !take(card)) continue;
+    if (j->req.masked) engine_.redraw_banned(static_cast<uint32_t>(j->slot), *j->req.masked);
     jobs.push_back(j);
     const uint32_t k = j->step_k   ? j->step_k->begin(engine_.pos(static_cast<uint32_t>(j->slot)))
                        : j->policy ? j->policy->next(engine_.pos(static_cast<uint32_t>(j->slot)))
@@ -1046,7 +1244,7 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
 // runs; server.cc's per-id rules for each row.
 void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
                              const std::vector<BatchEngineIface::SpecRow>& rows,
-                             const std::function<std::vector<std::vector<uint32_t>>()>& step) {
+                             std::function_ref<std::vector<std::vector<uint32_t>>()> step) {
   std::vector<std::vector<uint32_t>> runs;
   std::vector<std::string> failed(rows.size());
   try {
@@ -1090,7 +1288,15 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
       continue;
     }
     try {   // a throwing callback ends this request only; the next rows still get their ids
-      const std::vector<uint32_t>& run = runs[i];
+      std::vector<uint32_t>& run = runs[i];
+      // SchedRequest::masked: the run cut just before its first banned id (the next step's redraw replaces it)
+      if (j->req.masked && j->req.masked->banned)
+        for (size_t at = 1; at < run.size(); ++at)
+          if (std::ranges::find(*j->req.masked->banned, run[at]) != j->req.masked->banned->end()) {
+            engine_.truncate_to(slot, engine_.pos(slot) - static_cast<uint32_t>(run.size() - at));
+            run.resize(at);
+            break;
+          }
       const uint32_t kept_drafts = static_cast<uint32_t>(run.size() - 1);
       // each proposer learns from its own iterations, as server.cc's next_lookup_inside.
       const bool own = impl_->lookup || j->proposed > 0;
@@ -1117,6 +1323,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
         if ((impl_->lookup || impl_->inside) && (used > 1 || !j->head_indexed))
           impl_->matchers[slot]->append(id);
         if (cache_) cache_->fed(slot, id);
+        if (j->req.on_fed) j->req.on_fed(id);
         ++j->steps;
         if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
           if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
@@ -1253,6 +1460,7 @@ bool Scheduler::decode_round() {
       }
     }
     if (pooled(slot) && !grow(j, engine_.pos(slot) + 1)) continue;   // the page the step writes
+    if (j->req.masked) engine_.redraw_banned(slot, *j->req.masked);
     jobs.push_back(j);
     rows.push_back({slot, &j->req.sampling, &j->rng});
   }
@@ -1294,6 +1502,7 @@ bool Scheduler::decode_round() {
     const uint32_t id = ids[i];
     try {   // a throwing on_token ends this request only; the next rows still get their ids
       if (cache_) cache_->fed(rows[i].slot, id);
+      if (j->req.on_fed) j->req.on_fed(id);
       ++j->steps;
       if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
         if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
@@ -1358,6 +1567,10 @@ bool Scheduler::overlapped_prefills(bool after_step) {
     PrefillCall call;
     call.jobs.push_back(j);
     call.chunks.push_back(j->chunk);
+    if (const uint32_t c = impl_->slot_card[s]; impl_->call_rows[c] != 0) {   // the card's call, joined first here
+      impl_->cost[c].add(impl_->call_rows[c], (now() - impl_->call_t0[c]) * 1e3);
+      impl_->call_rows[c] = 0;
+    }
     prefill_done(call, error);
     did = true;
   }
@@ -1390,7 +1603,8 @@ bool Scheduler::overlapped_prefills(bool after_step) {
           card.jobs.push_back(j);
       }
       std::sort(card.jobs.begin(), card.jobs.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
-      pack_pass(card);
+      pack_pass(card, decoding[c], c);
+      engine_.set_pass_cap(c, card.pass_cap);
       start.jobs.insert(start.jobs.end(), card.jobs.begin(), card.jobs.end());
       start.chunks.insert(start.chunks.end(), card.chunks.begin(), card.chunks.end());
     }
@@ -1412,6 +1626,9 @@ bool Scheduler::overlapped_prefills(bool after_step) {
     job->inflight = true;
     job->chunk = chunk;
     ++impl_->inflight;
+    const uint32_t c = impl_->slot_card[chunk.slot];
+    if (impl_->call_rows[c] == 0) impl_->call_t0[c] = now();
+    impl_->call_rows[c] += chunk.replay ? 0 : chunk.n;
   }
   return true;
 }
@@ -1459,7 +1676,7 @@ int Scheduler::pick_pair(const Job& job, const std::vector<size_t>& queued) cons
     ++free_all[p];
     if (impl_->slot_len[s] < need) continue;
     ++free_fit[p];
-    uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
+    uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
     if (pooled(s) && m < cache_held(s)) m = 0;
     match[p] = std::max(match[p], m);
     if (pooled(s) && !card_busy(impl_->slot_card[s]))
@@ -1563,7 +1780,8 @@ void Scheduler::evict(uint32_t slot, uint32_t upto) {
 }
 
 // Frees pages until `slot` can take its pages up to `upto` (its own pages count), evicting idle sessions least
-// recently used first. False - and nothing evicted - when even every idle session's pages would not cover it.
+// recently used first, the pool grown into the expert cache for what they do not cover. False - and nothing evicted -
+// when even every idle session's pages and the pool at its ceiling would not cover it.
 bool Scheduler::make_room(uint32_t slot, uint32_t upto, uint32_t extra) {
   const uint32_t blk = engine_.block(), card = impl_->slot_card[slot];
   const uint32_t want = static_cast<uint32_t>((uint64_t(upto) + blk - 1) / blk) + extra;
@@ -1573,7 +1791,11 @@ bool Scheduler::make_room(uint32_t slot, uint32_t upto, uint32_t extra) {
   for (uint32_t s = 0; s < impl_->n_slots; ++s)
     if (s != slot && !impl_->slots[s] && same_pool(s, slot))
       idle += engine_.pages_held(s);
-  if (engine_.card_pages_free(card) + idle < want - own) return false;
+  // past every idle session's pages the pool grows into the expert cache, a segment at a time, up to its ceiling
+  const uint32_t room = engine_.kv_pool_ceiling(card) - engine_.card_pool_pages(card);
+  if (engine_.card_pages_free(card) + idle + room < want - own) return false;
+  while (engine_.card_pages_free(card) + idle < want - own)
+    if (!borrow(slot)) return false;
   // A shared page an idle session gives back stays with its other holder, so the count above may promise more.
   while (engine_.card_pages_free(card) < want - own) {
     const int s = oldest_idle(slot);
@@ -1583,23 +1805,75 @@ bool Scheduler::make_room(uint32_t slot, uint32_t upto, uint32_t extra) {
   return true;
 }
 
+bool Scheduler::borrow(uint32_t slot) {
+  const uint32_t card = impl_->slot_card[slot];
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!engine_.borrow_pages(card)) return false;
+  std::print(stderr, "scheduler: kv pool full with no idle session - it grew into the expert cache in {:.1f} ms: {:d} "
+                     "pages, {:d} of them borrowed, up to {:d}\n",
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+             engine_.card_pool_pages(card), engine_.pages_borrowed(card), engine_.kv_pool_ceiling(card));
+  return true;
+}
+
+void Scheduler::give_back(uint32_t card) {
+  if (engine_.pages_borrowed(card) == 0) return;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    bool waits = !impl_->waiting.empty();
+    for (const auto& q : impl_->pair_waiting) waits = waits || !q.empty();
+    if (waits) return;   // the pages go to the next request
+  }
+  const auto in_pool = [&](uint32_t s) {
+    const uint32_t c = impl_->slot_card[s];
+    return impl_->pool_group.empty() ? c == card : impl_->pool_group[c] == impl_->pool_group[card];
+  };
+  while (engine_.pages_borrowed(card) != 0) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (engine_.give_back_pages(card)) {   // its pages unmapped; its experts' copy runs beside the next steps
+      std::print(stderr, "scheduler: a segment went back to the expert cache in {:.1f} ms (its experts copied in "
+                         "beside the next steps): {:d} KV pages, {:d} of them borrowed\n",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                 engine_.card_pool_pages(card), engine_.pages_borrowed(card));
+      continue;
+    }
+    int idle = -1;
+    for (uint32_t s = 0; s < impl_->n_slots; ++s) {
+      if (!in_pool(s) || engine_.pages_in_last(s) == 0) continue;
+      if (impl_->slots[s]) return;   // a running request holds a page of it
+      idle = static_cast<int>(s);
+    }
+    if (idle < 0 || !cache_) return;   // without a prefix store the session stays: its next turn needs its pages
+    const uint32_t s = static_cast<uint32_t>(idle), pages = engine_.pages_held(s);
+    engine_.reset(s);
+    const uint32_t held = cache_->evict(s, UINT32_MAX);
+    std::print(stderr, "scheduler: slot {:d}'s idle session left the card so a segment can go back to the expert cache "
+                       "({:d} KV pages; its next turn {})\n", s, pages,
+               held != 0 ? std::format("restores {:d} positions from the prefix cache", held) : "prefills again");
+  }
+}
+
 // A running request's pages up to `upto` before a step writes there; idle sessions leave the card for it. With none
-// left the request ends with "length" when `end` - false either way.
+// left and `end` (the step's own row, not its drafts) the pool grows into the expert cache, then the newest request
+// pauses, then the request ends with "length" - false when it does not get them.
 bool Scheduler::grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end) {
   const uint32_t slot = static_cast<uint32_t>(job->slot);
   upto = std::min(upto, impl_->slot_len[slot]);   // near the cap the engine drafts fewer
   while (!engine_.take_pages(slot, upto)) {
     const int idle = oldest_idle(slot);
     if (idle < 0) {
-      if (!end) return false;
+      if (!end) return false;      // drafts past the free pages: fewer of them, nothing borrowed for them
+      if (borrow(slot)) continue;   // a segment of the expert cache before anyone pauses
       if (pause(slot)) {   // the newest decoding request left the card - this one, or another for it
         if (job->slot < 0) return false;
         continue;
       }
       uint32_t running = 0;
       for (const auto& j : impl_->slots) running += j != nullptr;
-      std::print(stderr, "kv pool full: {:d} pages, {:d} requests running; --kv-cache int8 or a smaller "
-                         "--max-num-seqs gives a request more\n", engine_.kv_pool_pages(), running);
+      std::print(stderr, "kv pool full: {:d} pages{}, {:d} requests running; --kv-cache int8 or a smaller "
+                         "--max-num-seqs gives a request more\n", engine_.kv_pool_pages(),
+                 engine_.pages_borrowed(impl_->slot_card[slot]) != 0 ? " (the expert cache at its floor)" : "",
+                 running);
       finish(job, Finish::Length);
       return false;
     }
@@ -1629,6 +1903,7 @@ bool Scheduler::pause(uint32_t slot) {
   }
   std::vector<uint32_t> ids = newest->req.prompt;   // what it resumes from: its prompt and every id it kept
   ids.insert(ids.end(), newest->kept.begin(), newest->kept.end());
+  if (!newest->req.keys.empty()) newest->req.keys.insert(newest->req.keys.end(), newest->kept.begin(), newest->kept.end());
   const uint32_t held = cache_->evict(s, UINT32_MAX);
   engine_.reset(s);
   impl_->slots[s] = nullptr;
@@ -1662,6 +1937,13 @@ bool Scheduler::tick() {
   std::vector<std::shared_ptr<Job>> dropped;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    if (std::exchange(impl_->cancel_all, false)) {
+      impl_->each_queue([](auto& q) {
+        for (const auto& j : q) j->cancelled_ = true;
+      });
+      for (const auto& j : impl_->slots)
+        if (j) j->cancelled_ = true;
+    }
     impl_->each_queue([&](auto& q) {
       for (auto it = q.begin(); it != q.end();) {
         if ((*it)->cancelled_) {
@@ -1742,22 +2024,48 @@ bool Scheduler::tick() {
   // runs, and a card with rows decoding starts its next chunk after the step.
   if (impl_->overlap) {
     if (overlapped_prefills(false)) did = true;
-    if (decode_round()) did = true;
+    uint32_t decoding = 0;
+    for (const auto& j : impl_->slots) decoding += j && j->state == Job::State::Decoding;
+    const double t1 = now();
+    const bool stepped = decode_round();
+    if (stepped) did = true;
+    if (impl_->step_log && stepped && decoding != 0)   // the cards' prompt calls print their own lines (prefill_timed)
+      std::print(stderr, "step log: {:.3f} decode {:.1f} ms {:d} requests\n", t1, (now() - t1) * 1e3, decoding);
     if (overlapped_prefills(true)) did = true;
   } else {
     PrefillCall call;
     const bool prefill = prefill_plan(call);
+    double pf_ms = 0;
     if (prefill) {
       std::exception_ptr error;
+      const double t0 = now();
       try {
+        engine_.set_pass_cap(0, call.pass_cap);
         engine_.prefill(call.chunks);
       } catch (...) {
         error = std::current_exception();
       }
+      pf_ms = (now() - t0) * 1e3;
+      if (!error) prefill_timed(0, call, pf_ms);
       prefill_done(call, error);
       did = true;
     }
+    uint32_t decoding = 0;
+    for (const auto& j : impl_->slots) decoding += j && j->state == Job::State::Decoding;
+    const double t1 = now();
     if (decode_round()) did = true;
+    if (impl_->step_log && (prefill || decoding != 0)) {
+      uint32_t rows = 0;
+      for (const BatchEngineIface::Chunk& c : call.chunks) rows += c.replay ? 0 : c.n;
+      std::print(stderr, "step log: {:.3f} prefill {:.1f} ms {:d} rows of {:d} requests (fit {:.1f} ms + {:.4f} a row) "
+                         "| decode {:.1f} ms {:d} requests\n", t1, pf_ms, rows, call.chunks.size(),
+                 impl_->cost[0].fixed_ms(), impl_->cost[0].row_ms(), (now() - t1) * 1e3, decoding);
+    }
+  }
+  if (opts_.kv_usage) publish_kv_usage();
+  if (opts_.pool_status && now() - impl_->pool_status_at >= 0.1) {
+    publish_pool_status();
+    impl_->pool_status_at = now();
   }
   return did;
 }

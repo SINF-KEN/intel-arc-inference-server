@@ -216,6 +216,7 @@ int main() {
     };
     json chat = {{"model", "mock-model"},
                  {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+                 {"tools", json::array({{{"type", "function"}, {"function", {{"name", "read"}}}}})},
                  {"stream", true}};
     const uint32_t n = static_cast<uint32_t>((text.size() + 2) / 3) + 1;   // pieces + EOS
     Fixture probe;

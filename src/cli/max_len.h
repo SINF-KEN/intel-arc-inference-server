@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <print>
 #include <stdexcept>
@@ -125,51 +126,71 @@ inline runtime::KvCache parse_kv_cache_arg(const std::string& v) {
   return runtime::parse_kv_cache(v.c_str());
 }
 
-// Step 4. Returns the max_len the Engine is built with; `m` is re-tabled to it for auto.
-// Prints the choice and the plan's breakdown to stderr. `kv`: the KV cache's
-// form - its KV term (and the MTP head's) is planned in it, so int8 roughly doubles what
-// auto can give the context. `drafter` (`--spec dflash`): the DFlash drafter's
-// term (runtime::dflash::drafter_plan - its weights and buffers, and the engine's verify
-// slots and prefill taps for it); empty without one.
-inline uint32_t settle(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg& a,
-                       size_t reserve_bytes, const runtime::PrefillPath& path,
-                       runtime::KvCache kv = runtime::default_kv_cache(),
-                       const runtime::DrafterPlan& drafter = {}) {
-  const model::ModelDesc& d = *m.desc;
-  const bool mtp = m.mtp != nullptr;
-  const size_t weights = m.report.total() - m.report.rope_bytes;
-  const size_t device = ctx.memory_bytes();
-  const double gb = 1e9;
-  uint32_t len = a.value;
+// What a refusal adds when the vision tower takes `vision_bytes` of card 0: where some of the context went.
+inline std::string tower_note(size_t vision_bytes) {
+  if (vision_bytes == 0) return "";
+  return " The vision tower holds " + std::format("{:.2f}", double(vision_bytes) / 1e9) +
+         " GB of card 0; --vision off gives it back.";
+}
+
+// Step 4's plan, device-free (settle's; qwen_vision_plan_test runs it): the max_len a card serves beside `weights`
+// (the loaded bytes without the RoPE table) on `device` bytes - auto the largest that fits up to `trained`, an
+// explicit one held to the same plan and refused with its breakdown. `vision_bytes`: the vision tower on this card
+// (--vision; 0 on a card without it), held like the reserve.
+inline uint32_t served_max_len(const model::ModelDesc& d, bool mtp, size_t weights, size_t device, size_t reserve_bytes,
+                               uint32_t trained, const MaxLenArg& a, const runtime::PrefillPath& path,
+                               runtime::KvCache kv, const runtime::DrafterPlan& drafter, size_t vision_bytes = 0) {
+  reserve_bytes += vision_bytes;
   if (a.is_auto) {
-    const uint32_t fit = runtime::max_len_that_fits(d, mtp, weights, device, reserve_bytes,
-                                                    m.trained_max_len, path, kv, drafter);
+    const uint32_t fit = runtime::max_len_that_fits(d, mtp, weights, device, reserve_bytes, trained, path, kv, drafter);
     if (fit == 0)
       throw std::runtime_error(
           "--max-len auto: not even " + std::to_string(runtime::kMinAutoMaxLen) +
           " positions fit - " +
           runtime::describe(runtime::plan(d, runtime::kMinAutoMaxLen, mtp, weights, path, kv, drafter),
-                            device, reserve_bytes));
-    len = fit;
+                            device, reserve_bytes) + tower_note(vision_bytes));
+    return fit;
+  }
+  const runtime::MemoryPlan p = runtime::plan(d, a.value, mtp, weights, path, kv, drafter);
+  if (p.total() + reserve_bytes > device) {
+    const uint32_t cap = trained != 0 ? trained : a.value;
+    const uint32_t fit =
+        cap < runtime::kMaxLenQuantum
+            ? 0
+            : runtime::max_len_that_fits(d, mtp, weights, device, reserve_bytes, cap, path, kv, drafter);
+    throw std::runtime_error(
+        "--max-len " + std::to_string(a.value) + " does not fit: " +
+        runtime::describe(p, device, reserve_bytes) + ". The largest that fits is " +
+        std::to_string(fit) + " (--max-len auto)" + (vision_bytes != 0 ? "." + tower_note(vision_bytes) : ""));
+  }
+  return a.value;
+}
+
+// Step 4. Returns the max_len the Engine is built with; `m` is re-tabled to it for auto.
+// Prints the choice and the plan's breakdown to stderr. `kv`: the KV cache's
+// form - its KV term (and the MTP head's) is planned in it, so int8 roughly doubles what
+// auto can give the context. `drafter` (`--spec dflash`): the DFlash drafter's
+// term (runtime::dflash::drafter_plan - its weights and buffers, and the engine's verify
+// slots and prefill taps for it); empty without one. `vision_bytes` as served_max_len's.
+inline uint32_t settle(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg& a,
+                       size_t reserve_bytes, const runtime::PrefillPath& path,
+                       runtime::KvCache kv = runtime::default_kv_cache(),
+                       const runtime::DrafterPlan& drafter = {}, size_t vision_bytes = 0) {
+  const model::ModelDesc& d = *m.desc;
+  const bool mtp = m.mtp != nullptr;
+  const size_t weights = m.report.total() - m.report.rope_bytes;
+  const size_t device = ctx.memory_bytes();
+  const double gb = 1e9;
+  const uint32_t len =
+      served_max_len(d, mtp, weights, device, reserve_bytes, m.trained_max_len, a, path, kv, drafter, vision_bytes);
+  reserve_bytes += vision_bytes;
+  if (a.is_auto) {
     loader::set_max_len(ctx, m, len);
     std::print(stderr,
                "max_len: auto -> {:d} (the largest multiple of {:d} that fits {:.3f} GB with a {:.3f} GB"
                " reserve; trained context {:d})\n",
                len, runtime::kMaxLenQuantum, device / gb, reserve_bytes / gb, m.trained_max_len);
   } else {
-    const runtime::MemoryPlan p = runtime::plan(d, len, mtp, weights, path, kv, drafter);
-    if (p.total() + reserve_bytes > device) {
-      const uint32_t cap = m.trained_max_len != 0 ? m.trained_max_len : len;
-      const uint32_t fit =
-          cap < runtime::kMaxLenQuantum
-              ? 0
-              : runtime::max_len_that_fits(d, mtp, weights, device, reserve_bytes, cap, path,
-                                           kv, drafter);
-      throw std::runtime_error(
-          "--max-len " + std::to_string(len) + " does not fit: " +
-          runtime::describe(p, device, reserve_bytes) + ". The largest that fits is " +
-          std::to_string(fit) + " (--max-len auto)");
-    }
     std::print(stderr, "max_len: {:d} (--max-len)\n", len);
   }
   std::print(stderr, "{}\n",
@@ -179,19 +200,15 @@ inline uint32_t settle(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg
   return len;
 }
 
-// Step 4 under --max-num-seqs with the KV page pool: a card's `seqs` > 1 sequences share the pages left
-// beside their fixed state (runtime::pool_that_fits). --max-len auto lets one request use the whole pool (up to the
-// trained context); an explicit --max-len L caps a request at L and is refused when the pool cannot hold one request
-// of L. `m` is re-tabled at the pool's positions (runtime::Engine's max_len; every sequence counts from 0 up to the
-// cap). Prints the pool's line and the plan's breakdown like settle().
-inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg& a, uint32_t seqs,
-                                      size_t reserve_bytes, const runtime::PrefillPath& path, runtime::KvCache kv,
-                                      const runtime::DrafterPlan& drafter = {}) {
-  const model::ModelDesc& d = *m.desc;
-  const bool mtp = m.mtp != nullptr;
-  const size_t weights = m.report.total() - m.report.rope_bytes;
-  const size_t device = ctx.memory_bytes();
-  const uint32_t limit = a.is_auto ? m.trained_max_len : a.value;   // check_before_load: auto has a trained context
+// settle_pool's plan, device-free (as served_max_len): the KV page pool `seqs` > 1 requests share on a card -
+// runtime::pool_that_fits up to the trained context (auto) or the explicit --max-len, refused when not even the
+// smallest pool fits or the pool cannot hold one request of the explicit length.
+inline runtime::PoolShape served_pool(const model::ModelDesc& d, uint32_t seqs, bool mtp, size_t weights, size_t device,
+                                      size_t reserve_bytes, uint32_t trained, const MaxLenArg& a,
+                                      const runtime::PrefillPath& path, runtime::KvCache kv,
+                                      const runtime::DrafterPlan& drafter, size_t vision_bytes = 0) {
+  reserve_bytes += vision_bytes;
+  const uint32_t limit = a.is_auto ? trained : a.value;   // check_before_load: auto has a trained context
   const std::string beside = " with --max-num-seqs " + std::to_string(seqs);
   const runtime::PoolShape s =
       runtime::pool_that_fits(d, seqs, mtp, weights, device, reserve_bytes, limit, path, kv, drafter);
@@ -201,25 +218,44 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
         "not even " + std::to_string(least) + " positions of KV fit" + beside + " - " +
         runtime::describe(runtime::plan_pool(d, {seqs, runtime::kv_pages(least), least}, mtp, weights, path, kv, drafter),
                           device, reserve_bytes) +
-        ". A smaller --max-num-seqs");
+        ". A smaller --max-num-seqs" + (vision_bytes != 0 ? "." + tower_note(vision_bytes) : ""));
   }
   if (!a.is_auto && s.cap < a.value)
     throw std::runtime_error("--max-len " + std::to_string(a.value) + " does not fit" + beside + ": the KV left beside " +
                              std::to_string(seqs) + " requests' state holds " + std::to_string(s.positions()) +
                              " positions. --max-len auto, at most " + std::to_string(s.cap) +
-                             ", or a smaller --max-num-seqs");
+                             ", or a smaller --max-num-seqs" +
+                             (vision_bytes != 0 ? "." + tower_note(vision_bytes) : ""));
+  return s;
+}
+
+// Step 4 under --max-num-seqs with the KV page pool: a card's `seqs` > 1 sequences share the pages left
+// beside their fixed state (runtime::pool_that_fits). --max-len auto lets one request use the whole pool (up to the
+// trained context); an explicit --max-len L caps a request at L and is refused when the pool cannot hold one request
+// of L. `m` is re-tabled at the pool's positions (runtime::Engine's max_len; every sequence counts from 0 up to the
+// cap). Prints the pool's line and the plan's breakdown like settle().
+inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg& a, uint32_t seqs,
+                                      size_t reserve_bytes, const runtime::PrefillPath& path, runtime::KvCache kv,
+                                      const runtime::DrafterPlan& drafter = {}, size_t vision_bytes = 0) {
+  const model::ModelDesc& d = *m.desc;
+  const bool mtp = m.mtp != nullptr;
+  const size_t weights = m.report.total() - m.report.rope_bytes;
+  const size_t device = ctx.memory_bytes();
+  const runtime::PoolShape s = served_pool(d, seqs, mtp, weights, device, reserve_bytes, m.trained_max_len, a, path,
+                                           kv, drafter, vision_bytes);
   std::print(stderr, "kv pool: {:d} pages of {:d} ({:d} tokens) shared by {:d} requests; one request up to {:d}{}\n",
              s.pages, runtime::kKvPage, s.positions(), seqs, s.cap, a.is_auto ? "" : " (--max-len)");
   loader::set_max_len(ctx, m, uint32_t(s.positions()), s.cap);   // the engine's max_len: the pool; a request <= the cap
   std::print(stderr, "{}\n",
-             runtime::describe(runtime::plan_pool(d, s, mtp, weights, path, kv, drafter), device, reserve_bytes).c_str());
+             runtime::describe(runtime::plan_pool(d, s, mtp, weights, path, kv, drafter), device,
+                               reserve_bytes + vision_bytes).c_str());
   return s;
 }
 
-// the prefill chunk cap (2048 or 4096), in two steps around settle().
+// the prefill chunk cap (2048, 4096, 8192 or 16384), in two steps around settle().
 //
 //   asked = runtime::prefill_chunk_cap_for(--prefill-chunk C, desc)   0 when no C was given;
-//                                                                     refuses C > 4096
+//                                                                     refuses C > 16384
 //   path.chunk_cap = planned_chunk_cap(asked)    what settle() plans max_len at
 //   max_len = settle(..., path, ...)
 //   cap = settle_chunk_cap(..., max_len, path, ..., asked)   what the engine is given
@@ -230,9 +266,10 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // - max_len (and every request slot) is planned
 // at 2048 and 4096 is taken only when the plan at those lengths has room for it
 // (runtime::prefill_chunk_cap_that_fits, or runtime::plan_pool beside --max-num-seqs). Qwen3.8's
-// hooked prefill runs its 4096-row chunks to the prompt's end on both prompt passes (runtime/prefill_chunks.h),
-// so a prefix-cache hit after a turn restarts at most 4095 rows back. There is no
-// environment variable or server flag for it: the engine side chooses.
+// hooked prefill runs its chunks to the prompt's end on both prompt passes (runtime/prefill_chunks.h),
+// so on one card a prefix-cache hit after a turn restarts at most one chunk back (4095 rows at 4096). There is no
+// environment variable for it: the engine side chooses. On the int8 pass an explicit --max-len takes 8192 or 16384
+// rows where kWideSlabRoom stays free (runtime::prefill_chunk_cap_that_fits, tp_chunk_cap_that_fits).
 //
 // One case since 2026-11-24 reverses that: --max-len auto on the bf16 prompt pass (l0) plans at
 // 4096 (the three-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
@@ -264,36 +301,55 @@ inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d, con
   runtime::check_prefill_chunk_cap(d, runtime::PrefillScratchDims::kCMax);
   return runtime::PrefillScratchDims::kCMax;
 }
+// settle_chunk_cap's choice, device-free (as served_max_len): the chunk cap the engine runs at `max_len` (one
+// request's, or the pool's positions beside `pool`) - an asked one as it is, else the widest whose plan fits beside the
+// reserve and `vision_bytes`.
+inline uint32_t served_chunk_cap(const model::ModelDesc& d, bool mtp, size_t weights, size_t device,
+                                 size_t reserve_bytes, uint32_t max_len, const runtime::PrefillPath& path,
+                                 runtime::KvCache kv, const runtime::DrafterPlan& drafter, uint32_t asked,
+                                 const runtime::PoolShape* pool = nullptr, size_t vision_bytes = 0) {
+  if (!path.prefill || asked != 0) return path.chunk_cap;
+  reserve_bytes += vision_bytes;
+  if (!pool)
+    return runtime::prefill_chunk_cap_that_fits(d, mtp, weights, device, reserve_bytes, max_len, path, kv, drafter);
+  runtime::PrefillPath wide = path;   // the sequences' plan, not one request's alone
+  wide.chunk_cap = runtime::PrefillScratchDims::kCMax;
+  return runtime::plan_pool(d, *pool, mtp, weights, wide, kv, drafter).total() + reserve_bytes <= device
+             ? runtime::PrefillScratchDims::kCMax
+             : runtime::PrefillScratchDims::kCDefault;
+}
+
+// The device memory the plan at `at`'s chunk cap leaves free on `device` beside the reserve and the vision tower's
+// `vision_bytes` (device-free, as served_chunk_cap): the prompt pass's resident slabs' budget
+// (Engine::set_prefill_resident_budget). `max_len` and `pool` as served_chunk_cap's.
+inline size_t served_spare(const model::ModelDesc& d, bool mtp, size_t weights, size_t device, size_t reserve_bytes,
+                           uint32_t max_len, const runtime::PrefillPath& at, runtime::KvCache kv,
+                           const runtime::DrafterPlan& drafter, const runtime::PoolShape* pool = nullptr,
+                           size_t vision_bytes = 0) {
+  const runtime::MemoryPlan p = pool ? runtime::plan_pool(d, *pool, mtp, weights, at, kv, drafter)
+                                     : runtime::plan(d, max_len, mtp, weights, at, kv, drafter);
+  const size_t used = p.total() + reserve_bytes + vision_bytes;
+  return used < device ? device - used : 0;
+}
+
 // `max_len`: one request's, as settle() gave it (the pool's positions beside `pool`).
 // Prints the card's VRAM chart (runtime/vram_bars.h) at the cap chosen; `card` of `cards` names it (--parallel replica
 // settles each card on its own).
 // Returns `path` at the cap chosen: the engine is given it (set_prefill_chunk_cap).
 // `pool`: the KV page pool settle_pool gave (--max-num-seqs N) - every plan here is then plan_pool's at it.
 // `spare`: set to the device memory the plan at the cap chosen leaves free (Engine::set_prefill_resident_budget).
+// `vision_bytes` as served_max_len's.
 inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::LoadedModel& m,
                                              uint32_t max_len, size_t reserve_bytes,
                                              const runtime::PrefillPath& path, runtime::KvCache kv,
                                              const runtime::DrafterPlan& drafter, uint32_t asked, uint32_t card = 0,
                                              uint32_t cards = 1, const runtime::PoolShape* pool = nullptr,
-                                             size_t* spare = nullptr) {
+                                             size_t* spare = nullptr, size_t vision_bytes = 0) {
   const size_t weights = m.report.total() - m.report.rope_bytes;
-  const auto plan_at = [&](const runtime::PrefillPath& p) {
-    return pool ? runtime::plan_pool(*m.desc, *pool, m.mtp != nullptr, weights, p, kv, drafter)
-                : runtime::plan(*m.desc, max_len, m.mtp != nullptr, weights, p, kv, drafter);
-  };
+  const uint32_t cap = served_chunk_cap(*m.desc, m.mtp != nullptr, weights, ctx.memory_bytes(), reserve_bytes, max_len,
+                                        path, kv, drafter, asked, pool, vision_bytes);
   const char* why = asked != 0 ? "--prefill-chunk" : nullptr;
-  uint32_t cap = path.chunk_cap;
   if (path.prefill && why == nullptr) {
-    if (!pool) {
-      cap = runtime::prefill_chunk_cap_that_fits(*m.desc, m.mtp != nullptr, weights, ctx.memory_bytes(),
-                                                 reserve_bytes, max_len, path, kv, drafter);
-    } else {   // the sequences' plan, not one request's alone
-      runtime::PrefillPath wide = path;
-      wide.chunk_cap = runtime::PrefillScratchDims::kCMax;
-      cap = plan_at(wide).total() + reserve_bytes <= ctx.memory_bytes()
-                ? runtime::PrefillScratchDims::kCMax
-                : runtime::PrefillScratchDims::kCDefault;
-    }
     // planned_chunk_cap's 2026-11-24 rule: auto sized the context for 4096 (so it fits), and says so.
     const bool sized = path.chunk_cap == runtime::PrefillScratchDims::kCMax;
     why = sized ? path.backend == runtime::PrefillBackend::L0Int8
@@ -301,19 +357,21 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
                         "gives the longer context"
                       : "the context was sized for 4096-row chunks, the faster prompt pass; --prefill-backend l0-int8 "
                         "(the int8 cache) or two cards give the longer context"
-          : cap == runtime::PrefillScratchDims::kCMax ? "the plan at this max_len has room for it"
+          : cap >= runtime::PrefillScratchDims::kCMax ? "the plan at this max_len has room for it"
                                                       : "4096 would not fit beside this max_len";
   }
   if (path.prefill && why) std::print(stderr, "prefill chunk cap: {:d} ({})\n", cap, why);   // the default says nothing
   runtime::PrefillPath at = path;
   at.chunk_cap = cap;
-  const runtime::MemoryPlan p = plan_at(at);
+  const runtime::MemoryPlan p = pool ? runtime::plan_pool(*m.desc, *pool, m.mtp != nullptr, weights, at, kv, drafter)
+                                     : runtime::plan(*m.desc, max_len, m.mtp != nullptr, weights, at, kv, drafter);
   std::print(stderr, "{}",
              runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
-                                  reserve_bytes, ctx.memory_bytes()},
+                                  reserve_bytes + vision_bytes, ctx.memory_bytes()},
                                  card, cards, runtime::vram_utf8()));
   if (spare)
-    *spare = p.total() + reserve_bytes < ctx.memory_bytes() ? ctx.memory_bytes() - p.total() - reserve_bytes : 0;
+    *spare = served_spare(*m.desc, m.mtp != nullptr, weights, ctx.memory_bytes(), reserve_bytes, max_len, at, kv,
+                          drafter, pool, vision_bytes);
   return at;
 }
 

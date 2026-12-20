@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Write a deterministic tiny d1 checkpoint: d1-Omni-2B's text model (its 24 layer kinds, window 256, zero-tail
-RoPE, sandwich norms, the real vocabulary so d1's tokenizer serves it) at small widths, random bf16 weights under
-`model.language_model.*`, and the d1 keys of its config."""
+"""Write a deterministic tiny d1 checkpoint: d1-Omni-2B's and d1-2B's text model (its 24 layer kinds, window 256,
+zero-tail RoPE, sandwich norms, the real vocabulary so d1's tokenizer serves it) at small widths, random bf16 weights
+under `model.language_model.*`, and the d1 keys of its config; `model_type` picks whose d1 code serves it
+(d1_ref.MODELS: lfm3_omni d1-Omni-2B, lfm3_vl d1-2B)."""
 
 import argparse
 import json
@@ -10,12 +11,12 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from .d1_ref import ROOT
+from .d1_ref import MODELS, ROOT
 
 KINDS = ["conv", "conv", "full_attention", "conv"] + ["sliding_attention", "conv", "full_attention", "conv"] * 5
 
 
-def make_tiny(out, seed=52):
+def make_tiny(out, seed=52, model_type="lfm3_omni"):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     rng = torch.Generator().manual_seed(seed)
@@ -31,7 +32,7 @@ def make_tiny(out, seed=52):
             "sliding_attention": {"rope_theta": 10000, "rope_type": "default"},
         },
     }
-    config = {"model_type": "lfm3_omni", "text_config": text, "tie_word_embeddings": True,
+    config = {"model_type": model_type, "text_config": text, "tie_word_embeddings": True,
               "d1_codes": 2, "d1_attention": "set", "d1_numbers": True, "d1_set_size": 16}
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
@@ -67,5 +68,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path)
     p.add_argument("--seed", type=int, default=52)
+    p.add_argument("--model-type", choices=tuple(MODELS), default="lfm3_omni")
     args = p.parse_args()
-    make_tiny(args.out, args.seed)
+    make_tiny(args.out, args.seed, args.model_type)

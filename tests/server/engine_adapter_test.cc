@@ -263,7 +263,8 @@ struct FakeEngine {
     const uint32_t base = c().pos;
     uint32_t C = 0;
     for (size_t off = 0; off < ids.size(); off += C) {
-      C = runtime::prefill_chunk_rows(base + uint32_t(off), ids.size() - off, kChunk, hooked, kBlock);
+      C = runtime::prefill_chunk_rows(base + uint32_t(off), ids.size() - off, kChunk, hooked, kBlock, false, 0,
+                                      /*grid=*/false);
       for (uint32_t i = 0; i < C; ++i) {
         const uint32_t p = base + uint32_t(off) + i, x = ids[off + i];
         const uint64_t h = row(p, x, 0, 0);

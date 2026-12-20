@@ -87,7 +87,7 @@ void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunk
   const std::string head = kernels::pf_gated_head_variant(kKHeads, kVHeads) + (b.gate_silu ? "_OB" : "_SIG_OB") + pb;
   //      The int8 pass: pf_gated_head_had, a position's heads a work-group, the row rotated and quantised into xq / xs.
   if (b.xq)
-    cx.launch(kc(head, "pf_gated_head_had"), 1, C, 1,
+    cx.launch(kc(kernels::fp32_form(head, b.had_f32), "pf_gated_head_had"), 1, C, 1,
               {PtrArg(b.qkvz), PtrArg(b.o), PtrArg(gated_w), PtrArg(b.had_sgn), PtrArg(b.xq), PtrArg(b.xs)});
   else
     cx.launch(kc(head, "pf_gated_head_sg"), kVHeads / 8, C, 1,

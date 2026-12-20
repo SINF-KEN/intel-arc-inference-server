@@ -20,8 +20,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -38,17 +36,21 @@
 
 namespace {
 
-model::DFlashDesc read_desc(const std::string& path) {
-  std::ifstream f(path);
-  std::stringstream s;
-  s << f.rdbuf();
-  return model::dflash_desc_from_config(common::json::parse(s.str()));
+constexpr char kDFlash2Config[] = {
+#embed "../model/dflash/qwen38_dflash2_config.json" suffix(, 0)
+};
+constexpr char kDSpineConfig[] = {
+#embed "../model/qwen38_dspine/config.json" suffix(, 0)
+};
+
+model::DFlashDesc read_desc(const char* config) {
+  return model::dflash_desc_from_config(common::json::parse(config));
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  const model::DFlashDesc d = read_desc(argc > 1 ? argv[1] : "tests/model/dflash/qwen38_dflash2_config.json");
+int main() {
+  const model::DFlashDesc d = read_desc(kDFlash2Config);
   namespace rd = runtime::dflash;
   const uint32_t V = 248320;
 
@@ -215,7 +217,7 @@ int main(int argc, char** argv) {
   // slots, the taps and scratch at 16 rows, the readback's rows 8..15, the bridge's scratch - its drafter term (the
   // bridge's bf16 linears and the serial tables in the weights), and --max-len auto at bf16 and int8 KV.
   {
-    const model::DFlashDesc ds = read_desc(argc > 2 ? argv[2] : "tests/model/qwen38_dspine/config.json");
+    const model::DFlashDesc ds = read_desc(kDSpineConfig);
     constexpr auto I4 = loader::DraftFormat::Int4G64;
     const rd::DFlashSizes z = rd::sizes(ds, 5120, V, 16384, I4, true, ds.block);
     CHECK_EQ(z.ring_k + z.ring_v, size_t(5) * 8192 * (8 * 128 * 2) * 2);   // 167,772,160
@@ -249,7 +251,7 @@ int main(int argc, char** argv) {
   // several a pool of at least one request). One request holds a snapshot's staging, not 7 GDN slots (its lists
   // keep the committed rows pending); --max-len auto's gain over the 7 slots is printed.
   {
-    const model::DFlashDesc ds = read_desc(argc > 2 ? argv[2] : "tests/model/qwen38_dspine/config.json");
+    const model::DFlashDesc ds = read_desc(kDSpineConfig);
     constexpr size_t target = 16'812'371'968ull, card = 32'530'000'000ull;
     const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
     const runtime::DrafterPlan dflash2 = rd::drafter_plan(d, 5120, V, loader::DraftFormat::Int4G64, true);

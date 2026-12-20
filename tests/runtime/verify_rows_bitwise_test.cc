@@ -10,10 +10,17 @@
 // drafts, commit(M - 1) - and every row's head input and argmax must equal the plain step's at that position, bit for
 // bit. With a draft tree (tree_built()), chains of 16 through verify_tree / commit_tree likewise.
 //
-// usage: verify_rows_bitwise_test <target snapshot> <drafter> [--steps N (256)] [--prompts code,prose,cjk,long4k]
+// `images`: the code prompt with two images in it (media_prompt.h: an 8 x 8 merged grid at 16, one image token at
+// 104; random rows), the model loaded with the vision tower (the _MR builds: every list, the tree's included, at the
+// media's rope shift). `kv8` / `l0-int8`: the int8 KV cache, the int8 prompt pass.
+//
+// usage: verify_rows_bitwise_test <target snapshot> <drafter> [--steps N (256)]
+//        [--prompts code,prose,cjk,long4k,images] [kv8] [l0-int8]
 // SKIP (77) when either checkpoint is missing.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -28,6 +35,7 @@
 #include "loader/dflash_repack.h"
 #include "loader/loader.h"
 #include "loader/snapshot.h"
+#include "media_prompt.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_drafter.h"
 #include "runtime/draft_tree.h"
@@ -195,10 +203,12 @@ int main(int argc, char** argv) {
   uint32_t steps = 256;
   std::vector<std::string> prompts{"code", "prose", "cjk", "long4k"};
   runtime::CaptureOptions opt;   // diagnosis: --force-linear gemv|smallm, --force-attn v2|dpas
-  bool diag = false;
+  bool diag = false, kv8 = false, pf_int8 = false;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--dump") diag = true;
+    else if (a == "kv8") kv8 = true;
+    else if (a == "l0-int8") pf_int8 = true;
     else if (i + 1 >= argc) throw std::runtime_error("option " + a + " needs a value");
     else if (a == "--steps") steps = uint32_t(std::stoul(argv[++i]));
     else if (a == "--prompts") prompts = split(argv[++i]);
@@ -211,14 +221,17 @@ int main(int argc, char** argv) {
   constexpr uint32_t kMaxLen = 8192;
   l0::Context ctx(0);
   loader::LoadedModel model = loader::load(ctx, snap, kMaxLen, /*mtp=*/false, loader::LmHeadForm::Int8);
+  model.mrope = std::find(prompts.begin(), prompts.end(), "images") != prompts.end();   // the vision tower's builds
   const loader::DFlashCheckpoint ck(dsnap);
   const loader::DraftFormat format = ck.packed() ? loader::DraftFormat::Int4G64 : loader::DraftFormat::Int8;
   loader::DFlashWeights w = loader::load_drafter(ctx, dsnap, model, format, 0, /*candidate_head=*/true);
   const uint32_t max_k = w.desc.max_k();
   const uint32_t head_rows = model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   runtime::dflash::DFlashDrafter d(ctx, std::move(w), head_rows, kMaxLen, max_k);
-  runtime::Engine e(ctx, std::move(model), kMaxLen, /*debug_resid=*/false, runtime::default_kv_cache(), &d);
+  runtime::Engine e(ctx, std::move(model), kMaxLen, /*debug_resid=*/false,
+                    kv8 ? runtime::KvCache::Int8 : runtime::default_kv_cache(), &d);
   d.attach(e);
+  if (pf_int8) e.set_prefill_backend(runtime::PrefillBackend::L0Int8);
   e.greedy_head(true);
   if (opt.force_linear != runtime::LinearForce::Auto || opt.force_attn != runtime::VerifyAttnForce::Auto)
     e.recapture_verify(opt);
@@ -232,12 +245,18 @@ int main(int argc, char** argv) {
   bool ok = true;
   for (const std::string& p : prompts) {
     std::vector<uint32_t> ids;
-    if (p == "long4k") {
+    std::shared_ptr<const runtime::PromptMedia> media;
+    if (p == "images") {
+      media_prompt::Prompt m = media_prompt::two_images(golden::read_ids("tests/golden/prompts/code.ids"), c.hidden);
+      ids = std::move(m.ids);
+      media = std::move(m.media);
+    } else if (p == "long4k") {
       ids = golden::read_ids("tests/golden/prompts/long32k.ids");
       ids.resize(4096);
     } else {
       ids = golden::read_ids("tests/golden/prompts/" + p + ".ids");
     }
+    e.set_media(media);   // held through the walks' restores (load_state keeps it)
     e.reset();
     e.prefill(ids);
     const Snap s0(c);

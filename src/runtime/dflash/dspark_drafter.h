@@ -57,7 +57,7 @@ class DSparkDrafter final : public TapSink {
   // One block at the Control block's pos for a caller that keeps k drafts (1..max_k()): `replay` runs the draft list on the
   // drafter's queue and waits. The list always walks all 7 rows at `temperature` / `seed`; the readback's first k ids are
   // the k drafts, and row j's sampled q is softmax(scores[j] / T) over cand[j] (server::dflash_q).
-  const DFlashDraftOut& draft(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature = 0.0f,
+  const DFlashDraftOut& draft(std::function_ref<void(l0::CmdList&)> replay, uint32_t k, float temperature = 0.0f,
                               uint64_t seed = 0);
   const DFlashDraftOut& readback() const { return *b_.readback(); }
 

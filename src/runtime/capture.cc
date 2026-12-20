@@ -89,6 +89,7 @@ static_assert(offsetof(BatchRow, src) == kernels::batch_row::kSrc * 4, "BROW_SRC
 static_assert(offsetof(BatchRow, dst) == kernels::batch_row::kDst * 4, "BROW_DST moved");
 static_assert(offsetof(BatchRow, slot) == kernels::batch_row::kSlot * 4, "BROW_SLOT moved");
 static_assert(offsetof(BatchRow, pend) == kernels::batch_row::kPend * 4, "BROW_PEND moved");
+static_assert(offsetof(BatchRow, shift) == kernels::batch_row::kShift * 4, "BROW_SHIFT moved");
 // the KV page the _PG builds bake (KV_PAGE, src/kernels/CMakeLists.txt).
 static_assert(kKvPage == kernels::kKvPage, "the KV page: runtime/buffer_sizes.h and kernels/kernels.h (KV_PAGE)");
 
@@ -373,7 +374,9 @@ class Capture {
     // the walk's launches: those it made and those the norm folds left out (CapturedStep::folded_launches)
     const size_t walked = step_.kernel_count + step_.folded_launches;
     // require() builds its message before it tests, so the TP count is read only where a TpLink is bound.
-    const size_t tp_want = tp_ ? tp_launches(d_, tp_->folded) : 0;
+    // under --deterministic the lists of up to 8 rows send with their own tp_send too (2 a layer)
+    const size_t det_sends = tp_ && tp_->deterministic && kCapM <= DecodeBuffers::kM ? 2 * size_t(d_.layers) : 0;
+    const size_t tp_want = tp_ ? tp_launches(d_, tp_->folded) + det_sends : 0;
     require(mode_ != Mode::Tp || walked == tp_want,
             "the TP list has " + std::to_string(walked) + " launches, not tp_launches()'s " +
                 std::to_string(tp_want));
@@ -383,13 +386,15 @@ class Capture {
     require(mode_ != Mode::TpVerifyTaps || walked == tp_taps_want,
             "the TP tap verify list has " + std::to_string(walked) + " launches, not tp_launches()'s " +
                 std::to_string(tp_taps_want));
-    require(mode_ != Mode::TpVerify || walked == tp_verify_launches(d_),
+    require(mode_ != Mode::TpVerify || walked == tp_verify_launches(d_) + det_sends,
             "the TP verify list has " + std::to_string(walked) + " launches, not tp_verify_launches()'s " +
-                std::to_string(tp_verify_launches(d_)));
-    require(mode_ != Mode::TpRows || walked == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
+                std::to_string(tp_verify_launches(d_)) + " (+ " + std::to_string(det_sends) + ")");
+    require(mode_ != Mode::TpRows ||
+                walked == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_ + det_sends,
             "the TP row list has " + std::to_string(walked) + " launches, not tp_rows_launches()'s " +
                 std::to_string(tp_rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " +
-                std::to_string(split_launches_) + " for the attention's 8-row groups)");
+                std::to_string(split_launches_) + " for the attention's 8-row groups, + " + std::to_string(det_sends) +
+                " sends)");
     require(mode_ != Mode::Rows || walked == rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
             "the row list has " + std::to_string(walked) + " launches, not rows_launches()'s " +
                 std::to_string(rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " + std::to_string(split_launches_) +
@@ -479,8 +484,10 @@ class Capture {
                             one_form_attn(kCapM, kv8_, d_.fa_q_heads, d_.fa_kv_heads);
       // a tp card's 16-row tap list: the one form's attention at the card's heads (its only 16-row build)
       const bool tp16 = mode_ == Mode::TpVerifyTaps && kCapM == DecodeScratchDims::kWideM;
+      // --deterministic: one sequence's tp lists in the pool's form too, as a slot's (pool_attn's 1..8 rows)
+      const bool pages = sb_.pages || (tp_ && tp_->deterministic);
       pool_attn_ = target && opt_.force_attn == VerifyAttnForce::Auto &&
-                   ((sb_.pages && pool_attn(kCapM, d_.fa_q_heads, d_.fa_kv_heads)) || one_card || tp16);
+                   ((pages && pool_attn(kCapM, d_.fa_q_heads, d_.fa_kv_heads)) || one_card || tp16);
       require(!tree() || pool_attn_, "a draft tree's list binds the one form's attention (no forced kind)");
       vattn_ = pool_attn_ ? VerifyAttn::Dpas
                : !rows()  ? verify_attn_kind(kCapM, vattn_keys_, kv8_, d_.fa_q_heads, d_.fa_kv_heads, opt_.force_attn)
@@ -856,10 +863,13 @@ class Capture {
   }
 
   // attn_prep's (or attn_prep_kv8's) row build over one KV layer; `s1` the MTP head's QKV_S 1 build. `ad`: the
-  // descriptor whose heads the cache holds (the walk's, or the MTP head's own under TP).
+  // descriptor whose heads the cache holds (the walk's, or the MTP head's own under TP). With a vision tower loaded
+  // (LoadedModel::mrope) the walk's is the M-RoPE build (each row roped at its position + its row table's shift); the
+  // head's keeps index positions.
   void attn_prep_rows(void* ctrl, const void* fa_small, const KvLayer& kv, bool s1, void* rows,
                       const model::ModelDesc& ad) {
-    l0::Kernel& k = kernel(pg(kernels::attn_prep_rows_variant(kCapM, s1, kv8_, ad.fa_q_heads, ad.fa_kv_heads)),
+    l0::Kernel& k = kernel(pg(kernels::attn_prep_rows_variant(kCapM, s1, kv8_, ad.fa_q_heads, ad.fa_kv_heads,
+                                                              !s1 && m_.mrope)),
                            kv8_ ? "attn_prep_kv8" : "attn_prep", kWgAttn);
     k.arg_ptr(0, ctrl);
     k.arg_ptr(1, b_.partials.ptr());
@@ -1013,7 +1023,7 @@ class Capture {
 
   l0::Kernel& kernel(const std::string& variant, const char* entry, uint32_t wg) {
     // A TP card's lists bind only the names runtime::tp_decode_names lists (qwen38_tp_names_test holds them built).
-    if (tp_ && !tp_decode_names().contains(variant))
+    if (tp_ && !tp_decode_names(m_.mrope).contains(variant))
       require(false, "the TP list binds " + variant + ", which runtime::tp_decode_names does not list");
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
@@ -1223,8 +1233,8 @@ class Capture {
     // gemm_sm TP_FOLD_SEND, kernels::tp_fold_send_variant); the slices form keeps tp_send after it.
     const bool cross = tp_main() && layer != loader::kTopLevel && loader::tp_row_parallel(id);
     // the 16- and 32-row lists send with tp_send after the linear (their landing's 32 rows; the linears at 32 rows
-    // are gemm_sm_wide, which has no send tail).
-    const bool fold_send = cross && tp_->folded && kCapM <= kernels::kTpMRows;
+    // are gemm_sm_wide, which has no send tail); so does every list under --deterministic (the bf16 wire's tp_send).
+    const bool fold_send = cross && tp_->folded && !tp_->deterministic && kCapM <= kernels::kTpMRows;
     if (fold_send)
       require(s.S == tp_s_ && (!t || !t->wg), "the folded tp_send tail is grid split-K at the crossing's " +
                                                    std::to_string(tp_s_) + " slices");
@@ -1256,9 +1266,10 @@ class Capture {
     return silu ? 0 : t ? kernels::gemm_sm_out_s(*t) : s.S;
   }
   // The gemm_sm row a linear binds at this list's M, or null (gemv): a tp card's gate||up by its split
-  // (kernels::tp_gate_up_s).
+  // (kernels::tp_gate_up_s; the shape's S at every M under --deterministic).
   const kernels::SmallMTuning* linear_row(LinearId id, const model::GemvShape& s) const {
-    const uint32_t key_s = tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S) : s.S;
+    const uint32_t key_s =
+        tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S, tp_->deterministic) : s.S;
     return small_m(s.K, s.N, key_s, s.layout);
   }
   // Whether the residual norm before `layer`'s linear `id` folds into it (gemm_sm.cl NORM_X; res_norm's `defer`).
@@ -1296,11 +1307,13 @@ class Capture {
     launch(k, DecodeBuffers::kNormGroups, kCapM);
   }
   // a list past the 8-row landing crosses on the 32-row one (TpLink's landing and counters are then those), its wire
-  // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing).
+  // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing). Under
+  // --deterministic the 8-row landing's wire is bf16 too, so a row's sums are the same at every row count.
   std::string tp_cross() const {
     const bool wide = kCapM > kernels::kTpMRows;
     return kernels::tp_cross_variant(kCapM, d_.hidden, DecodeBuffers::kNormGroups, tp_s_, tp_->folded, tp_->rank,
-                                     wide ? kernels::kTpWideMRows : kernels::kTpMRows, wide && tp_->folded);
+                                     wide ? kernels::kTpWideMRows : kernels::kTpMRows,
+                                     tp_->folded && (wide || tp_->deterministic));
   }
   void check_tp() {
     require(tp_ != nullptr && tp_->peer_land && tp_->land && tp_->send_ctr && tp_->fold_ctr && tp_->state &&
@@ -1608,6 +1621,9 @@ class Capture {
     void* vv = kv.v;
     // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v)
     // - src/kernels/attn.cl, grid (24 q-heads + 4 kv-heads, M), WG 256.
+    // With a vision tower loaded (LoadedModel::mrope) the _MR build (kernels/mrope.h) ropes the token at pos +
+    // Control::rope_shift: a request's images (0: no shift, the plain binary's arithmetic bit for bit); the row build
+    // reads each row's own shift from its row table. Without one the plain build.
     // `fa_small` is the layer's FA block (q_norm ‖ k_norm, fp32 1+w) - the same
     // `SmallTensors::gdn` allocation the GDN layers use for their own block.
     if (rows())   // the row build over the main rows
@@ -1615,8 +1631,8 @@ class Capture {
     else if (kv8_) {
       // kv8.cl's attn_prep_kv8 - attn_prep's chain, then q rotated (attn_q stays
       // fp32) and K, V rotated and quantised into the int8 rows + scales. Two more args.
-      l0::Kernel& k =
-          kernel(pg(kernels::attn_prep_kv8_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads)), "attn_prep_kv8", kWgAttn);
+      l0::Kernel& k = kernel(pg(kernels::attn_prep_kv8_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads, m_.mrope)),
+                             "attn_prep_kv8", kWgAttn);
       k.arg_ptr(0, ctrl());
       k.arg_ptr(1, b_.partials.ptr());
       k.arg_ptr(2, small_of(layer).gdn.ptr());
@@ -1630,7 +1646,8 @@ class Capture {
       if (sb_.pages) k.arg_ptr(10, sb_.pages);
       launch(k, d_.fa_q_heads + d_.fa_kv_heads, kCapM);
     } else {
-      l0::Kernel& k = kernel(pg(kernels::attn_prep_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads)), "attn_prep", kWgAttn);
+      l0::Kernel& k = kernel(pg(kernels::attn_prep_variant(kCapM, d_.fa_q_heads, d_.fa_kv_heads, m_.mrope)),
+                             "attn_prep", kWgAttn);
       k.arg_ptr(0, ctrl());
       k.arg_ptr(1, b_.partials.ptr());
       k.arg_ptr(2, small_of(layer).gdn.ptr());

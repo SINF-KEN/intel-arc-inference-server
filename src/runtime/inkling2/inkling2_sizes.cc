@@ -10,6 +10,7 @@
 #include "runtime/dflash/dflash_sizes.h"
 #include "runtime/inkling2/inkling2_prefill.h"
 #include "runtime/inkling2/inkling2_tp_split.h"
+#include "runtime/prefill/fp32_operands.h"
 #include "runtime/tp_protocol.h"
 
 namespace runtime::inkling2 {
@@ -45,8 +46,12 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
   if (int8_pass && prefill_rows) {
     const size_t rows = (size_t(prefill_rows) + 255) / 256 * 256;   // the int8 GEMM's 256-row tiles
     out.weights.prompt_int8 = D::layers * int8_layer_bytes(tp);
-    out.prefill.int8_rows = rows * D::q_n;
-    out.prefill.int8_scales = rows * sizeof(float);
+    // under ink_mix / ink_ctrl the glue writes its three streams' rows (q, k, v inputs) one after the other
+    const bool glue_q = fp32_op(prefill::kInkMix, tp) || fp32_op(prefill::kInkCtrl, tp);
+    out.prefill.int8_rows = rows * (glue_q ? std::max<size_t>(D::q_n, 3 * D::hidden) : D::q_n);
+    out.prefill.int8_scales = rows * (glue_q ? 3 : 1) * sizeof(float);
+    // ink_wo: the flash's gated output as fp32 rows, the quantiser before wo reads them
+    if (fp32_op(prefill::kInkWo, tp)) out.prefill.int8_f32 = rows * D::q_n * sizeof(float);
     if (tp.on()) {
       uint32_t fp4 = 0;
       for (uint32_t l = 0; l < D::layers; ++l) fp4 += d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
@@ -231,12 +236,14 @@ PoolShape pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t capa
 }
 
 PoolShape tp_pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t capacity, size_t reserve,
-                            uint32_t limit, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass) {
-  if (capacity < reserve) return {seqs, 0, 0};
+                            uint32_t limit, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass,
+                            size_t vision_bytes) {
+  if (capacity < reserve + vision_bytes) return {seqs, 0, 0};
   const std::array<L, 2> cards{tp_weights(d, layout, 0).layout, tp_weights(d, layout, 1).layout};
   return largest_pool(seqs, limit, [&](const PoolShape& s) {
     for (uint32_t r = 0; r < 2; ++r)
-      if (pool_sizes(d, cards[r], s, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() > capacity - reserve)
+      if (pool_sizes(d, cards[r], s, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() >
+          capacity - reserve - (r == 0 ? vision_bytes : 0))
         return false;
     return true;
   });
@@ -257,13 +264,13 @@ uint32_t longest(Fits fits) {
 }  // namespace
 
 uint32_t tp_max_len_that_fits(const D& d, const L& layout, size_t capacity, size_t reserve, bool draft,
-                              uint32_t prefill_rows, bool kv8, bool int8_pass) {
-  if (capacity < reserve) return 0;
+                              uint32_t prefill_rows, bool kv8, bool int8_pass, size_t vision_bytes) {
+  if (capacity < reserve + vision_bytes) return 0;
   const std::array<L, 2> cards{tp_weights(d, layout, 0).layout, tp_weights(d, layout, 1).layout};
   return longest([&](uint32_t pages) {
     for (uint32_t r = 0; r < 2; ++r)
       if (sizes(d, cards[r], pages * kMaxLenQuantum, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() >
-          capacity - reserve)
+          capacity - reserve - (r == 0 ? vision_bytes : 0))
         return false;
     return true;
   });

@@ -1,0 +1,238 @@
+{
+ "cases": [
+  {
+   "file": "png_deflate_bomb.png",
+   "expect": "output buffer limit",
+   "about": "1x1 RGB whose IDAT inflates to 2 MB of zeros: the 4 bytes its header implies and 1,999,996 more"
+  },
+  {
+   "file": "png_surplus_row.png",
+   "expect": "output buffer limit",
+   "about": "16x16 RGB whose stream holds a 17th row"
+  },
+  {
+   "file": "png_short_stream.png",
+   "expect": "PNG image cannot be decoded",
+   "about": "16x16 RGB whose stream holds 15 rows"
+  },
+  {
+   "file": "png_ok_rgb.png",
+   "expect": "ok",
+   "about": "the two above, whole"
+  },
+  {
+   "file": "png_truncated.png",
+   "expect": "PNG image cannot be decoded",
+   "about": "cut inside its IDAT"
+  },
+  {
+   "file": "png_lying_size.png",
+   "expect": "truncated or corrupt",
+   "about": "IHDR claims 9000x9000 in a 400-byte file"
+  },
+  {
+   "file": "png_huge_dims.png",
+   "expect": "megapixels",
+   "about": "IHDR claims 100000x100000"
+  },
+  {
+   "file": "png_zero_width.png",
+   "expect": "PNG image cannot be decoded",
+   "about": "IHDR width 0"
+  },
+  {
+   "file": "png_bad_depth.png",
+   "expect": "PNG image cannot be decoded",
+   "about": "bit depth 7"
+  },
+  {
+   "file": "png_palette.png",
+   "expect": "ok",
+   "about": "8-bit palette"
+  },
+  {
+   "file": "png_palette_index_past_plte.png",
+   "expect": "ok",
+   "about": "indices past a 4-colour palette (stb reads them as black, as PIL does)"
+  },
+  {
+   "file": "png_rgb16.png",
+   "expect": "ok",
+   "about": "16-bit RGB",
+   "peak": true
+  },
+  {
+   "file": "png_rgba16.png",
+   "expect": "ok",
+   "about": "16-bit RGBA: the largest PNG decode, 8 bytes a pixel inflated and 8 expanded",
+   "peak": true
+  },
+  {
+   "file": "png_gray16.png",
+   "expect": "ok",
+   "about": "16-bit gray",
+   "peak": true
+  },
+  {
+   "file": "png_rgba8.png",
+   "expect": "ok",
+   "about": "8-bit RGBA",
+   "peak": true
+  },
+  {
+   "file": "png_rgb8.png",
+   "expect": "ok",
+   "about": "8-bit RGB",
+   "peak": true
+  },
+  {
+   "file": "png_palette_trns.png",
+   "expect": "ok",
+   "about": "8-bit palette with a transparent index",
+   "peak": true
+  },
+  {
+   "file": "png_rgb8_exif6.png",
+   "expect": "ok",
+   "about": "8-bit RGB with EXIF orientation 6: the rotation's copy",
+   "peak": true
+  },
+  {
+   "file": "jpeg_baseline.jpg",
+   "expect": "ok",
+   "about": "baseline 4:2:0",
+   "peak": true
+  },
+  {
+   "file": "jpeg_baseline_444.jpg",
+   "expect": "ok",
+   "about": "baseline 4:4:4",
+   "peak": true
+  },
+  {
+   "file": "jpeg_progressive.jpg",
+   "expect": "ok",
+   "about": "progressive 4:2:0: every coefficient kept until the last scan",
+   "peak": true
+  },
+  {
+   "file": "jpeg_progressive_444.jpg",
+   "expect": "ok",
+   "about": "progressive 4:4:4: the most coefficients a JPEG keeps",
+   "peak": true
+  },
+  {
+   "file": "jpeg_cmyk.jpg",
+   "expect": "ok",
+   "about": "CMYK (Adobe)",
+   "peak": true
+  },
+  {
+   "file": "jpeg_exif6.jpg",
+   "expect": "ok",
+   "about": "EXIF orientation 6",
+   "peak": true
+  },
+  {
+   "file": "jpeg_truncated.jpg",
+   "expect": "truncated",
+   "about": "cut before its end-of-image marker"
+  },
+  {
+   "file": "jpeg_lying_size.jpg",
+   "expect": "megapixels",
+   "about": "SOF claims 60000x60000"
+  },
+  {
+   "file": "jpeg_lying_size_small.jpg",
+   "expect": "truncated or corrupt",
+   "about": "SOF claims 4000x4000 in a 700-byte file"
+  },
+  {
+   "file": "jpeg_no_sof.jpg",
+   "expect": "JPEG image cannot be decoded",
+   "about": "SOI then EOI"
+  },
+  {
+   "file": "gif_big.gif",
+   "expect": "ok",
+   "about": "one flat frame",
+   "peak": true
+  },
+  {
+   "file": "gif_big_transparent.gif",
+   "expect": "ok",
+   "about": "a transparent index: the second decode for the transparent pixels",
+   "peak": true
+  },
+  {
+   "file": "gif_animated.gif",
+   "expect": "ok",
+   "about": "three frames: the first is read"
+  },
+  {
+   "file": "gif_truncated.gif",
+   "expect": "GIF image is truncated",
+   "about": "cut inside its image data"
+  },
+  {
+   "file": "gif_lying_size.gif",
+   "expect": "truncated or corrupt",
+   "about": "the screen descriptor claims 9000x9000"
+  },
+  {
+   "file": "gif_huge_dims.gif",
+   "expect": "megapixels",
+   "about": "the screen descriptor claims 65535x65535"
+  },
+  {
+   "file": "webp_animated.webp",
+   "expect": "animated",
+   "about": "two frames"
+  },
+  {
+   "file": "webp_truncated.webp",
+   "expect": "WebP image cannot be decoded",
+   "about": "cut inside its bitstream"
+  },
+  {
+   "file": "webp_lossy.webp",
+   "expect": "ok",
+   "about": "lossy",
+   "peak": true
+  },
+  {
+   "file": "webp_lossy_alpha.webp",
+   "expect": "ok",
+   "about": "lossy with alpha",
+   "peak": true
+  },
+  {
+   "file": "webp_lossless.webp",
+   "expect": "ok",
+   "about": "lossless",
+   "peak": true
+  },
+  {
+   "file": "webp_lossless_alpha.webp",
+   "expect": "ok",
+   "about": "lossless with alpha",
+   "peak": true
+  },
+  {
+   "file": "bmp_lying_size.bmp",
+   "expect": "truncated or corrupt",
+   "about": "claims 9000x9000 in 118 bytes"
+  },
+  {
+   "file": "bmp_huge_dims.bmp",
+   "expect": "megapixels",
+   "about": "claims 200000x200000"
+  },
+  {
+   "file": "bmp_top_down.bmp",
+   "expect": "BMP image has no pixels",
+   "about": "a negative height (rows top down), which stb_image reads as no pixels"
+  }
+ ]
+}

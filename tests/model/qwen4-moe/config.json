@@ -1,0 +1,5 @@
+{
+  "_comment": "a model_type stub for b70-serve's refusals before the device (cli_reject_serve_qwen4_moe_*): Qwen4-35B-A3B's model_type, and a tokenizer.json stub whose split regex carries \\p{M} (check_tokenizer); nothing else read",
+  "architectures": ["Qwen4MoeForConditionalGeneration"],
+  "model_type": "qwen4_moe"
+}

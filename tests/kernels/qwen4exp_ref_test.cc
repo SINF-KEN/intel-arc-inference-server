@@ -27,11 +27,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "common/repack.h"
 #include "kernels/qwen4exp_fixture.h"
 #include "kernels/qwen4exp_ref.h"
 #include "loader/qwen4exp_ple_hash.h"
@@ -437,6 +439,49 @@ void test_select() {
 }
 
 // --- (e)-(g) --------------------------------------------------------------------------------------------------------
+// The int3 routed experts' tiles and rotation: repack_int3_layout1_cols over a GPTQ 3-bit stream (codes crossing words)
+// gives, through int3_layout1_word (q4_exp3.h's synthesis), layout 1's int4 tile of the same codes + 4 - every word,
+// the scales in place; hadamard128 of a unit vector is 1 / sqrt(128) everywhere, and the rotation twice is the identity
+// to the two bf16 roundings.
+void test_int3_tiles_rotation() {
+  constexpr uint32_t K = 128, N = 32;
+  std::mt19937 rng(31);
+  std::vector<uint32_t> codes(size_t(K) * N), q3(size_t(K) * 3 / 32 * N, 0), q4(size_t(K) / 8 * N, 0);
+  std::vector<uint16_t> sc(size_t(K) / 64 * N);
+  for (uint32_t k = 0; k < K; ++k)
+    for (uint32_t n = 0; n < N; ++n) {
+      const uint32_t c = rng() & 7u, b = 3 * k;
+      codes[size_t(k) * N + n] = c;
+      q3[size_t(b / 32) * N + n] |= c << (b % 32);
+      if (b % 32 > 29) q3[size_t(b / 32 + 1) * N + n] |= c >> (32 - b % 32);
+      q4[size_t(k / 8) * N + n] |= (c + 4) << (4 * (k % 8));
+    }
+  for (uint16_t& v : sc) v = uint16_t(rng());
+  for (uint32_t k = 0; k < K; ++k)
+    for (uint32_t n = 0; n < N; ++n) CHECK(common::int3_code(q3.data(), N, n, k) == codes[size_t(k) * N + n]);
+  const std::vector<common::ColSource> c3 = common::cols_concat({{q3.data(), sc.data(), N}}),
+                                       c4 = common::cols_concat({{q4.data(), sc.data(), N}});
+  const uint32_t tiles = N / 16 * (K / 64);
+  std::vector<uint32_t> t3(size_t(tiles) * 104), t4(size_t(tiles) * 136);
+  common::repack_int3_layout1_cols(K, N, c3, t3.data());
+  common::repack_int4_layout1_cols(K, N, c4, t4.data());
+  for (uint32_t t = 0; t < tiles; ++t) {
+    for (uint32_t l = 0; l < 16; ++l)
+      for (uint32_t j = 0; j < 8; ++j) CHECK(common::int3_layout1_word(&t3[size_t(t) * 104], l, j) == t4[size_t(t) * 136 + j * 16 + l]);
+    for (uint32_t i = 0; i < 8; ++i) CHECK(t3[size_t(t) * 104 + 96 + i] == t4[size_t(t) * 136 + 128 + i]);
+  }
+  std::vector<uint16_t> e(128, 0), r(128), x(128), rr(128);
+  e[0] = rne(1.0f);
+  qr::hadamard128(e.data(), r.data());
+  for (uint16_t v : r) CHECK(v == rne(0x1.6a09e6p-4f));
+  std::uniform_real_distribution<float> u(-1.f, 1.f);
+  for (uint16_t& v : x) v = rne(u(rng));
+  qr::hadamard128(x.data(), r.data());
+  qr::hadamard128(r.data(), rr.data());
+  for (uint32_t i = 0; i < 128; ++i) CHECK(std::fabs(f32(rr[i]) - f32(x[i])) <= 0x1p-7f);
+  std::puts("int3 tiles and the rotation OK");
+}
+
 void test_route_combine_gated() {
   const std::vector<uint32_t> L = qr::hex32(fx::kRouteLogits), W = qr::hex32(fx::kRouteW);
   const std::vector<uint16_t> sg = qr::hex16(fx::kRouteSg);
@@ -494,6 +539,7 @@ int main() {
   test_indexer();
   test_select();
   test_route_combine_gated();
+  test_int3_tiles_rotation();
   std::puts("qwen4exp_ref_test OK");
   return 0;
 }

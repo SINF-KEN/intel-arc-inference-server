@@ -56,6 +56,8 @@ LoopGuard::LoopGuard(GuardTags tags, bool detect, int64_t budget)
 void LoopGuard::restart() {
   floor_ = static_cast<uint32_t>(ids_.size());
   run_.fill(0);
+  windows_.clear();
+  long_period_ = long_run_ = 0;
   sent_hash_ = kFnvBasis;
   sent_chars_ = sent_words_ = 0;
   sent_gap_ = sent_in_word_ = sent_stop_ = sent_fence_ = false;
@@ -126,6 +128,27 @@ uint32_t LoopGuard::update_runs() {
     if (found == 0 && run >= (kLoopRepeats - 1) * p) found = p;
   }
   return found;
+}
+
+uint32_t LoopGuard::update_long_run() {
+  const uint32_t n = static_cast<uint32_t>(ids_.size()), i = n - 1;
+  if (long_period_ != 0 && ids_[i - long_period_] == ids_[i]) {
+    ++long_run_;
+  } else {
+    long_period_ = long_run_ = 0;
+  }
+  if (n < floor_ + kLoopWindow) return 0;
+  uint64_t h = kFnvBasis;
+  for (uint32_t j = n - kLoopWindow; j < n; ++j) h = (h ^ ids_[j]) * kFnvPrime;
+  uint32_t& end = windows_[h];
+  const uint32_t p = n - end;
+  if (long_period_ == 0 && end != 0 && p > kLoopMaxPeriod && p <= kLoopLongMaxPeriod &&
+      std::equal(ids_.end() - kLoopWindow, ids_.end(), ids_.end() - kLoopWindow - p)) {
+    long_period_ = p;
+    long_run_ = kLoopWindow;
+  }
+  end = n;
+  return long_period_ != 0 && long_run_ >= (kLoopRepeats - 1) * long_period_ ? long_period_ : 0;
 }
 
 void LoopGuard::end_sentence() {
@@ -218,7 +241,11 @@ GuardVerdict LoopGuard::push(uint32_t id, std::string_view text) {
   if (was_thinking) ++think_ids_;
   scan(text);
   // A section the scan closed or opened has just moved the floor (and cleared the counters) to this id.
-  const uint32_t period = detect_ ? update_runs() : 0;
+  uint32_t period = detect_ ? update_runs() : 0;
+  if (detect_ && update_long_run() != 0 && period == 0) period = long_period_;
+  const auto repeats_of = [&](uint32_t p) {
+    return (p <= kLoopMaxPeriod ? run_[p - kLoopMinPeriod] : long_run_) / p + 1;
+  };
   // Only text wholly inside the reasoning: an id that opened or closed it holds a marker.
   const bool repeats = detect_ && was_thinking && state_ == State::Think && read_sentences(text);
   GuardVerdict v;
@@ -232,7 +259,7 @@ GuardVerdict LoopGuard::push(uint32_t id, std::string_view text) {
     if (period != 0) {
       v.kind = GuardVerdict::EndThinking;
       v.period = period;
-      v.repeats = run_[period - kLoopMinPeriod] / period + 1;
+      v.repeats = repeats_of(period);
       return v;
     }
     if (repeats) {
@@ -245,7 +272,7 @@ GuardVerdict LoopGuard::push(uint32_t id, std::string_view text) {
   } else if (state_ == State::Text && period != 0) {
     v.kind = GuardVerdict::StopLoop;
     v.period = period;
-    v.repeats = run_[period - kLoopMinPeriod] / period + 1;
+    v.repeats = repeats_of(period);
   }
   return v;
 }

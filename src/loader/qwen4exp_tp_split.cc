@@ -65,12 +65,13 @@ Q4HostWeight cut(const Q4HostWeight& w, const model::GemvShape& card, const std:
   return o;
 }
 
-// One expert's (or the shared expert's) gate||up and down halves, int4 layout-1 blocks.
+// One expert's (or the shared expert's) gate||up and down halves, layout-1 blocks of `tile_u32`-word tiles (int4's
+// 136, an int3 layer's routed experts' 104).
 void l1_halves(const uint32_t* gu, const uint32_t* dn, const Qwen4ExpDesc& one, uint32_t I, uint32_t rank,
-               uint32_t* gu_out, uint32_t* dn_out) {
+               uint32_t* gu_out, uint32_t* dn_out, uint32_t tile_u32 = kQ4TileU32) {
   const uint32_t H = one.hidden, nt = 2 * I / 16 / model::kQ4TpCards, ng = I / 64 / model::kQ4TpCards;
-  const std::vector<uint32_t> a = q4_l1_ntiles(gu, H, 2 * I, rank * nt, nt);
-  const std::vector<uint32_t> b = q4_l1_kgroups(dn, I, H, rank * ng, ng);
+  const std::vector<uint32_t> a = q4_l1_ntiles(gu, H, 2 * I, rank * nt, nt, tile_u32);
+  const std::vector<uint32_t> b = q4_l1_kgroups(dn, I, H, rank * ng, ng, tile_u32);
   std::memcpy(gu_out, a.data(), a.size() * 4);
   std::memcpy(dn_out, b.data(), b.size() * 4);
 }
@@ -132,18 +133,20 @@ std::vector<uint16_t> q4_tiles_krows(const std::vector<uint16_t>& tiles, uint32_
   return o;
 }
 
-std::vector<uint32_t> q4_l1_ntiles(const uint32_t* block, uint32_t K, uint32_t N, uint32_t t0, uint32_t nt) {
-  const size_t tile_run = size_t(K / 64) * kQ4TileU32;   // one n-tile: its K / 64 tiles
+std::vector<uint32_t> q4_l1_ntiles(const uint32_t* block, uint32_t K, uint32_t N, uint32_t t0, uint32_t nt,
+                                   uint32_t tile_u32) {
+  const size_t tile_run = size_t(K / 64) * tile_u32;   // one n-tile: its K / 64 tiles
   require(t0 + nt <= N / 16, "a layout-1 n-tile cut");
   return std::vector<uint32_t>(block + t0 * tile_run, block + (t0 + nt) * tile_run);
 }
 
-std::vector<uint32_t> q4_l1_kgroups(const uint32_t* block, uint32_t K, uint32_t N, uint32_t g0, uint32_t ng) {
+std::vector<uint32_t> q4_l1_kgroups(const uint32_t* block, uint32_t K, uint32_t N, uint32_t g0, uint32_t ng,
+                                    uint32_t tile_u32) {
   const uint32_t G = K / 64;
   require(g0 + ng <= G, "a layout-1 K-group cut");
-  std::vector<uint32_t> o(size_t(N / 16) * ng * kQ4TileU32);
+  std::vector<uint32_t> o(size_t(N / 16) * ng * tile_u32);
   for (uint32_t t = 0; t < N / 16; ++t)
-    std::memcpy(&o[size_t(t) * ng * kQ4TileU32], block + (size_t(t) * G + g0) * kQ4TileU32, size_t(ng) * kQ4TileU32 * 4);
+    std::memcpy(&o[size_t(t) * ng * tile_u32], block + (size_t(t) * G + g0) * tile_u32, size_t(ng) * tile_u32 * 4);
   return o;
 }
 
@@ -192,15 +195,16 @@ Q4HostLayer q4_tp_layer(const Qwen4ExpDesc& one, uint32_t layer, const Q4HostLay
     return o;
   }
   // The routed experts: each block's halves at the card's block offsets.
-  const size_t gu1 = q4_gate_up_block_bytes(one) / 4, dn1 = q4_down_block_bytes(one) / 4;
-  const size_t guc = q4_gate_up_block_bytes(card) / 4, dnc = q4_down_block_bytes(card) / 4;
+  const size_t gu1 = q4_gate_up_block_bytes(one, layer) / 4, dn1 = q4_down_block_bytes(one, layer) / 4;
+  const size_t guc = q4_gate_up_block_bytes(card, layer) / 4, dnc = q4_down_block_bytes(card, layer) / 4;
+  const uint32_t tile_u32 = one.forms.int3(layer) ? kQ4Tile3U32 : kQ4TileU32;
   require(full.gate_up.size() == gu1 * one.experts && full.down.size() == dn1 * one.experts,
           "the one-card layer holds every expert's blocks");
   o.gate_up.resize(guc * one.experts);
   o.down.resize(dnc * one.experts);
   common::parallel_for(one.experts, 0, [&](size_t e) {   // each expert its own blocks: the bytes of a plain loop
     l1_halves(&full.gate_up[e * gu1], &full.down[e * dn1], one, one.moe_inter, rank, &o.gate_up[e * guc],
-              &o.down[e * dnc]);
+              &o.down[e * dnc], tile_u32);
   });
   // The shared expert: the experts' cuts (int4 layout-1 blocks).
   const size_t sg1 = q4_shared_gate_up_bytes(one), sgc = q4_shared_gate_up_bytes(card);

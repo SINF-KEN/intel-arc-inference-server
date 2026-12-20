@@ -46,7 +46,12 @@
 // uint [M + 8 SEQS]: per row its block (SEQ_NONE: unused), then per block row0, rows, pos, K, anchor, temperature,
 // seed lo, seed hi. Block-aware here: df_embed (each block's anchor row), the convolutions (a tap reaches back only
 // inside its block) and df_qkv_prep (RoPE at the block's pos + the row's index in it). Every other kernel is row-wise.
+// They read only the table, so one build serves any number of blocks; df_ctx_store binds the slots' rings: four, or
+// eight at SEQS 8.
 #ifdef SEQS
+#if SEQS != 4 && SEQS != 8
+#error "df_prep: SEQS binds four rings or eight (df_ctx_store)"
+#endif
 #define SEQ_NONE 0xFFFFFFFFu
 #define SQ(z, f) seqs[M + 8 * (z) + (f)]
 #endif
@@ -398,18 +403,35 @@ HNR_SG
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 #ifdef SEQS
 // The rows projection: row r of the row table's slot z - committed while r - row0 < rows - into slot z's
-// ring (ring_k<z> / ring_v<z>) at its position pos + (r - row0).
+// ring (ring_k<z> / ring_v<z>) at its position pos + (r - row0). SEQS 8: eight slots' rings (the table's [M + 64]
+// words), a row's arithmetic the four-ring build's - only the ring it lands in is picked among eight.
 __kernel void df_ctx_store(__global const uint* restrict seqs, __global const float* restrict kv,
                            __global const float* restrict qk_norm, __global const float* restrict rope,
                            __global ushort* restrict ring_k0, __global ushort* restrict ring_k1,
                            __global ushort* restrict ring_k2, __global ushort* restrict ring_k3,
+#if SEQS == 8
+                           __global ushort* restrict ring_k4, __global ushort* restrict ring_k5,
+                           __global ushort* restrict ring_k6, __global ushort* restrict ring_k7,
+#endif
                            __global ushort* restrict ring_v0, __global ushort* restrict ring_v1,
-                           __global ushort* restrict ring_v2, __global ushort* restrict ring_v3) {
+                           __global ushort* restrict ring_v2, __global ushort* restrict ring_v3
+#if SEQS == 8
+                           , __global ushort* restrict ring_v4, __global ushort* restrict ring_v5,
+                           __global ushort* restrict ring_v6, __global ushort* restrict ring_v7
+#endif
+                           ) {
   __local float y[HD];
   const uint grp = get_group_id(0), r = get_group_id(1), i = get_local_id(0), z = seqs[r];
   if (z == SEQ_NONE || r - SQ(z, 0) >= SQ(z, 1)) return;   // uniform over the work-group
+#if SEQS == 8
+  __global ushort* restrict ring_k = z < 4 ? (z == 0 ? ring_k0 : z == 1 ? ring_k1 : z == 2 ? ring_k2 : ring_k3)
+                                           : (z == 4 ? ring_k4 : z == 5 ? ring_k5 : z == 6 ? ring_k6 : ring_k7);
+  __global ushort* restrict ring_v = z < 4 ? (z == 0 ? ring_v0 : z == 1 ? ring_v1 : z == 2 ? ring_v2 : ring_v3)
+                                           : (z == 4 ? ring_v4 : z == 5 ? ring_v5 : z == 6 ? ring_v6 : ring_v7);
+#else
   __global ushort* restrict ring_k = z == 0 ? ring_k0 : z == 1 ? ring_k1 : z == 2 ? ring_k2 : ring_k3;
   __global ushort* restrict ring_v = z == 0 ? ring_v0 : z == 1 ? ring_v1 : z == 2 ? ring_v2 : ring_v3;
+#endif
   const uint l = grp / (2 * NKV), rem = grp % (2 * NKV), head = rem % NKV;
   const bool is_v = rem >= NKV;
   const uint pos = SQ(z, 2) + (r - SQ(z, 0)), slot = pos % RING;

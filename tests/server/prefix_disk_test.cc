@@ -384,7 +384,7 @@ void test_namespaces() {
   std::printf("namespaces: another KV form, state size, KV size, block, or model never hits OK\n");
 }
 
-// Ids at or above 2^31 are stored and compared as full u32.
+// Ids at or above 2^31 (an image position's key) are stored and compared as full u32.
 void test_wide_ids() {
   TempDir dir;
   Ids a = seq(10, 0x80000000u - 3);

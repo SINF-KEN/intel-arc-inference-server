@@ -40,6 +40,10 @@
 //                loader::kInt8HeadKMajor holds) - the same tiles and arithmetic in the same order: bitwise
 //   COLS_SG, NT, WPF, XA2D  the column sub-groups a work-group, the column tiles a sub-group, the weights a group
 //                ahead, the rows by 2D block reads (at their defines below): thread shape and load path only - bitwise
+//   ROWSUM       LAYOUT 3, DEQ 1: the group's DPAS(a, ones) sums, the same for every column, read from `scales` as a
+//                [K/64][ROWS] fp32 table instead of run beside each column tile's DPAS; gemm_sm_rowsum (this binary's
+//                second entry, grid (K/64, row blocks), one sub-group) writes the table from the same A operands and
+//                chain - bitwise
 //   (256 GRF is the ocloc option -cl-intel-256-GRF-per-thread on the variant's line, not a define)
 //
 // **Property R (held by tests/kernels/gemm_sm_test.cc at every built M):** a DPAS output
@@ -62,8 +66,16 @@
 #ifndef INK_REL_N
 #define INK_REL_N 384
 #endif
-#if INK_ATTN_POST && (M != 1 || LAYOUT != 2 || SPLITK != 1 || QKV_NKV)
-#error "gemm_sm INK_ATTN_POST: one row of the int8 in-work-group split"
+// BATCH_ROWS (with INK_ATTN_POST: Inkling's row steps; undefined elsewhere): rows of several requests - the row table
+// `rows` (runtime::BatchRowTable, BROW_* words; a request's rows one run) and the requests' history stride after
+// `next`. A row's convolution reads its run's earlier rows - their values summed again from the work-group's slices, in
+// the order `out` got them - then its request's history (history + request x hist_stride): ink_post_conv's row form on
+// o_proj's own columns, each row's values the one-row build's.
+#if INK_ATTN_POST && (LAYOUT != 2 || SPLITK != 1 || QKV_NKV || (M != 1 && !defined(BATCH_ROWS)))
+#error "gemm_sm INK_ATTN_POST: the int8 in-work-group split, one row or a row step's (BATCH_ROWS)"
+#endif
+#if defined(BATCH_ROWS) && (!INK_ATTN_POST || !defined(BROW_WORDS) || !defined(BROW_SLOT))
+#error "gemm_sm BATCH_ROWS: INK_ATTN_POST's row form, with the row table's BROW_* words"
 #endif
 #ifndef LAYOUT
 #define LAYOUT 0
@@ -73,6 +85,9 @@
 #endif
 #ifndef DEQ
 #define DEQ 0
+#endif
+#ifndef ROWSUM
+#define ROWSUM 0
 #endif
 #ifndef BLK2D
 #define BLK2D 0
@@ -360,6 +375,9 @@ __kernel void gemm_sm_i8w(__global const uchar* restrict w,
 #if INK_ATTN_POST
                           , __global const float* history, __global const float* taps,
                             __global const float* residual, __global float* next
+#ifdef BATCH_ROWS
+                          , __global const uint* rows, uint hist_stride
+#endif
 #endif
 #if QKV_NKV
                           , __global const uchar* wk, __global const float* sk, __global const ushort* xk, __global float* ok
@@ -557,7 +575,11 @@ __kernel void gemm_sm(__global const uint* restrict w,
     const float scale = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tile + 64)));
     float8 gacc[RB];
     for (int rb = 0; rb < RB; ++rb) gacc[rb] = (float8)0.0f;
-#if DEQ
+#if DEQ && ROWSUM
+    // the group's rows' DPAS(a, ones) sums, the same for every column: read from `scales` ([G][ROWS] fp32)
+    float8 sacc[RB];
+    for (int rb = 0; rb < RB; ++rb) sacc[rb] = vload8(0, (__global const float*)scales + (size_t)g * ROWS + rb * 8);
+#elif DEQ
     float8 sacc[RB];
     for (int rb = 0; rb < RB; ++rb) sacc[rb] = (float8)0.0f;
 #endif
@@ -570,7 +592,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
         short8 a;
         A_OP(a, rb, d)
         gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
-#if DEQ
+#if DEQ && !ROWSUM
         sacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, (int8)(0x3F803F80), sacc[rb]);
 #endif
       }
@@ -702,9 +724,33 @@ __kernel void gemm_sm(__global const uint* restrict w,
       // sum, on this column's value.
 #pragma OPENCL FP_CONTRACT OFF
       float sum = 0.f;
+#ifdef BATCH_ROWS
+      // row e's run's rows before it, up to the convolution's 3 (ink_glue.cl run_back); the taps before them its
+      // request's history, chronological
+      const uint req = rows[e * BROW_WORDS + BROW_SLOT];
+      uint back = 0;
+      while (back < min(e, 3u) && rows[(e - back - 1u) * BROW_WORDS + BROW_SLOT] == req) ++back;
+      __global const float* hist = history + (size_t)req * hist_stride;
+      for (uint tap = 0; tap < 3; ++tap) {
+        float prev;
+        if (tap + back < 3u) {
+          prev = hist[(tap + back) * N + n];
+        } else {   // row e + tap - 3's value of this column: the slices in `out`'s order, then the column's scale
+          const uint r = e + tap - 3u;
+          prev = red[0][col_sg * NT + t][r][lane];
+          for (uint j = 1; j < KSL; ++j) prev += red[j][col_sg * NT + t][r][lane];
+          prev *= scales[n];
+        }
+        sum += taps[n * 4 + tap] * prev;
+      }
+      sum += taps[n * 4 + 3] * v;
+      const size_t o = (size_t)e * N + n;
+      next[o] = (v + sum) / sqrt(5.f) + (residual ? residual[o] : 0.f);
+#else
       for (uint tap = 0; tap < 3; ++tap) sum += taps[n * 4 + tap] * history[tap * N + n];
       sum += taps[n * 4 + 3] * v;
       next[n] = (v + sum) / sqrt(5.f) + (residual ? residual[n] : 0.f);
+#endif
     }
 #endif
   }
@@ -757,3 +803,27 @@ __kernel void gemm_sm(__global const uint* restrict w,
 #endif
 #endif
 }
+
+#if ROWSUM
+#if LAYOUT != 3 || !DEQ
+#error "gemm_sm ROWSUM: the 2-bit form's magic dequant"
+#endif
+// row block rb's DPAS(a, ones) sums of group g (k16 steps 0..3 from zero, gemm_sm's A operands): every lane's float8 is
+// the same (the B operand is ones), lane 0 stores it at sums[g ROWS + 8 rb ..]
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(SG, 1, 1)))
+__kernel void gemm_sm_rowsum(__global const ushort* restrict x, __global float* restrict sums) {
+  const uint g = get_group_id(0), rb = get_group_id(1), lane = get_sub_group_local_id();
+  float8 sacc = (float8)0.0f;
+  for (int d = 0; d < 4; ++d) {
+    ushort a8[8];
+    for (int r = 0; r < 8; ++r) {
+      const uint row = rb * 8 + r;
+      a8[r] = row < M ? x[(size_t)row * K + g * 64 + d * SG + lane] : (ushort)0;
+    }
+    const short8 a = (short8)(a8[0], a8[1], a8[2], a8[3], a8[4], a8[5], a8[6], a8[7]);
+    sacc = intel_sub_group_bf16_bf16_matrix_mad_k16(a, (int8)(0x3F803F80), sacc);
+  }
+  if (lane == 0) vstore8(sacc, 0, sums + (size_t)g * ROWS + rb * 8);
+}
+#endif

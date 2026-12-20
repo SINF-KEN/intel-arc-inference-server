@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <iterator>
 #include <optional>
@@ -13,7 +14,6 @@
 #include <stdexcept>
 #include <utility>
 #include <memory>
-#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,11 +22,14 @@
 #include "model/qwen35.h"
 #include "runtime/draft_tree.h"
 #include "runtime/engine.h"
+#include "runtime/prefill_chunks.h"
+#include "runtime/prefill/attn.h"
 #include "runtime/prefill/backend.h"
 #include "cli/round_times.h"
 #include "server/adaptive_k.h"
 #include "server/chat_qwen4.h"
 #include "server/deps.h"
+#include "server/grammar.h"
 #include "server/prefix_cache.h"
 #include "l0/memory.h"
 #include "server/spec_accept.h"
@@ -36,7 +39,7 @@
 #include "tokenizer/tokenizer.h"
 
 struct TokAdapter : server::TokIface {
-  explicit TokAdapter(const std::string& json) : t(json) {}
+  explicit TokAdapter(const std::string& json) : t(json), path_(json) {}
 
   std::vector<uint32_t> encode(std::string_view text) override { return t.encode(text, false); }
   std::vector<uint32_t> encode_prompt(std::string_view text) override { return t.encode_extending(text, memo); }
@@ -56,8 +59,17 @@ struct TokAdapter : server::TokIface {
 
   std::unique_ptr<server::StreamerIface> streamer() override { return std::make_unique<S>(t); }
   uint32_t vocab_used() override { return t.vocab_size(); }
+  // structured output's token table: a byte-level tokenizer's pieces mapped back to their bytes, its added tokens
+  // markers (server::grammar::TokenTable::byte_level); null for any other tokenizer (the server reads decode()).
+  std::shared_ptr<const server::grammar::TokenTable> token_table() override {
+    std::ifstream in(path_);
+    const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+    if (j.is_discarded()) return nullptr;
+    return server::grammar::TokenTable::byte_level(j, t.vocab_size(), [&](uint32_t id) { return t.id_to_token(id); });
+  }
 
   tok::Tokenizer t;
+  std::string path_;
   tok::Tokenizer::Memo memo;   // the last serial prompt's
   server::PieceMemo piece_memo;   // the last serial prompt's pieces
 };
@@ -90,14 +102,14 @@ struct NoTemplate : server::TemplateIface {
 };
 
 // Host sampling: temperature/top-k/top-p over one
-// replay's logits row, seeded and reproducible. The filter (top-k, softmax at
+// replay's logits row, keyed and reproducible. The filter (top-k, softmax at
 // temperature, top-p, the `vocab_used` mask) is `server::filter_probs`
 // (src/server/spec_accept.h), shared with the speculative acceptance rule
-// so p and q are filtered exactly as this row is;
-// `std::discrete_distribution` draws inside the kept prefix.
-inline uint32_t sample(const float* logits, uint32_t vocab_used, const server::Sampling& s,
-                       std::mt19937_64& rng, std::span<const uint32_t> tail = {}) {
-  return server::draw(server::filter_probs(logits, vocab_used, s, tail), rng);
+// so its rows are filtered exactly as this row is; the draw is the keyed one
+// at the row's position (server::draw).
+inline uint32_t sample(const float* logits, uint32_t vocab_used, const server::Sampling& s, server::Noise n,
+                       std::span<const uint32_t> tail = {}) {
+  return server::draw(server::filter_probs(logits, vocab_used, s, tail), n);
 }
 
 struct EngineAdapter : server::EngineIface {
@@ -155,27 +167,37 @@ struct EngineAdapter : server::EngineIface {
 
   // A sampled acceptance's p rows [0, rows) of the selected slot's last verify as candidates (server::TopRows: each
   // row's best Engine::kTopLogits ids and their logits, ~0.5 KB a row read back instead of ~1 MB) where the engine
-  // reads them and the request's filter is exact on them (server::top_rows_exact: top-k at most kTopLogits, no
-  // penalty); nullopt: the caller reads the whole rows (pp::PipelineEngineAdapterT::read_top's rule).
+  // reads them and the request's filter allows (server::top_rows_usable: top-k at most kTopLogits, no penalty or one
+  // that only lowers logits - a row its candidates cannot decide is then read whole alone, verify_row); nullopt: the
+  // caller reads the whole rows (pp::PipelineEngineAdapterT::read_top's rule).
   std::optional<server::TopRows> read_top(const server::Sampling& sampling, uint32_t rows) {
     const uint32_t w = eng.top_logits_width(vocab_used);
-    if (w == 0 || !server::top_rows_exact(sampling, runtime::Engine::kTopLogits)) return std::nullopt;
+    if (w == 0 || !server::top_rows_usable(sampling, runtime::Engine::kTopLogits)) return std::nullopt;
     top_ids_.resize(size_t(rows) * w);
     top_logits_.resize(size_t(rows) * w);
     eng.read_top_logits_into(top_ids_.data(), top_logits_.data(), rows);
     return server::TopRows{top_ids_.data(), top_logits_.data(), w, runtime::Engine::kTopLogits};
   }
-  // The point-mass rule over the last verify's rows [0, k] for drafts d_1..d_k after x: on the candidates (read_top),
-  // else the whole rows read into `p`.
-  server::AcceptResult point_mass(const server::Sampling& sampling, uint32_t x, const std::vector<uint32_t>& d,
-                                  uint32_t k, float* p) {
-    if (const auto top = read_top(sampling, k + 1))
-      return server::accept_point_mass(*top, d.data(), k, vocab_used, sampling, rng);
-    constexpr size_t V = model::Qwen35::kVocab;
-    imm.copy(p, eng.verify_logits_device(), (k + 1) * V * sizeof(float));
+  // A row of the last verify read whole into row i of `p` where its candidates cannot decide it (server::WholeRow).
+  auto verify_row(float* p) {
+    return [this, p](uint32_t i) {
+      constexpr size_t V = model::Qwen35::kVocab;
+      imm.copy(p + i * V, eng.verify_logits_device() + i * V, V * sizeof(float));
+      return static_cast<const float*>(p + i * V);
+    };
+  }
+  // The sampled acceptance over the last verify's rows [0, k] (row 0 at n) for drafts d_1..d_k after x: on the
+  // candidates (read_top), else the whole rows read into `p`.
+  server::AcceptResult accept_rows(const server::Sampling& sampling, uint32_t n, uint32_t x,
+                                   const std::vector<uint32_t>& d, uint32_t k, float* p) {
+    seed_key(sampling);
     std::vector<uint32_t> hist{x};
     hist.insert(hist.end(), d.begin(), d.begin() + k);
-    return server::accept_point_mass(p, d.data(), k, vocab_used, V, sampling, rng, hist);
+    if (const auto top = read_top(sampling, k + 1))
+      return server::accept_sampled(*top, d.data(), k, vocab_used, sampling, noise(n), hist, verify_row(p));
+    constexpr size_t V = model::Qwen35::kVocab;
+    imm.copy(p, eng.verify_logits_device(), (k + 1) * V * sizeof(float));
+    return server::accept_sampled(p, d.data(), k, vocab_used, V, sampling, noise(n), hist);
   }
 
   // b70-serve's reconfigure in place (cli/serve_reconfigure.h), between requests: the proposer this adapter was built
@@ -191,8 +213,11 @@ struct EngineAdapter : server::EngineIface {
     pending_ = pending_lookup_ = false;   // the session is discarded; nothing to commit
     first_row_ = nullptr;
     first_host_ = false;
+    masked_ = false;
     eng.reset();
   }
+  // A request's images (runtime::Engine::set_media; reset() keeps them).
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { eng.set_media(std::move(m)); }
 
   // measurement hook. `src/server` is protected (it has no
   // "generation finished" callback in Deps), so the only place left to time
@@ -215,13 +240,15 @@ struct EngineAdapter : server::EngineIface {
   void prefill_begin() { begin_request(); }
   void prefill_end() {
     first_row_ = eng.prefill_scratch()->logits.ptr();   // the prompt pass's head writes its own row
+    row_ = first_row_;
     gen_start_ = std::chrono::steady_clock::now();
   }
 
   // A new request (prefill(), or load_head() in its place): the previous one's summary lines, the counters reset.
   void begin_request() {
-    rng_seeded = false;   // a new request: its first sampled step reseeds (seed_rng)
+    key_set = false;   // a new request: its first sampled step takes its key (seed_key)
     first_host_ = false;
+    masked_ = false;
     if (gen_tokens_ > 0) {
       const double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - gen_start_)
@@ -274,6 +301,7 @@ struct EngineAdapter : server::EngineIface {
     sample_first(sampling);
     flush_commit();
     const uint32_t id = eng.generate(1)[0];
+    row_ = eng.buffers().logits.ptr();
     if (!sampling.greedy) sample_into_control(sampling, eng.buffers().logits.ptr(), {&id, 1});   // id: not yet in `seen`
     ++gen_tokens_;
     return id;
@@ -316,38 +344,39 @@ struct EngineAdapter : server::EngineIface {
       pending_pos_ = n;
       a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), k);
     } else {
-      seed_rng(sampling);
+      seed_key(sampling);
       float* q = spec_logits_->as<float>();
       float* p = q + runtime::Engine::kMaxDraft * V;
-      // RNG order: the k draft samples, then accept_sampled's
-      // uniforms, then its one correction/bonus draw.
+      // draft i drawn from the head's row with verify row i's noise (at n + i), then the target's draws
       std::vector<uint32_t> hist{x};   // the pending id and the drafts so far: what the penalty adds to the seen ids
       // the head's rows as candidates (512 B a draft instead of ~1 MB) where the verify's are read so too
       const uint32_t wq =
-          server::top_rows_exact(sampling, runtime::Engine::kTopLogits) ? eng.top_logits_width(vocab_used) : 0;
+          server::top_rows_usable(sampling, runtime::Engine::kTopLogits) ? eng.top_logits_width(vocab_used) : 0;
       q_ids_.resize(size_t(k) * wq);
       q_logits_.resize(size_t(k) * wq);
       const server::TopRows tq{q_ids_.data(), q_logits_.data(), wq, runtime::Engine::kTopLogits};
       eng.draft(k, [&](uint32_t i) {
         if (wq != 0) {
           eng.read_draft_top_logits_into(q_ids_.data() + size_t(i) * wq, q_logits_.data() + size_t(i) * wq, i);
-          hist.push_back(server::sample_draft(tq, i, vocab_used, sampling, rng));
+          const auto head_row = [&](uint32_t) {   // the head's row whole where its candidates cannot decide it
+            imm.copy(q + i * V, eng.mtp_logits_device() + i * V, V * sizeof(float));
+            return static_cast<const float*>(q + i * V);
+          };
+          hist.push_back(server::sample_draft(tq, i, vocab_used, sampling, noise(n), hist, head_row));
           return hist.back();
         }
         imm.copy(q + i * V, eng.mtp_logits_device() + i * V, V * sizeof(float));
-        hist.push_back(server::sample_draft(q + i * V, vocab_used, sampling, rng, hist));
+        hist.push_back(server::sample_draft(q + i * V, vocab_used, sampling, noise(n + i), hist));
         return hist.back();
       });
       eng.verify(k);
       pending_pos_ = n;
-      const auto top = read_top(sampling, k + 1);
-      if (top && wq != 0) {
-        a = server::accept_sampled(*top, tq, eng.draft_ids().data(), k, vocab_used, sampling, rng);
-      } else if (top) {
-        a = server::accept_sampled(*top, q, eng.draft_ids().data(), k, vocab_used, V, sampling, rng);
+      if (const auto top = read_top(sampling, k + 1)) {
+        a = server::accept_sampled(*top, eng.draft_ids().data(), k, vocab_used, sampling, noise(n), hist,
+                                   verify_row(p));
       } else {
         imm.copy(p, eng.verify_logits_device(), (k + 1) * V * sizeof(float));
-        a = server::accept_sampled(p, q, eng.draft_ids().data(), k, vocab_used, V, sampling, rng, hist);
+        a = server::accept_sampled(p, eng.draft_ids().data(), k, vocab_used, V, sampling, noise(n), hist);
       }
     }
     return spec_run(n, x, k, a, eng.draft_ids());
@@ -359,7 +388,7 @@ struct EngineAdapter : server::EngineIface {
   std::vector<uint32_t> step_chosen(const server::Sampling& sampling, uint32_t k_req,
                                     const DraftChoice& choose) override {
     if (!sampling.greedy) throw std::logic_error("EngineAdapter::step_chosen: greedy requests only");
-    eng.greedy_head(true);
+    eng.greedy_head(!masked_);
     flush_commit();
     const uint32_t k = std::min({k_req, k_, eng.max_verify_k()});
     if (k == 0) {
@@ -411,8 +440,8 @@ struct EngineAdapter : server::EngineIface {
   //
   // At pos = n with x_n pending: the drafter's draft list (K drafts into cur_token[1..K], greedy at T = 0 or
   // Gumbel at the request's temperature) -> verify(K) -> accept on the host: greedy, the longest prefix the
-  // target's argmax agrees with (output == plain decode); sampled, server::accept_sparse with the drafter's
-  // sparse q (the output is distributed as the target's filtered p). The commit is deferred exactly as MTP's
+  // target's argmax agrees with (output == plain decode); sampled, the target's own draws at the rows
+  // (server::accept_sampled: the ids plain steps draw there, distributed as the target's filtered p). The commit is deferred exactly as MTP's
   // (truncate_to may commit fewer) - and it replays the drafter's projection of the committed rows. A v1 drafter
   // (greedy only) serves a sampled request with plain steps.
   std::vector<uint32_t> step_dflash(const server::Sampling& sampling, uint32_t k_req) {
@@ -442,7 +471,7 @@ struct EngineAdapter : server::EngineIface {
       for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
       a = server::accept_greedy(eng.verify_ids(), drafts.data(), k);
     } else {
-      a = dflash_sampled(sampling, x, k, drafts);
+      a = dflash_sampled(sampling, n, x, k, drafts);
     }
     rt_.checked();
     pending_pos_ = n;
@@ -458,31 +487,18 @@ struct EngineAdapter : server::EngineIface {
                              : server::dflash_q(o.cand_row(j), o.scores_row(j), n, T);
   }
 
-  // The sampled half: one 64-bit draw from the request's RNG keys the drafter's Gumbel walk
-  // (df_select.cl's murmur3 keying), then the acceptance's uniforms and its one correction / bonus draw (RNG order:
-  // seed, uniforms, draw). A fresh key every iteration: no position's Gumbel noise is reused across iterations, so
-  // each d_j is a fresh draw from q_j - what server::accept_sparse's losslessness assumes.
-  server::AcceptResult dflash_sampled(const server::Sampling& sampling, uint32_t x, uint32_t k,
+  // The sampled half: the request's key keys the drafter's Gumbel walk (df_select.cl's murmur3 keying: draft j with
+  // verify row j's noise), then the target's own draws at the rows (server::accept_sampled): the ids a plain step
+  // draws there, whatever the walk drew.
+  server::AcceptResult dflash_sampled(const server::Sampling& sampling, uint32_t n, uint32_t x, uint32_t k,
                                        std::vector<uint32_t>& drafts) {
-    seed_rng(sampling);
-    const uint64_t seed = rng();   // the walk's Gumbel key: fresh every iteration, reproducible from the request's seed
+    seed_key(sampling);
     const float T = server::dflash_temperature(sampling);
     const runtime::dflash::DFlashDraftOut& o =
-        df_->draft_with([&](l0::CmdList& list) { eng.verify(k, &list); }, k, T, seed);
+        df_->draft_with([&](l0::CmdList& list) { eng.verify(k, &list); }, k, T, key_);
     rt_.verified(k + 1);
     for (uint32_t j = 0; j < k; ++j) drafts.push_back(o.id(j));
-    // q_j = softmax(scores_j / T) over row j's 16 candidates - what the walk drew d_j from
-    server::SparseQ q[kMaxIterK];
-    for (uint32_t j = 0; j < k; ++j)
-      q[j] = draft_q(o, j, T);
-    if (const auto top = read_top(sampling, k + 1))
-      return server::accept_sparse(*top, q, drafts.data(), k, vocab_used, sampling, rng);
-    constexpr size_t V = model::Qwen35::kVocab;
-    float* p = spec_logits_->as<float>();
-    imm.copy(p, eng.verify_logits_device(), (k + 1) * V * sizeof(float));
-    std::vector<uint32_t> hist{x};
-    hist.insert(hist.end(), drafts.begin(), drafts.end());
-    return server::accept_sparse(p, q, drafts.data(), k, vocab_used, V, sampling, rng, hist);
+    return accept_rows(sampling, n, x, drafts, k, spec_logits_->as<float>());
   }
 
   // With the stop (set_draft_stop) the round is two submissions: the draft pass on its own (the pending projection in
@@ -496,9 +512,9 @@ struct EngineAdapter : server::EngineIface {
     const uint32_t x = eng.control()->cur_token[0];
     float T = 0.0f;
     uint64_t seed = 0;
-    if (!sampling.greedy) {   // dflash_sampled's RNG order: the walk's key, then the uniforms and the correction draw
-      seed_rng(sampling);
-      seed = rng();
+    if (!sampling.greedy) {   // dflash_sampled's keying
+      seed_key(sampling);
+      seed = key_;
       T = server::dflash_temperature(sampling);
     }
     rt_.begin();
@@ -518,23 +534,10 @@ struct EngineAdapter : server::EngineIface {
     rt_.verified(k + 1);
     pending_pos_ = n;
     server::AcceptResult a{};
-    if (sampling.greedy) {
+    if (sampling.greedy)
       a = server::accept_greedy(eng.verify_ids(), drafts.data(), k);
-    } else {
-      server::SparseQ q[kMaxIterK];
-      for (uint32_t j = 0; j < k; ++j)
-        q[j] = draft_q(o, j, T);
-      if (const auto top = read_top(sampling, k + 1)) {
-        a = server::accept_sparse(*top, q, drafts.data(), k, vocab_used, sampling, rng);
-      } else {
-        constexpr size_t V = model::Qwen35::kVocab;
-        float* pl = spec_logits_->as<float>();
-        imm.copy(pl, eng.verify_logits_device(), (k + 1) * V * sizeof(float));
-        std::vector<uint32_t> hist{x};
-        hist.insert(hist.end(), drafts.begin(), drafts.end());
-        a = server::accept_sparse(pl, q, drafts.data(), k, vocab_used, V, sampling, rng, hist);
-      }
-    }
+    else
+      a = accept_rows(sampling, n, x, drafts, k, spec_logits_->as<float>());
     rt_.checked();
     if (stop)
       for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib_.observe(j, p[j], j < a.accepted);   // to the first rejection
@@ -545,8 +548,8 @@ struct EngineAdapter : server::EngineIface {
   // both by the drafter's own probabilities (the chain: 1 + its picks' cumulative probabilities), both rounds priced on
   // the round costs (the 16-row list and the tree's own work against k + 1 rows, the same draft). Greedy, the accepted
   // path's ids are the target's argmax down the tree; sampled, the tree's nodes are fixed before the target's rows
-  // (the pairwise table's best-first nodes, whatever the walk drew), so the path is the point-mass rule's
-  // (server::accept_point_mass_tree: the output distributed as the plain steps'). The commit (deferred as the chain's)
+  // (the pairwise table's best-first nodes, whatever the walk drew), and the path follows the
+  // target's own draws (server::accept_sampled_tree: the ids the plain steps draw). The commit (deferred as the chain's)
   // moves the path's rows to the chain's places. Empty: the chain.
   std::optional<std::vector<uint32_t>> tree_round(const server::Sampling& sampling,
                                                   const runtime::dflash::DFlashDraftOut& o, uint32_t n, uint32_t x,
@@ -577,12 +580,13 @@ struct EngineAdapter : server::EngineIface {
     } else {
       server::TreeAcceptResult r;
       if (const auto top = read_top(sampling, t.rows)) {
-        r = server::accept_point_mass_tree(*top, t.rows, t.parent, t.id, vocab_used, sampling, rng);
+        r = server::accept_sampled_tree(*top, t.rows, t.parent, t.id, vocab_used, sampling, noise(n), x,
+                                        verify_row(spec_logits_->as<float>()));
       } else {
         constexpr size_t V = model::Qwen35::kVocab;
         float* pl = spec_logits_->as<float>();
         imm.copy(pl, eng.verify_logits_device(), t.rows * V * sizeof(float));
-        r = server::accept_point_mass_tree(pl, t.rows, t.parent, t.id, vocab_used, V, sampling, rng, x);
+        r = server::accept_sampled_tree(pl, t.rows, t.parent, t.id, vocab_used, V, sampling, noise(n), x);
       }
       path = std::move(r.path);
       next = r.next_token;
@@ -610,7 +614,7 @@ struct EngineAdapter : server::EngineIface {
   //
   // At pos = n with x_n pending: propose(x_n) -> d_1..d_k written to cur_token[1..k] (the
   // verify list's inputs; Engine::draft writes the same slots) -> verify(k) -> accept on the
-  // host (greedy: argmax; sampled: the point-mass rule) -> the commit deferred as above.
+  // host (greedy: argmax; sampled: the target's draws) -> the commit deferred as above.
   // **Unvalidated on the card** (written on the Mac): the greedy-lossless check (greedy output == --spec off on the
   // golden set and A4) and the sampled run's reproducibility are card rows.
   uint32_t verify_k() override { return lookup_ ? runtime::Engine::kMaxDraft : 0; }
@@ -634,8 +638,7 @@ struct EngineAdapter : server::EngineIface {
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), d.data(), k);
     } else {
-      seed_rng(sampling);
-      a = point_mass(sampling, x, d, k, spec_logits_->as<float>() + runtime::Engine::kMaxDraft * model::Qwen35::kVocab);
+      a = accept_rows(sampling, n, x, d, k, spec_logits_->as<float>() + runtime::Engine::kMaxDraft * model::Qwen35::kVocab);
     }
     return spec_run(n, x, k, a, d);
   }
@@ -645,7 +648,7 @@ struct EngineAdapter : server::EngineIface {
   // At pos = n with x_n pending: propose(x_n) (server::LookupInDFlash over the server's matcher). Lookup drafts
   // d_1..d_k (k <= --spec-max, the engine's max_verify_k) go into cur_token[1..k] - the drafter's draft list is NOT
   // run - and through the TAP verify list (Engine::verify(k) with a drafter), then the host acceptance (greedy: argmax;
-  // sampled: the point-mass rule, server::accept_point_mass) and the deferred commit, whose Engine::commit replays the
+  // sampled: the target's draws, server::accept_sampled) and the deferred commit, whose Engine::commit replays the
   // drafter's projection of the committed rows exactly as after a DFlash iteration: the ring stays current and the exit
   // to DFlash is warm. No drafts: one DFlash iteration at k (step_dflash). The verify list's GEMM / attention binding
   // is the engine's (the M >= 2 lists are rebound there; nothing here depends on which kernels they bind).
@@ -690,7 +693,7 @@ struct EngineAdapter : server::EngineIface {
   uint32_t lookup_cap(const server::Sampling& sampling) override {
     if (!mtp_lookup() || !eng.wide_built()) return UINT32_MAX;
     const uint32_t mk = eng.max_wide_k();   // 0 (no room for a wide list): lookup_run's own bound, as before
-    return mk == 0 ? UINT32_MAX : sampling.greedy ? mk : std::min(mk, runtime::Engine::kWideK);
+    return mk == 0 ? UINT32_MAX : sampling.greedy && !masked_ ? mk : std::min(mk, runtime::Engine::kWideK);
   }
 
   std::vector<uint32_t> step_drafts_or_confirmed(const server::Sampling& sampling, uint32_t k_mtp,
@@ -769,7 +772,7 @@ struct EngineAdapter : server::EngineIface {
     // them and that Engine::max_wide_k allows at this position (greedy requests: a sampled one reads every row's
     // logits back, and its readback holds 16 rows).
     const bool wide = d.size() > k_ && eng.max_wide_k() > 0;
-    const uint32_t mk = sampling.greedy ? eng.max_wide_k() : runtime::Engine::kWideK;
+    const uint32_t mk = sampling.greedy && !masked_ ? eng.max_wide_k() : runtime::Engine::kWideK;
     const uint32_t kl = d.size() > runtime::Engine::kDeepK32 && mk == runtime::Engine::kDeepK64 ? runtime::Engine::kDeepK64
                         : d.size() > runtime::Engine::kWideK && mk >= runtime::Engine::kDeepK32 ? runtime::Engine::kDeepK32
                                                                                                 : runtime::Engine::kWideK;
@@ -795,8 +798,7 @@ struct EngineAdapter : server::EngineIface {
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), d.data(), k);
     } else {
-      seed_rng(sampling);
-      a = point_mass(sampling, x, d, k, spec_logits_->as<float>());   // p rows 0..k (k + 1 <= 16: the readback's room)
+      a = accept_rows(sampling, n, x, d, k, spec_logits_->as<float>());   // p rows 0..k (k + 1 <= 16: the readback's room)
     }
     return spec_run(n, x, k, a, d, true);
   }
@@ -818,6 +820,7 @@ struct EngineAdapter : server::EngineIface {
     if (pending_lookup_) lk_ids_ -= pending_j_ - m;   // the lookup share counts kept ids only
     pending_ = false;
     pending_lookup_ = false;
+    row_ = verify_row(pending_path_.empty() ? m : pending_path_[m]);
     if (!pending_path_.empty())
       eng.commit_tree({pending_path_.begin(), pending_path_.begin() + m + 1}, m < pending_j_ ? pending_drafts_[m] : pending_next_);
     else
@@ -827,6 +830,7 @@ struct EngineAdapter : server::EngineIface {
 
   void flush_commit(bool defer_projection = false) {
     if (pending_) {
+      row_ = verify_row(pending_path_.empty() ? pending_j_ : pending_path_.back());
       pending_ = false;
       pending_lookup_ = false;
       if (!pending_path_.empty())
@@ -838,21 +842,44 @@ struct EngineAdapter : server::EngineIface {
     if (!defer_projection) eng.flush_projection();
   }
 
+  // EngineIface::redraw_banned: the pending id - a deferred run's next id (its verify row, or the tree path's last), after
+  // truncate_to the cut row's draft, else the last step's or the prompt's (row_) - redrawn from its own logits row with
+  // the mask when banned. From the first call on, the request's verifies run the full head (the candidate pass writes
+  // 2-bit scores) and its lookup runs stay within the rows a sampled request reads, so a greedy request with a ban
+  // keeps the device path and its drafter.
+  bool redraws_banned() override { return true; }
+  void redraw_banned(const server::Sampling& masked) override {
+    masked_ = true;
+    uint32_t& id = pending_ ? pending_next_ : eng.control()->cur_token[0];
+    if (std::ranges::find(*masked.banned, id) == masked.banned->end()) return;
+    const void* row = pending_ ? verify_row(pending_path_.empty() ? pending_j_ : pending_path_.back()) : row_;
+    if (row != nullptr) imm.copy(host_logits.data(), row, model::Qwen35::kVocab * sizeof(float));
+    id = server::draw(server::filter_probs(host_logits.data(), vocab_used, masked), noise(pos() - 1));
+  }
+  const void* verify_row(uint32_t r) const { return eng.verify_logits_device() + size_t(r) * model::Qwen35::kVocab; }
+
   // the round costs the DFlash stop prices at (server::LiveCost: the model's table)
   void set_live_costs(server::LiveCost* live) { live_ = live; }
 
-  void seed_rng(const server::Sampling& sampling) {
-    if (!rng_seeded) {
-      rng.seed(sampling.has_seed ? sampling.seed : std::random_device{}());
-      rng_seeded = true;
+  void seed_key(const server::Sampling& sampling) {
+    if (!key_set) {
+      key_ = server::noise_key(sampling);
+      key_set = true;
     }
   }
+  // the request's noise at a row's position (server::Noise)
+  server::Noise noise(uint32_t pos) const { return {key_, pos}; }
 
   // snapshot calls, forwarded. With MTP a
   // speculative run's commit may still be deferred: a save or a replay commits it first
   // (the request-end snapshot follows a run the server kept whole), a restore discards it
   // as reset() does.
   uint32_t block() override { return runtime::Engine::kBlock; }
+  // the 64-grid where Engine::prefill cuts there (prefill::prefill_grid: l0, or l0-int8 under --deterministic), else
+  // EngineIface's 1
+  uint32_t restore_grid() override {
+    return runtime::prefill::prefill_grid(eng.prefill_backend()) ? runtime::kRestoreGrid : 1;
+  }
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
   uint64_t kv_form() override { return eng.kv_cache() == runtime::KvCache::Int8 ? 1 : 0; }
@@ -866,6 +893,7 @@ struct EngineAdapter : server::EngineIface {
     pending_ = pending_lookup_ = false;
     first_row_ = nullptr;
     first_host_ = false;
+    masked_ = false;
     eng.load_state(host, p);
   }
   // the prompt pass's last logits row (fp32, kVocab) then cur_token[0] - read in the prompt-end hook, where
@@ -882,6 +910,7 @@ struct EngineAdapter : server::EngineIface {
     std::memcpy(host_logits.data(), h, size_t(model::Qwen35::kVocab) * sizeof(float));
     std::memcpy(&eng.control()->cur_token[0], h + size_t(model::Qwen35::kVocab) * sizeof(float), sizeof(uint32_t));
     first_host_ = true;
+    row_ = nullptr;   // host_logits holds it
     gen_start_ = std::chrono::steady_clock::now();
   }
   void save_kv(uint32_t b, uint32_t e, void* host) override {
@@ -891,11 +920,12 @@ struct EngineAdapter : server::EngineIface {
   void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
   void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
   void ingest(const std::vector<uint32_t>& ids) override {
-    rng_seeded = false;
+    key_set = false;
     first_host_ = false;
     flush_commit();
     eng.ingest(ids);
     first_row_ = eng.buffers().logits.ptr();   // the decode replay's row
+    row_ = first_row_;
   }
 
   // The first id after a prefill or ingest: the prompt pass left the argmax of its last row in cur_token[0]. A
@@ -903,12 +933,12 @@ struct EngineAdapter : server::EngineIface {
   // ingest), before pending_id() or the first step reads it - so sampling applies from the first generated id on.
   // after load_head the row is already on the host (`first_host_`).
   void sample_first(const server::Sampling& sampling) {
-    eng.greedy_head(sampling.greedy);   // a greedy request needs only the verify rows' argmax
+    eng.greedy_head(sampling.greedy && !masked_);   // a greedy request needs only the verify rows' argmax
     if (first_host_) {
       first_host_ = false;
       if (!sampling.greedy) {
-        seed_rng(sampling);
-        eng.control()->cur_token[0] = sample(host_logits.data(), vocab_used, sampling, rng);
+        seed_key(sampling);
+        eng.control()->cur_token[0] = sample(host_logits.data(), vocab_used, sampling, noise(eng.pos() - 1));
       }
       return;
     }
@@ -927,30 +957,33 @@ struct EngineAdapter : server::EngineIface {
   // sampled; this call replaces the argmax the device just wrote for the
   // step after this one.
   //
-  // The RNG seeds itself once per REQUEST, lazily, on the request's first sampled
-  // token: from the request's `seed` if it gave one, else from `std::random_device`.
-  // prefill() and ingest() re-arm it - every request begins with one of them
-  // (server::PrefixSession::begin) and nothing calls them mid-generation - so the same
-  // seeded request draws the same ids however long the server has run, and an unseeded
-  // one never continues an earlier request's stream (the test machine's r12.d2, 2026-10-22: a
-  // second identical seeded request differed when the RNG seeded once per process).
+  // The key is taken once per REQUEST, lazily, on the request's first sampled token: the request's `seed` if it gave
+  // one, else a random one (server::noise_key). prefill() and ingest() re-arm it - every request begins with one of
+  // them (server::PrefixSession::begin) and nothing calls them mid-generation - so the same seeded request draws the
+  // same ids however long the server has run, and an unseeded one never reuses an earlier request's key. The row is
+  // the one at eng.pos() - 1 (the prompt's last, or the step's), drawn at that position.
   //
   // Where the request's filter is exact on them (read_top's rule) only the row's best kTopLogits ids and logits are
   // read back (0.5 KB), and the same id is drawn from them.
   void sample_into_control(const server::Sampling& sampling, const void* row, std::span<const uint32_t> tail = {}) {
-    seed_rng(sampling);
-    if (server::top_rows_exact(sampling, runtime::Engine::kTopLogits))
+    seed_key(sampling);
+    const server::Noise n = noise(eng.pos() - 1);
+    if (server::top_rows_usable(sampling, runtime::Engine::kTopLogits))
       if (const uint32_t w = eng.top_logits_width(vocab_used)) {
         top_ids_.resize(w);
         top_logits_.resize(w);
         eng.read_top_logits_at(static_cast<const float*>(row), 1, top_ids_.data(), top_logits_.data());
+        const auto whole = [&](uint32_t) {
+          imm.copy(host_logits.data(), row, model::Qwen35::kVocab * sizeof(float));
+          return static_cast<const float*>(host_logits.data());
+        };
         eng.control()->cur_token[0] = server::draw(
             server::TopRows{top_ids_.data(), top_logits_.data(), w, runtime::Engine::kTopLogits}, 0, vocab_used,
-            sampling, rng);
+            sampling, n, tail, whole);
         return;
       }
     imm.copy(host_logits.data(), row, model::Qwen35::kVocab * sizeof(float));
-    const uint32_t id = sample(host_logits.data(), vocab_used, sampling, rng, tail);
+    const uint32_t id = sample(host_logits.data(), vocab_used, sampling, n, tail);
     eng.control()->cur_token[0] = id;
   }
 
@@ -958,9 +991,12 @@ struct EngineAdapter : server::EngineIface {
   uint32_t vocab_used;
   l0::CmdList imm;
   std::vector<float> host_logits;
-  std::mt19937_64 rng;
-  bool rng_seeded = false;
+  uint64_t key_ = 0;     // the request's noise key (seed_key)
+  bool key_set = false;
   const void* first_row_ = nullptr;   // the last prompt row's logits while the first id is the prompt pass's argmax
+  // with no deferred run, the pending id's logits row on the device (redraw_banned); null: host_logits (load_head)
+  const void* row_ = nullptr;
+  bool masked_ = false;   // the request redraws banned ids (redraw_banned): its verifies run the full head
   bool first_host_ = false;           // that row is in host_logits (load_head)
   uint32_t gen_tokens_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};

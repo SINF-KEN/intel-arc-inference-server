@@ -19,6 +19,9 @@
 //       the same state, greedy and sampled (temperature 0.7, a seed a request): both cards' drafts equal (the engine
 //       holds them), the first draft each request's own, the 7 drafts and the candidates' logits printed (inkling2_pool
 //       _test's D2 bar: the batched attention's key split and its 32-row linears round apart from the 8-row pass).
+//   T8  (with the drafter) the server's flow (cli::SlotsEngineT): request 0's prompt and one lone round, request 1's
+//       prompt ending through the split-last replay (a one-row verify) while request 0's commit is deferred, request
+//       0's next lone rounds its ids alone, then both in row steps with the batched draft (both cards' drafts equal).
 //   T5  a row step the pool cannot cover (one request's run takes the last free page, the next run needs one more):
 //       refused, both cards' pools and tables alike and every card on the request selected before.
 //   T4  a crossing that fails (one card's list left out) with several requests: every step fails until every
@@ -32,11 +35,13 @@
 #include <functional>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "check.h"
+#include "cli/slots_engine.h"
 #include "l0/context.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 
@@ -93,7 +98,7 @@ int main(int argc, char** argv) {
                                                    std::vector<uint32_t>(agentic.end() - 200, agentic.end())};
   l0::Context card0(0);
   l0::Context card1(card0, 1);
-  const uint32_t chunk = Tp::chunk_rows(0);
+  const uint32_t chunk = 2048;   // the tp chunk below 8k prompts (TpEngine::chunk_rows)
   // T1: a request alone
   const auto plain = [](Tp& e, uint32_t next) {
     std::vector<uint32_t> out{next};
@@ -292,6 +297,52 @@ int main(int argc, char** argv) {
       }
     }
     std::puts("T7: the batched draft of four requests on both cards: each request's first draft its own draft's");
+    // T8: the server's flow (cli::SlotsEngineT, greedy, K 3): request 0's prompt and one lone round, its commit
+    // deferred; request 1's prompt to its last id and that id through the split-last replay (a one-row verify); then
+    // request 0's lone rounds - its ids as alone (its deferred commit made before request 1's verify rewrites the step
+    // scratch the commit reads) - and both requests in row steps with the batched draft, both cards' drafts equal
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      e.reset();
+    }
+    {
+      const server::Sampling greedy;
+      std::mt19937_64 rng;
+      const auto rounds_of = [&](cli::SlotsEngineT<Tp>& se, const std::vector<uint32_t>& slots, uint32_t n) {
+        std::vector<std::vector<uint32_t>> out(slots.size());
+        for (uint32_t i = 0; i < n; ++i) {
+          std::vector<server::BatchEngineIface::SpecRow> rows;
+          for (const uint32_t s : slots) rows.push_back({s, &greedy, &rng, 3});
+          const auto runs = se.step_spec(rows);
+          for (size_t r = 0; r < slots.size(); ++r) out[r].insert(out[r].end(), runs[r].begin(), runs[r].end());
+        }
+        return out;
+      };
+      const auto& p0 = prompts[0];
+      const auto& p1 = prompts[1];
+      std::vector<uint32_t> alone0;
+      {
+        cli::SlotsEngineT<Tp> se(e, D::vocab_used, 7, false, false, Tp::kMaxRows, true);
+        se.prefill({{0, p0.data(), uint32_t(p0.size()), true}});
+        alone0 = rounds_of(se, {0}, 4)[0];
+        se.reset(0);
+      }
+      cli::SlotsEngineT<Tp> se(e, D::vocab_used, 7, false, false, Tp::kMaxRows, true);
+      se.prefill({{0, p0.data(), uint32_t(p0.size()), true}});
+      auto got0 = rounds_of(se, {0}, 1)[0];
+      se.prefill({{1, p1.data(), uint32_t(p1.size()) - 1, false}});
+      server::BatchEngineIface::Chunk last{1, p1.data() + p1.size() - 1, 1, true};
+      last.replay = true;
+      se.prefill({last});
+      const auto more = rounds_of(se, {0}, 3)[0];
+      got0.insert(got0.end(), more.begin(), more.end());
+      CHECK(got0 == alone0);
+      const auto both = rounds_of(se, {0, 1}, 8);   // the engine throws where the cards' drafts differ
+      std::printf("T8: request 0's %zu ids in lone rounds around request 1's split-last replay its own alone, then %zu "
+                  "and %zu ids in 8 row steps\n", got0.size(), both[0].size(), both[1].size());
+      se.reset(0);
+      se.reset(1);
+    }
   }
   // R1 / R2: several requests' prompts in one call of two chunks (prefill_runs): one run is prefill(); two requests'
   // last 700 ids and four requests' last 256 together - each request's next ids against its own prefill of the same

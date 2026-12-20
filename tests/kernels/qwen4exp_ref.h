@@ -393,6 +393,14 @@ inline void qsa_fwht(float* x, uint32_t dim = kIdxDim) {   // stages h = 1 .. di
         x[i | h] = a - c;
       }
 }
+// q4_exp_rot.cl's rotation of one 128-value block (an int3 routed expert's input): qsa_fwht's butterfly in fp32, one
+// multiply by 1 / sqrt(128) rounded once (0x1.6a09e6p-4), rne - in place allowed.
+inline void hadamard128(const uint16_t* in, uint16_t* out) {
+  float v[128];
+  for (uint32_t i = 0; i < 128; ++i) v[i] = f32(in[i]);
+  qsa_fwht(v, 128);
+  for (uint32_t i = 0; i < 128; ++i) out[i] = rne(v[i] * 0x1.6a09e6p-4f);
+}
 inline void qsa_i4_pack(const float* in, uint8_t* nib, float* sc, uint32_t dim = kIdxDim) {
   float y[kIdxDimMax];
   std::copy(in, in + dim, y);

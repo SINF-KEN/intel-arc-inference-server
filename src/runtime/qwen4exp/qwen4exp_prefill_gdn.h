@@ -49,6 +49,7 @@ struct GdnChunkBuffers {
   const float* had_sgn = nullptr;
   void* xq = nullptr;
   float* xs = nullptr;
+  bool had_f32 = false;   // the rotation from the head's fp32 product (the _F32 binary; runtime/prefill/fp32_operands.h)
   void *xb = nullptr, *seed = nullptr, *g = nullptr, *beta = nullptr, *A = nullptr, *A2 = nullptr, *w = nullptr,
        *u = nullptr, *o = nullptr;
 };

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "check.h"
+#include "contract_death.h"
 #include "kernels/tp_kernels.h"
 #include "model/model_desc.h"
 #include "runtime/buffer_sizes.h"
@@ -78,13 +79,26 @@ void check_prefill() {
         (C{{0, 2048}, {2048, 2048}, {4096, 960}, {5056, 944}}));
   CHECK(runtime::tp_prefill_chunks(0, 7000, 2048, 2048, 1) ==   // TpEngine's: the stride, then the last block end
         (C{{0, 2048}, {2048, 2048}, {4096, 1024}, {5120, 1024}, {6144, 448}, {6592, 408}}));
-  bool threw = false;
-  try {
-    runtime::tp_prefill_chunks(0, 10, 1000);
-  } catch (const std::invalid_argument&) {
-    threw = true;
+  // `grid` (--deterministic): also the prompt's grid point (the last multiple of 64 at least 8 before its end), the
+  // rows after it a chunk alone
+  {
+    const auto ch = runtime::tp_prefill_chunks(0, 20000, 2048, 2048, 6144, true);
+    std::vector<uint32_t> ends;
+    for (size_t j = 0; j < ch.size(); j += 2) ends.push_back(ch[std::min(j + 1, ch.size() - 1)][0] +
+                                                             ch[std::min(j + 1, ch.size() - 1)][1]);
+    CHECK(ends == (std::vector<uint32_t>{4096, 8192, 12288, 14336, 16384, 18432, 19968, 20000}));
   }
-  CHECK(threw);
+  CHECK(runtime::tp_prefill_chunks(0, 10000, 2048, 2048, 6144, true) ==
+        (C{{0, 1024}, {1024, 1024}, {2048, 1024}, {3072, 1024}, {4096, 1024}, {5120, 1024}, {6144, 1024}, {7168, 1024},
+           {8192, 896}, {9088, 896}, {9984, 16}}));
+  CHECK(runtime::tp_prefill_chunks(0, 6000, 2048, 2048, 6144, true) ==
+        (C{{0, 1024}, {1024, 1024}, {2048, 1024}, {3072, 1024}, {4096, 960}, {5056, 896}, {5952, 48}}));
+  CHECK(runtime::tp_prefill_chunks(4096, 1904, 2048, 2048, 6144, true) == (C{{4096, 960}, {5056, 896}, {5952, 48}}));
+  CHECK(runtime::tp_prefill_chunks(0, 6000, 2048, 2048, 0, true) ==
+        (C{{0, 2048}, {2048, 2048}, {4096, 960}, {5056, 896}, {5952, 48}}));
+  CHECK(runtime::tp_prefill_chunks(0, 7000, 2048, 2048, 1, true) ==   // TpEngine's
+        (C{{0, 2048}, {2048, 2048}, {4096, 1024}, {5120, 1024}, {6144, 448}, {6592, 384}, {6976, 24}}));
+  CHECK(dies([] { runtime::tp_prefill_chunks(0, 10, 1000); }));   // a chunk off the 64-grid
   // The prefill plan: the one-card scratch term at the card's shapes plus the TP buffers (one 2048-row residual,
   // two own halves in fp32 and their bf16 copies, four bf16 landing slots: 2048 x 5120 x 22 B), and auto gives a
   // shorter context with it.

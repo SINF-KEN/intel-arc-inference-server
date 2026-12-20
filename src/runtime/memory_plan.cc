@@ -8,6 +8,7 @@
 #include <vector>
 #include "loader/mtp_layout.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/prefill/fp32_operands.h"
 
 namespace runtime {
 
@@ -56,13 +57,15 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
     // the a||b B slabs, made by Engine::prepare_prefill (both backends).
     p.prefill_lazy += route_slab_bytes(desc, 0, desc.layers);
     if (kv == KvCache::Int8) p.prefill_lazy += s.kv8_raw;
+    p.prefill_lazy += s.pf_split;   // the split flash's partials, made by Engine::prepare_prefill (both KV forms)
     p.prefill_scratch = s.eager() + p.prefill_lazy;
     // without the MTP head, a prompt pass's ending runs keep their normed head rows (Engine::prefill_runs)
     p.prefill_scratch += engine_prefill_sizes(desc, path.chunk_cap, mtp, 0).head_rows;
     // Engine::prepare_prefill: Int8State for the MLP intermediate (down's K), then every
     // h8 linear's rotated column scales, all before the first chunk.
     if (path.backend == PrefillBackend::L0Int8)
-      p.int8 = int8_scratch_sizes(prefill_int8_max_k(desc), path.chunk_cap).total() + int8_scale_bytes(desc);
+      p.int8 = int8_scratch_sizes(prefill_int8_max_k(desc), path.chunk_cap).total() + int8_scale_bytes(desc) +
+               prefill::int8_f32_rows_bytes(prefill_int8_max_k(desc), path.chunk_cap);   // down's fp32 SwiGLU rows
   }
   // the deferred GDN rows (with either proposer: a drafter's too) and
   // the deep lists' chain scratch - Engine's own (EngineSizes), as the engine allocates them.
@@ -129,6 +132,17 @@ uint32_t prefill_chunk_cap_that_fits(const model::ModelDesc& desc, bool mtp, siz
   } catch (const std::invalid_argument&) {
     return PrefillScratchDims::kCDefault;   // a model that refuses 4096-row chunks
   }
+  // The int8 pass requantises its weights once a chunk: 16384-row chunks run Qwen3.8 one card 32k 2,631 -> 2,731 t/s
+  // (8192 rows 2,704) and 64k 2,131 -> 2,206 (2,188) at --max-len 131072, ids equal, with 4 GB left for the resident
+  // slabs. A wider chunk is taken while that much stays free; the bf16 pass has no requant and keeps 4096.
+  if (path.backend == PrefillBackend::L0Int8)
+    for (const uint32_t cap : {PrefillScratchDims::kCHuge, PrefillScratchDims::kCLong}) {
+      wide.chunk_cap = cap;
+      if (plan(desc, max_len, mtp, model_bytes, wide, kv, drafter).total() + reserve_bytes + kWideSlabRoom <=
+          device_bytes)
+        return cap;
+    }
+  wide.chunk_cap = PrefillScratchDims::kCMax;
   return plan(desc, max_len, mtp, model_bytes, wide, kv, drafter).total() + reserve_bytes <= device_bytes
              ? PrefillScratchDims::kCMax
              : PrefillScratchDims::kCDefault;
@@ -152,11 +166,13 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
   p.decode_state -=
       DecodeScratchDims::sizes(positions, desc, DecodeScratchDims::rows(desc, mtp, kv, 1)).total() -
       DecodeScratchDims::sizes(positions, desc, DecodeScratchDims::rows(desc, mtp || drafter.on(), kv, seqs)).total();
-  // Int8 prefill's widening scratch holds one sequence's rows (one prefills at a time, slot-relative), so the
-  // engine sizes it at the longest slot (PrefillScratch::kv8_len), not at the sum plan() counted.
-  if (path.prefill && kv == KvCache::Int8) {
-    const size_t extra = PrefillScratchDims::sizes(p.max_len, desc, path.chunk_cap).kv8_raw -
-                         PrefillScratchDims::sizes(longest, desc, path.chunk_cap).kv8_raw;
+  // Int8 prefill's widening scratch and the split flash's partials hold one sequence's rows (one prefills at a time,
+  // slot-relative), so the engine sizes them at the longest slot (PrefillScratch::kv8_len), not at the sum plan()
+  // counted.
+  if (path.prefill) {
+    const PrefillScratchSizes all = PrefillScratchDims::sizes(p.max_len, desc, path.chunk_cap),
+                              one = PrefillScratchDims::sizes(longest, desc, path.chunk_cap);
+    const size_t extra = (kv == KvCache::Int8 ? all.kv8_raw - one.kv8_raw : 0) + all.pf_split - one.pf_split;
     p.prefill_lazy -= extra;
     p.prefill_scratch -= extra;
   }
@@ -191,12 +207,6 @@ uint32_t pool_table_pages(const PoolShape& s) { return s.seqs * kv_pages(s.cap);
 
 MemoryPlan plan_pool(const model::ModelDesc& desc, const PoolShape& s, bool mtp, size_t model_bytes,
                      const PrefillPath& path, KvCache kv, const DrafterPlan& drafter) {
-  if (s.seqs < 2 || s.seqs > SlotDims::kMaxSeqs)
-    throw std::invalid_argument("runtime::plan_pool: " + std::to_string(s.seqs) + " sequences (2.." +
-                                std::to_string(SlotDims::kMaxSeqs) + ")");
-  if (s.cap == 0 || s.cap % kMaxLenQuantum != 0 || uint64_t(s.cap) > s.positions())
-    throw std::invalid_argument("runtime::plan_pool: a request's cap " + std::to_string(s.cap) + " in a pool of " +
-                                std::to_string(s.positions()) + " positions");
   const std::vector<uint32_t> reach(s.seqs, s.cap);   // every sequence may grow to the cap
   MemoryPlan p = plan_sequences(desc, static_cast<uint32_t>(s.positions()), s.cap, s.cap, reach, pool_table_pages(s),
                                 mtp, model_bytes, path, kv, drafter);

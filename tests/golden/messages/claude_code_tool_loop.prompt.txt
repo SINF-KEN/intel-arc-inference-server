@@ -1,0 +1,79 @@
+max_tokens=32000 stream=true thinking=true budget=31999 omitted=false greedy=false temperature=1 top_k=20 stop=[] tools=2 dropped_thinking=0
+---
+<|im_start|>system
+Reasoning effort is set to high.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "Read", "description": "Reads a file from the local filesystem. The file_path parameter must be an absolute path.", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "description": "The absolute path to the file to read"}, "offset": {"type": "number", "description": "The line number to start reading from"}, "limit": {"type": "number", "description": "The number of lines to read"}}, "required": ["file_path"], "additionalProperties": false, "$schema": "http://json-schema.org/draft-07/schema#"}}}
+{"type": "function", "function": {"name": "Bash", "description": "Executes a given bash command and returns its output.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command to execute"}, "timeout": {"type": "number", "description": "Optional timeout in milliseconds (max 600000)"}, "description": {"type": "string", "description": "Clear, concise description of what this command does in 5-10 words"}}, "required": ["command"], "additionalProperties": false, "$schema": "http://json-schema.org/draft-07/schema#"}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>system
+You are Claude Code, Anthropic's official CLI for Claude.
+
+You are an interactive CLI tool that helps users with software engineering tasks.
+
+<env>
+Working directory: /workspace/project
+Platform: linux
+</env><|im_end|>
+<|im_start|>user
+<system-reminder>
+As you answer the user's questions, you can use the following context:
+# claudeMd
+Use two-space indents.
+</system-reminder>
+
+Why does the build fail? Check main.cc and the CMake file.<|im_end|>
+<|im_start|>assistant
+<think><<ids 9001 9002 9003 9004 198>></think>I'll read both files.<tool_call>
+<function=Read>
+<parameter=file_path>
+/workspace/project/main.cc
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=Read>
+<parameter=file_path>
+/workspace/project/CMakeLists.txt
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+     1	int main() { return f(); }
+
+<|im_end|>
+<|im_start|>tool
+Error: <tool_use_error>File does not exist.</tool_use_error>
+<|im_end|>
+<|im_start|>assistant
+<think>f is not declared, and the CMake file is missing. Let me look for it.</think><tool_call>
+<function=Bash>
+<parameter=command>
+ls
+</parameter>
+<parameter=description>
+List files in the project
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+build.sh
+main.cc
+
+<|im_end|>
+<|im_start|>assistant
+<think>

@@ -60,8 +60,32 @@ void reasoning_budget_fields() {
   }
 }
 
+// The `thinking` object of other OpenAI-shaped APIs: "disabled" turns thinking off, "enabled" on, budget_tokens is
+// the budget; chat_template_kwargs.enable_thinking and the budget fields above win over it.
+void thinking_object() {
+  const auto parse = [](nlohmann::json thinking, nlohmann::json extra = nlohmann::json::object()) {
+    nlohmann::json b = chat_request();
+    b["thinking"] = std::move(thinking);
+    b.update(extra);
+    return server::parse_request(b.dump(), true);
+  };
+  CHECK(!parse({{"type", "disabled"}}).enable_thinking);
+  CHECK(parse({{"type", "enabled"}}).enable_thinking);
+  CHECK(!parse({{"type", "enabled"}}).reasoning_budget.has_value());
+  const server::Request r = parse({{"type", "enabled"}, {"budget_tokens", 64}});
+  CHECK(r.enable_thinking);
+  CHECK_EQ(*r.reasoning_budget, int64_t(64));
+  CHECK(parse({{"type", "disabled"}}, {{"chat_template_kwargs", {{"enable_thinking", true}}}}).enable_thinking);
+  CHECK_EQ(*parse({{"type", "enabled"}, {"budget_tokens", 64}}, {{"thinking_token_budget", 9}}).reasoning_budget,
+           int64_t(9));
+  nlohmann::json b = chat_request();
+  b["thinking"] = {{"type", "enabled"}, {"budget_tokens", -1}};
+  CHECK(rejects(b.dump(), true));
+}
+
 int main() {
   reasoning_budget_fields();
+  thinking_object();
   nlohmann::json body = chat_request();
   body["max_tokens"] = 5;
   body["stop"] = nlohmann::json::array({"\n"});
@@ -90,14 +114,42 @@ int main() {
   CHECK_EQ(r.sampling.top_k, 40U);
   CHECK_NEAR(r.sampling.top_p, 0.95, 1e-6);
 
-  // a text-bearing part of another type (input_text) is still a text part; only media parts are refused.
+  // a text-bearing part of another type (input_text) is still a text part; video and audio parts are refused.
   {
     nlohmann::json parts = chat_request();
     parts["messages"][0]["content"] = nlohmann::json::array({{{"type", "input_text"}, {"text", "hi"}}, {{"text", "x"}}});
     CHECK(!rejects(parts.dump(), true));
-    for (const char* media : {"image_url", "image", "input_image", "video", "video_url", "input_audio", "audio"}) {
+    for (const char* media : {"video", "video_url", "input_audio", "audio"}) {
       parts["messages"][0]["content"] = nlohmann::json::array({{{"type", media}, {media, {{"url", "x"}}}}});
       CHECK(rejects(parts.dump(), true));
+    }
+  }
+  // an image part in each of its clients' forms comes out as {"type": "image_url", "image_url": {"url": ...}}, between
+  // the text parts as sent; one without a string URL is refused
+  {
+    const nlohmann::json forms = nlohmann::json::array(
+        {{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}, {"detail", "auto"}}}},
+         {{"type", "image_url"}, {"image_url", "data:image/png;base64,AA=="}},
+         {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}},
+         {{"type", "image"}, {"image", "data:image/png;base64,AA=="}},
+         {{"type", "image"}, {"url", "data:image/png;base64,AA=="}},
+         {{"type", "image"}, {"base64", "data:image/png;base64,AA=="}}});
+    for (const nlohmann::json& form : forms) {
+      nlohmann::json body = chat_request();
+      body["messages"][0]["content"] = nlohmann::json::array({{{"type", "text"}, {"text", "a"}}, form,
+                                                              {{"type", "text"}, {"text", "b"}}});
+      const server::Request r = server::parse_request(body.dump(), true);
+      const nlohmann::ordered_json& c = r.messages[0].at("content");
+      CHECK_EQ(c.size(), size_t(3));
+      CHECK_EQ(c[1].dump(), std::string(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}})"));
+      CHECK_EQ(c[2].at("text").get<std::string>(), std::string("b"));
+    }
+    for (const nlohmann::json& bad : {nlohmann::json{{"type", "image_url"}}, nlohmann::json{{"type", "image"}},
+                                      nlohmann::json{{"type", "image_url"}, {"image_url", {{"url", 5}}}},
+                                      nlohmann::json{{"type", "input_image"}, {"image_url", {{"detail", "low"}}}}}) {
+      nlohmann::json body = chat_request();
+      body["messages"][0]["content"] = nlohmann::json::array({bad});
+      CHECK(rejects(body.dump(), true));
     }
   }
 
@@ -222,6 +274,10 @@ int main() {
   CHECK_EQ(error.at("error").at("type"), std::string("invalid_request_error"));
   CHECK(error.at("error").at("param").is_null());
   CHECK(error.at("error").at("code").is_null());
+  // a message that is not valid UTF-8 (a quote that ends inside a character) still makes a body, the bad byte replaced
+  const nlohmann::json bad_utf8 =
+      nlohmann::json::parse(server::error_body("got \"data:\xc3\"", "invalid_request_error"));
+  CHECK_EQ(bad_utf8.at("error").at("message"), std::string("got \"data:\xef\xbf\xbd\""));
 
   // Every refusal's text, odd values that are accepted, and every body's bytes - pinned before the request, the response
   // and the stream chunks moved to structs mapped by reflection (server/json_struct.h).
@@ -241,10 +297,13 @@ int main() {
            {R"({"messages":[{"content":"x"}]})", true, "message role must be a string"},
            {R"({"messages":[{"role":"user"}]})", true, "content must be a string"},
            {R"({"messages":[{"role":"user","content":5}]})", true, "content must be a string"},
-           {R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})", true, "content parts must be text parts"},
+           {R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})", true,
+            "content parts must be text or image parts"},
            {R"({"messages":[{"role":"user","content":[{"type":"image_url","text":"x"}]}]})", true,
-            "content part of type 'image_url' is refused: this server serves text only - the vision encoder (images, "
-            "video) and any audio encoder are not loaded"},
+            "content part of type 'image_url' holds no image_url"},
+           {R"({"messages":[{"role":"user","content":[{"type":"video_url","text":"x"}]}]})", true,
+            "content part of type 'video_url' is refused: this server takes text and images - no video or audio "
+            "encoder is loaded"},
            {R"({"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"[1]"}}]}]})",
             true, "tool call arguments must be a JSON object (or a JSON string holding one): the call 'f' (id 'c1')"},
            {R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":[]})", true,
@@ -400,6 +459,65 @@ int main() {
       CHECK(threw);
     }
   }
+  {
+    // The layers, field by field: generation_config.json -> the built-in loop default (sampled requests) ->
+    // --override-generation-config -> the request. The server's presence / frequency penalties exempt tool calls; a
+    // request's own does not.
+    using json = nlohmann::json;
+    server::Sampling sampled;
+    sampled.greedy = false;
+    const auto loop = [&](const std::string& body, const server::Sampling& defaults, bool override_presence) {
+      return server::with_loop_default(server::parse_request(body, false, defaults), 1.5f, override_presence);
+    };
+    const server::Sampling got = loop(R"({"prompt":"p"})", sampled, false);
+    CHECK(got.presence_penalty == 1.5f && got.presence_exempt && !got.frequency_exempt && !got.greedy);
+    // the request's presence_penalty, an explicit 0 too, replaces it and is its own (not exempt); null is absent
+    for (const char* own : {R"({"prompt":"p","presence_penalty":0})", R"({"prompt":"p","presence_penalty":0.25})"}) {
+      const server::Sampling r = loop(own, sampled, false);
+      CHECK(r.presence_penalty != 1.5f && !r.presence_exempt);
+    }
+    CHECK(loop(R"({"prompt":"p","presence_penalty":null})", sampled, false).presence_penalty == 1.5f);
+    // a repetition or frequency penalty does not cancel it; the request's frequency penalty is its own
+    const server::Sampling freq = loop(R"({"prompt":"p","frequency_penalty":0.5,"repetition_penalty":1.1})", sampled,
+                                       false);
+    CHECK(freq.presence_penalty == 1.5f && freq.presence_exempt && freq.frequency_penalty == 0.5f &&
+          !freq.frequency_exempt);
+    // greedy: no loop default (the request's temperature 0, or a model whose file does not sample)
+    CHECK(!loop(R"({"prompt":"p","temperature":0})", sampled, false).penalised());
+    CHECK(!loop(R"({"prompt":"p"})", server::Sampling{}, false).penalised());
+    CHECK(loop(R"({"prompt":"p","temperature":0.6})", server::Sampling{}, false).presence_penalty == 1.5f);
+    // the override's presence_penalty replaces it (0: off); its penalties are the server's, exempt
+    const server::Sampling over = server::override_generation(
+        sampled, json::parse(R"({"presence_penalty":0.8,"frequency_penalty":0.2})"));
+    const server::Sampling o = loop(R"({"prompt":"p"})", over, true);
+    CHECK(o.presence_penalty == 0.8f && o.presence_exempt && o.frequency_penalty == 0.2f && o.frequency_exempt);
+    const server::Sampling o_own = loop(R"({"prompt":"p","presence_penalty":1,"frequency_penalty":0})", over, true);
+    CHECK(o_own.presence_penalty == 1.0f && !o_own.presence_exempt && !o_own.frequency_exempt && o_own.penalised());
+    const server::Sampling off = loop(R"({"prompt":"p"})",
+                                      server::override_generation(sampled, json::parse(R"({"presence_penalty":0})")), true);
+    CHECK(off.presence_penalty == 0.0f && !off.presence_exempt && !off.penalised());
+    // an override without presence_penalty leaves the loop default
+    const server::Sampling kept = loop(R"({"prompt":"p"})",
+                                       server::override_generation(sampled, json::parse(R"({"repetition_penalty":1.1})")),
+                                       false);
+    CHECK(kept.presence_penalty == 1.5f && kept.repetition_penalty == 1.1f);
+    // the model cards' values: Qwen formats 1.5 with thinking off, 0 with it on; Kolibri-1 and Inkling 0.5
+    CHECK(server::default_presence_penalty(server::ChatFormat{}, false) == 1.5f);
+    CHECK(server::default_presence_penalty(server::ChatFormat{}, true) == 0.0f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::qwen4(), false) == 1.5f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::qwen4(), true) == 0.0f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::kolibri(), true) == 0.5f);
+    CHECK(server::default_presence_penalty(server::ChatFormat::inkling(), false) == 0.5f);
+    // the startup line: the value and its source
+    const std::string card = server::loop_default_line(server::ChatFormat{}, false, 0.0f);
+    CHECK(card.find("1.50 with thinking off, 0.00 with it on") != std::string::npos &&
+          card.find("the model card's") != std::string::npos);
+    CHECK(server::loop_default_line(server::ChatFormat::kolibri(), false, 0.0f).find("presence penalty 0.50 (built in")
+          != std::string::npos);
+    CHECK(server::loop_default_line(server::ChatFormat{}, true, 0.8f).find("0.80 (--override-generation-config)") !=
+          std::string::npos);
+    CHECK(server::loop_default_line(server::ChatFormat{}, true, 0.0f).find("off") != std::string::npos);
+  }
 
   // The bytes of every body and chunk (keys sorted: nlohmann::json's object order).
   {
@@ -539,16 +657,17 @@ int main() {
              std::string(R"({"enable_thinking":false,"reasoning_effort":"none"})"));
     CHECK_EQ(server::request_template_kwargs(ink, {{"enable_thinking", false}}, "high").dump(),
              std::string(R"({"enable_thinking":false,"reasoning_effort":"high"})"));
-    // Its image and audio parts are refused before the template (no encoder is loaded), by the shared media rule.
-    for (const char* type : {"image_url", "input_audio"}) {
+    // Its audio parts are refused before the template (no encoder is loaded), by the shared media rule; its image
+    // parts reach the server, which encodes them with its vision tower or refuses them without one
+    // (images_server_test).
+    {
       bool refused = false;
       try {
-        (void)server::parse_request(std::string(R"({"messages":[{"role":"user","content":[{"type":")") + type +
-                                        R"(","text":"x"}]}],"reasoning_effort":"low"})",
-                                    true);
+        (void)server::parse_request(
+            R"({"messages":[{"role":"user","content":[{"type":"input_audio","text":"x"}]}],"reasoning_effort":"low"})",
+            true);
       } catch (const server::BadRequest& e) {
-        refused = std::string(e.what()).find(std::string("content part of type '") + type + "' is refused") !=
-                  std::string::npos;
+        refused = std::string(e.what()).find("content part of type 'input_audio' is refused") != std::string::npos;
       }
       CHECK(refused);
     }

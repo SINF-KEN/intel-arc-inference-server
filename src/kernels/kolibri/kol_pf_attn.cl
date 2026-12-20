@@ -39,8 +39,14 @@
 // {first, end} - both ways, nothing causal. A state row's walk takes every key tile; a question row block takes the
 // state's tiles, then the tiles from its first row's question start to its last row's question end. Epilogue:
 // rne(rne(O / l) x g), g the row's head gate (kol_prep.cl LFM3's gate_out [C][Q_HEADS], a bf16 value).
+// LFM2 (with LFM3 and QLANE: d1-Omni-2B's audio encoder, an LFM2; undefined on every other command line): the sliding
+// layers' walk over one clip's rows at head_dim HD = 96 (6 dim atoms, scale 96^-0.5), causal in its window, with no
+// gate: the epilogue is rne(O / l), and the kernel takes neither the `set` mask's arguments nor a gate.
 #ifndef LFM3
 #define LFM3 0
+#endif
+#ifndef LFM2
+#define LFM2 0
 #endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -92,8 +98,31 @@
 #if QLANE && (!LFM3 || RPW != 16)
 #error "kol_pf_attn QLANE: LFM3's layers, RPW 16 (a sub-group's rows)"
 #endif
+#if LFM2 && !(QLANE && SLIDING)
+#error "kol_pf_attn LFM2: the sliding window on the query-in-the-lane walk (LFM3, QLANE, WINDOW)"
+#endif
+#ifndef HD
+#define HD 128
+#endif
+#if LFM2 ? HD != 96 : HD != 128
+#error "kol_pf_attn: head_dim 128 (LFM2: 96)"
+#endif
 #if KV8 && (SLIDING || !INK_PREFILL)
 #error "kol_pf_attn KV8: Inkling's full layers (INK_PREFILL, WINDOW 0, the default path)"
+#endif
+// OUT_F32 1 (Inkling's prompt forms, the int8 prompt pass's operands from fp32): `out` is fp32 [C][Q_HEADS x 128], the
+// gated output w / (1 + exp(-gate)) stored without its bf16 rounding (each value rounds to the bf16 form's word) -
+// ink_int8.cl's ink_quant_rot QUANT_F32 reads the rows (a rotation block is two q heads, more than a work-group
+// holds of a row).
+#ifndef OUT_F32
+#define OUT_F32 0
+#endif
+#if OUT_F32
+#define OUT_T float
+#define OUT_GATED(v) (v)
+#else
+#define OUT_T ushort
+#define OUT_GATED(v) rne_bf16(v)
 #endif
 #ifndef PAIR
 #define PAIR 0
@@ -151,7 +180,7 @@
 #if PV_ONE && !PAIR && !QLANE
 #error "kol_pf_attn PV_ONE: the PAIR and QLANE forms"
 #endif
-// SPLIT=1: the split-K form for short chunks deep in the cache, on the full layers' PAIR form.
+// SPLIT=1: the split-K form of the full layers' PAIR form, built only as VERIFY (below).
 // Grid (ceil(C / 16), KV_HEADS, (GQA / HPW) x n): work-group span i walks keys [i span, i span + span) only, the
 // last span to its rows' causal end, so every span but the last holds keys below pos, which every row sees. Each
 // span starts from no key (m -INF, l 0, no sink) and writes its unnormalised O, m and l to `part` [n][C][Q_HEADS]
@@ -159,6 +188,9 @@
 // reduce rule), un-rotates (KV8) and gates. Not bitwise the unsplit walk: the f32 judge.
 #ifndef SPLIT
 #define SPLIT 0
+#endif
+#if OUT_F32 && (!INK_PREFILL || SPLIT)
+#error "kol_pf_attn OUT_F32: Inkling's prompt forms (INK_PREFILL; not the verify forms' spans)"
 #endif
 #if SPLIT && (!PAIR || (SLIDING && !defined(BATCH_ROWS)) || EXP2)
 #error "kol_pf_attn SPLIT: the full layers' PAIR form (a row step's: the window visits too), natural exp"
@@ -172,6 +204,9 @@
 #endif
 #if VERIFY && (!SPLIT || !defined(CTRL_POS) || !defined(CTRL_NACT))
 #error "kol_pf_attn VERIFY: the SPLIT form, with CTRL_POS and CTRL_NACT"
+#endif
+#if SPLIT && !VERIFY
+#error "kol_pf_attn SPLIT: the VERIFY form only"
 #endif
 // KV_PAGED (Inkling's full visits, the bound PAIR forms; the KV page in positions, runtime::kKvPage; undefined on every
 // other command line): Kc / Vc (and KV8's Ks / Vs) are the visit's whole page pool and `pages` (the last argument) the
@@ -227,11 +262,14 @@
 #define Q_BF(x) rne_bf16(x)
 #endif
 #define SG 16
-#define HD 128
-#define NDA (HD / 16)                  /* 8 dim-atoms of O */
+#define NDA (HD / 16)                  /* 8 dim-atoms of O (LFM2: 6) */
 #define NKA (KT / 16)                  /* key atoms of S per tile */
 #define SGS (HPW * RPW / 8)            /* sub-groups per work-group */
+#if LFM2
+#define SSCALE 0.10206207261596575f    /* 1 / sqrt(96), as fp32 */
+#else
 #define SSCALE 0.08838834764831845f    /* 1 / sqrt(128), as fp32 (the reference's d ** -0.5) */
+#endif
 #if EXP2
 #define SCORE_SCALE (SSCALE * M_LOG2E_F)   /* scores in the log2 domain */
 #define LOG2_DOMAIN M_LOG2E_F              /* the PAIR form's relative bias and sinks there too */
@@ -293,7 +331,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if KV8
                                 __global const ushort* restrict Ks, __global const ushort* restrict Vs,
 #endif
-                                __global ushort* restrict out,
+                                __global OUT_T* restrict out,
 #if VERIFY
                                 __global const uint* restrict ctrl,
 #else
@@ -306,8 +344,6 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #ifdef BATCH_ROWS
                                 , __global const uint* restrict rows, uint ring_stride
 #endif
-#elif SPLIT
-                                , uint span, __global float* restrict part
 #endif
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
@@ -593,7 +629,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
         const uint row = rr + r;
         if (row >= C) break;
         const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * (4u * k + dd) + l;
-        out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+        out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
       }
     }
   }
@@ -612,7 +648,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
         const uint row = rr + r;
         if (row >= C) break;
         const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * (4u * k + dd) + l;
-        out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+        out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
       }
     }
   }
@@ -641,8 +677,11 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 __attribute__((reqd_work_group_size(SG * HPW, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const ushort* restrict Kc,
-                                __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C,
-                                uint S, __global const uint* restrict qspan, __global const float* restrict gate) {
+                                __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C
+#if !LFM2
+                                , uint S, __global const uint* restrict qspan, __global const float* restrict gate
+#endif
+                                ) {
   // sub-group s's Q^T from s NDA 128 words: dim atom kk's word i of lane l at kk 128 + 16 i + l
   __local uint qt[HPW * NDA * 8 * SG];
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
@@ -770,7 +809,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
       }
   }
   if (row < C) {
+#if !LFM2
     const float g = gate[(size_t)row * Q_HEADS + h];
+#endif
     __global ushort* op = out + ((size_t)row * Q_HEADS + h) * HD;
 #pragma unroll
     for (uint d = 0; d < 2 * NDA; ++d) {
@@ -778,7 +819,11 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
       vstore8(o[d] / lsum, 0, wv);
       ushort u[8];
 #pragma unroll
+#if LFM2
+      for (uint r = 0; r < 8u; ++r) u[r] = rne_bf16(wv[r]);
+#else
       for (uint r = 0; r < 8u; ++r) u[r] = rne_bf16(bf16f(rne_bf16(wv[r])) * g);
+#endif
       vstore8(vload8(0, u), 0, op + 8u * d);
     }
   }
@@ -791,7 +836,7 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 #if KV8
                                 __global const ushort* restrict Ks, __global const ushort* restrict Vs,
 #endif
-                                __global ushort* restrict out, uint pos,
+                                __global OUT_T* restrict out, uint pos,
 #if INK_PREFILL
                                 uint C, __global const float* restrict relative,
                                 __global const float* restrict table, __global const float* restrict sinks,
@@ -1170,7 +1215,7 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
       const uint row = r0 + r;
       if (row >= C) break;
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
-      out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+      out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
     }
   }
 #else
@@ -1185,7 +1230,7 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
       if (row >= C) break;
 #if INK_PREFILL
       const size_t i = ((size_t)row * Q_HEADS + h) * HD + 16u * dd + l;
-      out[i] = rne_bf16(wv[r] / (1.f + exp(-gate[i])));
+      out[i] = OUT_GATED(wv[r] / (1.f + exp(-gate[i])));
 #elif LFM3
       out[((size_t)row * Q_HEADS + h) * HD + 16u * dd + l] =
           rne_bf16(bf16f(rne_bf16(wv[r])) * gate[(size_t)row * Q_HEADS + h]);
@@ -1204,17 +1249,11 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const K
 // no key (m -INF) skipped; rne(O / l) gated (KV8: un-rotated first).
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void kol_pf_flash_merge(__global const float* restrict part, __global ushort* restrict out,
-#if VERIFY
-                                 __global const uint* restrict ctrl,
-#else
-                                 uint C,
-#endif
-                                 uint spans, __global const float* restrict sinks, __global const float* restrict gate) {
+                                 __global const uint* restrict ctrl, uint spans, __global const float* restrict sinks,
+                                 __global const float* restrict gate) {
   const uint h = get_group_id(0), row = get_group_id(1), d = get_local_id(0);
-#if VERIFY
   const uint C = min(ctrl[CTRL_NACT], 16u);
   if (row >= C) return;
-#endif
   float mx = sinks[(size_t)row * 64 + h], sm = 1.0f, acc = 0.0f;
   for (uint sp = 0; sp < spans; ++sp) {
     const __global float* p = part + (((size_t)sp * C + row) * Q_HEADS + h) * (HD + 2);

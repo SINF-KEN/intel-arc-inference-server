@@ -3,7 +3,6 @@
 // instantiated, only `sample()` from serve_adapters.h.
 #include <algorithm>
 #include <cstdint>
-#include <random>
 #include <vector>
 
 #include "check.h"
@@ -38,10 +37,9 @@ int main() {
     s.top_k = kVocab;  // no cap for this case
     s.top_p = 1.0f;
 
-    std::mt19937_64 rng(12345);
     int hits = 0;
-    for (int i = 0; i < 1000; ++i) {
-      if (sample(logits.data(), kVocab, s, rng) == dominant) ++hits;
+    for (uint32_t i = 0; i < 1000; ++i) {
+      if (sample(logits.data(), kVocab, s, {12345, i}) == dominant) ++hits;
     }
     CHECK_EQ(hits, 1000);
   }
@@ -59,9 +57,8 @@ int main() {
     s.temperature = 1.0f;
     s.top_p = 0.95f;
 
-    std::mt19937_64 rng(777);
-    for (int i = 0; i < 200; ++i) {
-      CHECK_EQ(sample(logits.data(), kVocab, s, rng), argmax);
+    for (uint32_t i = 0; i < 200; ++i) {
+      CHECK_EQ(sample(logits.data(), kVocab, s, {777, i}), argmax);
     }
   }
 
@@ -83,16 +80,14 @@ int main() {
     s.temperature = 1.0f;
     s.top_p = 0.5f;
 
-    std::mt19937_64 rng(99);
-    for (int i = 0; i < 200; ++i) {
-      const uint32_t id = sample(logits.data(), kVocab, s, rng);
+    for (uint32_t i = 0; i < 200; ++i) {
+      const uint32_t id = sample(logits.data(), kVocab, s, {99, i});
       CHECK(id < kVocab / 2);
     }
   }
 
-  // 4. Seeded -> reproducible: two independently seeded RNGs with the same
-  //    seed, run over the same row and Sampling, draw the identical
-  //    sequence.
+  // 4. Seeded -> reproducible: the same key draws the same id at every
+  //    position, another key another sequence.
   {
     constexpr uint32_t kVocab = 30;
     std::vector<float> logits(kVocab);
@@ -106,13 +101,16 @@ int main() {
     s.has_seed = true;
     s.seed = 424242;
 
-    std::mt19937_64 rng_a(s.seed);
-    std::mt19937_64 rng_b(s.seed);
-    for (int i = 0; i < 50; ++i) {
-      const uint32_t a = sample(logits.data(), kVocab, s, rng_a);
-      const uint32_t b = sample(logits.data(), kVocab, s, rng_b);
-      CHECK_EQ(a, b);
+    const uint64_t key = server::noise_key(s);
+    CHECK_EQ(key, s.seed);
+    std::vector<uint32_t> a, b, c;
+    for (uint32_t i = 0; i < 50; ++i) {
+      a.push_back(sample(logits.data(), kVocab, s, {key, i}));
+      b.push_back(sample(logits.data(), kVocab, s, {key, i}));
+      c.push_back(sample(logits.data(), kVocab, s, {key + 1, i}));
     }
+    CHECK(a == b);
+    CHECK(a != c);
   }
 
   std::printf("sampling_test: 4/4 cases passed\n");

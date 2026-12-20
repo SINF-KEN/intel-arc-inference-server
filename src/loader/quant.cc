@@ -527,10 +527,17 @@ QuantScan assert_quant_invariants(const SafetensorsSet& set) {
       check_align(set.data(t), alignof(uint32_t), name);
       const uint32_t* p = reinterpret_cast<const uint32_t*>(set.data(t));
       size_t n = set.bytes(t) / 4;
+      // int3 (a 3-bit GPTQ stream, each row of [K/g][N x 3 / 32] its N zeros 3 = the sym zero-point 4 stored minus
+      // one): three words repeating from each row's start.
+      static constexpr uint32_t kZero3[3] = {0xDB6DB6DBu, 0xB6DB6DB6u, 0x6DB6DB6Du};
+      const size_t row = t.shape.size() == 2 ? size_t(t.shape[1]) : 0;
+      const bool int3 = n != 0 && p[0] == kZero3[0] && row % 3 == 0;
       for (size_t i = 0; i < n; ++i)
-        if (p[i] != 0x77777777u)
-          throw std::runtime_error(name + "[" + std::to_string(i) + "] = " +
-                                   std::to_string(p[i]) + ", expected 0x77777777 (sym zero-point 8)");
+        if (int3 ? p[i] != kZero3[(i % row) % 3] : p[i] != 0x77777777u)
+          throw std::runtime_error(name + "[" + std::to_string(i) + "] = " + std::to_string(p[i]) +
+                                   (int3 ? ", expected the int3 sym zero-point 4 stream (0xDB6DB6DB, 0xB6DB6DB6, "
+                                           "0x6DB6DB6D)"
+                                         : ", expected 0x77777777 (sym zero-point 8)"));
     } else if (name.size() > 6 && name.compare(name.size() - 6, 6, ".g_idx") == 0) {
       ++scan.g_idx_tensors;
       check_align(set.data(t), alignof(int32_t), name);

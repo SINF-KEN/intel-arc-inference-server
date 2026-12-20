@@ -15,17 +15,17 @@
 namespace cli::qwen3 {
 
 inline uint32_t sample_row(runtime::qwen3::Qwen3Engine& eng, uint32_t used, uint32_t row, const server::Sampling& s,
-                           std::mt19937_64& rng, std::vector<float>& scratch, std::span<const uint32_t> tail = {}) {
+                           server::Noise n, std::vector<float>& scratch, std::span<const uint32_t> tail = {}) {
   constexpr uint32_t c = runtime::qwen3::Qwen3Engine::kTopLogits;
   if (used == eng.kCandidateVocab && server::top_rows_exact(s, c)) {
     uint32_t ids[c];
     float vals[c];
     eng.read_top_logits_row(row, ids, vals);
-    return server::draw(server::filter_top(ids, vals, c, used, s), rng);
+    return server::draw(server::filter_top(ids, vals, c, used, s), n);
   }
   scratch.resize(eng.vocab());
   eng.read_logits_row(row, scratch.data());
-  return server::draw(server::filter_probs(scratch.data(), used, s, tail), rng);
+  return server::draw(server::filter_probs(scratch.data(), used, s, tail), n);
 }
 
 struct Qwen3EngineAdapter : server::EngineIface {
@@ -71,7 +71,8 @@ struct Qwen3EngineAdapter : server::EngineIface {
     if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
       pending_ = eng.pending();
     } else {
-      pending_ = sample_row(eng, vocab_used_, 0, s, rng_, host_logits_, {&out, 1});
+      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
+      pending_ = sample_row(eng, vocab_used_, 0, s, {key_, row_pos}, host_logits_, {&out, 1});
     }
     return out;
   }
@@ -85,19 +86,20 @@ struct Qwen3EngineAdapter : server::EngineIface {
     first_settled_ = true;
     if (!seeded_) {
       seeded_ = true;
-      if (s.has_seed) rng_.seed(s.seed);
+      key_ = server::noise_key(s);
     }
     if (s.greedy && !s.penalised() && eng.pending() < vocab_used_) {
       pending_ = eng.pending();
     } else {
-      pending_ = sample_row(eng, vocab_used_, 0, s, rng_, host_logits_);
+      const uint32_t row_pos = eng.pos() ? eng.pos() - 1 : 0u;
+      pending_ = sample_row(eng, vocab_used_, 0, s, {key_, row_pos}, host_logits_);
     }
   }
 
   runtime::qwen3::Qwen3Engine& eng;
   uint32_t vocab_used_ = 0;
   std::vector<float> host_logits_;
-  std::mt19937_64 rng_{std::random_device{}()};
+  uint64_t key_ = 0;
   bool first_settled_ = false;
   bool seeded_ = false;
   uint32_t pending_ = 0;
@@ -108,7 +110,8 @@ struct Qwen3BatchAdapter : server::BatchEngineIface {
       : eng(engine),
         vocab_used_(vocab_used),
         pending_(engine.slots(), 0),
-        has_pending_(engine.slots(), false) {}
+        has_pending_(engine.slots(), false),
+        key_(engine.slots(), 0) {}
 
   uint32_t slots() override { return eng.slots(); }
   uint32_t max_len() override { return eng.max_len(); }
@@ -140,11 +143,12 @@ struct Qwen3BatchAdapter : server::BatchEngineIface {
         if (ms < 80 && interleave_ < runtime::prefill::kPfQ4MaxRows) interleave_ += 64;
       }
       if (c.last) {
+        key_[c.slot] = c.sampling ? server::noise_key(*c.sampling) : 0;
         if (!c.sampling || (c.sampling->greedy && !c.sampling->penalised() && greedy_tok < vocab_used_)) {
           pending_[c.slot] = greedy_tok;
         } else {
-          std::mt19937_64& rng = c.rng ? *c.rng : fallback_rng_;
-          pending_[c.slot] = sample_row(eng, vocab_used_, 0, *c.sampling, rng, host_logits_);
+          const uint32_t row_pos = eng.slot_pos(c.slot) ? eng.slot_pos(c.slot) - 1 : 0u;
+          pending_[c.slot] = sample_row(eng, vocab_used_, 0, *c.sampling, {key_[c.slot], row_pos}, host_logits_);
         }
         has_pending_[c.slot] = true;
       }
@@ -172,8 +176,8 @@ struct Qwen3BatchAdapter : server::BatchEngineIface {
       if (!sp || (sp->greedy && !sp->penalised() && greedy_next[i] < vocab_used_)) {
         pending_[s] = greedy_next[i];
       } else {
-        std::mt19937_64& rng = rows[i].rng ? *rows[i].rng : fallback_rng_;
-        pending_[s] = sample_row(eng, vocab_used_, uint32_t(i), *sp, rng, host_logits_, {&emitted[i], 1});
+        const uint32_t row_pos = eng.slot_pos(s) ? eng.slot_pos(s) - 1 : 0u;
+        pending_[s] = sample_row(eng, vocab_used_, uint32_t(i), *sp, {key_[s], row_pos}, host_logits_, {&emitted[i], 1});
       }
       has_pending_[s] = true;
     }
@@ -186,8 +190,8 @@ struct Qwen3BatchAdapter : server::BatchEngineIface {
   std::vector<float> host_logits_;
   std::vector<uint32_t> pending_;
   std::vector<bool> has_pending_;
+  std::vector<uint64_t> key_;
   uint32_t interleave_ = 256;
-  std::mt19937_64 fallback_rng_{std::random_device{}()};
 };
 
 }  // namespace cli::qwen3

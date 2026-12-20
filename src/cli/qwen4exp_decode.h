@@ -13,7 +13,8 @@
 //                      the most-routed experts its VRAM holds and the kernels read the rest from pinned host memory
 //   the PLE int8 file  <snapshot>-ple-int8/, beside the checkpoint (loader::q4_ple_dir; no flag)
 //   --parallel auto|1|tp   auto (the default): tp on two visible cards for the whole model with the int8 head, else
-//                      one card (the --layers development mode, --dump-taps); 1; tp:
+//                      one card (the --layers development mode, --dump-taps) - Qwen3.8-Flash-Next always tp, refused
+//                      on one card (is_flash_next); 1; tp:
 //                      tensor parallel - each card holds half of every layer (runtime::qwen4exp::Qwen4ExpTpEngine), the
 //                      two all-reduces a layer over P2P;
 //   --lm-head bf16|int8 (bf16 by default, as b70-decode's other paths), --max-len N|auto (<= the trained 262144)
@@ -102,12 +103,22 @@ inline std::string model_name(const std::string& path) {
   return "Qwen3.8-Flash-Next";
 }
 
+// Qwen3.8-Flash-Next (model_type qwen4_exp) runs on two cards a model instance: --parallel tp, or b70-serve's
+// replica-tp (two tp pairs on four cards). On one card the whole model keeps 28.3 GB of its weights on the card and
+// 39 GB of experts in host memory, and that start ends in ZE_RESULT_ERROR_DEVICE_LOST right after the load - so one
+// card, replica (the model on each card) and the one-card-only flags are refused before any device opens.
+inline bool is_flash_next(const std::string& path) {
+  return is_qwen4exp(path) && model_name(path) == "Qwen3.8-Flash-Next";
+}
+inline constexpr const char* kFlashNextTwoCards = "Qwen3.8-Flash-Next runs on two cards: use --parallel tp";
+
 struct DecodeArgs {
   std::string path, ids_path;
   uint32_t n = 0, depth = 4096, tg = 256;
   bool bench = false;
   MaxLenArg max_len{false, 16384};
   size_t reserve = 0;
+  size_t vision_bytes = 0;      // the vision tower on device 0, weights + scratch (runtime::less_vision)
   size_t card_bytes = 0;        // the smallest visible card's memory (cli::hardware_gate): the fit checks before a device opens
   uint32_t cards = 1;           // the visible cards (cli::hardware_gate): --parallel auto's choice (run_decode)
   size_t prefix_bytes = 0;     // b70-serve's explicit --prefix-cache-gb: pinned host memory settle keeps for it (auto
@@ -140,7 +151,12 @@ struct DecodeArgs {
   runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
   bool host_experts_given = false;
   // --n-gram-location: where the PLE table's q rows are kept (settle resolves auto).
-  enum class PleTable { Auto, Ram, Ssd } ple_table = PleTable::Ssd;
+  // The names are --n-gram-location's spellings, what each does as its refusal lists it.
+  enum class PleTable {
+    Ssd [[=common::Name("ssd", "the n-gram table's rows read from the drive as each step needs them")]],
+    Ram [[=common::Name("ram", "pinned in host memory")]],
+    Auto [[=common::Name("auto", "ram when host memory holds the table, else ssd")]],
+  } ple_table = PleTable::Ssd;
   std::string weights_cache;    // --weights-cache DIR (empty: off; loader/weights_cache.h)
   // b70-serve --max-num-seqs: the requests whose state each card holds (Qwen4ExpDesc::seqs) - settle plans each one's
   // state and scratch and, above 1, the KV page pool of every request's pages at max_len, so the experts kept resident
@@ -156,28 +172,14 @@ inline uint32_t devices_of(const DecodeArgs& a) { return a.pipe.tp() ? 2u : 1u; 
 // Every refusal that needs no device and no tensor - in this order, each by name (tests/CMakeLists.txt's
 // cli_reject_qwen4exp_*).
 // --host-experts auto|gpu|cpu; anything else refused.
+// (the flags themselves are enum-typed: cli/flags.h parses and refuses them; this one is for a value from elsewhere)
 inline runtime::qwen4exp::CpuExperts::Mode host_experts_mode(const std::string& v) {
-  using M = runtime::qwen4exp::CpuExperts::Mode;
-  if (v == "auto") return M::Adaptive;
-  if (v == "gpu") return M::Off;
-  if (v == "cpu") return M::All;
-  throw std::runtime_error("--host-experts " + v + ": use auto (picked per step from a startup measurement), gpu (read "
-                           "over PCIe into the card) or cpu (computed on the CPU)");
+  return flags::parse_enum<runtime::qwen4exp::CpuExperts::Mode>("--host-experts", v);
 }
-// --n-gram-location, or --n-gram-location (its name in 1.3.0) when only that is given.
-inline const flags::Arg<std::string>& n_gram_location(const flags::Arg<std::string>& loc,
-                                                      const flags::Arg<std::string>& old) {
+// --n-gram-location, or --ple-table (its name in 1.3.0) when only that is given.
+inline const flags::Arg<DecodeArgs::PleTable>& n_gram_location(const flags::Arg<DecodeArgs::PleTable>& loc,
+                                                               const flags::Arg<DecodeArgs::PleTable>& old) {
   return old.given && !loc.given ? old : loc;
-}
-// --n-gram-location ssd|ram|auto; anything else refused.
-inline DecodeArgs::PleTable ple_table_mode(const std::string& v) {
-  using P = DecodeArgs::PleTable;
-  if (v == "auto") return P::Auto;
-  if (v == "ram") return P::Ram;
-  if (v == "ssd") return P::Ssd;
-  throw std::runtime_error("--n-gram-location " + v + ": use ssd (the n-gram table's rows read from the drive as each "
-                           "step needs them), ram (pinned in host memory) or auto (ram when host memory holds the "
-                           "table, else ssd)");
 }
 inline std::string ple_table_refusal(const std::string& v) {
   return "--n-gram-location " + v + " is for Qwen3.8-Flash-Next, whose per-layer n-gram table is 51.8 GB; this model has "
@@ -189,6 +191,15 @@ inline std::string host_experts_refusal(const std::string& v) {
          "memory; this model keeps every weight on the cards - drop --host-experts";
 }
 inline void check_args(const DecodeArgs& a) {
+  if (is_flash_next(a.path)) {
+    if (a.pipe.mode == Parallel::One || a.pipe.replica())
+      throw std::runtime_error(std::string("--parallel ") + common::enum_name(a.pipe.mode) + " puts the model on one "
+                               "card - " + kFlashNextTwoCards);
+    if (!a.dump_taps.empty())
+      throw std::runtime_error(std::string("--dump-taps runs on one card - ") + kFlashNextTwoCards);
+    if (a.layers_auto)
+      throw std::runtime_error(std::string("--layers auto plans one card - ") + kFlashNextTwoCards + " --layers N");
+  }
   if (a.mtp)
     throw std::runtime_error("b70-decode runs " + model_name(a.path) + " plain: its MTP head is served by b70-serve "
                              "--spec mtp and measured by qwen4exp_mtp_test - drop --spec mtp");
@@ -245,6 +256,9 @@ struct Settled {
   std::optional<runtime::qwen4exp::ExpertTier> tier1;  // --parallel tp: card 1's (`tier` is card 0's)
   uint32_t pf_rows = runtime::qwen4exp::kPfC;          // the prefill scratch's chunk rows (runtime::qwen4exp::pf_chunk_choice)
   std::array<size_t, model::kQ4TpCards> mixer_slab_bytes{}, hc_slab_bytes{};
+  // the slab bytes taken off each card before the experts, context and pool were planned (slabs_kept); zero: the
+  // slabs only where the plan leaves room after them, else the prompt pass dequantises them every call
+  std::array<size_t, model::kQ4TpCards> slabs_held{};
   bool ple_ssd = false;                                // --n-gram-location resolved: the q rows read from the SSD
 };
 
@@ -255,6 +269,13 @@ inline constexpr uint32_t kWholeMinLen = 65536;
 inline constexpr double kWholeAutoSlack = 1.01;
 using runtime::qwen4exp::tier_decode_ms;
 
+// An asked --prefill-chunk's scratch rows (refused past the widest the shape set is built at), and the line that says so.
+inline uint32_t asked_pf_rows(uint32_t chunk, uint32_t widest) {
+  const uint32_t rows = runtime::qwen4exp::pf_asked_rows(chunk, widest);
+  std::print(stderr, "prefill chunk: {:d} rows (--prefill-chunk; the scratch is planned at {:d} rows)\n", chunk, rows);
+  return rows;
+}
+
 // The prefill chunk's line: what the 4096-row chunk's scratch keeps from the experts and the projected decode either way.
 inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
   size_t held = 0, grow = 0;
@@ -262,9 +283,9 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
     held = std::max(held, c.held[i]);
     grow = std::max(grow, c.grow[i]);
   }
-  std::print(stderr, "prefill chunk: {:d} rows (the {:d}-row chunk's scratch takes {:.3f} GB a card from the experts, "
+  std::print(stderr, "prefill chunk: {:d} rows (the {:d}-row chunk's scratch takes {:.3f} GB a card from the experts over the {:d}-row one's, "
              "{:.3f} GB of it while decoding - the rest is lent back between prompts; projected decode {:.2f} -> {:.2f} ms "
-             "a token, {} {:.0f}%{})\n", c.rows, c.wide, grow / 1e9, held / 1e9, c.ms_narrow, c.ms_wide,
+             "a token, {} {:.0f}%{})\n", c.rows, c.wide, grow / 1e9, c.narrow, held / 1e9, c.ms_narrow, c.ms_wide,
              c.ms_wide <= c.ms_narrow * (1.0 + runtime::qwen4exp::kPfWideDecodeBar) ? "within" : "over",
              100 * runtime::qwen4exp::kPfWideDecodeBar, c.grow[1] > 0 ? "; two cards take it whenever both keep an expert cache" : "");
 }
@@ -276,11 +297,40 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // B70_Q4_RESIDENT (a test placement, runtime::qwen4exp::fill_tier) forces the residents at any layer count.
 // Host memory: the PLE table, the experts' host mirrors and an explicit prefix cache are pinned
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
-// the whole model's --max-len auto stops at the first length whose mirrors would not.
+// the whole model's --max-len auto stops at the first length whose mirrors would not. `avail`: MemAvailable (a test
+// gives its own).
+// The prompt pass's mixer and hyper-connection slabs (bf16, or the int8 pass's columns) stay resident on the whole
+// model when they move no routed expert: with their bytes off every card, every routed expert still fits the cards at
+// the context the plan starts from (--max-len auto's floor 65536, or the explicit --max-len; slabs_kept). Then the
+// experts, the context and the pool are planned on what they leave (auto's context may come out shorter); otherwise
+// the slabs are kept only where the plan leaves room after everything else, and every prompt call dequantises them.
+// Several requests' KV pool used to grow into that room first: Qwen4-35B-A3B tp served with 2 requests, a prompt
+// sent beside a decoding request, first id 5,971 ids 939 -> 892 ms and 34,149 ids 5,255 -> 4,407 ms with them held.
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
-                      const std::array<size_t, model::kQ4TpCards>& dev, const std::string& snapshot,
-                      const loader::Q4PleHost* ple_host) {   // nullptr: a model without a PLE layer
+                      const std::array<size_t, model::kQ4TpCards>& card_bytes, const std::string& snapshot,
+                      const loader::Q4PleHost* ple_host,   // nullptr: a model without a PLE layer
+                      size_t avail = loader::q4_mem_available()) {
   namespace rq = runtime::qwen4exp;
+  // the vision tower sits on device 0 (the embedding's): everything below plans against what it leaves
+  const std::array<size_t, model::kQ4TpCards> dev = runtime::less_vision(card_bytes, a.vision_bytes);
+  // One card past 4 requests at a --max-len whose bf16 KV cache leaves the card short of every routed expert runs with
+  // the int8 KV cache only (the trained 1M: with the MTP head it does not fit at all - 32.0 GB of the card's 32.5 before
+  // the 1 GB reserve - and with the drafter it moves experts to host memory): the refusal names it
+  const bool kv_bound = !a.pipe.tp() && !a.kv8 && !a.max_len.is_auto && a.seqs > rq::kWideRows / rq::kVerifyRows;
+  const auto kv_refusal = [&](const std::string& why) {
+    return std::runtime_error(std::format("--max-len {:d} with {:d} requests on one card does not fit with the bf16 KV "
+                                          "cache: add --kv-cache int8, or lower --max-num-seqs - {}{}",
+                                          a.max_len.value, a.seqs, why, tower_note(a.vision_bytes)));
+  };
+  // a plan that does not fit what the tower leaves: the refusal says where the tower's bytes went
+  const auto require_fits = [&](const std::vector<rq::DevicePlan>& pl) {
+    try {
+      rq::require_fits(pl, dev, a.reserve);
+    } catch (const std::runtime_error& e) {
+      if (kv_bound) throw kv_refusal(e.what());
+      throw std::runtime_error(e.what() + tower_note(a.vision_bytes));
+    }
+  };
   model::Qwen4ExpDesc full = checkpoint;
   full.seqs = a.seqs;
   const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
@@ -296,8 +346,29 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                ple_ssd = ple_host ? loader::q4_ple_pinned_bytes(*ple_host, true) : 0;
   // the --max-len search counts the table as `ram` pins it (auto keeps ram's plan; ssd its own); host_line decides auto
   size_t ple = a.ple_table == DecodeArgs::PleTable::Ssd ? ple_ssd : ple_ram;
-  const size_t avail = loader::q4_mem_available();
   Settled s;
+  // what the experts, the context and the pool are planned on: the cards less the prompt pass's slabs while settle
+  // keeps them resident (s.slabs_held), else `dev`; the slabs and the final fit are placed on `dev`
+  std::array<size_t, model::kQ4TpCards> plan_dev = dev;
+  const auto hold_slabs = [&](const std::vector<rq::DevicePlan>& pl, const model::Q4Placement& placement) {
+    s.slabs_held = rq::resident_slab_bytes(s.desc, placement, pl);
+    for (size_t i = 0; i < dev.size(); ++i) plan_dev[i] = dev[i] - std::min(dev[i], s.slabs_held[i]);
+  };
+  const auto drop_slabs = [&] {
+    s.slabs_held = {};
+    plan_dev = dev;
+  };
+  const auto slabs_line = [&](bool kept, uint32_t len) {
+    if (kept)
+      std::print(stderr, "prefill: the mixer and hyper-connection slabs stay resident ({:.3f} GB on card 0{}): at "
+                 "context {:d} every routed expert stays on the cards beside them, and the rest is planned on what they "
+                 "leave\n", s.slabs_held[0] / 1e9,
+                 s.slabs_held[1] ? std::format(", {:.3f} on card 1", s.slabs_held[1] / 1e9) : std::string(), len);
+    else
+      std::print(stderr, "prefill: the mixer and hyper-connection slabs are dequantised every prompt call where the "
+                 "plan leaves no room for them: resident, at context {:d} they would move routed experts off the cards\n",
+                 len);
+  };
   // `note`: what the experts' figure leaves out (the --layers path: a B70_Q4_RESIDENT tier is the loader's); `embed`:
   // the embedding table's bytes (host RAM in every placement).
   const auto host_line = [&](size_t mirror, const char* note = "", size_t embed = 0) {
@@ -333,8 +404,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
     for (const rq::DevicePlan& dp : pl) {
-      const runtime::VramCard c{runtime::vram_parts(dp, dp.mtp ? "MTP head" : "decode state", "drafter"), a.reserve,
-                                dev[dp.device]};
+      const runtime::VramCard c{runtime::vram_parts(dp, dp.mtp ? "MTP head" : "decode state", "drafter"),
+                                a.reserve + (dp.device == 0 ? a.vision_bytes : 0), card_bytes[dp.device]};
       std::print(stderr, "{}", runtime::vram_block(c, dp.device, uint32_t(pl.size()), runtime::vram_utf8()));
     }
     std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"n-gram table", ple},
@@ -354,31 +425,82 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                    dp.device, bytes > bf16 ? "bf16 and int8" : "bf16", bytes / 1e9, s.max_len);
       }
   };
+  // Several requests beside an expert cache: the segments the KV page pool may borrow from it (rq::elastic_plan: down
+  // to the cache's floor, no more than every request at the cap needs), fewer while host memory would not hold the
+  // experts the smaller tier leaves there (`host(b)`: the pinned bytes at budget b); returns the budget less them.
+  const auto elastic = [&](const rq::ExpertBudget& b0, const rq::PoolSeg& seg, const auto& host) {
+    if (seg.pages == 0) return b0;
+    const uint32_t base = rq::pool_pages(s.desc, s.max_len), all = s.desc.seqs * runtime::kv_pages(s.max_len);
+    const uint32_t want = all > base ? all - base : 0;
+    const rq::ElasticPlan ep = rq::elastic_plan(b0, seg.bytes, (want + seg.pages - 1) / seg.pages);
+    uint32_t lo = 0, hi = ep.segments;   // the most that host memory holds (it holds fewer no worse)
+    while (lo < hi) {
+      const uint32_t mid = (lo + hi + 1) / 2;
+      if (loader::q4_host_fits(host(rq::with_elastic(b0, seg.bytes, mid)), avail)) lo = mid;
+      else hi = mid - 1;
+    }
+    s.desc.pool_borrow = lo;
+    std::print(stderr, "kv pool: {:d} pages of {:d} positions, growing into the expert cache by up to {:d} segments of "
+               "{:d} pages ({:.3f} GB a segment on card 0{}) to {:d} pages when no idle session is left to evict; the "
+               "cache keeps {:.3f} GB{}{}\n", base, runtime::kKvPage, lo, seg.pages, seg.bytes[0] / 1e9,
+               b0.devices > 1 ? std::format(", {:.3f} on card 1", seg.bytes[1] / 1e9) : std::string(),
+               rq::pool_ceiling(s.desc, s.max_len), ep.floor[0] / 1e9,
+               b0.devices > 1 ? std::format(" / {:.3f}", ep.floor[1] / 1e9) : std::string(),
+               lo < ep.segments ? std::format(" (host memory holds the experts of {:d} of the {:d} the cache allows)",
+                                              lo, ep.segments) : std::string());
+    return lo ? rq::with_elastic(b0, seg.bytes, lo) : b0;
+  };
   if (a.pipe.tp()) {   // every layer's half on each card, the embedding in host RAM (both cards read it)
     s.desc = a.layers ? rq::truncated(full, a.layers) : full;
     const model::Qwen4ExpDesc& d = s.desc;
     const bool whole = d.layers == full.layers;
     s.placement = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
-    const model::Qwen4ExpDesc card = model::q4_tp_card(d, 0);
     const char* forced = std::getenv("B70_Q4_RESIDENT");
+    // several requests beside the expert cache: the pool's pages in whole segments, so it can grow into the cache
+    const rq::PoolSeg seg = whole && !forced && rq::pooled(d) ? rq::pool_seg(d, true, hd) : rq::PoolSeg{};
+    s.desc.pool_seg = seg.pages;
+    const model::Qwen4ExpDesc card = model::q4_tp_card(d, 0);
     std::string prof_path;
     const std::vector<uint32_t> prof = whole ? loader::load_q4_profile(snapshot, full, &prof_path) : std::vector<uint32_t>{};
     const auto budget = [&](uint32_t len, uint32_t rows = rq::kPfC) {
-      return rq::tp_expert_budget(d, s.placement, len, int8, hd, pf, dev, a.reserve, rows, df, dff);
+      return rq::tp_expert_budget(d, s.placement, len, int8, hd, pf, plan_dev, a.reserve, rows, df, dff);
     };
     const auto tier = [&](const rq::ExpertBudget& b, uint32_t r) {
       return rq::tp_fill_tier(d, b, r, prof.empty() ? nullptr : &prof, forced ? forced : "");
     };
+    // every expert half of each int3 layer on the cards (the CPU route computes int4 only; the fill takes those
+    // layers whole first, rq::fill_tier); true without int3 layers
+    const auto int3_whole = [&](const rq::ExpertTier& t) {
+      for (uint32_t l = 0; l < t.layers; ++l)
+        if (d.forms.int3(l) && t.n_vram(l) != t.experts) return false;
+      return true;
+    };
+    const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;   // the chunk the plan prefers
+    // the slabs resident at `len` (settle's rule): with them off the cards every routed expert half still fits both
+    // cards at len beside the scratch of the chunk the plan prefers (rq::all_resident)
+    const auto slabs_kept = [&](uint32_t len) {
+      if (!pf || !whole || forced) return false;
+      hold_slabs(rq::tp_plan(d, s.placement, len, int8, hd, false, pf, rq::kPfC, df, dff), s.placement);
+      bool kept = false;
+      try {
+        kept = rq::all_resident(d, budget(len, pref), true);
+      } catch (const std::exception&) {   // the plan does not fit with them
+      }
+      if (!kept) drop_slabs();
+      slabs_line(kept, len);
+      return kept;
+    };
     if (!a.max_len.is_auto) {
       s.max_len = a.max_len.value;
+      slabs_kept(s.max_len);
     } else if (whole) {   // the whole model's rule: the longest whose projected decode stays within 1 % of 65536's
       const rq::ExpertBudget b0 = budget(kWholeMinLen);
       const double t0 = tier_decode_ms(b0, tier(b0, 0), prof);
+      slabs_kept(kWholeMinLen);   // the walk below then plans on what they leave, against t0 without them
       s.max_len = kWholeMinLen;
       std::string tried;
       // and, when every routed expert fits the cards at 65536, no longer than keeps them all there while decoding at
       // the chunk the plan prefers (rq::auto_resident_len)
-      const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;
       const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, [&](uint32_t len) {
         return budget(len, pref);
       }, true);
@@ -390,6 +512,10 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
         const rq::ExpertBudget b = budget(len);
         if (b.cache[0] == 0 || b.cache[1] == 0) break;
         const rq::ExpertTier ta = tier(b, 0), tb = tier(b, 1);
+        if (!forced && !(int3_whole(ta) && int3_whole(tb))) {
+          tried += std::format("{}{:d}: int3 experts off the cards", tried.empty() ? "" : ", ", len);
+          break;
+        }
         if (!loader::q4_host_fits(ple + ta.host_bytes(card) + tb.host_bytes(card) + loader::q4_embed_bytes(d) +
                                   a.prefix_bytes, avail)) {
           tried += std::format("{}{:d}: host memory", tried.empty() ? "" : ", ", len);
@@ -408,30 +534,66 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     }
     if (pf && (whole || forced) && widest >= rq::kPfCWide) {   // the wide chunk when decode keeps its residents
       // (pf_chunk_choice) and host memory
-      // holds the experts it moves off the cards (kPfCLong, else kPfCWide)
+      // holds the experts it moves off the cards (kPfCMax where every expert stays resident, kPfCLong, else kPfCWide)
       const rq::PfChunkChoice c = rq::tp_chunk_choice(
           d, s.max_len, [&](uint32_t rows) { return budget(s.max_len, rows); },
           [&](const rq::ExpertBudget& bw) {
             return loader::q4_host_fits(ple + tier(bw, 0).host_bytes(card) + tier(bw, 1).host_bytes(card) +
                                         loader::q4_embed_bytes(d) + a.prefix_bytes, avail);
           },
-          prof.empty() ? nullptr : &prof, widest);
+          prof.empty() ? nullptr : &prof, widest,
+          [&](uint32_t rows) {   // the resident mixer and hyper-connection slabs the plan at `rows` keeps
+            std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rows, df, dff);
+            size_t bytes = 0;
+            for (const size_t b : rq::reserve_mixer_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+            for (const size_t b : rq::reserve_hc_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+            return bytes;
+          });
       s.pf_rows = c.rows;
       print_pf_rows(c);
+      if (s.pf_rows > rq::kPfC && !forced && d.forms.any_int3()) {   // a wider chunk's scratch keeps int3 layers whole
+        const rq::ExpertBudget bw = budget(s.max_len, s.pf_rows);
+        if (!(int3_whole(tier(bw, 0)) && int3_whole(tier(bw, 1)))) {
+          std::print(stderr, "prefill: {:d}-row chunks, not {:d}: the wider scratch would leave int3 experts off the "
+                     "cards\n", rq::kPfC, s.pf_rows);
+          s.pf_rows = rq::kPfC;
+        }
+      }
     } else if (pf && widest >= rq::kPfCWide &&
                rq::fits(rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rq::kPfCWide, df, dff), dev,
                               a.reserve)) {
       s.pf_rows = rq::kPfCWide;   // every expert resident either way: the wide chunk when its plan fits
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
-    const rq::ExpertBudget b = budget(s.max_len, s.pf_rows);
+    if (a.pp_chunk != 0) s.pf_rows = asked_pf_rows(a.pp_chunk, widest);
+    const rq::ExpertBudget b = elastic(budget(s.max_len, s.pf_rows), seg, [&](const rq::ExpertBudget& be) {
+      return ple + tier(be, 0).host_bytes(card) + tier(be, 1).host_bytes(card) + loader::q4_embed_bytes(d) +
+             a.prefix_bytes;
+    });
     if (whole || forced) {
       s.tier = tier(b, 0);
       s.tier1 = tier(b, 1);
     }
+    // an int3 layer's experts: every one resident at decode (the CPU route computes int4 only; a test placement may
+    // still force some into host memory, read through the table)
+    if (s.tier && !forced && !(int3_whole(*s.tier) && int3_whole(*s.tier1)))
+      throw std::runtime_error(std::format(
+          "max_len {:d}: not every int3 routed expert half fits the cards beside the rest of the plan (resident f "
+          "{:.4f} / {:.4f}), and int3 experts stay in VRAM at decode - use a shorter --max-len or --max-len auto",
+          s.max_len, rq::tp_card_f(b, 0), rq::tp_card_f(b, 1)));
     std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
+    for (rq::DevicePlan& dp : pl) dp.kv += b.elastic[dp.device];   // the pool's segments, in the expert cache at rest
+    if (s.tier) {   // each card's plan with its tier must fit what the tower leaves: an explicit --max-len or more
+                    // requests can leave a card no expert cache, and the budget then clamps it to 0
+      std::vector<rq::DevicePlan> fit = pl;
+      for (uint32_t r = 0; r < model::kQ4TpCards; ++r) {
+        std::vector<rq::DevicePlan> c{pl[r]};
+        rq::apply_tier(c, model::q4_tp_card(d, r), r == 0 ? *s.tier : *s.tier1);
+        fit[r] = c[0];
+      }
+      require_fits(fit);
+    }
     mixer_slabs(pl, s.placement);
-    if (!s.tier) rq::require_fits(pl, dev, a.reserve);   // every expert resident: the whole plan must fit
+    if (!s.tier) require_fits(pl);   // every expert resident: the whole plan must fit
     const size_t mirror = s.tier ? s.tier->host_bytes(card) + s.tier1->host_bytes(card) : 0;
     std::print(stderr, "layers: {} {:d}, each card half of every layer (--parallel tp); max_len {:d}\n",
                whole ? "all" : "the first", d.layers, s.max_len);
@@ -450,26 +612,45 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     const char* forced = std::getenv("B70_Q4_RESIDENT");
     s.desc = full;
     const model::Qwen4ExpDesc& d = s.desc;
+    // several requests beside the expert cache: the pool's pages in whole segments, so it can grow into the cache
+    const rq::PoolSeg seg = !forced && rq::pooled(d) ? rq::pool_seg(d, false, hd) : rq::PoolSeg{};
+    s.desc.pool_seg = seg.pages;
     std::string prof_path;
     const std::vector<uint32_t> prof = loader::load_q4_profile(snapshot, full, &prof_path);
     const auto place = [&](uint32_t) { return model::Q4Placement::one(d); };
     const auto tier_at = [&](uint32_t len, rq::ExpertBudget* out = nullptr, uint32_t rows = rq::kPfC) {
-      const rq::ExpertBudget b = rq::expert_budget(d, place(len), len, int8, hd, pf, dev, a.reserve, rows, df, dff);
+      const rq::ExpertBudget b = rq::expert_budget(d, place(len), len, int8, hd, pf, plan_dev, a.reserve, rows, df, dff);
       if (out) *out = b;
       return rq::fill_tier(d, b, prof.empty() ? nullptr : &prof, forced ? forced : "");
     };
+    const bool cpu = a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off;   // the CPU takes a share of the misses
+    const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;   // the chunk the plan prefers
+    const auto resident_at = [&](uint32_t len) {
+      return rq::expert_budget(d, place(len), len, int8, hd, pf, plan_dev, a.reserve, pref, df, dff);
+    };
+    // the slabs resident at `len` (settle's rule): with them off the card every routed expert still fits it at len
+    // beside the scratch of the chunk the plan prefers (rq::all_resident)
+    const auto slabs_kept = [&](uint32_t len) {
+      if (!pf || forced) return false;
+      hold_slabs(rq::plan(d, place(len), len, int8, hd, false, pf, rq::kPfC, df, dff), place(len));
+      bool kept = false;
+      try {
+        kept = rq::all_resident(d, resident_at(len), false);
+      } catch (const std::exception&) {   // the plan does not fit with them
+      }
+      if (!kept) drop_slabs();
+      slabs_line(kept, len);
+      return kept;
+    };
     if (a.max_len.is_auto) {
       rq::ExpertBudget b;
-      const bool cpu = a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off;   // the CPU takes a share of the misses
       const double t0 = tier_decode_ms(b, tier_at(kWholeMinLen, &b), prof, cpu);
+      slabs_kept(kWholeMinLen);   // the walk below then plans on what they leave, against t0 without them
       s.max_len = kWholeMinLen;
       std::string tried;
       // and, when every routed expert fits the cards at 65536, no longer than keeps them all there while decoding at
       // the chunk the plan prefers (rq::auto_resident_len)
-      const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;
-      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, [&](uint32_t len) {
-        return rq::expert_budget(d, place(len), len, int8, hd, pf, dev, a.reserve, pref, df, dff);
-      }, false);
+      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, resident_at, false);
       for (uint32_t len = kWholeMinLen; len <= cap; len *= 2) {
         if (resident && len > resident) {
           tried += std::format("{}{:d}: experts off the cards", tried.empty() ? "" : ", ", len);
@@ -478,7 +659,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
         const rq::ExpertTier t = tier_at(len, &b);
         std::vector<rq::DevicePlan> pl = rq::plan(d, place(len), len, int8, hd, false, pf, rq::kPfC, df, dff);
         rq::apply_tier(pl, d, t);
-        if (!rq::fits(pl, dev, a.reserve)) break;
+        if (!rq::fits(pl, plan_dev, a.reserve)) break;
         if (!loader::q4_host_fits(ple + t.host_bytes(d) + loader::q4_embed_bytes(d) + a.prefix_bytes, avail)) {
           tried += std::format("{}{:d}: host memory", tried.empty() ? "" : ", ", len);
           break;
@@ -492,6 +673,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                  "it; derived ms a token: {})\n", s.max_len, kWholeMinLen, tried.c_str());
     } else {
       s.max_len = a.max_len.value;
+      slabs_kept(s.max_len);
     }
     s.placement = place(s.max_len);
     std::print(stderr, "layers: all {:d} (the routed experts that do not fit the card in pinned host memory); max_len {:d}\n",
@@ -499,21 +681,40 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     // the 4096-row chunk when decode keeps its residents (pf_chunk_choice)
     if (pf && widest >= rq::kPfCWide) {
       const auto at = [&](uint32_t rows) {
-        return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, dev, a.reserve, rows, df, dff);
+        return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, plan_dev, a.reserve, rows, df, dff);
       };
-      const rq::PfChunkChoice c = rq::pf_chunk_choice(d, at(rq::kPfC), at(rq::kPfCWide), prof.empty() ? nullptr : &prof,
-                                                      false, a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off);
+      // the int8 pass's 8192-row scratch for long prompts, when it leaves the resident slabs; the bf16 pass keeps 4096
+      const auto slabs = [&](uint32_t rows) {
+        std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, rows, df, dff);
+        rq::apply_tier(pl, d, tier_at(s.max_len, nullptr, rows));
+        size_t bytes = 0;
+        for (const size_t b : rq::reserve_mixer_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+        for (const size_t b : rq::reserve_hc_slabs(d, s.placement, pl, dev, a.reserve)) bytes += b;
+        return bytes;
+      };
+      const rq::PfChunkChoice c = rq::one_card_chunk_choice(d, at, prof.empty() ? nullptr : &prof,
+                                                            a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off, widest,
+                                                            a.pf_int8(), slabs);
       s.pf_rows = c.rows;
       print_pf_rows(c);
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
-    s.tier = tier_at(s.max_len, nullptr, s.pf_rows);
+    if (a.pp_chunk != 0) s.pf_rows = asked_pf_rows(a.pp_chunk, widest);
+    const rq::ExpertBudget b0 =
+        rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, plan_dev, a.reserve, s.pf_rows, df, dff);
+    const rq::ExpertBudget b = elastic(b0, seg, [&](const rq::ExpertBudget& be) {
+      return ple + rq::fill_tier(d, be, prof.empty() ? nullptr : &prof, "").host_bytes(d) + loader::q4_embed_bytes(d) +
+             a.prefix_bytes;
+    });
+    s.tier = rq::fill_tier(d, b, prof.empty() ? nullptr : &prof, forced ? forced : "");
+    if (kv_bound && !forced && s.tier->host_bytes(d) != 0)
+      throw kv_refusal(std::format("{:.3f} GB of routed experts would move to host memory", s.tier->host_bytes(d) / 1e9));
     std::print(stderr, "experts: {}{}\n", s.tier->source.c_str(),
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
     std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
+    pl[0].kv += b.elastic[0];   // the pool's segments, in the expert cache at rest
     rq::apply_tier(pl, d, *s.tier);
     mixer_slabs(pl, s.placement);
-    rq::require_fits(pl, dev, a.reserve);
+    require_fits(pl);
     host_line(s.tier->host_bytes(d), "", loader::q4_embed_bytes(d));
     std::print(stderr, "{}\n", rq::describe(pl, s.placement, s.max_len, dev, a.reserve).c_str());
     bars(pl, s.tier->host_bytes(d));
@@ -547,11 +748,11 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   // every expert resident (B70_Q4_RESIDENT aside): the 4096-row chunk when its plan fits
   if (pf && widest >= rq::kPfCWide && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve))
     s.pf_rows = rq::kPfCWide;
-  if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
+  if (a.pp_chunk != 0) s.pf_rows = asked_pf_rows(a.pp_chunk, widest);
   std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
   s.max_len = len;
   mixer_slabs(pl, p);
-  rq::require_fits(pl, dev, a.reserve);
+  require_fits(pl);
   const char* forced_l = std::getenv("B70_Q4_RESIDENT");
   host_line(0, forced_l && *forced_l ? " (B70_Q4_RESIDENT's mirrors are checked at load)" : "", loader::q4_embed_bytes(d));
   std::print(stderr, "{}\n", rq::describe(pl, p, len, dev, a.reserve).c_str());
@@ -695,14 +896,20 @@ int run_decode(DecodeArgs a) {
   // --parallel auto: tp on two visible cards for the whole model (the int8 head split by vocabulary); the --layers
   // development mode and --dump-taps stay on one card.
   bool gated = false;
-  if (!a.parallel_given && a.layers == 0 && !a.layers_auto && a.dump_taps.empty() && a.int8_head()) {
+  const bool flash_next = is_flash_next(a.path);
+  if (!a.parallel_given && (flash_next || (a.layers == 0 && !a.layers_auto && a.dump_taps.empty() && a.int8_head()))) {
     a.cards = hardware_gate().cards;
     gated = true;
-    if (a.cards == 2) {
+    if (flash_next && a.cards < 2) throw std::runtime_error(std::string(kFlashNextTwoCards) + " (one card visible)");
+    if (a.cards == 2 || flash_next) {
       a.pipe.mode = Parallel::Tp;
       std::print(stderr, "parallel: auto -> tp (the whole model on two cards: every layer split over both)\n");
     }
   }
+  if (full.forms.any_int3() && !a.pipe.tp())
+    throw std::runtime_error(model::q4_model_name(full) + "'s routed experts are int3: they run under --parallel tp only "
+                             "(the int3 export does not fit one 32 GB card with every expert resident, and the CPU "
+                             "route computes int4 experts only)");
   if (a.pipe.tp()) return run_decode_tp<Redirect>(a, full, gated);
   std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.dump_taps.empty()) {   // the longest prompt for the checks below
@@ -749,6 +956,8 @@ int run_decode(DecodeArgs a) {
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
+  model.desc.pool_seg = s.desc.pool_seg;   // the pool's growth into the expert cache the plan made room for
+  model.desc.pool_borrow = s.desc.pool_borrow;
   if (model.desc.layers < model.checkpoint_layers)
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
                "{:d}'s H)\n", model.desc.layers, model.checkpoint_layers, model.desc.layers - 1);
@@ -773,8 +982,9 @@ int run_decode(DecodeArgs a) {
       if (part.mixer_slab)
         launches -= runtime::qwen4exp::mixer_slab_plan(eng.model().desc, part.first, part.end).launches;
     for (const loader::Q4DevicePart& part : eng.model().parts)
-      if (part.hc_slab && chunk > runtime::prefill::kPfSmallMaxRows)
-        launches -= runtime::qwen4exp::hc_slab_plan(eng.model().desc, part.first, part.end).launches;
+      if (part.hc_slab)
+        launches -= runtime::qwen4exp::hc_resident_launches(eng.model().desc, part.first, part.end,
+                                                            chunk > runtime::prefill::kPfSmallMaxRows, part.hc_slabs_int8);
     std::print(stderr, "prefill: {} backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
                "pos 0 (one card; they depend on its dense / sparse rows) + {:d} for the head\n",
                a.pf_int8() ? "l0-int8" : "l0", chunk, launches, chunk, runtime::qwen4exp::kPrefillHeadLaunches);
@@ -930,6 +1140,8 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
+  model.desc.pool_seg = s.desc.pool_seg;   // the pool's growth into the expert cache the plan made room for
+  model.desc.pool_borrow = s.desc.pool_borrow;
   runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
   std::print(stderr, "engine: {}, --parallel tp, {:d} launches a token a card, max_len {:d}; {:d} expert "

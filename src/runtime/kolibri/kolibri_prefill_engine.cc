@@ -134,7 +134,7 @@ void KolibriEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const bool hooked = static_cast<bool>(block_hook_);
   uint32_t C = 0;
   for (size_t off = 0; off < ids.size(); off += C) {
-    C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock);
+    C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock, false, 0, /*grid=*/false);
     const uint32_t pos = base + uint32_t(off);
     if (drafter_) dtaps.r0 = drafter_prefill_r0(pos, C, end_pos, drafter_->window(), hooked, kBlock);
     wait("before a chunk");   // before touching the ids buffer or the Control block

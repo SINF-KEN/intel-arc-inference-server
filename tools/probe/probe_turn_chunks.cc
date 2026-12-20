@@ -111,7 +111,7 @@ int main(int argc, char** argv) try {
       runtime::prefill::set_flash_split_for_test(FlashSplit::Off);
       std::printf("turn kv=%s depth=%u rows=%u split=%u spans=%u off_ms=%.3f auto_ms=%.3f gain_pct=%.2f [%.2f, %.2f]"
                   " rounds_faster=%zu/%u\n",
-                  argv[2], depth, C, span, runtime::prefill::flash_split_count(depth, span), med(off), med(on),
+                  argv[2], depth, C, span, runtime::prefill::flash_split_count(depth, C, span), med(off), med(on),
                   med(gain), *std::min_element(gain.begin(), gain.end()), *std::max_element(gain.begin(), gain.end()),
                   size_t(std::count_if(gain.begin(), gain.end(), [](double g) { return g > 0; })), rounds);
       std::fflush(stdout);

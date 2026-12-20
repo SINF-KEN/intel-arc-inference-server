@@ -3,6 +3,7 @@
 #include "loader/inkling2_loader.h"
 #include "runtime/gpu_state.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill/fp32_operands.h"
 
 namespace runtime::inkling2 {
 
@@ -33,6 +34,8 @@ inline constexpr size_t kCandidateParts = size_t(kRows) * kCandidateChunks * kCa
 // of kPrefillAttentionRows, which the window ring holds with their 1,023-key window.
 inline constexpr uint32_t kPrefillRows = 4096, kPrefillAttentionRows = 2048, kPrefillExpertTile = 32,
                           kPrefillSlab = 1024, kDraftInt4Slab = 256;
+// The widest chunk a --prefill-chunk may ask: the scratch grows with the rows (kPrefillRows is the planned width).
+inline constexpr uint32_t kPrefillRowsMax = 16384;
 // `--parallel tp`: this card's part, `rank` of `size`: half of every visit's heads (12 q / 4 kv) - their
 // caches, rings and k / v convolution histories - and half of every expert's width (576); the drafter's layers split
 // the same way (12 q / 4 kv heads and their caches, 4,608 of the MLP's 9,216 columns), its head and Markov fold by
@@ -54,6 +57,10 @@ struct Tp {
   constexpr uint32_t inter() const { return model::Inkling2Desc::inter / size; }
 };
 inline constexpr uint32_t kTpFoldG = 9;   // the all-reduce's chunks a row (tp.cl FOLD_G, kernels::inkling2::kTpFoldG)
+// Inkling's int8 prompt-pass operands from fp32 (ink_mix, ink_ctrl, ink_wo; runtime/prefill/fp32_operands.h): on by
+// default on one card, off under tp. Served f32 judge, rejected ids against the bf16 rows': one card the three 33 / 33;
+// tp ink_mix 31 / 29, ink_ctrl 22 / 17, ink_wo 44 / 31.
+inline bool fp32_op(prefill::Fp32Op op, const Tp& tp) { return prefill::fp32_op(op, !tp.on()); }
 
 enum class SnapTensor { FullK, FullV, FullKScale, FullVScale, RingK, RingV, ConvK, ConvV, ConvAttn, ConvMlp,
                         DraftFullK, DraftFullV, DraftRingK, DraftRingV, DraftTap };
@@ -147,7 +154,6 @@ struct PrefillSizes {
   [[=gs::scratch]] size_t conv = 0;
   [[=gs::scratch]] size_t full_taps = 0;
   [[=gs::scratch]] size_t attention = 0;
-  [[=gs::scratch]] size_t split_parts = 0;   // a short chunk's attention partials, a key span each
   [[=gs::scratch]] size_t linear_slab = 0;
   [[=gs::scratch]] size_t linear_tail_input = 0;
   [[=gs::scratch]] size_t linear_tail_output = 0;
@@ -165,9 +171,12 @@ struct PrefillSizes {
   [[=gs::scratch]] size_t draft_projection = 0;
   [[=gs::scratch]] size_t prelude_trace = 0;
   // The int8 prompt pass: a linear's input rows rotated and quantised (int8 [rows][K]), their scales (on two cards
-  // a row's 64-k groups': the experts' rows).
+  // a row's 64-k groups': the experts' rows). Under ink_mix / ink_ctrl (runtime/prefill/fp32_operands.h) the glue's
+  // three streams' rows [3][rows][hidden] and their scales [3][rows] (tp: a row's 64-k groups' for the experts).
   [[=gs::scratch]] size_t int8_rows = 0;
   [[=gs::scratch]] size_t int8_scales = 0;
+  // l0-int8 under ink_wo: the flash's gated output as fp32 rows, [rows][q_n], the quantiser before wo reads them
+  [[=gs::scratch]] size_t int8_f32 = 0;
   // `--parallel tp`: the chunk's part of an all-reduce (fp32 [rows][hidden], then its bf16 copy - what crosses and is
   // summed) and the landing of the other card's bf16 rows, two slots (an all-reduce uses slot n % 2), written by that
   // card's copy engine.
@@ -232,9 +241,12 @@ uint32_t max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2W
 // `--parallel tp`: each card's sizes (card r's layout tp_weights(d, layout, r)), and the longest context both hold.
 std::array<Sizes, 2> tp_sizes(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t max_len,
                               bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false);
+// `vision_bytes`: the vision tower's weights and scratch on card 0 (the embedding's card, where an image is encoded):
+// card 0 holds that much more than `reserve`, so the context and the pool are what card 0 has left. One card takes
+// them in its `reserve` (cli::inkling2::served_max_len adds them).
 uint32_t tp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout,
                               size_t capacity, size_t reserve, bool draft, uint32_t prefill_rows = 0, bool kv8 = false,
-                              bool int8_pass = false);
+                              bool int8_pass = false, size_t vision_bytes = 0);
 
 // Several requests on one KV page pool (`--max-num-seqs N`): one card (and each card under `replica`) up to
 // kMaxSeqs, `tp` up to kMaxTpSeqs on one pool split by heads over both cards. The full visits' K / V
@@ -265,7 +277,7 @@ PoolShape pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2Wei
     pre(seqs >= 2 && seqs <= kMaxSeqs && limit >= kMaxLenQuantum);
 PoolShape tp_pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t seqs,
                             size_t capacity, size_t reserve, uint32_t limit, bool draft, uint32_t prefill_rows = 0,
-                            bool kv8 = false, bool int8_pass = false)
+                            bool kv8 = false, bool int8_pass = false, size_t vision_bytes = 0)
     pre(seqs >= 2 && seqs <= kMaxTpSeqs && limit >= kMaxLenQuantum);
 
 // The int8 prompt pass's linears, (name under the layer's prefix, K, N), and one layer's rotated bytes: an int8

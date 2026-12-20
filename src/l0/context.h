@@ -48,6 +48,10 @@ class Context {
   // The zero-config hardware gate's view (cli/hardware_check.h): every GPU the first driver shows -
   // what ZE_AFFINITY_MASK leaves visible - read without creating a context.
   static std::vector<GpuInfo> gpu_infos();
+  // Intel compute-runtime's build number, the third field of its version (26.44.40734.11 -> 40734): the first
+  // driver's zeDriverGetProperties driverVersion, which compute-runtime sets to 0x01030000 + that build; 0 when the
+  // driver reports another form. Builds grow with every release.
+  static uint32_t driver_build();
   // zeDeviceCanAccessPeer(visible GPU a, visible GPU b), without a context.
   static bool peer_access(uint32_t a, uint32_t b);
   // Measures bidirectional peer copy bandwidth (min of a->b and b->a in GB/s) for each requested pair `{a, b}`
@@ -55,8 +59,8 @@ class Context {
   static std::vector<double> peer_bandwidth_gbps(uint32_t n_gpus,
                                                  const std::vector<std::pair<uint32_t, uint32_t>>& pairs);
 
-  Context(const Context&) = delete;
-  Context& operator=(const Context&) = delete;
+  Context(const Context&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  Context& operator=(const Context&) = delete("owns a Level Zero handle it destroys; pass it by reference");
 
   ze_context_handle_t handle() const { return ctx_; }
   ze_driver_handle_t driver() const { return driver_; }

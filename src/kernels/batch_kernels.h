@@ -24,6 +24,7 @@ inline constexpr unsigned kSrc = 2;      // BROW_SRC
 inline constexpr unsigned kDst = 3;      // BROW_DST
 inline constexpr unsigned kSlot = 4;     // BROW_SLOT
 inline constexpr unsigned kPend = 5;     // BROW_PEND: the run's sequence's pending count | parity << 8
+inline constexpr unsigned kShift = 7;    // BROW_SHIFT: the _MR builds' rotary offset (BatchRow::shift)
 }  // namespace batch_row
 
 // gdn_step's row build: SPEC_SLOT_STRIDE (one whole-model GDN state) and RING_SLOT_STRIDE (one whole-model conv
@@ -71,9 +72,11 @@ inline constexpr unsigned moe_union_plan_words(unsigned M, unsigned top_k) {
   return 1 + 2 * moe_union_items(M, top_k) + M * (top_k + 1);
 }
 // attn.cl's attn_prep (`s1`: the MTP head's QKV_S = 1 build) and kv8.cl's writer (`kv8`), row builds.
+// `mr`: the M-RoPE build (never the MTP head's: it keeps index positions).
 inline std::string attn_prep_rows_variant(unsigned M, bool s1, bool kv8, unsigned q = kRefFaQHeads,
-                                          unsigned kv = kRefFaKvHeads) {
-  return "attn_prep_M" + std::to_string(M) + fa_suffix(q, kv) + (s1 ? "_S1" : "") + (kv8 ? "_KV8" : "") + "_ROWS";
+                                          unsigned kv = kRefFaKvHeads, bool mr = false) {
+  return "attn_prep_M" + std::to_string(M) + fa_suffix(q, kv) + (mr ? "_MR" : "") + (s1 ? "_S1" : "") +
+         (kv8 ? "_KV8" : "") + "_ROWS";
 }
 // attn_v2.cl's pair (or kv8.cl's KV8_DEC twin), row builds: groups are a slot's rows of one stride.
 inline std::string attn_v2_rows_variant(unsigned M, unsigned T, bool kv8, unsigned q = kRefFaQHeads,

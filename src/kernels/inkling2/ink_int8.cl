@@ -17,6 +17,11 @@
 //
 // The block walk: lane l holds block element 16 j + l (j = 0 .. 15); index bits 0-3 are lane shuffles, 4-7 register
 // butterflies. The weight's FWHT is exact (integers, then a power of two); the activation's rounds in fp32.
+//
+// QUANT_F32 1 (the `_F32` binaries): ink_quant_rot and ink_quant_rot_g64 read fp32 rows - a producer's values before
+// their bf16 rounding (the flash attention's OUT_F32 rows) - and are tests/kernels/rotq_ref.h's bytes (block 256,
+// 1 / 16, ink_sign): the per-row rule is unchanged; a 64-k group's factor is the reference's 127 / max (the bf16
+// form's is 1 / (max / 127)).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #include "bf16.h"
@@ -29,6 +34,16 @@
 #endif
 #define SG 16
 #define NBLK (K / 256)
+#ifndef QUANT_F32
+#define QUANT_F32 0
+#endif
+#if QUANT_F32
+#define QUANT_X_T float
+#define QUANT_X(v) (v)
+#else
+#define QUANT_X_T ushort
+#define QUANT_X(v) bf16f(v)
+#endif
 
 // D_K: a fixed pseudo-random sign a k (bit 15 of a Knuth multiplicative hash).
 inline float ink_sign(uint k) { return ((k * 2654435761u) >> 15) & 1u ? -1.0f : 1.0f; }
@@ -56,13 +71,14 @@ inline void ink_fwht256(float* v, uint l) {
 
 __attribute__((reqd_work_group_size(SG * NBLK, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void ink_quant_rot(__global const ushort* restrict x, __global char* restrict xq, __global float* restrict xs) {
+__kernel void ink_quant_rot(__global const QUANT_X_T* restrict x, __global char* restrict xq,
+                            __global float* restrict xs) {
   const uint m = get_group_id(0), b = get_sub_group_id(), l = get_sub_group_local_id();
   __local float red[NBLK];
   const size_t base = (size_t)m * K + b * 256u;
   float v[16];
 #pragma unroll
-  for (uint j = 0; j < 16u; ++j) v[j] = bf16f(x[base + 16u * j + l]) * ink_sign(b * 256u + 16u * j + l);
+  for (uint j = 0; j < 16u; ++j) v[j] = QUANT_X(x[base + 16u * j + l]) * ink_sign(b * 256u + 16u * j + l);
   ink_fwht256(v, l);
   float amax = 0.0f;
 #pragma unroll
@@ -82,20 +98,24 @@ __kernel void ink_quant_rot(__global const ushort* restrict x, __global char* re
 // A 64-k group q of block b is v[4 q .. 4 q + 3] of every lane.
 __attribute__((reqd_work_group_size(SG * NBLK, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void ink_quant_rot_g64(__global const ushort* restrict x, __global char* restrict xq,
+__kernel void ink_quant_rot_g64(__global const QUANT_X_T* restrict x, __global char* restrict xq,
                                 __global float* restrict xs) {
   const uint m = get_group_id(0), b = get_sub_group_id(), l = get_sub_group_local_id();
   const size_t base = (size_t)m * K + b * 256u;
   float v[16];
 #pragma unroll
-  for (uint j = 0; j < 16u; ++j) v[j] = bf16f(x[base + 16u * j + l]) * ink_sign(b * 256u + 16u * j + l);
+  for (uint j = 0; j < 16u; ++j) v[j] = QUANT_X(x[base + 16u * j + l]) * ink_sign(b * 256u + 16u * j + l);
   ink_fwht256(v, l);
 #pragma unroll
   for (uint q = 0; q < 4u; ++q) {
     const float amax = sub_group_reduce_max(
         fmax(fmax(fabs(v[4u * q]), fabs(v[4u * q + 1u])), fmax(fabs(v[4u * q + 2u]), fabs(v[4u * q + 3u]))));
     const float scale = amax / 127.0f;
+#if QUANT_F32
+    const float iv = amax > 0.0f ? 127.0f / amax : 0.0f;
+#else
     const float iv = scale == 0.0f ? 0.0f : 1.0f / scale;
+#endif
     if (l == 0u) xs[(size_t)m * (K / 64u) + 4u * b + q] = scale;
 #pragma unroll
     for (uint j = 4u * q; j < 4u * q + 4u; ++j) xq[base + 16u * j + l] = convert_char_sat_rte(v[j] * iv);

@@ -1,0 +1,1 @@
+{"pre_tokenizer": {"type": "Split", "pattern": {"Regex": "[\\p{L}\\p{M}]+"}}}

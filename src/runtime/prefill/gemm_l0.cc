@@ -27,14 +27,14 @@ void launch_small(Context& cx, KernelCache& kc, const PfSmallTile& t, bool silu,
 }
 }  // namespace
 
-const PfSmallTile* pf_small_tile(uint32_t M) {
+const PfSmallTile* pf_small_tile(uint32_t M, uint32_t max_rows) {
   // probe_small_chunk on the engine's walk (each slab's dequant, then its GEMM), one chunk's five
   // Qwen3.8 linears with their dequants (ms, 2026-11-08, card 1): pf_gemm 680-770 at every M up
   // to 1024 (the dequants ~100 of it); A2_B2_S4 205-228 up to 224 rows, 239 at 256, 333 at 512,
   // 407 at 768, 460 at 896; A4_B2_S4 483 at 1024 (A2_B2_S4 513); above 1024 no tile beats pf_gemm
   // (A4_B4_S4 792-830 against 805-823 at 1280-2048).
   static constexpr PfSmallTile kTo896{2, 2, 4}, kTo1024{4, 2, 4};
-  if (M == 0 || M > kPfSmallMaxRows) return nullptr;
+  if (M == 0 || M > max_rows) return nullptr;
   return M <= 896 ? &kTo896 : &kTo1024;
 }
 
@@ -94,7 +94,7 @@ void gemm_bf16_rows(Context& cx, KernelCache& kc, uint32_t rows, uint32_t k, uin
 }
 
 void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
-             const uint16_t* B, float* C, bool transB, bool raster, bool bf16_c) {
+             const uint16_t* B, float* C, bool transB, bool raster, bool bf16_c, uint32_t small_max) {
   const uint32_t M = pad256(b.M);
   const uint32_t N = transB ? pad256(b.N) : b.N;
   // untransposed B is a slab or P·V's 256 columns; the caller pads everything else
@@ -106,7 +106,7 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
   contract_assert(aligned64(C, bf16_c ? 2 : 4, b.strideC, b.L));
 
   const uint32_t lda = uint32_t(b.lda), ldb = uint32_t(b.ldb), ldc = uint32_t(b.ldc);
-  if (const PfSmallTile* t = !transB && b.L == 1 ? pf_small_tile(b.M) : nullptr) {
+  if (const PfSmallTile* t = !transB && b.L == 1 ? pf_small_tile(b.M, small_max) : nullptr) {
     launch_small(cx, kc, *t, /*silu=*/false, b.M, b.K, N, A, B, C, lda, ldb, ldc);
     return;
   }
@@ -119,13 +119,13 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
 }
 
 void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
-                  const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster) {
+                  const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster, uint32_t small_max) {
   const uint32_t M = pad256(b.M);
   const uint32_t N = uint32_t(b.N);
   contract_assert(aligned64(A, 2, b.strideA, b.L) && aligned64(B, 2, b.strideB, b.L) && aligned64(X, 2, 0, 1));
 
   const uint32_t lda = uint32_t(b.lda), ldb = uint32_t(b.ldb);
-  if (const PfSmallTile* t = pf_small_tile(b.M)) {
+  if (const PfSmallTile* t = pf_small_tile(b.M, small_max)) {
     launch_small(cx, kc, *t, /*silu=*/true, b.M, b.K, N, A, B, X, lda, ldb, ldx);
     return;
   }

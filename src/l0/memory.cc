@@ -97,6 +97,13 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
     case MemKind::Shared:
       ZE_CHECK(zeMemAllocShared(ctx.handle(), &dd, &hd, bytes, align, ctx.device(), &ptr_));
       break;
+    case MemKind::Reserved: {
+      size_t page = 0;
+      ZE_CHECK(zeVirtualMemQueryPageSize(ctx.handle(), ctx.device(), bytes, &page));
+      sys_bytes_ = (bytes + page - 1) / page * page;   // the range reserved
+      ZE_CHECK(zeVirtualMemReserve(ctx.handle(), nullptr, sys_bytes_, &ptr_));
+      break;
+    }
     case MemKind::HostLocked: {
       size_t mapped = 0;
       sys_ = g_lock ? locked_pages(bytes, align, mapped) : nullptr;
@@ -126,6 +133,10 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
 
 Mem::~Mem() {
   if (!ptr_) return;
+  if (kind_ == MemKind::Reserved) {
+    zeVirtualMemFree(ctx_->handle(), ptr_, sys_bytes_);
+    return;
+  }
   zeMemFree(ctx_->handle(), ptr_);
   if (kind_ != MemKind::HostLocked) return;
   if (sys_) {

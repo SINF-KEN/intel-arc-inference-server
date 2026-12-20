@@ -25,6 +25,12 @@ change per token (position, current token, active row count) live in a control b
 read and the sampler writes. So the host's work per token is waiting on the fence and reading the answer
 ([04-architecture.md](04-architecture.md)).
 
+A request's rotary positions come from its index, except for the images of Qwen3.8-27B,
+Qwen3.8-Flash-Next and Qwen4-35B-A3B: their target binaries are the `_MR` twins, which read a token's three positions
+(the prompt pass from a table the host writes beside each chunk's ids, a decode list from the index plus
+`Control::rope_shift`, a row list from the index plus its row's `BatchRow::shift`; [12-kernels.md](12-kernels.md)). The
+KV slot, the page table and the GDN state keep the index; the MTP head and the drafters keep it for their own positions.
+
 With the MTP head (Qwen3.8's built-in draft head, used by default through `--spec auto`), a step is a loop of three
 things:
 
@@ -378,8 +384,9 @@ A GDN layer is 2 norm launches, the slab dequantisation and GEMM pairs of three 
 `gdn_chunk` launches and 2 more norms. An attention layer has the same skeleton with `pf_attn_prep`, `pf_attn_gate` and
 the attention itself. Only the composed attention's count depends on C (it computes QK^T per 256-row block, so the
 masked half is skipped); the rest does not, so one set of binaries serves every `--prefill-chunk` width. The default
-chunk cap is 2048, widened to 4096 when the memory plan has room for it beside the context; `b70-decode
---prefill-chunk C` sets it explicitly.
+chunk cap is 2048, widened to 4096 when the memory plan has room for it beside the context, and on the int8 pass to
+8192 or 16384 with an explicit `--max-len` where 4 GB stay free for the resident slabs; `--prefill-chunk` sets it
+explicitly (up to 16384).
 
 The sycl-tla backend that came before needed 656 host waits per chunk and ten times the scratch memory. Moving the
 linears onto Level Zero was worth +6.76% on prefill, all of it in the linears, and the extra launches cost no host

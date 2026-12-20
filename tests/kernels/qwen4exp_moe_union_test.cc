@@ -11,12 +11,17 @@
 // The counting builds (_U_CNT, M 4, one card's table form and tp card 0's) read each chosen expert's gate||up tiles
 // once per 4-tile block, its down tiles once per (n-tile, K slice), the shared expert likewise, every other expert
 // never - each expert read once a verify. `--time` adds the MoE pair's time at M = 4, union against per-row.
+// The int3 binaries (_X3: q4_moe_union.cl EXP_BITS 3, a tp card's; the routed experts' tiles int3, their gate||up over
+// a rotated x given apart): the union bitwise the per-row _X3 at M 2..4, and the planned 8- / 16-row lists (_U_PL_X3)
+// against the int4 planned binary over int4 blocks of the same codes - each routed slot's h over x_rot, the shared
+// slot's over x, the partials over the same h; `--time` adds int3 against int4 at 4, 8 and 16 rows.
 // Needs a B70, no checkpoint; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <set>
@@ -101,18 +106,28 @@ uint32_t u32(float f) {
 struct Weights {
   size_t gub, dnb;   // u32 words of one expert's blocks
   l0::Mem gu_all, dn_all, gu_pool, dn_pool, gu_host, dn_host, table, sh_gu, sh_dn;
+  static size_t gu_words(uint32_t inter) { return size_t(2 * inter / 16) * (kD / 64) * 136; }
+  static size_t dn_words(uint32_t inter) { return size_t(kD / 16) * (inter / 64) * 136; }
   Weights(Dev& d, uint32_t inter, uint32_t seed)
-      : gub(size_t(2 * inter / 16) * (kD / 64) * 136),
-        dnb(size_t(kD / 16) * (inter / 64) * 136),
+      : Weights(d, gu_words(inter), dn_words(inter), random_blocks(gu_words(inter) * kPool, seed),
+                random_blocks(dn_words(inter) * kPool, seed + 1), random_blocks(gu_words(inter) * kHostPool, seed + 2),
+                random_blocks(dn_words(inter) * kHostPool, seed + 3), random_blocks(gu_words(inter), seed + 4),
+                random_blocks(dn_words(inter), seed + 5)) {}
+  // from given pools (`gub` / `dnb` words a routed block; the shared expert's int4 blocks apart)
+  Weights(Dev& d, size_t gub_, size_t dnb_, const std::vector<uint32_t>& gp, const std::vector<uint32_t>& dp,
+          const std::vector<uint32_t>& gh, const std::vector<uint32_t>& dh, const std::vector<uint32_t>& sg,
+          const std::vector<uint32_t>& sd)
+      : gub(gub_),
+        dnb(dnb_),
         gu_all(d.ctx, l0::MemKind::Device, gub * kE * 4),
         dn_all(d.ctx, l0::MemKind::Device, dnb * kE * 4),
-        gu_pool(d.up(random_blocks(gub * kPool, seed))),
-        dn_pool(d.up(random_blocks(dnb * kPool, seed + 1))),
-        gu_host(d.up(random_blocks(gub * kHostPool, seed + 2), l0::MemKind::Host)),
-        dn_host(d.up(random_blocks(dnb * kHostPool, seed + 3), l0::MemKind::Host)),
+        gu_pool(d.up(gp)),
+        dn_pool(d.up(dp)),
+        gu_host(d.up(gh, l0::MemKind::Host)),
+        dn_host(d.up(dh, l0::MemKind::Host)),
         table(d.ctx, l0::MemKind::Device, 2 * kE * 8),
-        sh_gu(d.up(random_blocks(gub, seed + 4))),
-        sh_dn(d.up(random_blocks(dnb, seed + 5))) {
+        sh_gu(d.up(sg)),
+        sh_dn(d.up(sd)) {
     std::vector<uint64_t> row(2 * kE);
     const auto at = [](const l0::Mem& m, size_t words) { return static_cast<const uint8_t*>(m.ptr()) + words * 4; };
     for (uint32_t e = 0; e < kE; ++e) {
@@ -128,6 +143,50 @@ struct Weights {
   }
   const void* gu(bool tbl) const { return tbl ? table.ptr() : gu_all.ptr(); }
   const void* dn(bool tbl) const { return tbl ? static_cast<const uint8_t*>(table.ptr()) + kE * 8 : dn_all.ptr(); }
+};
+
+// int4 blocks whose nibbles are all code + 4 (code 0 .. 7) and the same tiles as int3 (q4_exp3.h's planes)
+void int3_codes(std::vector<uint32_t>& b) {
+  for (size_t t = 0; t < b.size() / 136; ++t)
+    for (int i = 0; i < 128; ++i) b[t * 136 + i] = (b[t * 136 + i] & 0x77777777u) + 0x44444444u;
+}
+std::vector<uint32_t> int3_tiles(const std::vector<uint32_t>& b4) {
+  const size_t n = b4.size() / 136;
+  std::vector<uint32_t> b3(n * 104, 0);
+  for (size_t t = 0; t < n; ++t) {
+    const uint32_t* s = b4.data() + t * 136;
+    uint32_t* o = b3.data() + t * 104;
+    for (uint32_t lane = 0; lane < 16; ++lane)
+      for (uint32_t j = 0; j < 8; ++j)
+        for (uint32_t p = 0; p < 8; ++p) {
+          const uint32_t code = ((s[j * 16 + lane] >> (4 * p)) & 15u) - 4u;
+          o[(j / 2) * 16 + lane] |= (code & 3u) << (4 * p + 2 * (j % 2));
+          o[64 + (j / 4) * 16 + lane] |= (code >> 2) << (4 * p + j % 4);
+        }
+    std::copy(s + 128, s + 136, o + 96);
+  }
+  return b3;
+}
+// A tp card's weights twice: int4 blocks of codes 0 .. 7 (+ 4) and the same as int3 tiles; the shared expert int4 in
+// both. Direct and the table row as Weights' (ids divisible by 5 in host memory).
+struct Pools {
+  std::vector<uint32_t> gp, dp, gh, dh, sg, sd;
+  Pools(uint32_t inter, uint32_t seed)
+      : gp(random_blocks(Weights::gu_words(inter) * kPool, seed)), dp(random_blocks(Weights::dn_words(inter) * kPool, seed + 1)),
+        gh(random_blocks(Weights::gu_words(inter) * kHostPool, seed + 2)),
+        dh(random_blocks(Weights::dn_words(inter) * kHostPool, seed + 3)), sg(random_blocks(Weights::gu_words(inter), seed + 4)),
+        sd(random_blocks(Weights::dn_words(inter), seed + 5)) {
+    for (std::vector<uint32_t>* v : {&gp, &dp, &gh, &dh}) int3_codes(*v);
+  }
+};
+struct Weights3 {
+  Pools p;
+  Weights w4, w3;
+  Weights3(Dev& d, uint32_t inter, uint32_t seed)
+      : p(inter, seed),
+        w4(d, Weights::gu_words(inter), Weights::dn_words(inter), p.gp, p.dp, p.gh, p.dh, p.sg, p.sd),
+        w3(d, Weights::gu_words(inter) / 136 * 104, Weights::dn_words(inter) / 136 * 104, int3_tiles(p.gp),
+           int3_tiles(p.dp), int3_tiles(p.gh), int3_tiles(p.dh), p.sg, p.sd) {}
 };
 
 struct Case {
@@ -185,7 +244,7 @@ struct Out {
 };
 // gate||up then down of one binary at M rows; tp: the card's fp32 slots.
 Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool count, const Weights& W,
-        const l0::Mem& rb, const l0::Mem& xb, uint32_t inter) {
+        const l0::Mem& rb, const l0::Mem& xb, uint32_t inter, const l0::Mem* xr = nullptr) {
   l0::Module mod(d.ctx, kernels::path(variant));
   l0::Mem hb = d.zeros(size_t(M) * kS * inter * 2);
   l0::Mem yb = d.zeros(tp ? size_t(kS) * M * kD * 4 : size_t(M) * kD * 2);
@@ -203,6 +262,7 @@ Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool 
   const void* ga[5] = {rb.ptr(), xb.ptr(), W.gu(tbl), sgu, hb.ptr()};
   for (uint32_t i = 0; i < 5; ++i) gu.arg_ptr(i, ga[i]);
   if (count) gu.arg_ptr(5, cnt.ptr());
+  if (xr) gu.arg_ptr(5, xr->ptr());   // an _X3 binary's rotated x
   const void* da[5] = {rb.ptr(), hb.ptr(), W.dn(tbl), sdn, yb.ptr()};
   for (uint32_t i = 0; i < 5; ++i) dn.arg_ptr(i, da[i]);
   if (count) dn.arg_ptr(5, cnt.ptr());
@@ -246,9 +306,59 @@ bool counts_ok(const std::vector<uint32_t>& cnt, const std::vector<uint32_t>& ro
   return ok;
 }
 
+// A tp card's planned list form (_U_PL, the 8- and 16-row lists): q4_moe_plan, gate||up into h, down into the fp32
+// partials [M][11][2560]. xr: an _X3 binary's rotated x; h_in: the down over these h rows (no gate||up). `reps` > 0:
+// the plan, gate||up and down 50 times a list, the median microseconds a block in `us`.
+struct PlOut {
+  std::vector<uint16_t> h;
+  std::vector<uint32_t> part;
+};
+PlOut run_pl(Dev& d, const std::string& variant, uint32_t M, bool tbl, const Weights& W, const l0::Mem& rb,
+             const l0::Mem& xb, const l0::Mem* xr, const std::vector<uint16_t>* h_in, int reps = 0, double* us = nullptr) {
+  const uint32_t inter = qk::kTpInter;
+  l0::Module mod(d.ctx, kernels::path(variant));
+  l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, kK)) * 4), cut = d.zeros(4);
+  l0::Mem hb = h_in ? d.up(*h_in) : d.zeros(size_t(M) * kS * inter * 2), pb = d.zeros(size_t(M) * kS * kD * 4);
+  l0::Kernel pk(mod, "q4_moe_plan"), gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
+  if (tbl) {
+    gu.indirect_host();
+    dn.indirect_host();
+  }
+  pk.group_size(qk::wide_moe_plan_wg(M, kK));
+  gu.group_size(qk::tp_moe_gate_up_wg());
+  dn.group_size(qk::moe_down_union_wg());
+  pk.arg_ptr(0, rb.ptr());
+  pk.arg_ptr(1, plan.ptr());
+  pk.arg_ptr(2, cut.ptr());
+  const void* ga[5] = {plan.ptr(), xb.ptr(), W.gu(tbl), W.sh_gu.ptr(), hb.ptr()};
+  for (uint32_t i = 0; i < 5; ++i) gu.arg_ptr(i, ga[i]);
+  if (xr) gu.arg_ptr(5, xr->ptr());
+  const void* da[5] = {plan.ptr(), hb.ptr(), W.dn(tbl), W.sh_dn.ptr(), pb.ptr()};
+  for (uint32_t i = 0; i < 5; ++i) dn.arg_ptr(i, da[i]);
+  // Flash-Next's planned form is the rows form's scalar chain: its grids' y x kRowsMoeChunks (the capture's)
+  const uint32_t ch = qk::wide_moe_scalar(qk::kFlashNext) ? qk::kRowsMoeChunks : 1;
+  l0::CmdList list = l0::CmdList::regular(d.ctx);
+  for (int i = 0; i < (reps ? 50 : 1); ++i) {
+    list.launch(pk, 1, 1);
+    if (!h_in) list.launch(gu, qk::tp_moe_gate_up_groups(), M * ch);
+    list.launch(dn, kD / 16, (M * kK + 1 + kK) / (kK + 1) * ch);
+  }
+  list.close();
+  std::vector<double> t;
+  for (int r = 0; r < std::max(reps, 1); ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    d.q.execute(list, &d.f);
+    d.f.wait();
+    t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 50);
+  }
+  std::sort(t.begin(), t.end());
+  if (us) *us = t[t.size() / 2];
+  return {d.read<uint16_t>(hb), d.read<uint32_t>(pb)};
+}
+
 // which: 0 both kernels, 1 gate||up alone, 2 down alone (over whatever h holds).
 double time_pair(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, const Weights& W, const l0::Mem& rb,
-                 const l0::Mem& xb, uint32_t inter, int reps, int which = 0) {
+                 const l0::Mem& xb, uint32_t inter, int reps, int which = 0, const l0::Mem* xr = nullptr) {
   l0::Module mod(d.ctx, kernels::path(variant));
   l0::Mem hb = d.zeros(size_t(M) * kS * inter * 2), yb = d.zeros(size_t(kS) * M * kD * 4);
   l0::Kernel gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
@@ -261,6 +371,7 @@ double time_pair(Dev& d, const std::string& variant, uint32_t M, bool tp, bool t
                 : tp ? qk::tp_moe_down_wg() : qk::moe_down_wg());
   const void* ga[5] = {rb.ptr(), xb.ptr(), W.gu(tbl), W.sh_gu.ptr(), hb.ptr()};
   for (uint32_t i = 0; i < 5; ++i) gu.arg_ptr(i, ga[i]);
+  if (xr) gu.arg_ptr(5, xr->ptr());
   const void* da[5] = {rb.ptr(), hb.ptr(), W.dn(tbl), W.sh_dn.ptr(), yb.ptr()};
   for (uint32_t i = 0; i < 5; ++i) dn.arg_ptr(i, da[i]);
   l0::CmdList list = l0::CmdList::regular(d.ctx);
@@ -316,6 +427,75 @@ int main(int argc, char** argv) {
         const Out t1 = run(d, qk::tp_moe_mail_variant(true, M, true) + "_CNT", M, true, true, true, tpw, rb, xb,
                            qk::kTpInter);
         report("M 4 " + c.name + ": tp card 0, each chosen expert read once", counts_ok(t1.cnt, c.route, M, qk::kTpInter, 1, det) && same(t0, t1), det);
+      }
+    }
+  }
+  // the int3 binaries
+  {
+    const Weights3 w3(d, qk::kTpInter, 970);
+    for (uint32_t M = 2; M <= 4; ++M) {
+      const l0::Mem xb = d.up(random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1100 + M));
+      const l0::Mem xr = d.up(random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1200 + M));   // any rows stand in for R x
+      for (const Case& c : cases(M, 2100 + M)) {
+        const l0::Mem rb = d.up(c.route);
+        std::string bad;
+        for (bool tbl : {false, true}) {
+          const std::string pr = qk::tp_moe_mail_variant(tbl, M, false, false, qk::kFlashNext, true),
+                            un = qk::tp_moe_mail_variant(tbl, M, true, false, qk::kFlashNext, true);
+          const Out a = run(d, pr, M, true, tbl, false, w3.w3, rb, xb, qk::kTpInter, &xr);
+          const Out b = run(d, un, M, true, tbl, false, w3.w3, rb, xb, qk::kTpInter, &xr);
+          if (!same(a, b)) bad += " " + un;
+        }
+        report("int3 M " + std::to_string(M) + " " + c.name + ": h and the tp slots bitwise the per-row _X3",
+               bad.empty(), bad.empty() ? " (direct + table)" : " - differ:" + bad);
+      }
+    }
+    for (const uint32_t M : {8u, 16u}) {
+      if (!std::ifstream(kernels::path(qk::tp_wide_moe_variant(M, false) + "_X3")).good()) continue;   // B70_VERIFY_M8
+      const l0::Mem xb = d.up(random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1300 + M));
+      const l0::Mem xr = d.up(random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1400 + M));
+      for (const Case& c : cases(M, 2300 + M)) {
+        const l0::Mem rb = d.up(c.route);
+        for (bool tbl : {false, true}) {
+          const std::string v4 = qk::tp_wide_moe_variant(M, tbl), v3 = v4 + "_X3";   // the table pass its _TBL binaries
+          const PlOut a = run_pl(d, v3, M, tbl, w3.w3, rb, xb, &xr, nullptr);
+          const PlOut r = run_pl(d, v4, M, tbl, w3.w4, rb, xr, nullptr, nullptr);   // every slot over x_rot
+          const PlOut x = run_pl(d, v4, M, tbl, w3.w4, rb, xb, nullptr, nullptr);   // every slot over x
+          bool hok = std::any_of(a.h.begin(), a.h.end(), [](uint16_t u) { return u != 0; });
+          for (uint32_t m = 0; m < M; ++m)
+            for (uint32_t s = 0; s < kS; ++s) {
+              const size_t o = (size_t(m) * kS + s) * qk::kTpInter;
+              const std::vector<uint16_t>& want = s == kK ? x.h : r.h;
+              hok = hok && std::equal(a.h.begin() + o, a.h.begin() + o + qk::kTpInter, want.begin() + o);
+            }
+          const PlOut dn4 = run_pl(d, v4, M, tbl, w3.w4, rb, xb, nullptr, &a.h);   // the int4 down over the same h
+          report("int3 " + v3 + (tbl ? " (table) " : " ") + c.name +
+                     ": h the int4 form's (routed over x_rot, shared over x), the partials its down's",
+                 hok && a.part == dn4.part);
+        }
+      }
+    }
+    if (timing) {   // x stands in for x_rot (the bytes read are the same)
+      for (const uint32_t M : {4u, 8u, 16u}) {
+        const l0::Mem xb = d.up(random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1500 + M));
+        const l0::Mem rb = d.up(cases(M, 2500 + M)[4].route);   // the random case
+        for (bool tbl : {false, true}) {
+          if (M == 4) {
+            const std::string a = qk::tp_moe_mail_variant(tbl, 4, true), b = qk::tp_moe_mail_variant(tbl, 4, true, false, qk::kFlashNext, true);
+            const double ta = time_pair(d, a, 4, true, tbl, w3.w4, rb, xb, qk::kTpInter, 9);
+            const double tb = time_pair(d, b, 4, true, tbl, w3.w3, rb, xb, qk::kTpInter, 9, 0, &xb);
+            std::printf("  time int3 M 4 tp card 0%s: int4 union %.1f us, int3 union %.1f us a MoE block (x%.3f)\n",
+                        tbl ? " table" : " direct", ta, tb, tb / ta);
+            continue;
+          }
+          const std::string v4 = qk::tp_wide_moe_variant(M, tbl), v3 = v4 + "_X3";
+          if (!std::ifstream(kernels::path(v3)).good()) continue;
+          double ta = 0, tb = 0;
+          run_pl(d, v4, M, tbl, w3.w4, rb, xb, nullptr, nullptr, 9, &ta);
+          run_pl(d, v3, M, tbl, w3.w3, rb, xb, &xb, nullptr, 9, &tb);
+          std::printf("  time int3 M %u tp card 0%s: int4 planned %.1f us, int3 planned %.1f us a MoE block (x%.3f)\n",
+                      M, tbl ? " table" : " direct", ta, tb, tb / ta);
+        }
       }
     }
   }

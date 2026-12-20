@@ -123,14 +123,12 @@ struct Q4PleTable {                        // 16 host-USM ranges (q) + 16 (scale
   double alloc_seconds = 0, tag_seconds = 0, copy_seconds = 0;   // of `seconds`: the ranges and the pointer table
                                                                   // allocated; the page tags; the rows read
 };
-// Checks the file against the descriptor (check_q4_ple), refuses when the bytes do not fit the host
-// (check_q4_ple_host_fit), then per range: allocates host USM (`zeMemAllocHost` through `ctx`), writes and
-// reads back a tag per 2 MiB page (all ranges before any data), copies the head's rows, compares sampled rows
-// with the file and records each page's first word; finally the device pointer table on `ctx`'s device.
-Q4PleTable load_q4_ple(l0::Context& ctx, const model::Qwen4ExpDesc& d, const std::string& ple_dir);
-// load_q4_ple in two halves, so that the file's 52 GB are read while the layers load: q4_ple_alloc checks `h` and
-// allocates the ranges and the device pointer table (Level Zero, the loader's thread); q4_ple_fill tags, reads the
-// rows from the disk, compares and records (no Level Zero: any thread). `h` outlives both.
+// The pinned table in two halves, so that the file's 52 GB are read while the layers load. q4_ple_alloc checks the
+// file against the descriptor (check_q4_ple), refuses when the bytes do not fit the host (check_q4_ple_host_fit),
+// allocates host USM per range (`zeMemAllocHost` through `ctx`) and the device pointer table on `ctx`'s device (Level
+// Zero, the loader's thread); q4_ple_fill writes and reads back a tag per 2 MiB page (all ranges before any data),
+// copies the heads' rows from the disk, compares sampled rows with the file and records each page's first word (no
+// Level Zero: any thread). `h` outlives both.
 // `ssd` (--n-gram-location ssd): the scale ranges only - the q rows are read from the drive at each step
 // (loader/qwen4exp_ple_reader.h) - and the host fit counts them alone.
 Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd = false);

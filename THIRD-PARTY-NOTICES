@@ -21,6 +21,12 @@ Where a license is marked "unverified", the author has not checked it against th
      License: Apache-2.0.
      Source: the Ubuntu source package "openssl" (apt source openssl), upstream https://www.openssl.org/
 
+   libwebp libwebp.so.7 and libsharpyuv.so.0, package libwebp7, from Ubuntu 26.04 (WebP image input). Docker image
+   only, not in the tarball.
+     License: BSD-3-Clause.
+     Source: the Ubuntu source package "libwebp" (apt source libwebp), upstream
+     https://chromium.googlesource.com/webm/libwebp
+
    GCC 16.2.0 runtime libraries libstdc++.so.6 and libgcc_s.so.1. In the Docker image and the tarball.
      License: GPL-3.0-or-later with the GCC Runtime Library Exception, version 3.1.
      Source: https://ftp.gnu.org/gnu/gcc/gcc-16.2.0/ (the Dockerfile builds from this tarball), upstream https://gcc.gnu.org/
@@ -49,6 +55,7 @@ Where a license is marked "unverified", the author has not checked it against th
    cpp-httplib   MIT   https://github.com/yhirose/cpp-httplib
    nlohmann/json MIT   https://github.com/nlohmann/json
    minja         MIT   https://github.com/google/minja (with local patches, listed in third_party/VERSIONS)
+   stb_image     MIT or public domain (the user's choice)   https://github.com/nothings/stb (with two local fixes, listed in third_party/VERSIONS)
 
    Each keeps its copyright and license notice in its source header under third_party/.
 

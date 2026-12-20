@@ -1,5 +1,8 @@
 #pragma once
+#include <optional>
 #include <string>
+
+#include "common/enum_reflect.h"
 
 // Which backend Engine::prefill() runs a chunk on. Header-only and
 // dependency-free so runtime/engine.h (the decode library) can name it without linking the
@@ -8,21 +11,20 @@
 // accounting of everything else are the same walk).
 namespace runtime {
 
+// The names are the CLIs' --prefill-backend spellings.
 enum class PrefillBackend {
-  L0,        // every GEMM on the Level Zero list, no host waits (the default)
-  L0Int8,    // L0, with the int4 linears on the h8 int8 path (opt-in): every prompt linear
-             // (since 2026-11-21 the mixer linears too)
+  L0 [[=common::Name("l0")]],            // every GEMM on the Level Zero list, no host waits (the default)
+  L0Int8 [[=common::Name("l0-int8")]],   // L0, with the int4 linears on the h8 int8 path (opt-in): every prompt
+                                         // linear (since 2026-11-21 the mixer linears too)
 };
 
-inline const char* prefill_backend_name(PrefillBackend b) {
-  return b == PrefillBackend::L0 ? "l0" : "l0-int8";
-}
+inline const char* prefill_backend_name(PrefillBackend b) { return common::enum_name(b); }
 
 // The two spellings the CLIs accept. Returns false on anything else.
 inline bool parse_prefill_backend(const std::string& s, PrefillBackend& out) {
-  if (s == "l0") { out = PrefillBackend::L0; return true; }
-  if (s == "l0-int8") { out = PrefillBackend::L0Int8; return true; }
-  return false;
+  const std::optional<PrefillBackend> b = common::enum_parse<PrefillBackend>(s);
+  if (b) out = *b;
+  return b.has_value();
 }
 
 }  // namespace runtime

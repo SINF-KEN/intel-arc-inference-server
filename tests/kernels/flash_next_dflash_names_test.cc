@@ -44,7 +44,7 @@ int main() {
   const std::vector<std::string> q = kd::flash_next_draft_variants(true, true);
   for (const char* want : {"df_prep_M8_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320", "df_select_M8_K16_Q16_RK256_V248320",
                            "gemm_sm_M8_K12800_N2560_S1_L1_wg_mg", "gemm_sm_M8_K2560_N640_S1_L1_wg_mg_xa",
-                           "gemm_sm_M7_K2560_N248320_S1_L3_mg", "df_candidate_R7_N248320_U248077_K64",
+                           "gemm_sm_M7_K2560_N248320_S1_L3_mg_xa", "df_candidate_R7_N248320_U248077_K64",
                            "df_rerank_R7_K2560_U248077_C64_Q4"}) {
     bool found = false;
     for (const std::string& s : q) found = found || s == want;

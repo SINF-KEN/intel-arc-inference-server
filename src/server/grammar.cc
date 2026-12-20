@@ -1,0 +1,334 @@
+#include "server/grammar.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace server::grammar {
+
+uint32_t Grammar::add_rule() {
+  rules_.emplace_back();
+  return static_cast<uint32_t>(rules_.size() - 1);
+}
+
+void Grammar::alt(uint32_t rule, std::vector<Elem> seq) { rules_.at(rule).push_back(std::move(seq)); }
+
+uint32_t Grammar::seq(std::vector<Elem> elems) {
+  const uint32_t r = add_rule();
+  alt(r, std::move(elems));
+  return r;
+}
+
+Elem Grammar::bytes(const ByteSet& set) {
+  const std::string key = set.to_string();
+  const auto [it, fresh] = byte_index_.emplace(key, static_cast<uint32_t>(byte_sets_.size()));
+  if (fresh) byte_sets_.push_back(set);
+  return {Elem::Bytes, it->second};
+}
+
+Elem Grammar::byte(unsigned char c) {
+  ByteSet s;
+  s.set(c);
+  return bytes(s);
+}
+
+Elem Grammar::marker(std::vector<uint32_t> ids) {
+  std::ranges::sort(ids);
+  id_sets_.push_back(std::move(ids));
+  return {Elem::Marker, static_cast<uint32_t>(id_sets_.size() - 1)};
+}
+
+Elem Grammar::free(std::vector<uint32_t> stop) {
+  std::ranges::sort(stop);
+  id_sets_.push_back(std::move(stop));
+  return {Elem::Free, static_cast<uint32_t>(id_sets_.size() - 1)};
+}
+
+std::vector<Elem> Grammar::lit(std::string_view s) {
+  std::vector<Elem> out;
+  out.reserve(s.size());
+  for (const char c : s) out.push_back(byte(static_cast<unsigned char>(c)));
+  return out;
+}
+
+void Grammar::finish() {
+  if (root_ == kNoRule) throw std::logic_error("grammar::Grammar: no root rule");
+  elems_.clear();
+  alt_at_.assign(rules_.size(), {});
+  for (size_t r = 0; r < rules_.size(); ++r) {
+    if (rules_[r].empty()) throw std::logic_error("grammar::Grammar: rule " + std::to_string(r) + " has no alternative");
+    for (const std::vector<Elem>& a : rules_[r]) {
+      alt_at_[r].push_back(static_cast<uint32_t>(elems_.size()));
+      elems_.insert(elems_.end(), a.begin(), a.end());
+      elems_.push_back({Elem::End, 0});
+    }
+  }
+}
+
+// ---- the matcher ----
+
+Matcher::Matcher(std::shared_ptr<const Grammar> g) : g_(std::move(g)) {
+  nodes_.push_back({kNone, kNone});   // kAccept: the empty stack
+  states_.emplace_back();             // kDead: no stack
+  std::vector<uint32_t> s;
+  for (const uint32_t a : g_->alts(g_->root())) expand(a, kNone, s);
+  start_ = state(s);
+}
+
+uint32_t Matcher::node(uint32_t pos, uint32_t parent) {
+  const uint64_t key = uint64_t(pos) << 32 | parent;
+  const auto [it, fresh] = node_ids_.emplace(key, static_cast<uint32_t>(nodes_.size()));
+  if (fresh) nodes_.push_back({pos, parent});
+  return it->second;
+}
+
+// The stacks a position opens: a terminal (Bytes, Marker, Free) on top, or the empty stack once the root's
+// alternative ends. A Ref whose alternative ends right after it returns straight to its parent, so a right-recursive
+// rule (a repetition) does not deepen the stack.
+void Matcher::expand(uint32_t pos, uint32_t parent, std::vector<uint32_t>& out) {
+  const std::vector<Elem>& elems = g_->elems();
+  const Elem e = elems[pos];
+  switch (e.kind) {
+    case Elem::End:
+      if (parent == kNone) {
+        out.push_back(kAccept);
+      } else {
+        const Node p = nodes_[parent];
+        expand(p.pos, p.parent, out);
+      }
+      return;
+    case Elem::Ref: {
+      const uint32_t ret = elems[pos + 1].kind == Elem::End ? parent : node(pos + 1, parent);
+      for (const uint32_t a : g_->alts(e.arg)) expand(a, ret, out);
+      return;
+    }
+    case Elem::Free:
+      out.push_back(node(pos, parent));
+      expand(pos + 1, parent, out);
+      return;
+    case Elem::Bytes:
+    case Elem::Marker:
+      out.push_back(node(pos, parent));
+      return;
+  }
+}
+
+uint32_t Matcher::state(std::vector<uint32_t>& stacks) {
+  std::ranges::sort(stacks);
+  stacks.erase(std::unique(stacks.begin(), stacks.end()), stacks.end());
+  if (stacks.empty()) return kDead;
+  const std::string key(reinterpret_cast<const char*>(stacks.data()), stacks.size() * sizeof(uint32_t));
+  const auto [it, fresh] = state_ids_.emplace(key, static_cast<uint32_t>(states_.size()));
+  if (!fresh) return it->second;
+  State s;
+  for (const uint32_t n : stacks)
+    if (n != kAccept && g_->elems()[nodes_[n].pos].kind == Elem::Free) s.free = true;
+  s.stacks = stacks;
+  states_.push_back(std::move(s));
+  return it->second;
+}
+
+uint32_t Matcher::byte(uint32_t from, unsigned char b) {
+  if (from == kDead) return kDead;
+  if (!states_[from].next) {
+    states_[from].next = std::make_unique<uint32_t[]>(256);
+    std::fill_n(states_[from].next.get(), 256, kUnknown);
+  }
+  if (const uint32_t to = states_[from].next[b]; to != kUnknown) return to;
+  std::vector<uint32_t> out;
+  const std::vector<Elem>& elems = g_->elems();
+  const std::vector<uint32_t> stacks = states_[from].stacks;   // a copy: state() may grow states_
+  for (const uint32_t n : stacks) {
+    if (n == kAccept) continue;
+    const Node at = nodes_[n];
+    const Elem e = elems[at.pos];
+    if (e.kind == Elem::Bytes && g_->byte_set(e.arg).test(b)) expand(at.pos + 1, at.parent, out);
+    else if (e.kind == Elem::Free) expand(at.pos, at.parent, out);
+  }
+  const uint32_t to = state(out);
+  states_[from].next[b] = to;
+  return to;
+}
+
+uint32_t Matcher::marker(uint32_t from, uint32_t id) {
+  if (from == kDead) return kDead;
+  for (const auto& [m, to] : states_[from].markers)
+    if (m == id) return to;
+  std::vector<uint32_t> out;
+  const std::vector<Elem>& elems = g_->elems();
+  const std::vector<uint32_t> stacks = states_[from].stacks;
+  for (const uint32_t n : stacks) {
+    if (n == kAccept) continue;
+    const Node at = nodes_[n];
+    const Elem e = elems[at.pos];
+    if (e.kind != Elem::Marker && e.kind != Elem::Free) continue;
+    const bool listed = std::ranges::binary_search(g_->id_set(e.arg), id);
+    if (e.kind == Elem::Marker && listed) expand(at.pos + 1, at.parent, out);
+    else if (e.kind == Elem::Free && !listed) expand(at.pos, at.parent, out);
+  }
+  const uint32_t to = state(out);
+  states_[from].markers.emplace_back(id, to);
+  return to;
+}
+
+// ---- the token table ----
+
+std::shared_ptr<const TokenTable> TokenTable::make(std::vector<std::string> bytes, std::vector<uint8_t> marker) {
+  if (marker.size() != bytes.size()) throw std::invalid_argument("grammar::TokenTable: one marker flag an id");
+  auto t = std::make_shared<TokenTable>();
+  t->bytes = std::move(bytes);
+  t->marker = std::move(marker);
+  for (uint32_t id = 0; id < t->size(); ++id) {
+    if (t->marker[id]) t->markers.push_back(id);
+    else t->sorted.push_back(id);
+  }
+  std::ranges::sort(t->sorted, [&](uint32_t a, uint32_t b) { return t->bytes[a] < t->bytes[b]; });
+  t->lcp.assign(t->sorted.size(), 0);
+  for (size_t i = 1; i < t->sorted.size(); ++i) {
+    const std::string& a = t->bytes[t->sorted[i - 1]];
+    const std::string& b = t->bytes[t->sorted[i]];
+    uint32_t n = 0;
+    while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
+    t->lcp[i] = n;
+  }
+  return t;
+}
+
+std::shared_ptr<const TokenTable> TokenTable::byte_level(const nlohmann::json& tj, uint32_t vocab,
+                                                         const std::function<std::string(uint32_t)>& piece) {
+  const auto is_byte_level = [](const nlohmann::json& d) {
+    if (!d.is_object()) return false;
+    if (d.value("type", "") == "ByteLevel") return true;
+    if (d.value("type", "") == "Sequence" && d.contains("decoders"))
+      for (const nlohmann::json& s : d.at("decoders"))
+        if (s.is_object() && s.value("type", "") == "ByteLevel") return true;
+    return false;
+  };
+  if (!tj.contains("decoder") || !is_byte_level(tj.at("decoder"))) return nullptr;
+  // GPT-2's bytes_to_unicode: the printable bytes stand for themselves, the rest for 256 + n in byte order
+  std::unordered_map<uint32_t, unsigned char> back;
+  uint32_t n = 0;
+  for (uint32_t b = 0; b < 256; ++b) {
+    const bool printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    back[printable ? b : 256 + n++] = static_cast<unsigned char>(b);
+  }
+  std::vector<std::string> bytes(vocab);
+  std::vector<uint8_t> marker(vocab, 0);
+  if (tj.contains("added_tokens"))
+    for (const nlohmann::json& a : tj.at("added_tokens")) {
+      const uint32_t id = a.value("id", UINT32_MAX);
+      if (id >= vocab) continue;
+      marker[id] = 1;
+      bytes[id] = a.value("content", "");
+    }
+  for (uint32_t id = 0; id < vocab; ++id) {
+    if (marker[id]) continue;
+    const std::string p = piece(id);
+    std::string& out = bytes[id];
+    for (size_t i = 0; i < p.size();) {   // the piece's UTF-8 characters, each one byte back
+      const unsigned char c = static_cast<unsigned char>(p[i]);
+      const size_t len = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+      uint32_t cp = len == 1 ? c : len == 2 ? c & 0x1F : len == 3 ? c & 0x0F : c & 0x07;
+      for (size_t k = 1; k < len && i + k < p.size(); ++k) cp = cp << 6 | (static_cast<unsigned char>(p[i + k]) & 0x3F);
+      const auto it = back.find(cp);
+      if (it == back.end()) {   // not a byte-level character: the piece as it is
+        out = p;
+        break;
+      }
+      out += static_cast<char>(it->second);
+      i += len;
+    }
+  }
+  return make(std::move(bytes), std::move(marker));
+}
+
+// ---- one request's constraint ----
+
+Constraint::Constraint(std::shared_ptr<const Grammar> g, std::shared_ptr<const TokenTable> tokens)
+    : m_(std::move(g)), tok_(std::move(tokens)) {
+  state_ = m_.start();
+}
+
+uint32_t Constraint::step(uint32_t state, uint32_t id) const {
+  if (state == Matcher::kDead || id >= tok_->size()) return Matcher::kDead;
+  if (tok_->marker[id]) return m_.marker(state, id);
+  const std::string& b = tok_->bytes[id];
+  if (b.empty()) return m_.free(state) ? state : Matcher::kDead;   // an id of no text never moves a grammar on
+  for (const char c : b) {
+    state = m_.byte(state, static_cast<unsigned char>(c));
+    if (state == Matcher::kDead) break;
+  }
+  return state;
+}
+
+void Constraint::advance(uint32_t id) { state_ = step(state_, id); }
+
+Row Constraint::row(std::span<const uint32_t> tail) const {
+  uint32_t s = state_;
+  for (const uint32_t id : tail) s = step(s, id);
+  return Row(this, s);
+}
+
+bool Constraint::all(uint32_t state) const {
+  if (state == Matcher::kDead) return true;
+  if (all_.size() <= state) all_.resize(state + 1, -1);
+  if (all_[state] < 0) {
+    bool every = m_.free(state);
+    for (size_t i = 0; every && i < tok_->markers.size(); ++i)
+      every = m_.marker(state, tok_->markers[i]) != Matcher::kDead;
+    all_[state] = every ? 1 : 0;
+  }
+  return all_[state] == 1;
+}
+
+bool Row::all() const { return c_->all(state_); }
+
+bool Row::allows(uint32_t id) const { return state_ == Matcher::kDead || c_->step(state_, id) != Matcher::kDead; }
+
+const std::vector<uint64_t>& Row::bits() const {
+  if (bits_) return *bits_;
+  if (const auto it = c_->bits_.find(state_); it != c_->bits_.end()) {
+    bits_ = it->second;
+    return *bits_;
+  }
+  const TokenTable& t = *c_->tok_;
+  auto out = std::make_shared<std::vector<uint64_t>>((t.size() + 63) / 64, 0);
+  std::vector<uint64_t>& bits = *out;
+  const auto set = [&](uint32_t id) { bits[id / 64] |= uint64_t(1) << (id % 64); };
+  if (state_ == Matcher::kDead || c_->all(state_)) {
+    for (uint32_t id = 0; id < t.size(); ++id) set(id);
+  } else {
+    for (const uint32_t id : t.markers)
+      if (c_->m_.marker(state_, id) != Matcher::kDead) set(id);
+    const bool free = c_->m_.free(state_);
+    // the sorted ids' walk: at[d] is the state after the current token's first d bytes; a prefix refused at byte
+    // `dead` refuses every following token that shares more than `dead` bytes with it
+    std::vector<uint32_t> at{state_};
+    size_t dead = SIZE_MAX;
+    for (size_t i = 0; i < t.sorted.size(); ++i) {
+      const uint32_t id = t.sorted[i];
+      const std::string& b = t.bytes[id];
+      const size_t common = t.lcp[i];
+      if (dead != SIZE_MAX && common > dead) continue;
+      dead = SIZE_MAX;
+      if (b.empty()) {
+        if (free) set(id);
+        continue;
+      }
+      if (at.size() < b.size() + 1) at.resize(b.size() + 1);
+      size_t d = std::min(common, b.size());
+      for (; d < b.size(); ++d) {
+        at[d + 1] = c_->m_.byte(at[d], static_cast<unsigned char>(b[d]));
+        if (at[d + 1] == Matcher::kDead) break;
+      }
+      if (d == b.size()) set(id);
+      else dead = d;
+    }
+  }
+  if (c_->bits_.size() >= Constraint::kBitsKept) c_->bits_.clear();
+  c_->bits_[state_] = out;
+  bits_ = std::move(out);
+  return *bits_;
+}
+
+}  // namespace server::grammar

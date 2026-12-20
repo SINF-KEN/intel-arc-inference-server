@@ -15,7 +15,9 @@ assert_quant_invariants) plus what is fixed for this family:
                        (tools/quantize/quantize_qwen4exp.sh's export: both int4 g64); visual tensors ignored
                        (the engine skips the tower)
   dtypes / shapes      every tensor against make_synth's table of the real widths; int4 linears qweight
-                       I32 [K/8, N], scales F16 [K/64, N], qzeros I32 [K/64, N/8] all 0x77777777, scales finite; no g_idx
+                       I32 [K/8, N], scales F16 [K/64, N], qzeros I32 [K/64, N/8] all 0x77777777, scales finite; no g_idx;
+                       with the int3 experts rule, a layer's routed experts int4 or int3 (qweight I32 [K*3/32, N],
+                       qzeros the int3 zero stream) by their qweight rows
   PLE                  the three I64 tensors equal the formula (qwen4exp_facts) for the config's
                        ngram_vocab_size_base / seed / vocab
   --ple <dir>          ple_int8.py's file: per head ple.h<h>.q I8 [prime_h][160] and ple.h<h>.s
@@ -39,14 +41,11 @@ sys.path.insert(0, HERE)
 import make_synth as MS  # noqa: E402
 import ple_int8 as PI  # noqa: E402
 
-QZ = 0x77777777
-
-
-def parse_quant_config(cfg: dict, errs: list) -> None:
+def parse_quant_config(cfg: dict, errs: list) -> bool:
     q = cfg.get("quantization_config")
     if not q:
         errs.append("config.json has no quantization_config")
-        return
+        return False
     if q.get("bits") != 4 or q.get("group_size") != 64 or q.get("sym") is not True:
         errs.append(f"quantization_config: the export needs bits 4, group_size 64, sym true; got bits "
                     f"{q.get('bits')}, group_size {q.get('group_size')}, sym {q.get('sym')}")
@@ -56,12 +55,36 @@ def parse_quant_config(cfg: dict, errs: list) -> None:
         errs.append(f"quant_method {q.get('quant_method')!r} is neither 'gptq' nor 'auto-round'")
     if q.get("packing_format") not in (None, "auto_round:auto_gptq"):
         errs.append(f"packing_format {q.get('packing_format')!r} is not 'auto_round:auto_gptq'")
+    has3 = False
     for mod, rule in (q.get("extra_config") or {}).items():
         b = rule.get("bits", q.get("bits"))
         if b == 16:
             continue
+        if b == 3 and rule.get("group_size", q.get("group_size")) == 64 and rule.get("sym", q.get("sym")) is True:
+            has3 = True   # the routed experts at int3 g64: needs the rotation field below
+            continue
         if b != 4 or rule.get("group_size", q.get("group_size")) != 64 or rule.get("sym", q.get("sym")) is not True:
-            errs.append(f"extra_config[{mod!r}] = {rule}: only bits 16, or int4 g64 sym")
+            errs.append(f"extra_config[{mod!r}] = {rule}: only bits 16, int3 g64 sym, or int4 g64 sym")
+    if has3 and (q.get("expert_rotation") or {}).get("type") != "hadamard":
+        errs.append("quantization_config: bits-3 routed experts need expert_rotation type hadamard "
+                    f"(got {q.get('expert_rotation')!r})")
+    return has3
+
+
+def zero_words(bits: int, n: int) -> np.ndarray:
+    """The qzeros word pattern of one group row of n values at `bits`: every code 2^(bits-1) - 1 (zero stored minus one)."""
+    v = (1 << (bits - 1)) - 1
+    acc, used, words = 0, 0, []
+    for _ in range(n):
+        acc |= v << used
+        used += bits
+        while used >= 32:
+            words.append(acc & 0xFFFFFFFF)
+            acc >>= 32
+            used -= 32
+    if used:
+        words.append(acc)
+    return np.array(words, dtype="<u4")
 
 
 def spec_table(t: dict, s: MS.Shape, mtp: bool) -> dict:
@@ -113,7 +136,7 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
     mtp = any(n.startswith("mtp.") for n in names)
     head_q = "lm_head.qweight" in names
     mtp_q = "mtp.layers.0.mlp.experts.0.gate_proj.qweight" in names
-    parse_quant_config(cfg, errs)
+    has3 = parse_quant_config(cfg, errs)
     r = MS.ref()
     tc = r.text_config(ckpt, raw=cfg)
     want = set(r.expected_names(tc, form, mtp=mtp, head_q=head_q, mtp_q=mtp_q))
@@ -129,14 +152,21 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
             base = n.rsplit(".", 1)[0]
             N, K = shapes[base + ".weight"]
             g = 64
-            exp = {".qweight": ("I32", [K // 8, N]), ".scales": ("F16", [K // g, N]),
-                   ".qzeros": ("I32", [K // g, N // 8])}["." + n.rsplit(".", 1)[1]]
+            bits = 4   # the routed experts may be int3 (g64), each layer's by its qweight rows; the MTP head's stay int4
+            if has3 and ".mlp.experts." in base and not base.startswith("mtp.") and base + ".qweight" in tm:
+                bits = 3 if tm[base + ".qweight"][1]["shape"][0] == K * 3 // 32 else 4
+            exp = {".qweight": ("I32", [K * bits // 32, N]), ".scales": ("F16", [K // g, N]),
+                   ".qzeros": ("I32", [K // g, N * bits // 32])}["." + n.rsplit(".", 1)[1]]
             if [e["dtype"], e["shape"]] != list(exp):
-                errs.append(f"{n}: {e['dtype']} {e['shape']}, expected {exp[0]} {exp[1]} (g{g})")
+                errs.append(f"{n}: {e['dtype']} {e['shape']}, expected {exp[0]} {exp[1]} (int{bits} g{g})")
                 continue
             arr = PI.mmap_of(tm[n])
-            if n.endswith(".qzeros") and not bool((np.asarray(arr).view(np.uint32) == QZ).all()):
-                errs.append(f"{n}: not all 0x77777777 (symmetric zero point 8)")
+            if n.endswith(".qzeros"):
+                want = zero_words(bits, N)
+                z = np.asarray(arr).view(np.uint32).reshape(K // g, -1)
+                if not bool((z == want).all()):
+                    errs.append(f"{n}: not the symmetric int{bits} zero words (zero point {1 << (bits - 1)} "
+                                f"stored minus one)")
             if n.endswith(".scales") and not bool(np.isfinite(np.asarray(arr, dtype=np.float32)).all()):
                 errs.append(f"{n}: a non-finite f16 scale")
         elif n.endswith(".g_idx"):

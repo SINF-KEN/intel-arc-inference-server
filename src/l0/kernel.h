@@ -11,8 +11,8 @@ class Kernel {
   Kernel(Module& m, const char* name);
   ~Kernel();
   Kernel(Kernel&& o) noexcept : k_(o.k_) { o.k_ = nullptr; }
-  Kernel(const Kernel&) = delete;
-  Kernel& operator=(const Kernel&) = delete;
+  Kernel(const Kernel&) = delete("owns a Level Zero handle it destroys; move it");
+  Kernel& operator=(const Kernel&) = delete("owns a Level Zero handle it destroys; move it");
 
   template <class T>
   void arg(uint32_t index, const T& value) {

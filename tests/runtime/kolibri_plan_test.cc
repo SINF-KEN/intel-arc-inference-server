@@ -36,7 +36,7 @@ int main() {
   CHECK_EQ(size_t(40) * rk::ring_bytes_per_layer(d), size_t(335544320ull));   // 335.5 MB
 
   // --- max_len and the fit on one card ------------------------------------------------------------------
-  const size_t card = size_t(32530000000ull), reserve = size_t(1.5e9);
+  const size_t card = size_t(32530000000ull), reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   // the whole model is 42.2 GB of weights: it fits no card at any context
   CHECK(!rk::fits_one_card(d, true, card, reserve));
   CHECK(!rk::fits_one_card(d, false, card, reserve));

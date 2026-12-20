@@ -3,6 +3,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,8 +26,8 @@ class MappedFile {
   explicit MappedFile(const std::string& path);
   ~MappedFile();
   MappedFile(MappedFile&& o) noexcept;
-  MappedFile(const MappedFile&) = delete;
-  MappedFile& operator=(const MappedFile&) = delete;
+  MappedFile(const MappedFile&) = delete("owns a file mapping; move it");
+  MappedFile& operator=(const MappedFile&) = delete("owns a file mapping; move it");
   const uint8_t* data() const { return data_; }
   size_t size() const { return size_; }
   int fd() const { return fd_; }
@@ -53,7 +54,7 @@ class SafetensorsSet {
   SafetensorsSet(const std::string& snapshot_dir, bool single_file_ok);
   // A file every tensor of which the index maps to names `skip` holds for is never opened (it may be missing): its
   // tensors are left out of tensors(). Tensors `skip` holds for in other files stay in.
-  SafetensorsSet(const std::string& snapshot_dir, const std::function<bool(const std::string&)>& skip);
+  SafetensorsSet(const std::string& snapshot_dir, std::function_ref<bool(const std::string&)> skip);
   const std::map<std::string, TensorInfo>& tensors() const { return tensors_; }
   const uint8_t* data(const TensorInfo& t) const;
   size_t bytes(const TensorInfo& t) const { return t.end - t.begin; }
@@ -90,7 +91,7 @@ class SafetensorsSet {
 
  private:
   SafetensorsSet(const std::string& snapshot_dir, bool single_file_ok,
-                 const std::function<bool(const std::string&)>& skip);
+                 std::optional<std::function_ref<bool(const std::string&)>> skip);
   std::vector<MappedFile> files_;
   std::vector<size_t> data_start_;   // per file: 8 + header_len
   std::vector<std::string> names_;

@@ -25,6 +25,7 @@
 #include "runtime/tp_names.h"
 #include "runtime/tp_protocol.h"
 #include "runtime/prefill_backend.h"
+#include "runtime/prompt_media.h"
 #include "runtime/side_thread.h"
 #include "runtime/tap_drafter.h"
 #include "runtime/top_logits.h"
@@ -129,6 +130,9 @@ struct TpOptions {
   // adds whatever its landing slot holds - so the wall is the cards' compute alone. The numbers are WRONG; never set
   // outside that measurement.
   bool prefill_timing_no_crossing = false;
+  // `--deterministic` (TpLink::deterministic): every decode, verify and row list in one form at every row count, so a
+  // request's ids do not depend on the lists that compute its rows (the other requests in a step, the drafts)
+  bool deterministic = false;
 };
 
 class TpEngine {
@@ -145,8 +149,8 @@ class TpEngine {
            const TpOptions& opt = {}, KvCache kv = default_kv_cache(), TpTapDrafter* drafter = nullptr,
            std::vector<uint32_t> slot_lens = {}, uint32_t pool_pages = 0);
   ~TpEngine();
-  TpEngine(const TpEngine&) = delete;
-  TpEngine& operator=(const TpEngine&) = delete;
+  TpEngine(const TpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
+  TpEngine& operator=(const TpEngine&) = delete("an engine owns card memory and lists; pass it by reference");
 
   // Engine's contract on both cards: zeroes both persistent groups (both Controls), the landing buffers, the counters
   // and the state words; clears a failure. With several slots, the SELECTED slot's state only (its Controls, GDN states,
@@ -154,6 +158,12 @@ class TpEngine {
   void reset();
   // With MTP each id runs verify(0) + commit(0) (pos 0: the plain list and the hidden copy) - Engine's rule.
   void ingest(const std::vector<uint32_t>& ids);
+  // Engine::set_media's contract on both cards, for the selected slot: with the tower loaded (both cards'
+  // loader::LoadedModel::mrope) both cards' attention preps are the M-RoPE builds (Control::rope_shift of both
+  // Controls, the row table's shift in the row lists, each card's staging of a prompt chunk's rotary positions and
+  // image rows); the MTP head keeps index positions.
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return seq().media.get(); }
   // the prompt by prefill on both cards (the header's **Prefill**), from pos(): afterwards pos() is
   // pos + ids.size() and the first generated id is in both Controls' cur_token, as after ingest(). `chunk` (0 = the
   // cap) bounds a chunk's rows. prepare_prefill() allocates the scratch, the crossing's buffers and events (prefill()
@@ -164,14 +174,16 @@ class TpEngine {
   // prefill() cuts it (tp_prefill_chunks), so one run and its prefill_head are prefill() of the same ids, bitwise.
   // Several runs fill the first pass in order (the run that does not fit splits on the 64-grid, its rest first in the
   // second pass), then the second; together at most two chunk caps, each pass at most one. Per run the MTP head's KV
-  // and the drafter's taps on its slot; an ending run's head row kept for prefill_head(slot).
+  // and the drafter's taps on its slot; an ending run's head row kept for prefill_head(slot). `pass_cap` (a call the
+  // stall budget cut, BatchEngineIface::set_pass_cap): the first pass holds at most that many rows (one run is a pair
+  // already).
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
   };
-  void prefill_runs(std::span<const PrefillRunIn> runs);
+  void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' vocabulary halves, the argmax merged into
   // its Controls (pos = the prompt's end, the first id pending), its logits row where read_logits_into reads it.
   void prefill_head(uint32_t slot);
@@ -190,7 +202,7 @@ class TpEngine {
   // Whether the crossings ran on the copy engines (the wavefront) or, on a device without a copy-only queue group,
   // in order on the compute lists. Valid after prepare_prefill().
   bool prefill_overlaps() const;
-  std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
+  std::vector<uint32_t> generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token = {});
   void set_token(uint32_t id);   // the pending id, into both Controls
   uint32_t pending() const;      // the pending id (both Controls hold it)
   double last_tok_per_s() const { return last_tok_per_s_; }
@@ -233,8 +245,8 @@ class TpEngine {
   uint32_t max_draft() const;
   uint32_t max_verify_k() const;
   // `more`: Engine::draft's - the head's probability for the merged draft from both cards' halves.
-  void draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick = {},
-             const std::function<bool(uint32_t, float)>& more = {});
+  void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick = {},
+             std::optional<std::function_ref<bool(uint32_t, float)>> more = {});
   bool draft_probs() const;
   const std::vector<uint32_t>& draft_ids() const { return seq().draft_ids; }
   void verify(uint32_t k);
@@ -276,6 +288,10 @@ class TpEngine {
   static constexpr uint32_t kTopLogits = runtime::kTopLogits;
   uint32_t top_logits_width(uint32_t vocab_used) const;
   void read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows);
+  // The candidate rows of the last verify_rows' rows [r0, r0 + n) (read_rows_logits_into's), one read a card, both
+  // started before either is waited on; false (nothing read) where they do not fit the scratch - the caller reads each
+  // request's own.
+  bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
   // the selected slot's draft i's head row (read_draft_logits_into's halves) as candidates, the same layout at one row.
   void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
   // run m's draft row of the last draft_rows step (read_draft_rows_logits_into's) as candidates, the same layout.
@@ -326,7 +342,7 @@ class TpEngine {
   // row r.
   void verify_rows(const std::vector<Run>& runs);
   void draft_rows(const std::vector<Run>& runs,
-                  const std::function<uint32_t(size_t r, uint32_t i, uint32_t argmax)>& pick = {});
+                  std::optional<std::function_ref<uint32_t(size_t r, uint32_t i, uint32_t argmax)>> pick = {});
   const uint32_t* rows_ids() const;
   void read_rows_logits_into(float* host, uint32_t row0, uint32_t rows) const;
   // Probes (probe_tp_rows_step): the row list of `rows` rows (2..8, 16 or 32) built again on both cards with per-launch
@@ -388,6 +404,7 @@ class TpEngine {
     std::optional<CapturedStep> flush;
   };
   struct Seq {
+    std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
     uint32_t base = 0, len = 0;
     uint32_t states = 1;              // its GDN states (gdn_live's modulus): one, with a proposer too
     uint32_t first = 0;               // the GDN index of its state 0 (the row lists' pool numbering)
@@ -486,6 +503,10 @@ class TpEngine {
   TpTapDrafter* drafter_ = nullptr;
   std::array<std::inplace_vector<l0::CmdList*, SlotDims::kMaxTpSeqs>, model::kTpSize> pending_projection_{};
   uint32_t projection_slots_ = 0;   // the slots whose projection is pending (bit q: slot q)
+  // the slots' commits of a row step projected from the row lists' taps (the drafter's rows projection), one list a
+  // card for all of them: into pending_projection_ (stage_rows) before the next submit, the next row step's included
+  std::vector<TapDrafter::RowsCommit> rows_commits_;
+  void stage_rows();
   std::array<l0::CmdList*, model::kTpSize> pending_tail_{};
   BlockHook block_hook_;
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;

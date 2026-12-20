@@ -27,20 +27,21 @@ namespace runtime::qwen4exp {
 // One card: its descriptor (the buffers keep a reference to it, so it is declared first), buffers, queue, crossing.
 // With the MTP head (`mtp`): the verify rows (kWideRows: the 16-row list's too) and GDN pending rows, the MoE's slots at
 // kVerifyRows rows, the 16-row list's own crossings (`_w`); the head's card (`head`) sizes its decode scratch at one
-// card's widths (the head's layer runs whole there).
+// card's widths (the head's layer runs whole there). `rows`: the verify rows and the wide crossings' landing rows
+// (kTpRows: the row card of the list over five to eight requests).
 struct Qwen4ExpTpEngine::Card {
   Card(l0::Context& c, const model::Qwen4ExpDesc& one, uint32_t rank, uint32_t max_len, bool mtp = false,
-       bool head = false)
+       bool head = false, uint32_t rows = kWideRows)
       : ctx(c),
         desc(model::q4_tp_card(one, rank)),
-        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, kWideRows,
+        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, rows,
                 l0::MemKind::Device),
         queue(c),
         fence(queue),
         imm(l0::CmdList::immediate(c)),
         ctl_host(c, l0::MemKind::Host, sizeof(Control)),
         ctl(ctl_host.as<Control>()),
-        lo{one.hidden, kTpOutSlices, kernels::qwen4exp::tp_out_fold_g(kernels::qwen4exp::shapes(one))},
+        lo(tp_out_layout(one)),
         lm(tp_moe_layout(one)),
         land_o(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_o, 4096),
         land_m(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_m, 4096),
@@ -60,7 +61,7 @@ struct Qwen4ExpTpEngine::Card {
     ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
     ctl_out.close();
     if (mtp) {
-      const TpCardSizes s = tp_card_sizes(one, mtp, false);
+      const TpCardSizes s = tp_card_sizes(one, mtp, false, rows);
       land_ow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_ow, 4096);
       land_mw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_mw, 4096);
       ctr_sow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_sow);
@@ -68,6 +69,8 @@ struct Qwen4ExpTpEngine::Card {
       ctr_smw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_smw);
       ctr_fmw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_fmw);
     }
+    if (const size_t n = tp_card_sizes(one, mtp, false).rot_box)
+      rot_box = std::make_unique<l0::Mem>(c, l0::MemKind::Device, n, 4096);
   }
   l0::Context& ctx;
   const model::Qwen4ExpDesc desc;
@@ -86,6 +89,7 @@ struct Qwen4ExpTpEngine::Card {
   l0::CmdList ctl_in, ctl_out;   // the two copies run() puts around a list
   // the wide-form lists' crossings (mtp: the head or the drafter)
   std::unique_ptr<l0::Mem> land_ow, land_mw, ctr_sow, ctr_fow, ctr_smw, ctr_fmw;
+  std::unique_ptr<l0::Mem> rot_box;   // an int3 layer's SwiGLU rotation mailbox (Q4TpBinding::rot_box)
   TpLink link, moe;
   TpLink link_w, moe_w;     // the wide-form lists'
   Q4TpBinding binding;
@@ -99,7 +103,16 @@ struct Qwen4ExpTpEngine::Card {
   std::optional<CapturedStep> step_cpu;
   std::vector<CapturedStep> verify_cpu;
   std::optional<CapturedStep> flush;   // the GDN flush list (the committed rows into the state)
-  std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (make_top, at load)
+  // the verify rows' candidate reads, asynchronous: both cards' started before either is waited on
+  std::optional<l0::CmdList> top_list;
+  // the candidate kernels for logits rows of `n` built and launched once on each list they run on (TopLogits::warm)
+  void make_top(const std::string& variant, uint32_t n) {
+    top = std::make_unique<TopLogits>(ctx, variant, n);
+    top_list.emplace(l0::CmdList::immediate_async(ctx));
+    top->warm(imm, buffers.logits.ptr(), buffers.attn_part.ptr(), buffers.attn_part.size());
+    top->warm(*top_list, buffers.logits.ptr(), buffers.attn_part.ptr(), buffers.attn_part.size());
+  }
   std::unique_ptr<l0::Mem> dctl;   // runtime::Control, shared: the card without the head's draft winner
   // the 16-row list, the 8-row ones (M = 5..8: eight[M - 5]) and their commit list, and the host Controls the commit
   // list reads (the main model's; the head's on its card)

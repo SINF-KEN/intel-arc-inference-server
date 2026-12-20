@@ -8,6 +8,8 @@
 #include "l0/memory.h"
 #include "loader/loader.h"
 #include "runtime/buffers.h"
+#include "runtime/prefill/attn.h"
+#include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/prefill_backend.h"
@@ -17,6 +19,14 @@ namespace runtime::prefill {
 class Bf16Stream;
 class Int8State;   // runtime/prefill/int8.h, h8 path
 
+// **A request's images (`media`, ChunkMedia - every walk below takes one per chunk or run).** The prompt pass reads the
+// chunk's rotary positions (t, h, w) through the attention writers' _MR builds and replaces the embedding gather's
+// rows that are image tokens with the media's rows, on the in-order list before the first layer. The engines always
+// pass a `media`: a text request's staging (MediaStage::stage with no PromptMedia) holds the index positions, so the
+// writers are the _MR builds for every request. A null `media` runs the plain builds at index positions, bitwise what
+// the _MR builds do with that identity table. A pass's runs each their own; a two-card walk gives each card its own
+// staging of the same chunk.
+//
 // ONE chunk of at most `s.chunk_cap()` positions, at absolute position
 // `pos`. The caller has already uploaded the chunk's ids into `s.ids` and set
 // `Control::{pos, n_active}` (after a `wait()`, because the L0 list is
@@ -80,6 +90,7 @@ struct PassRun {
   void* ctrl = nullptr;
   const PrefillSlot* slot = nullptr;
   const PrefillTaps* taps = nullptr;
+  const ChunkMedia* media = nullptr;
 };
 // Optional capture of per-layer GDN (qkvz_partials, ab_out) inputs during a short
 // speculative verify pass so partial rejection can replay only gdn_chunk (~1.5 ms)
@@ -105,7 +116,8 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
                 uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C,
                 l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
                 l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
-                const PrefillTaps* taps = nullptr, const PrefillSlot* slot = nullptr)
+                const PrefillTaps* taps = nullptr, const PrefillSlot* slot = nullptr,
+                const ChunkMedia* media = nullptr)
   pre((q != nullptr) == (backend == PrefillBackend::L0Int8))
   pre(C > 0 && C <= s.chunk_cap())
   // a slot's positions: its page table's with a KV page pool (PrefillSlot::positions), else max_len
@@ -145,7 +157,7 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const loader:
                   void* ctrl, uint32_t pos, uint32_t C, uint32_t unit, l0::Mem& gdn_state_mem,
                   l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv,
                   const TpUnitIo& io, PrefillBackend backend = PrefillBackend::L0, Int8State* q = nullptr,
-                  const PrefillSlot* slot = nullptr);
+                  const PrefillSlot* slot = nullptr, const ChunkMedia* media = nullptr);
 // The same unit over a pass of several runs (step_pass's PassRun, at the card's shapes): the fold, the norm and the
 // linears over every run's rows, a mixer unit's GDN chains and attention once a run on its rows and slot. One run is
 // the unit above, launch for launch.
@@ -223,9 +235,8 @@ void step_mtp_kv(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::
 // step_mtp_kv's step 1 alone: the final norm of the pass's rows [row0, row0 + C) into hid rows 1..C.
 void step_mtp_norm(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t row0,
                    uint32_t C, uint16_t* hid);
-// Rows step_mtp_kv runs the head over, and its L0 launches (for the arithmetic).
+// Rows step_mtp_kv runs the head over.
 inline uint32_t mtp_kv_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
-size_t step_mtp_kv_launches(uint32_t pos, uint32_t C);
 
 // The launch arithmetic, derived from the walk itself rather than restated:
 // what `Context::launches()` advances by. `C` is the chunk width: since the parity
@@ -251,10 +262,18 @@ inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
 // bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. The probe's one layer's MLP,
 // h8 against bf16 (ms, 2026-11-19, card 0, two interleaved runs): 16 rows 3.81 / 0.72, 128 3.62 / 1.49, 256 3.68 /
 // 2.07, 384 4.00 / 2.79, 512 4.01-4.18 / 3.74-4.01, 640 4.99 / 4.11, 768 4.58-5.09 / 4.74-4.77, 1024 5.16 / 5.59,
-// 2048 6.26 / 8.82: the bf16 walk wins through 640 in both runs, and 768 is a tie.
+// 2048 6.26 / 8.82: the bf16 walk wins through 640 in both runs, and 768 is a tie. Under prefill_row_invariant
+// (`--deterministic`) every chunk keeps the h8 walk: a request's rows fall in chunks of other sizes alone, beside other
+// requests in one pass and on a prefix cache hit, and the bf16 rule would give the same rows bf16 math in one and int8
+// in another.
 inline constexpr uint32_t kInt8Bf16MlpMaxRows = 640;
 inline PrefillBackend dense_mlp_backend(PrefillBackend b, uint32_t C) {
-  return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows ? PrefillBackend::L0 : b;
+  return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows && !prefill_row_invariant() ? PrefillBackend::L0 : b;
+}
+// The fewest rows a server's stall budget cuts a pass on backend `b` to: where dense_mlp_backend switches form, the
+// first multiple of 64 past kInt8Bf16MlpMaxRows (704), so a cut never makes a bf16 pass a longer one would run in int8.
+inline uint32_t dense_pass_floor(PrefillBackend b) {
+  return dense_mlp_backend(b, kInt8Bf16MlpMaxRows) != b ? (kInt8Bf16MlpMaxRows / 64 + 1) * 64 : 0;
 }
 
 }  // namespace runtime::prefill

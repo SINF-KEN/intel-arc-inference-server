@@ -334,7 +334,7 @@ def prompt_work(name, n, chunk, tp, int8):
                     (H, (2 * q * hd + 2 * kv * hd) // t, A), (q * hd // t, H, A)], lin, 1 if int8 else 0.5)
         linears(g, [(H, m["idxh"] * m["idxd"] + m["idxd"] + m["idxh"], A)], "bf16", 2)
         linears(g, [(hcn, low + 16, 2 * L), (2 * low, hcn, 2 * L)], "bf16", 1)   # the HC down||inject and up GEMMs, int8 weights
-        add("experts", n * L * (k + 1) * 6 * H * I / t, "bf16",
+        add("experts", n * L * (k + 1) * 6 * H * I / t, lin,   # the int8 pass's expert GEMMs (pf_moe_i8_*) at the int8 rate
             chunks * L * (E + 1) * 3 * H * I * 0.53 / t + n * L * H * 2 * 2)
         add("MoE glue", n * L * 2 * H * E, "bf16", n * L * (H * 2 + E * 4 * 2))
         gdn("GDN core", G)
@@ -430,7 +430,7 @@ def prompt_group(model, stage, entry):
         return "glue (mixes, controllers, norms)"
     if "argmax" in entry or stage == "head" or entry in ("gemv_i8w", "gemv_bf16", "q4_hc_down_i8", "q4_hc_up_mix"):
         return "head"
-    if entry.startswith(("pf_moe_q4gemm", "pf_moe_w4a8")):
+    if entry.startswith(("pf_moe_q4gemm", "pf_moe_w4a8", "pf_moe_i8_gu", "pf_moe_i8_dn")):
         return "experts"
     if stage in ("moe_route", "moe_sort", "moe_gather", "moe_combine") or entry.startswith(
             ("q4_route", "pf_moe_", "q4_pf_gather_routed", "q4_pf_moe_combine", "pf_quant_g64")):
@@ -589,7 +589,10 @@ def draft_bytes(entry, v):
     """(group, bytes) of one drafter launch."""
     M = num(r"_M(\d+)", v) or num(r"_R(\d+)", v, 8)
     H = num(r"_H(\d+)", v, 2048)
-    if entry == "gemm_sm":
+    if entry == "gemm_sm_rowsum":   # the 2-bit head past 8 rows: its rows' sums a 64-k group, read before the pass
+        k = num(r"_K(\d+)", v)
+        return "candidate pass (2-bit head)", M * k * 2 + M * k // 64 * 4
+    if entry in ("gemm_sm", "gemm_sm_wide"):
         k, n, lay = num(r"_K(\d+)", v), num(r"_N(\d+)", v), num(r"_L(\d+)", v, 1)
         w = k * n * 288 / (16 * 64) if lay == 3 else k * n / 2 + k / 64 * n * 2
         b = w + M * k * 2 + M * n * 4

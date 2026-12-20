@@ -17,6 +17,8 @@
 //          admission prefill for a burst; it stalls the decoding rows for that call);
 //        an engine with prompt passes (BatchEngineIface::pass_rows()) - every prefilling request's next rows in
 //          one call, the call's rows shared max-min among them (pack_pass), so the prompts of a burst end together;
+//          while other requests decode, the call's rows are cut to the stall budget (SchedulerOptions::stall_ms,
+//          server/stall_budget.h: the rows the card's measured calls say fit that time, on the 64-position grid);
 //   4. one decode step over every decoding slot; per row, server.cc's per-id rules: EOS
 //      (unless ignore_eos or min_tokens not reached) ends the request without emitting it,
 //      otherwise the id goes to on_token (which may end it: a stop string on the text),
@@ -88,11 +90,13 @@
 #include <string>
 #include <vector>
 
+#include "runtime/prompt_media.h"
 #include "server/adaptive_k.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
 #include "server/lookup_in_dflash.h"
 #include "server/prefix_cache.h"
+#include "server/stall_budget.h"
 #include "server/step_k.h"
 
 namespace server {
@@ -113,6 +117,9 @@ struct SchedulerOptions {
   // --prefill-chunk: the most prompt ids a prefill call gives one request, and the rows of a prompt pass (an engine
   // with pass_rows()); 0 = the engine's own cut and pass.
   uint32_t prefill_rows = 0;
+  // An engine with prompt passes, while requests decode beside a prompt: the most a prefill call may hold them, ms
+  // (server/stall_budget.h); 0: no cut, each call takes the pass's whole room.
+  double stall_ms = kStallBudgetMs;
   double burst_hold_s = 0.005;   // Batched: admission waits this long after the first arrival
   size_t queue_depth = 4;        // requests waiting beyond the free slots (a pair's, with several pairs); more get nullptr
   std::vector<uint32_t> eos_ids;
@@ -138,6 +145,21 @@ struct SchedulerOptions {
   // request a card) - the drafter's window (BatchEngineIface::dflash_window); 0 = off. Not beside mtp_lookup or lookup.
   uint32_t dflash_lookup_window = 0;
   bool reuse_prompt_kv = false;   // slots can rewind to any prefilled position
+  // b70-serve --metrics: kv_usage() kept current after every tick.
+  bool kv_usage = false;
+  // b70-serve's /v1/status: pool_status() kept current after every tick.
+  bool pool_status = false;
+  // The engine's slots may hold an earlier scheduler's images (BatchEngineIface::set_media; the engine keeps them
+  // across reset_to_load): each slot's first request sets its own, null for a text one. The server's restart after a
+  // control route, with a vision side.
+  bool media_held = false;
+};
+
+// The KV page pools as of the last tick (pool_status()), every pool counted once: the pages in them now (the
+// borrowed ones too), those free (an idle session's pages are not), those borrowed from the expert cache, and the
+// most they may grow to; the positions a page holds. All 0 without a pool.
+struct PoolStatus {
+  uint32_t pages = 0, free = 0, borrowed = 0, ceiling = 0, page_positions = 0;
 };
 
 struct Finish {
@@ -147,6 +169,7 @@ struct Finish {
   uint32_t completion_tokens = 0;   // ids passed to on_token
   uint32_t cached_tokens = 0;       // prompt positions the slot grant reused
   int slot = -1;                    // -1: never granted
+  double granted = 0;               // the clock (SchedulerOptions::clock) at its first grant; 0: never granted
   // speculative iterations, drafts asked for, drafts kept (consumed ids only).
   uint32_t spec_iters = 0, spec_drafted = 0, spec_accepted = 0;
   SessionLookupCounts session_lookup;
@@ -154,6 +177,10 @@ struct Finish {
 
 struct SchedRequest {
   std::vector<uint32_t> prompt;     // non-empty, prompt.size() + 1 <= max_len
+  // a prompt with images (server/images.h): the ids the prefix cache matches in place of `prompt`'s (empty: the
+  // prompt's), and the positions and rows the engine takes for it (BatchEngineIface::set_media; null: none)
+  std::vector<uint32_t> keys;
+  std::shared_ptr<const runtime::PromptMedia> media;
   uint32_t max_tokens = UINT32_MAX; // clamped to max_len - prompt.size()
   uint32_t min_tokens = 0;
   bool ignore_eos = false;
@@ -165,13 +192,21 @@ struct SchedRequest {
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
   // Return false to end the request with Stop (a stop string found in the text).
   std::function<bool(uint32_t)> on_token;
+  // Tick thread: every id a step hands the slot, before its rules (the peeked first id too, when the first step returns
+  // it; an EOS that ends the request too). Ids the server writes (take_forced) do not come here. Unset: none.
+  std::function<void(uint32_t)> on_fed;
   // Tick thread, before a speculative iteration's ids go to on_token: the drafts verified and the ones kept.
   std::function<void(uint32_t drafted, uint32_t kept)> on_step;
-  // The loop guard / thinking budget (server/loop_guard.h): after an id on_token kept, force_due() true means the
-  // request's reasoning is to end here. The scheduler hands back the slot's unconsumed ids, calls take_forced(room) - the
-  // ids to write, at most `room`, none when they do not fit - feeds them through the slot's decode replay
-  // (a Chunk::replay) and passes each to on_token as a generated id. With the budget 0 it is asked before the first
-  // id too. Unset: never.
+  // The loop guard / thinking budget (server/loop_guard.h) and tool_choice's call (server/chat_format.h ToolOpener):
+  // after an id on_token kept, force_due() true means the server writes ids here (the reasoning's close, the call).
+  // The scheduler hands back the slot's unconsumed ids, calls take_forced(room) - the ids to write, at most `room`,
+  // none when they do not fit - feeds them through the slot's decode replay (a Chunk::replay) and passes each to
+  // on_token as a generated id. It is asked before the first id too (the budget 0, a call with no reasoning before
+  // it). Unset: never.
+  // tool_choice's masked ids on a greedy request the engine redraws (BatchEngineIface::redraws_banned): the request's
+  // sampling with the mask (Sampling::banned). Before each step the slot's pending id is redrawn with it, and a
+  // speculative run is cut just before its first banned id, which the next step's redraw then replaces. Unset: none.
+  std::optional<Sampling> masked;
   std::function<bool()> force_due;
   std::function<std::vector<uint32_t>(uint32_t room)> take_forced;
   std::function<void(const Finish&)> on_done;   // exactly once, after the last on_token
@@ -241,8 +276,9 @@ struct SlotCacheIface {
   // At the slot grant: plan `prompt` against the slot's resident session and the host
   // store, restore into the slot; returns the positions reused (< prompt.size()).
   virtual uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) = 0;
-  // After a prefill call: the slot holds prompt[0:end); `last` when the prompt is in.
-  virtual void prefilled(uint32_t slot, uint32_t end, bool last) = 0;
+  // After a prefill call: the slot holds prompt[0:end); `last` when the prompt is in. `pass_end`: where the prompt
+  // pass ends (len, or len - 1 under --prefix-split-last), whose grid point is a snapshot point.
+  virtual void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) = 0;
   virtual void fed(uint32_t slot, uint32_t id) = 0;   // every id a step consumed
   virtual void end(uint32_t slot) = 0;   // request end: snapshot the slot's final state
   virtual void fail(uint32_t slot) = 0;  // the slot's session is unknown after an error
@@ -260,18 +296,22 @@ struct SlotCacheIface {
 };
 
 // The prefix cache per slot: one host store (PrefixCache) shared by the slots, one resident
-// session per slot. Blocks and the prompt-end snapshot are stored after the prefill call
-// that reaches a block end or the prompt's end (no in-prefill hook: a chunk that is not a
-// block multiple stores its crossed blocks at the next such call). `--prefix-split-last`
-//: the scheduler calls prefilled(slot, len - 1, true) after the prefill to len - 1
+// session per slot. Blocks and a snapshot are stored after the prefill call that reaches a
+// block end or the prompt pass's grid point (the engine's cut ends a call there; no in-prefill
+// hook: a chunk that is not a block multiple stores its crossed blocks at the next such call).
+// The prompt's end is stored only on the grid. `--prefix-split-last`
+//: the scheduler calls prefilled(slot, len - 1, true, len - 1) after the prefill to len - 1
 // (the prompt-end snapshot there) and fed(slot, last id) after the replay.
 class PrefixSlots : public SlotCacheIface {
  public:
   // `disk`: the disk tier's directory and cap (null: no disk tier).
-  PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk = nullptr);
+  // `recompute_answers`: PrefixSession's - a hit never resumes from state decode wrote (a slot's session, a request end,
+  // a page another slot's answer wrote), so the prompt pass computes an earlier answer's ids again.
+  PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk = nullptr,
+              bool recompute_answers = false);
   uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) override;
-  void prefilled(uint32_t slot, uint32_t end, bool last) override;
+  void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) override;
   void fed(uint32_t slot, uint32_t id) override;
   void end(uint32_t slot) override;
   void fail(uint32_t slot) override;
@@ -286,6 +326,8 @@ class PrefixSlots : public SlotCacheIface {
     std::vector<uint32_t> resident;   // ids the slot's session holds (valid only)
     std::vector<uint32_t> prompt;     // the prompt being prefilled
     bool valid = false;
+    bool decoded = false;             // decode wrote the resident session's last rows (PrefixSession::decoded_)
+    uint32_t pass_end = 0;            // resident[0:pass_end) the prompt pass wrote
     PrefixCache::Plan::Kind kind = PrefixCache::Plan::Cold;
   };
   // evicted sessions' ids and their held entries (PrefixCache::keep), oldest first, as many as slots.
@@ -294,10 +336,11 @@ class PrefixSlots : public SlotCacheIface {
     uint64_t handle = 0;
   };
   std::deque<Held> held_;
-  void store(uint32_t slot, uint32_t end);
+  void store(uint32_t slot, uint32_t end, bool anywhere = false);
   int donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const;
 
   BatchEngineIface& engine_;
+  bool recompute_;
   PrefixCache cache_;
   std::vector<Slot> slots_;
 };
@@ -315,6 +358,8 @@ class Scheduler {
   std::shared_ptr<Job> submit(SchedRequest r);
   // Thread-safe: a client disconnect. The request ends with Cancelled at the next tick.
   void cancel(const std::shared_ptr<Job>& job);
+  // Thread-safe: cancel() of every request queued or holding a slot (the server stopping).
+  void cancel_all();
 
   // One scheduling round on the calling thread. False when there was nothing to do.
   bool tick();
@@ -323,7 +368,14 @@ class Scheduler {
   void stop();
 
   size_t waiting() const;    // queued, not yet granted
+  bool full() const;         // a submit now would get nullptr (GET /ready's 503)
   size_t active() const;     // holding a slot (tick thread's view, read under the lock)
+  // Thread-safe, with SchedulerOptions::kv_usage (else 0): the KV the running requests hold, 0..1 - their pages of
+  // the KV page pools (an idle session's pages count as free: they go to a request that needs them), or without a
+  // pool their positions of their slots' lengths, as of the last tick.
+  double kv_usage() const;
+  // Thread-safe, with SchedulerOptions::pool_status (else all 0).
+  PoolStatus pool_status() const;
   // The seconds until a held burst is admitted; < 0 when nothing is held.
   double hold_remaining() const;
   // The server's requests received and not yet submitted: +1 on receipt, -1 once submitted or refused. An idle
@@ -335,10 +387,16 @@ class Scheduler {
   double hold_s() const;  // ... up to this long after the first arrival
   struct Impl;
   struct PrefillCall;   // one prefill call's requests and chunks
-  void grant(const std::shared_ptr<Job>& job, uint32_t slot);
-  BatchEngineIface::Chunk next_chunk(Job& job, bool cut);
+  void grant(const std::shared_ptr<Job>& job, uint32_t slot)
+    pre(job != nullptr && job->slot < 0);   // a waiting request (a paused one gave its slot back)
+  // a granted request's next prefill call, never empty
+  BatchEngineIface::Chunk next_chunk(Job& job, bool cut)
+    pre(job.slot >= 0 && job.prefilled <= job.req.prompt.size())
+    post(c: c.n >= 1);
   bool prefill_plan(PrefillCall& call);
-  void pack_pass(PrefillCall& call);   // a pass engine's call over call.jobs (oldest first)
+  // a pass engine's call over call.jobs (oldest first) on `card`; `decoding`: requests decode there (the stall budget)
+  void pack_pass(PrefillCall& call, bool decoding, uint32_t card);
+  void prefill_timed(uint32_t card, const PrefillCall& call, double ms);   // the call's time into the card's PassCost
   void prefill_done(PrefillCall& call, std::exception_ptr error);
   void peek_pending(const std::shared_ptr<Job>& job, bool first);
   // The guard's close of the reasoning for requests whose on_token left force_due() true, after their step's runs are
@@ -350,12 +408,14 @@ class Scheduler {
   bool decode_round();
   bool spec_round();
   // a step's rows (the decoding requests on the cards `take` accepts) and its outcome; per-card stepping.
-  void spec_rows(const std::function<bool(uint32_t card)>& take, std::vector<std::shared_ptr<Job>>& jobs,
+  void spec_rows(std::function_ref<bool(uint32_t card)> take, std::vector<std::shared_ptr<Job>>& jobs,
                  std::vector<BatchEngineIface::SpecRow>& rows);
   void spec_results(const std::vector<std::shared_ptr<Job>>& jobs, const std::vector<BatchEngineIface::SpecRow>& rows,
-                    const std::function<std::vector<std::vector<uint32_t>>()>& step);
+                    std::function_ref<std::vector<std::vector<uint32_t>>()> step);
   bool spec_cards();
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
+  void publish_kv_usage();     // tick thread: kv_usage()'s value
+  void publish_pool_status();  // tick thread: pool_status()'s value
   int pick_slot(const Job& job, int avoid = -1, int only = -1) const;   // -1: no free slot the prompt fits
   // several pairs (BatchEngineIface::pairs): what a slot's request counts against, where a new request queues
   uint32_t pair_of(uint32_t slot) const;
@@ -366,11 +426,23 @@ class Scheduler {
   uint32_t reserve_upto(const Job& job, uint32_t slot) const;
   int oldest_idle(uint32_t keep) const;
   uint32_t cache_held(uint32_t slot) const;
+  // the ids a request's prefix-cache calls take: its keys where its prompt has images
+  static const std::vector<uint32_t>& cache_ids(const Job& job) {
+    return job.req.keys.empty() ? job.req.prompt : job.req.keys;
+  }
   bool pooled(uint32_t slot) const;
   bool same_pool(uint32_t a, uint32_t b) const;
   void evict(uint32_t slot, uint32_t upto = UINT32_MAX);   // upto: the ids of its session the new request continues
   bool make_room(uint32_t slot, uint32_t upto, uint32_t extra = 0);
-  bool grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end = true);
+  // the pool of `slot`'s card grows by a segment of the expert cache (BatchEngineIface::borrow_pages); false at its
+  // ceiling
+  bool borrow(uint32_t slot);
+  // a request on `card` ended: the segments borrowed go back while no request waits, the last first - an idle session
+  // holding a page of the last one leaves the card for it (its next turn restores from the prefix cache); a running
+  // request holding one keeps them all.
+  void give_back(uint32_t card);
+  bool grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end = true)
+    pre(job->slot >= 0);
   // a full pool with no idle session left: the newest decoding request on the slot's card leaves it - its state and KV
   // into the prefix store (a request end's snapshot), its pages back, itself at the head of the queue; its grant
   // resumes it by a restore of its prompt and every id it kept. False (nothing done) without a prefix store or with

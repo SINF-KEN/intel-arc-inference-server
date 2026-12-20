@@ -23,8 +23,10 @@
 #include "runtime/control.h"
 #include "runtime/kv_pool.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/prefill_chunks.h"
+#include "runtime/prompt_media.h"
 #include "runtime/tap_drafter.h"
 #include "runtime/top_logits.h"
 
@@ -239,6 +241,19 @@ class Engine {
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
+  // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B),
+  // held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
+  // and the snapshots keep them. Only an engine built with the tower loaded (loader::LoadedModel::mrope) takes any;
+  // its attention preps are the M-RoPE builds (kernels/mrope.h), the others' the plain ones. A prefill starting at
+  // `base` reads the rotary positions of tokens [base - base % 4, end) and the embedding rows over [base, end),
+  // wherever a prefix cache restore left base; a step ropes its token at pos + the media's shift
+  // (Control::rope_shift, the row table's shift in the row lists). The MTP head and the DFlash drafter keep index
+  // positions. null: positions are the index again. A prompt that ends inside an image's tokens is refused by
+  // prefill(), and ingest() refuses a token that is not text after the last image: only prefill() reads rows and
+  // per-token positions.
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return seq().media.get(); }
+
   // Greedy-generates n ids; on_token is called after each fence (host side,
   // overlaps nothing in v1). Returns the ids.
   //
@@ -249,7 +264,7 @@ class Engine {
   // the control block: two back-to-back generate() calls are one continuous
   // stream.
   std::vector<uint32_t> generate(uint32_t n,
-                                 const std::function<void(uint32_t)>& on_token = {});
+                                 std::optional<std::function_ref<void(uint32_t)>> on_token = {});
 
   // Over the last generate() call, wall clock around the whole loop (callback
   // included). 0 before the first call.
@@ -300,8 +315,8 @@ class Engine {
   // `more` (the serial server's per-step K): called after draft list i with the device idle and the
   // head's probability for draft i (its softmax at the drafted id, draft_prob.cl); false stops drafting there, so
   // draft_ids() may hold fewer than k. Needs draft_probs().
-  void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
-             const std::function<bool(uint32_t i, float p)>& more = {});
+  void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t i)>> pick = {},
+             std::optional<std::function_ref<bool(uint32_t i, float p)>> more = {});
   // the selected slot has the draft lists with the probability (one-slot engines with the head).
   bool draft_probs() const;
   const std::vector<uint32_t>& draft_ids() const { return seq().draft_ids; }
@@ -357,6 +372,9 @@ class Engine {
   // `rows` fp32 [kVocab] logits rows of this card at `device` as candidates, the same layout: a plain step's row (the
   // decode replay's or the prompt pass's head row), a row draft's (rows_logits_device() row m). No proposer needed.
   void read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits);
+  // The candidate rows of the last verify_rows' rows [r0, r0 + n) (rows_logits_device()), one read; false (nothing
+  // read) where they do not fit the scratch - the caller reads each request's own.
+  bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model::Qwen35::kVocab);
   // A draft tree in the 16-row tap list, where the drafter holds its saved states (TapDrafter::tree_scratch: DSpine,
@@ -529,7 +547,7 @@ class Engine {
   // return replaces the row's argmax as d_{i+1} (draft()'s `pick`).
   static constexpr uint32_t kMaxDraftRows = 4;
   void draft_rows(const std::vector<Run>& runs,
-                  const std::function<uint32_t(size_t r, uint32_t i, uint32_t argmax)>& pick = {});
+                  std::optional<std::function_ref<uint32_t(size_t r, uint32_t i, uint32_t argmax)>> pick = {});
   const uint32_t* rows_ids() const            // [rows] the argmax of every row, run order
     pre(slots() >= 2);
   const float* rows_logits_device() const;     // [rows][kVocab] fp32, device memory (verify_logits_device()'s)
@@ -619,6 +637,10 @@ class Engine {
   size_t pf_resident_budget_ = 0, pf_resident_bytes_ = 0;
   bool pf_resident_made_ = false;
   BlockHook block_hook_;
+  // the prompt walk's staging of a chunk's images: its rotary positions and the rows that replace image tokens' (made
+  // by prepare_prefill)
+  [[=gs::Outside("host memory: a chunk's rotary positions and image rows")]]
+  std::unique_ptr<prefill::MediaStage> pf_media_;
   // Engine's own allocations (EngineSizes: the debug tap, the drafter's slots, the deferred GDN rows, the deep
   // chain scratch), each null until made.
   EngineBuffers own_;
@@ -626,7 +648,7 @@ class Engine {
   // exists when the lists are captured (constructor body).
   std::unique_ptr<MtpBuffers> mtp_;
   std::string top_variant_;          // read_top_logits_into's binary ("": none built at the model's vocabulary)
-  std::unique_ptr<TopLogits> top_;   // its kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // its kernels (made and warmed at load)
   // the further sequence slots' state (null with one slot).
   std::unique_ptr<SlotBuffers> slot_bufs_;
   CapturedStep step_;   // slot 0's plain list (the other slots' are Seq::plain)
@@ -635,6 +657,7 @@ class Engine {
   // and every list captured for it (slot 0's: the buffers' own state, today's lists; Seq::bind all null).
   static constexpr uint32_t kNoVerify = 0xFFFFFFFFu;
   struct Seq {
+    std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
     uint32_t base = 0, len = 0;
     SlotBind bind;                  // what its lists were captured with
     Control* control = nullptr;

@@ -68,7 +68,7 @@ Per-model status and commands are in [17-running-models.md](17-running-models.md
   when `--max-num-seqs` is above 1.
 - Any other model, or Qwen3.8 outside those conditions, runs on one card when the model and the asked context fit
   it, and otherwise as `tp`. Qwen3.8-Flash-Next and Qwen4-35B-A3B run `tp` on two cards, and `replica-tp` on four
-  cards with several requests.
+  cards with several requests; Qwen3.8-Flash-Next runs on two cards only, and one visible card refuses it.
 
 The modes:
 
@@ -99,9 +99,9 @@ pages before a step writes them and takes them back, zeroing only the rows that 
 evicted. One card takes up to 4 sequences; two cards run `replica`, a pool per card, up to 8. `tp` takes up to 8 (Qwen3.8,
 one model copy and one pool split by heads over both cards, about twice `replica`'s KV room, while `replica` stays
 the default for N above 1). For
-Qwen3.8-Flash-Next and Qwen4-35B-A3B up to 4 requests run on one card or `tp`, each with its own state for
-the whole context and its own thread (a prompt holds the other requests back while it is read); `replica` runs up to
-8 of Qwen4-35B-A3B. Inkling 2 Mini runs up to 4 on one card, 8 under `replica`, and 8 under `tp` (4 beside its DFlash 2
+Qwen4-35B-A3B up to 8 requests run on one card and 16 on `tp` (Qwen3.8-Flash-Next 2 to 16, on `tp` only), each with its own
+state for the whole context and its own thread (a prompt holds the other requests back while it is read); `replica` runs up to
+16 of Qwen4-35B-A3B. Inkling 2 Mini runs up to 4 on one card, 8 under `replica`, and 8 under `tp` (4 beside its DFlash 2
 drafter).
 `--parallel replica` on its own means N = 2, one request a card.
 
@@ -112,6 +112,20 @@ prefix cache entries held until its next turn restores them. A running request t
 with `length`. Requests that start the same way share the pages of that start, read-only; the first write into a
 shared page gives the writer a private copy. Nothing running is ever preempted. The same holds beside the DFlash
 drafter, whose sessions are a fixed size whatever a request's length.
+
+On the `qwen4_exp` engine (Qwen3.8-Flash-Next, Qwen4-35B-A3B) the pool grows into the expert cache before a
+running request pauses or ends for want of a page. Its K / V, scales and indexer keys are address ranges reserved at
+the pool's ceiling (Level Zero virtual memory, `src/l0/virtual_memory.h`); the first pages are mapped from the start,
+and the rest come in segments of 16 pages, each one physical object per tensor slice (`src/runtime/kv_elastic.h`).
+At rest a segment is mapped into an arena where the expert tier copies the next-ranked host experts into it, so
+decode and the prompt pass read them as residents. Borrowing points those experts' table rows back at their host
+copies, unmaps the segment from the arena and maps the same memory onto the pool's next pages, zeroed. Giving it back
+reverses that once no request holds its pages, and copies the experts in again on the copy engine while decode runs;
+their table rows move to the copies only once the copy has landed. Nothing moves in the attention kernels: a page keeps its address. The
+planner takes the segments out of the expert cache before it places the residents and the read-ahead buffers, keeps
+the cache's floor (the read ahead's two buffers of one layer's experts, or every expert where all of them fit), and
+stops at every request's KV at the cap. Inkling 2 Mini keeps every expert resident and Qwen3.8 is dense: neither has
+an expert cache to grow into.
 
 ### How the two cards stay in step under tensor parallel
 
@@ -226,7 +240,10 @@ the plain greedy text (`verify_rows_bitwise_*_test`, `qwen4exp_verify_rows_bitwi
 `inkling2_verify_rows_bitwise_test`).
 
 With several requests, Qwen4-35B-A3B's step drafts every request's block in one batched draft and verifies them
-together. The step has one budget of rows, and the scheduler spends it where drafts are most likely to be kept:
+together. The batched draft drafts only the rows a request verifies (its anchor and its drafts), packed into 8-row
+blocks, so four requests at three drafts each draft in 16 rows, not 32; the kept rows of every request go into the
+drafter's context in one pass a layer, not a pass a request. The step has one budget of rows, and the scheduler
+spends it where drafts are most likely to be kept:
 
 - Two requests verify 4 rows each in an 8-row list of their own. That list costs about two thirds of a 16-row step
   (a bit over half on `tp`). They move to the 16-row list only when their drafts are good enough to pay for it.
@@ -434,15 +451,19 @@ why no prefill improvement moves the decode speed.
 ## Server
 
 The server is OpenAI-compatible. `src/server/` provides `/v1/models`, `/v1/chat/completions` and
-`/v1/completions` (beside `/health`, `/version`, `/tokenize` and `/detokenize`; `server::LoadingListener` answers
+`/v1/completions` (beside `/health`, `/ready`, `/version`, `/v1/status`, `/tokenize` and `/detokenize`; `server::LoadingListener` answers
 them with 503 while the model loads), including OpenAI-shaped errors and SSE streaming, against the interfaces `TokIface`,
-`TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
+`TemplateIface` and `EngineIface`. `/v1/messages` and `/v1/messages/count_tokens` translate Anthropic's Messages API
+onto the same chat path (`server/anthropic.h`), its thinking blocks signed by the server (`server/thinking_sign.h`) so
+that one sent back is restored from the token ids the model wrote. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
 and to the engine its run mode needs. d1-Omni-2B takes none of these routes: its server answers `POST /v1/d1/slots`
 (one sequence's ids, the questions after its state, and the rows it wants back) with the hidden rows and the head's
 logits, one pass a request, and leaves d1's own prompt packing and readouts to the client. The one intentional parsing deviation is that an absent `temperature` means
 greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
 `stream_options.include_usage` and, for the thinking budget, `reasoning_budget_tokens` (alias `thinking_budget_tokens`; vLLM's
-`thinking_token_budget` too).
+`thinking_token_budget` too). A `thinking` object as other OpenAI-shaped APIs take it (`{"type": "disabled"}` or
+`{"type": "enabled", "budget_tokens": N}`) turns thinking off or on and sets the budget, where
+`chat_template_kwargs.enable_thinking` and the budget fields do not say.
 
 The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the penalties and filters below, all applied on the
 host to the logits row in vLLM's order: `repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is
@@ -457,8 +478,19 @@ speculative iteration row i is filtered with the counts of the ids consumed befo
 position, so every acceptance path stays exact. The DFlash drafter's walk samples at the request's temperature
 without the penalties or `min_p`: the accept rule corrects it to the filtered target row.
 
+The server's penalties are layered field by field: the model's `generation_config.json`, then the built-in loop
+default (a presence penalty from the model cards, by whether the prompt opens the reasoning:
+`default_presence_penalty`; sampled requests only), then `--override-generation-config`, then the request
+(`with_loop_default`). A presence or frequency penalty the request does not name is the server's, and under it the
+ids inside a tool-call block, its two markers included, are neither counted nor penalised: a row whose history ends
+inside a block gets no server penalty. The block is tracked by the markers' ids (`SeenIds::exempt_calls`) over the
+counted ids and then the row's tail, so the acceptance rows stay exact. A penalty the request sends counts every
+generated id. A greedy request never gets the loop default, so its ids stay the device argmax's.
+
 With one request at a time (`--max-num-seqs 1`, the default; one card or `tp`), requests share one engine
-through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every
+through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503 (`--max-queued-requests N`: a
+depth of N, then 429). A request whose `--request-timeout` runs out while it waits leaves the queue, and its ticket is
+skipped when its turn comes. `Engine::prefill` runs every
 prompt. `golden_server_test` proves the server reproduces the exact ids of `b70-decode --ids --prefill` on the three
 golden prompts, both sides on the same engine path.
 
@@ -503,12 +535,21 @@ finished chunk is also written (`--prefix-cache-gb`, default `auto`: at most 32 
 
 The attention layers' KV cache can be cut at any position, but the delta-net layers keep a running state that cannot
 be rewound, so reuse needs snapshots of that state. The store (`src/server/prefix_cache.{h,cc}`) keeps KV blocks of
-2048 positions and state snapshots (at the end of every block, of every prompt and of every request) in a tree keyed
-by exact token ids, and evicts the leaves unused for longest.
+2048 positions and state snapshots (at the end of every block, of every prompt and of every request, and at the last multiple of 64 at least 8 ids before every prompt's end, so a
+chat follow-up that drops the generation prompt still shares it; Qwen3.8 stores it on `l0` always and on `l0-int8`
+under `--deterministic`) in a tree keyed by exact token ids, and evicts the leaves unused for longest.
 
 If a request's token ids extend the resident session, it simply continues it. Otherwise it gets a prefix cache hit
 from the deepest snapshot that is a prefix of its prompt: the state and the KV the card does not already hold are
-copied back, and only the tail of the prompt is read. `usage.prompt_tokens_details.cached_tokens` reports where it
+copied back, and only the tail of the prompt is read. A snapshot the prompt pass wrote is restored for a longer
+prompt only at a multiple of 64, where the delta-net layers' 64-position sub-chunks of the tail fall as in a cold run,
+so such a hit answers as a cold run does (Qwen3.8's attention adds a row's keys in fixed absolute spans in every chunk,
+so a short chunk deep in the cache rounds as a longer one; on `l0-int8` a short chunk's linears run in bf16, so there
+its prompt pass keeps the block ends only, unless `--deterministic` keeps the int8 linears at every chunk size); a
+prompt's own end serves the same prompt
+again whole. A request's end, written by decode, is restored wherever it sits - except under `--deterministic`, where
+the request end is not stored and a session decode wrote into is not continued: a follow-up turn restores the prompt
+pass's snapshot before the earlier answer and the prompt pass computes the answer again. `usage.prompt_tokens_details.cached_tokens` reports where it
 restarted. An agent's side requests (titles, subagents) replace the session on the card, not the store.
 
 With several slots, each slot is its own resident session over the one shared store. Under `replica` a snapshot

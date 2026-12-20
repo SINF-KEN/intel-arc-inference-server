@@ -80,10 +80,42 @@ void detector() {
     CHECK_EQ(f.v.period, 16U);
   }
   {
-    LoopGuard g = text_guard();   // the longest cycle looked for
+    LoopGuard g = text_guard();   // the longest cycle the per-period counters follow, and the first the windows do
     CHECK_EQ(push_cycle(g, 100, server::kLoopMaxPeriod, 3).after, 3 * server::kLoopMaxPeriod);
     LoopGuard h = text_guard();
-    CHECK_EQ(push_cycle(h, 100, server::kLoopMaxPeriod + 1, 3).after, 0U);
+    const Fired f = push_cycle(h, 100, server::kLoopMaxPeriod + 1, 3);
+    CHECK_EQ(f.after, 3 * (server::kLoopMaxPeriod + 1));
+    CHECK_EQ(f.v.period, server::kLoopMaxPeriod + 1);
+    CHECK_EQ(f.v.repeats, 3U);
+  }
+  {
+    // a long cycle in the reasoning (a drafted file and its deliberation, 2,743 ids, written again and again): ended on
+    // the third occurrence's last id; twice is not a loop; past the longest period looked for, nothing
+    LoopGuard g = text_guard(true, -1, /*thinking=*/true);
+    const Fired f = push_cycle(g, 100, 2743, 4);
+    CHECK(f.v.kind == GuardVerdict::EndThinking);
+    CHECK_EQ(f.after, 3 * 2743U);
+    CHECK_EQ(f.v.period, 2743U);
+    CHECK_EQ(f.v.repeats, 3U);
+    LoopGuard h = text_guard();
+    CHECK_EQ(push_cycle(h, 100, 2743, 2).after, 0U);
+    LoopGuard k = text_guard();
+    CHECK_EQ(push_cycle(k, 100, server::kLoopLongMaxPeriod + 1, 3).after, 0U);
+  }
+  {
+    // a long cycle whose own ids repeat inside it (ids 0-99 again at 300-399, more than kLoopMaxPeriod apart): the
+    // windows first follow 300 ids, lose it, and find the cycle's 600 within its fourth occurrence
+    std::vector<uint32_t> c(600);
+    for (uint32_t i = 0; i < 600; ++i) c[i] = 1000 + (i >= 300 && i < 400 ? i - 300 : i);
+    LoopGuard g = text_guard();
+    uint32_t after = 0;
+    GuardVerdict v;
+    for (uint32_t r = 0; r < 4 && v.kind == GuardVerdict::None; ++r)
+      for (uint32_t i = 0; i < 600 && v.kind == GuardVerdict::None; ++i, ++after) v = g.push(c[i], "w ");
+    CHECK(v.kind == GuardVerdict::StopLoop);
+    CHECK_EQ(v.period, 600U);
+    CHECK(after <= 4 * 600U);
+    std::printf("detector: a 600-id cycle with a repeat inside it ended at id %u\n", after);
   }
   {
     LoopGuard g = text_guard(/*detect=*/false);   // a request with ignore_eos
@@ -171,7 +203,7 @@ void detector() {
     CHECK(ns < 5000);
   }
   std::printf("detector: a verbatim cycle of 16 to %u ids three times; not twice, not shorter, not in a call or a fence, "
-              "not with ignore_eos; the budget and its 0\n", server::kLoopMaxPeriod);
+              "not with ignore_eos; the budget and its 0\n", server::kLoopLongMaxPeriod);
 }
 
 // ---- repeated sentences in the reasoning ------------------------------------------------------------------------

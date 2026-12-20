@@ -103,11 +103,14 @@
 // [C][q-heads]. The pair flash (KV8_PAIR) reads that q8 and K's int8 rows (kv8_widen copies them, V still widened to
 // bf16) and scores by int8 DPAS: s = ((float(int32 dot) * s_q) * s_k) * SCORE_SCALE - the dot exact (|dot| <= 256 x
 // 127 x 127 < 2^24), the three products in that order. Softmax, P and P V are the bf16 pair's, unchanged.
+// The split forms (KV8_SPLIT, in place and raw) score the same way - the same dot, products and order, so a split
+// chunk's scores are the whole chunk's bit for bit: Q int8 with QS, K the int8 rows (in place: the cache's own).
 #ifndef KV8_I8S
 #define KV8_I8S 0
 #endif
-#if KV8_I8S && !((KV8_PREP && defined(PF) && PF) || (KV8_FLASH && defined(KV8_PAIR) && KV8_PAIR))
-#error "kv8 KV8_I8S: the prefill writer (KV8_PREP, PF 1) and the pair flash (KV8_PAIR) only"
+#if KV8_I8S && !((KV8_PREP && defined(PF) && PF) || \
+                 (KV8_FLASH && ((defined(KV8_PAIR) && KV8_PAIR) || (defined(KV8_SPLIT) && KV8_SPLIT))))
+#error "kv8 KV8_I8S: the prefill writer (KV8_PREP, PF 1), the pair flash (KV8_PAIR) and the split flash (KV8_SPLIT) only"
 #endif
 // KV8_OWN (undefined on every other command line): the l0-int8 prompt pass's attention reads the chunk's
 // own rows as bf16, older rows from the int8 cache, where it scores in bf16 - a split chunk (a whole chunk scores by
@@ -140,8 +143,21 @@
 #error "kv8 PREP_SG: the prompt pass's writer (KV8_PREP, PF = 1) only"
 #endif
 
+// GATE_SG (on for every KV8_GATE build, unless the command line sets it 0): the gate one sub-group
+// a (head, row), its kernel below.
+#ifndef GATE_SG
+#if KV8_GATE
+#define GATE_SG 1
+#else
+#define GATE_SG 0
+#endif
+#endif
+#if GATE_SG && !KV8_GATE
+#error "kv8 GATE_SG: the gate (KV8_GATE) only"
+#endif
+
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
-#if KV8_DEC || KV8_FLASH || PREP_SG
+#if KV8_DEC || KV8_FLASH || PREP_SG || GATE_SG
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 #endif
@@ -257,22 +273,14 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 //   prefill (PF = 1): attn_q is bf16 [C][24][256] = rne_bf16(rotate(roped q)); no gate
 //     (pf_attn_gate_kv8 reads it out of qkv_partials); one slice at row base m * QKV_N.
 //   RUNS (with KV_PAGED, decode, not BATCH_ROWS): the list over several requests' runs in one launch, attn.cl's
-//     attn_prep's RUNS (its header): ctrl1..3, pages1..3, run_r0 and run_n after the other arguments; row m at row
+//     attn_prep's RUNS (its header): ctrl1.., pages1.., run_r0 and run_n after the other arguments; row m at row
 //     m - run_r0[z] of its request z (RoPE, the K / V row, the limit), at row m of the partials, attn_q and attn_gate.
 // ---------------------------------------------------------------------------
 #if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_OWN || KV8_I8S)
 #error "attn_prep_kv8 RUNS: the decode pool form (KV_PAGED)"
 #endif
 #ifdef RUNS
-// row m's request in the segment table (attn.cl's attn_prep, RUNS)
-inline uint run_of(uint m, uint run_r0) {
-  uint z = 0;
-  for (uint i = 1; i < 4; ++i) {
-    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
-    if (r0 != 0 && m >= r0) z = i;
-  }
-  return z;
-}
+#include "runs_table.h"   // row m's request in the segment table (attn.cl's attn_prep, RUNS)
 #endif
 #ifndef CTRL_POS
 #error "kv8 prep: CTRL_POS must be defined"
@@ -301,6 +309,33 @@ inline uint run_of(uint m, uint run_r0) {
 #endif
 #define ROT_HALF 32
 #define ROT_DIM 64
+
+// -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
+// BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
+// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
+// the source below is byte for byte what it was (the one-row form's call site holds ROPE_P in parentheses of its own,
+// so its shifted form needs none).
+#ifdef MROPE
+#include "mrope.h"
+#if defined(MROPE_ROWS) != PF
+#error "kv8 prep: MROPE_ROWS is the prefill form's (PF = 1) and nothing else's"
+#endif
+#ifdef BATCH_ROWS
+#ifndef BROW_SHIFT
+#error "kv8 prep BATCH_ROWS with MROPE: BROW_SHIFT (the row table's shift word) must be defined"
+#endif
+#define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
+#else
+#define ROPE_P(p) (p) + ctrl[CTRL_SHIFT]
+#endif
+#else
+#define ROPE_P(p) p
+#endif
+#ifdef MROPE_ROWS
+#define RCS(ii) (rope + (size_t)rpos[(pos % MROPE_BLK + m) * 3 + mrope_axis(ii)] * 2 * ROT_HALF)
+#else
+#define RCS(ii) cs
+#endif
 
 inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 #if PF
@@ -424,6 +459,9 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #ifdef KV_PAGED
                             , __global const uint* restrict pages
 #endif
+#ifdef MROPE_ROWS
+                            , __global const uint* restrict rpos
+#endif
                             ) {
 #ifdef KV_ONLY
   const uint wg = Q_HEADS + get_group_id(0);
@@ -464,9 +502,24 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
   for (uint j = 0; j < SGJ; ++j) y[j] = bf16f(rne_bf16(x[j] * rstd * w[j]));
 
   // RoPE over dims 0..63 (values 0..3): cos / sin of dim l + 16 j at l + 16 (j % 2)
+#ifdef MROPE_ROWS
+  // a row whose three positions are one (every text token) is that table row, block read as below; an image token's
+  // frequencies l and l + 16 come from their axes' rows. The branch is uniform: the sub-group is one row's.
+  __global const uint* restrict p3 = rpos + (pos % MROPE_BLK + m) * 3;
+  float2 c, sn;
+  if (p3[0] == p3[1] && p3[0] == p3[2]) {
+    __global const float* restrict cs = rope + (size_t)p3[0] * 2 * ROT_HALF;
+    c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
+    sn = as_float2(intel_sub_group_block_read2((const __global uint*)(cs + ROT_HALF)));
+  } else {
+    c = (float2)(RCS(l)[l], RCS(l + 16u)[l + 16u]);
+    sn = (float2)(RCS(l)[ROT_HALF + l], RCS(l + 16u)[ROT_HALF + l + 16u]);
+  }
+#else
   __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
   const float2 c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
   const float2 sn = as_float2(intel_sub_group_block_read2((const __global uint*)(cs + ROT_HALF)));
+#endif
   float o[SGJ];
   {
     const float t0 = y[2] * sn.s0, t1 = y[3] * sn.s1;
@@ -537,10 +590,11 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
                             , __global const uint* restrict pages
 #endif
 #ifdef RUNS
-                            , __global const uint* restrict ctrl1, __global const uint* restrict ctrl2,
-                            __global const uint* restrict ctrl3, __global const uint* restrict pages1,
-                            __global const uint* restrict pages2, __global const uint* restrict pages3,
-                            const uint run_r0, const uint run_n
+                            RUNS_PTRS(__global const uint* restrict, ctrl)
+                            RUNS_PTRS(__global const uint* restrict, pages) RUNS_TABLE_ARGS
+#endif
+#ifdef MROPE_ROWS
+                            , __global const uint* restrict rpos
 #endif
                             ) {
 #ifdef KV_ONLY
@@ -556,11 +610,10 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 
 #ifdef RUNS
   const uint run_z = run_of(m, run_r0);   // the row's request and its row in its run (header, RUNS)
-  if (run_z == 1) ctrl = ctrl1, pages = pages1;
-  if (run_z == 2) ctrl = ctrl2, pages = pages2;
-  if (run_z == 3) ctrl = ctrl3, pages = pages3;
-  const uint mr = m - ((run_r0 >> (8 * run_z)) & 0xFFu);
-  uint n_act = min(ctrl[CTRL_NACT], (run_n >> (8 * run_z)) & 0xFFu);
+  RUN_PICK(ctrl, ctrl, run_z);
+  RUN_PICK(pages, pages, run_z);
+  const uint mr = m - RUN_BYTE(run_r0, run_z);
+  uint n_act = min(ctrl[CTRL_NACT], RUN_BYTE(run_n, run_z));
 #else
   const uint mr = m;           // the row's position past pos
   uint n_act = ctrl[CTRL_NACT];
@@ -595,19 +648,20 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
   nrm[i] = bf16f(rne_bf16(xf * rstd * nw[i]));
   barrier(CLK_LOCAL_MEM_FENCE);
 
-#ifndef BATCH_ROWS
-  __global const float* restrict cs = rope + (size_t)(pos + mr) * 2 * ROT_HALF;
+#if defined(MROPE_ROWS)
+#elif !defined(BATCH_ROWS)
+  __global const float* restrict cs = rope + (size_t)(ROPE_P(pos + mr)) * 2 * ROT_HALF;
 #else
-  __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
   float outv;
   if (i < ROT_HALF) {
-    const float c = cs[i], s = cs[ROT_HALF + i];
+    const float c = RCS(i)[i], s = RCS(i)[ROT_HALF + i];
     const float t = nrm[i + ROT_HALF] * s;
     outv = fma(nrm[i], c, -t);
   } else if (i < ROT_DIM) {
     const uint ii = i - ROT_HALF;
-    const float c = cs[ii], s = cs[ROT_HALF + ii];
+    const float c = RCS(ii)[ii], s = RCS(ii)[ROT_HALF + ii];
     const float t = nrm[ii] * s;
     outv = fma(nrm[i], c, t);
   } else {
@@ -1110,11 +1164,75 @@ __kernel void attn_reduce_v2_kv8(__global const uint* restrict ctrl,
 
 #if KV8_GATE
 // ---------------------------------------------------------------------------
-// pf_attn_gate_kv8 - grid (24 q-heads, C), work-group 256: pf_attn.cl's pf_attn_gate on
-// the un-rotated row. o fp32 [24][rows][256] (pf_o, head stride `stride_h`), rotated.
+// pf_attn_gate_kv8 - grid (24 q-heads, C): pf_attn.cl's pf_attn_gate on the un-rotated row.
+// o fp32 [24][rows][256] (pf_o, head stride `stride_h`), rotated.
 //   x   = unrotate(o[h][m][.])[d]
 //   out[m][h 256 + d] = rne_bf16(f32(rne_bf16(x)) sigmoid(f32(rne_bf16(gate))))
 // ---------------------------------------------------------------------------
+#if GATE_SG
+// GATE_SG: one sub-group a (head, row) - work-group 16 (kernels::kPfGateWg), the grid as below. Lane l
+// holds dims l + 16 j in its j-th value, every value in registers: the un-rotation's flip, then its
+// FWHT's stages h = 1..8 across the lanes by xor shuffles and 16..128 in the registers (each element's
+// additions kv8_fwht's, in its order), x 0.0625 - every output byte the work-group form's (the kernel
+// after #else).
+#if HD != 256
+#error "kv8 GATE_SG: head_dim 256 (16 values a lane)"
+#endif
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void pf_attn_gate_kv8(__global const float* restrict o,
+                               __global const float* restrict qkv_partials,
+                               __global ushort* restrict out, uint stride_h) {
+  const uint h = get_group_id(0);
+  const uint m = get_group_id(1);
+  const uint l = get_sub_group_local_id();
+  float x[16];
+#pragma unroll
+  for (uint r = 0; r < 2u; ++r) {
+    const float8 ov = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(o + (size_t)h * stride_h + (size_t)m * HD + r * 128u)));
+    x[8u * r + 0u] = ov.s0; x[8u * r + 1u] = ov.s1; x[8u * r + 2u] = ov.s2; x[8u * r + 3u] = ov.s3;
+    x[8u * r + 4u] = ov.s4; x[8u * r + 5u] = ov.s5; x[8u * r + 6u] = ov.s6; x[8u * r + 7u] = ov.s7;
+  }
+#pragma unroll
+  for (uint j = 0; j < 16u; ++j) x[j] = kv8_flip(x[j], 16u * j + l);
+#pragma unroll
+  for (uint hh = 1u; hh < 16u; hh <<= 1) {
+#pragma unroll
+    for (uint j = 0; j < 16u; ++j) {
+      const float ot = intel_sub_group_shuffle_xor(x[j], hh);
+      x[j] = (l & hh) ? (ot - x[j]) : (x[j] + ot);
+    }
+  }
+#pragma unroll
+  for (uint hj = 1u; hj < 16u; hj <<= 1) {
+#pragma unroll
+    for (uint j = 0; j < 16u; ++j) {
+      if ((j & hj) == 0u) {
+        const float a = x[j], c = x[j + hj];
+        x[j] = a + c;
+        x[j + hj] = a - c;
+      }
+    }
+  }
+  ushort b[16];
+#pragma unroll
+  for (uint r = 0; r < 2u; ++r) {
+    const float8 gv = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(qkv_partials + (size_t)m * QKV_N + (size_t)h * 2 * HD + HD + r * 128u)));
+    const float ga[8] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7};
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      const float xu = x[8u * r + i] * 0.0625f;
+      const float g = bf16f(rne_bf16(ga[i]));
+      b[8u * r + i] = rne_bf16(bf16f(rne_bf16(xu)) * sigmoid_f32(g));
+    }
+  }
+  __global ushort* restrict dst = out + (size_t)m * OUT_N + (size_t)h * HD;
+  intel_sub_group_block_write_us8(dst, vload8(0, b));
+  intel_sub_group_block_write_us8(dst + 128, vload8(1, b));
+}
+#else  // GATE_SG
 __attribute__((reqd_work_group_size(KV8_WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(KV8_SG)))
 __kernel void pf_attn_gate_kv8(__global const float* restrict o,
@@ -1129,19 +1247,36 @@ __kernel void pf_attn_gate_kv8(__global const float* restrict o,
       bf16f(rne_bf16(qkv_partials[(size_t)m * QKV_N + (size_t)h * 2 * HD + HD + d]));
   out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(bf16f(rne_bf16(x)) * sigmoid_f32(g));
 }
+#endif  // GATE_SG
 
 // pf_attn_gate_kv8_had - grid (1, C), work-group OUT_N / 64: the int8 prompt pass's gate (pf_attn.cl's pf_attn_gate_had)
 // on the un-rotated row - pf_attn_gate_kv8's words straight into pf_had.h's rotation and quantisation (xq / xs, the
 // int8 words and scale pf_quant_had makes of them). Sub-group b's lane l holds element 16 j + l of 1024-block b, so
 // head 4 b + j / 16's d = 16 (j % 16) + l: kv8_unrotate's flip, then its FWHT's stages h = 1..8 by lane shuffles and
 // 16..128 in registers (each element's additions kv8_fwht's, in its order), x 0.0625.
+// HAD_F32 1: the rotation starts from the fp32 product f32(rne_bf16(x)) sigmoid(gate), without its bf16 rounding
+// (the un-rotated x and the gate rounded as ever; prefill/pf_rotq.h, tests/kernels/rotq_ref.h's dense_row of that
+// product). RQ_DUMP (test builds, with HAD_F32): a last argument `dump`, fp32 [C][OUT_N], that product.
+#ifndef HAD_F32
+#define HAD_F32 0
+#endif
+#if defined(RQ_DUMP) && !HAD_F32
+#error "kv8: RQ_DUMP dumps the fp32 form's values (HAD_F32)"
+#endif
+#if HAD_F32
+#pragma OPENCL FP_CONTRACT OFF
+#endif
 #define NBLK (OUT_N / 1024)
 #include "prefill/pf_had.h"
 __attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void pf_attn_gate_kv8_had(__global const float* restrict o,
                                    __global const float* restrict qkv_partials, __global const float* restrict sgn,
-                                   __global char* restrict xq, __global float* restrict xs, uint stride_h) {
+                                   __global char* restrict xq, __global float* restrict xs, uint stride_h
+#ifdef RQ_DUMP
+                                   , __global float* restrict dump
+#endif
+                                   ) {
   const uint m = get_group_id(1);
   const uint b = get_sub_group_id();
   const uint l = get_sub_group_local_id();
@@ -1187,12 +1322,28 @@ __kernel void pf_attn_gate_kv8_had(__global const float* restrict o,
           (__global const uint*)(sgn + b * 1024u + q * 256u + r * 128u)));
       const float ga[8] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7};
       const float sa[8] = {sg.s0, sg.s1, sg.s2, sg.s3, sg.s4, sg.s5, sg.s6, sg.s7};
+#if HAD_F32
+      float f[8];
+#pragma unroll
+      for (uint i = 0; i < 8u; ++i) {
+        const float xu = x[8u * r + i] * 0.0625f;
+        const float g = bf16f(rne_bf16(ga[i]));
+        f[i] = bf16f(rne_bf16(xu)) * sigmoid_f32(g);
+        v[16u * q + 8u * r + i] = f[i] * sa[i];
+      }
+#ifdef RQ_DUMP
+      intel_sub_group_block_write8(
+          (__global uint*)(dump + (size_t)m * OUT_N + b * 1024u + q * 256u + r * 128u),
+          as_uint8((float8)(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])));
+#endif
+#else
 #pragma unroll
       for (uint i = 0; i < 8u; ++i) {
         const float xu = x[8u * r + i] * 0.0625f;
         const float g = bf16f(rne_bf16(ga[i]));
         v[16u * q + 8u * r + i] = bf16f(rne_bf16(bf16f(rne_bf16(xu)) * sigmoid_f32(g))) * sa[i];
       }
+#endif
     }
   }
   pf_had_quant(v, red, xq + (size_t)m * OUT_N, xs + m);
@@ -1219,7 +1370,11 @@ __kernel void pf_attn_gate_kv8_had(__global const float* restrict o,
 // KV8_RAW reads those same unscaled integer values from a bf16 scratch, widened once
 // by kv8_widen. Scale multiplications and all rounding points stay in this kernel.
 // Keys at or past `depth` load as 0 and score -INF; nothing past the cache's rows is read.
+// FOLD=1 (prefill/pf_flash_fold.h is the contract; unset, every token stream here is unchanged): the span fold of
+// pf_flash_attn.cl, statement for statement - the r8 and pair walks take `span` after `rows` and fold at every span
+// boundary, the split forms run one work-group a span of [0, pos + C) and pf_flash_merge's FOLD build folds them.
 // ---------------------------------------------------------------------------
+#include "prefill/pf_flash_fold.h"
 #ifndef KV8_RAW
 #define KV8_RAW 0
 #endif
@@ -1314,6 +1469,24 @@ __kernel void kv8_widen(__global const char* restrict K,
 #if KV8_OWN && !(KV8_SPLIT && KV8_RAW)
 #error "kv8 KV8_OWN: the raw split form only (a whole chunk on the int8 pass scores by int8, KV8_I8S)"
 #endif
+#if FOLD && KV8_OWN
+#error "kv8 FOLD: no KV8_OWN - a split chunk reads the rows a whole chunk does"
+#endif
+#if KV8_I8S && QREG
+#error "kv8 KV8_I8S: QREG 0"
+#endif
+// KV8_I8S_LEAN (the 8-row forms that score by int8; default: their FOLD builds, so every other binary is unchanged):
+// the score block with the key atom outside the dim atoms - one int32 accumulator and one K read live, the q atoms
+// read again a key atom - the rows' q scales one row a lane and taken by sub_group_broadcast, and the cache's int8 V
+// read, decoded and taken a dim half at a time. The int32 dot is exact and every float operation keeps its operands
+// and order: bitwise the form without it.
+#ifndef KV8_I8S_LEAN
+#define KV8_I8S_LEAN (FOLD && KV8_I8S)
+#endif
+// KV8_QLATE (the one-pass fold walks that score by bf16; pf_flash_attn.cl's FA_QLATE): a tile's Q read two dim atoms
+// at a time, just before their K - the same reads and DPAS in the same order, 2 of the 16 A operands in registers in
+// place of all 16.
+#define KV8_QLATE (FOLD && !KV8_SPLIT && !KV8_PAIR && !KV8_I8S && !QREG)
 // The reader's KV8_OWN argument, after its own: `own`.
 #if KV8_OWN
 #define KV8_OWN_ARGS , uint own
@@ -1348,6 +1521,9 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
                                 __global const KV8_VALUE* restrict Vc,
                                 __global const ushort* restrict Vs,
                                 __global float* restrict O, uint pos, uint C, uint rows
+#if FOLD
+                                , uint span
+#endif
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
 #endif
@@ -1382,6 +1558,14 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
   __local float sa[HPW * 256];       // [pair][rb][r * 16 + lane]: sub-group 0's p0 + p1
   __local ushort sp[HPW * 1024];     // [pair][rb * 4 + b][r * 16 + lane]: P times the key's V scale, bf16
   __local float sl[HPW * 16];        // [pair][16 rows]: l after the walk
+#if FOLD
+  __local float sfm[HPW * 64];       // [sub-group][row block][lane]: the folded spans' M, a slot a lane
+  __local float sfl[HPW * 64];       // [sub-group][row block][lane]: their L (sub-group 1 of a pair)
+  __local float* const Fm = sfm + s * 32u;
+  __local float* const Fl = sfl + s * 32u;
+  __global float* const Of = O + (size_t)h * rows * HD;
+  uint js = 0u, je;                  // the open span's first key and its end (or the walk's)
+#endif
 
   float8 o[2][NDA / 2];
 #pragma unroll
@@ -1390,7 +1574,15 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
     for (uint dd = 0; dd < NDA / 2; ++dd) o[rb][dd] = (float8)(0.0f);
   float8 m[2] = {(float8)(-INFINITY), (float8)(-INFINITY)}, lsum[2] = {(float8)(0.0f), (float8)(0.0f)};
   const uint last = min(depth, pos + r0 + 16u);
+#if FOLD
+  // A span's tiles, then its fold: the tile loop is the plain walk's, the fold outside it. Uniform over the
+  // work-group (last and span are), so every sub-group meets the same barriers.
+  for (;; js = je) {
+  je = min(last, js + span);
+  for (uint t0 = js; t0 < je; t0 += KT) {
+#else
   for (uint t0 = 0; t0 < last; t0 += KT) {
+#endif
     float8 sacc[2][2];
 #if KV8_I8S
     int8 iacc[2][2];
@@ -1555,6 +1747,24 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
                   pa[rb][b + ks], as_int8(vload8(0, vb + c * 16u + 8u * ks)), o[rb][dd + c]);
       }
   }
+#if FOLD
+    if (je == last) break;           // the last span stays open: FOLD_LFIN / FOLD_LAST fold it
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb) {   // the open span is whole - fold it and open the next
+      if (r0 + 8u * rb < C)          // a block wholly past C has no rows in pf_o
+        FOLD_CLOSE(js, r0 + 8u * rb, m[rb], lsum[rb], o[rb], NDA / 2, 8u * k, Of, Fm + 16u * rb, Fl + 16u * rb,
+                   k == 1)
+      m[rb] = (float8)(-INFINITY);
+      lsum[rb] = (float8)(0.0f);
+#pragma unroll
+      for (uint dd = 0; dd < NDA / 2; ++dd) o[rb][dd] = (float8)(0.0f);
+    }
+  }
+  if (k == 1 && js != 0u) {
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb) FOLD_LFIN(js, r0 + 8u * rb, m[rb], lsum[rb], Fm + 16u * rb, Fl + 16u * rb)
+  }
+#endif
   if (k == 1 && l == 0) {
     vstore8(lsum[0], 0, sl + hp * 16u);
     vstore8(lsum[1], 0, sl + hp * 16u + 8u);
@@ -1566,12 +1776,16 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
     const uint rr = r0 + 8u * rb;
     if (rr >= C) break;                                            // a block wholly past C is not written
     const float8 inv = 1.0f / vload8(0, sl + hp * 16u + 8u * rb);
+#if FOLD
+    FOLD_LAST(js, rr, m[rb], o[rb], NDA / 2, 8u * k, Oh, Fm + 16u * rb, inv)
+#else
 #pragma unroll
     for (uint dd = 0; dd < NDA / 2; ++dd) {
       float8 w = o[rb][dd] * inv;
       intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)Oh, HD * 4, (int)rows, HD * 4,
                                                  (int2)((int)(16u * (8u * k + dd)), (int)rr), (__private uint*)&w);
     }
+#endif
   }
 }
 #else
@@ -1581,8 +1795,14 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 #if KV8_SPLIT
+#if KV8_I8S
+__kernel void pf_flash_attn_kv8(__global const char* restrict Q,
+                                __global const float* restrict QS,
+                                __global const char* restrict Kc,
+#else
 __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
                                 __global const KV8_VALUE* restrict Kc,
+#endif
                                 __global const ushort* restrict Ks,
                                 __global const KV8_VALUE* restrict Vc,
                                 __global const ushort* restrict Vs,
@@ -1604,6 +1824,9 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
                                 __global const KV8_VALUE* restrict Vc,
                                 __global const ushort* restrict Vs,
                                 __global float* restrict O, uint pos, uint C, uint rows
+#if FOLD
+                                , uint span
+#endif
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
 #endif
@@ -1615,32 +1838,72 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
   const uint r0 = get_group_id(0) * RPW + 8u * (s % (RPW / 8u));
   if (r0 >= C) return;
   const uint depth = pos + C;
+#if KV8_I8S
+  const int q_w = KV8F_Q * HD, q_h = (int)C, q_p = KV8F_Q * HD;   // int8 q
+  float8 qsr;   // the q scale of row r0 + r in component r; 0 past C (its scores are never read)
+#if KV8_I8S_LEAN
+  {
+    const uint qr = r0 + (l & 7u);   // this lane's row
+    const float qsl = qr < C ? QS[(size_t)qr * KV8F_Q + h] : 0.0f;
+    qsr.s0 = sub_group_broadcast(qsl, 0u); qsr.s1 = sub_group_broadcast(qsl, 1u);
+    qsr.s2 = sub_group_broadcast(qsl, 2u); qsr.s3 = sub_group_broadcast(qsl, 3u);
+    qsr.s4 = sub_group_broadcast(qsl, 4u); qsr.s5 = sub_group_broadcast(qsl, 5u);
+    qsr.s6 = sub_group_broadcast(qsl, 6u); qsr.s7 = sub_group_broadcast(qsl, 7u);
+  }
+#else
+  {
+    float t[8];
+#pragma unroll
+    for (uint r = 0; r < 8u; ++r) t[r] = r0 + r < C ? QS[(size_t)(r0 + r) * KV8F_Q + h] : 0.0f;
+    qsr = vload8(0, t);
+  }
+#endif
+#else
   const int q_w = KV8F_Q * HD * 2, q_h = (int)C, q_p = KV8F_Q * HD * 2;
 
   short8 qa[NDA];
-#define LOAD_Q()                                                                      \
-  _Pragma("unroll") for (uint kk = 0; kk < NDA; kk += 2) {                            \
+#define LOAD_Q2(kk)                                                                   \
+  {                                                                                   \
     ushort t[16];                                                                     \
     intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)Q, q_w, q_h, q_p,       \
                                               (int2)((int)(h * HD + 16u * kk), (int)r0), t); \
     qa[kk] = as_short8(vload8(0, t));                                                 \
     qa[kk + 1] = as_short8(vload8(0, t + 8));                                         \
   }
+#define LOAD_Q() _Pragma("unroll") for (uint kk = 0; kk < NDA; kk += 2) LOAD_Q2(kk)
 #if QREG
   LOAD_Q();
 #endif
+#endif  // KV8_I8S
   float8 o[NDA];
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
   float8 m = (float8)(-INFINITY), lsum = (float8)(0.0f);
   const uint last = min(depth, pos + r0 + 8u);
-#if KV8_SPLIT
+#if KV8_SPLIT && FOLD
+  if (sp * span >= last) return;                        // the span starts past these rows' causal end
+  const uint kend = min(last, sp * span + span);
+  for (uint t0 = sp * span; t0 < kend; t0 += KT) {
+#elif KV8_SPLIT
   const uint kend = sp + 1u == nsp ? last : sp * span + span;
   for (uint t0 = sp * span; t0 < kend; t0 += KT) {
 #else
+#if FOLD
+  __local float sfm[SGS * 16];         // [sub-group][lane]: the folded spans' M, and their L, a slot a lane
+  __local float sfl[SGS * 16];
+  __local float* const Fm = sfm + s * 16u;
+  __local float* const Fl = sfl + s * 16u;
+  __global float* const Of = O + (size_t)h * rows * HD;
+  uint js = 0u, je;                    // the open span's first key and its end (or the walk's)
+  // A span's tiles, then its fold: the tile loop is the plain walk's, the fold outside it.
+  for (;; js = je) {
+  je = min(last, js + span);
+  for (uint t0 = js; t0 < je; t0 += KT) {
+#else
   for (uint t0 = 0; t0 < last; t0 += KT) {
 #endif
-#if !QREG
+#endif
+#if !QREG && !KV8_I8S && !KV8_QLATE
     LOAD_Q();
 #endif
 #ifdef KV_PAGED
@@ -1655,11 +1918,86 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
 #endif
 #endif
     float8 sacc[NKA];
+#if KV8_I8S
+    // the pair form's int8 scores for one row block: 8 int8 DPAS (32 dims) a key atom into an int32 sum, then
+    // times the row's q scale. K is int8 in both forms: the widened scratch's copy (raw) or the cache's page.
+#if KV8_I8S_LEAN
+#pragma unroll
+    for (uint b = 0; b < NKA; ++b) {   // a key atom's whole dot, then the next's
+      int8 ia = (int8)(0);
+#pragma unroll
+      for (uint kk = 0; kk < HD / 32u; kk += 2) {   // int8 atoms of 32 dims, two a read
+        short8 qi[2];
+        {
+          ushort t[16];
+          intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)Q, q_w, q_h, q_p,
+                                                    (int2)((int)((h * HD + 32u * kk) / 2u), (int)r0), t);
+          qi[0] = as_short8(vload8(0, t));
+          qi[1] = as_short8(vload8(0, t + 8));
+        }
+#pragma unroll
+        for (uint kq = 0; kq < 2u; ++kq) {
+          uint kb[8];   // lane = key, its 32 dims as 8 words of 4 (low byte = lowest dim)
+#if defined(KV_PAGED) && !KV8_RAW
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)Kp, KV8F_KV * HD, ph, KV8F_KV * HD,
+              (int2)((int)((j * HD + 32u * (kk + kq)) / 4u), (int)(t0 - pgs + 16u * b)), kb);
+#else
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)Kc, KV8F_KV * HD, (int)depth, KV8F_KV * HD,
+              (int2)((int)((j * HD + 32u * (kk + kq)) / 4u), (int)(t0 + 16u * b)), kb);
+#endif
+          ia = intel_sub_group_i8_i8_matrix_mad_k32(qi[kq], as_int8(vload8(0, kb)), ia);
+        }
+      }
+      sacc[b] = convert_float8(ia) * qsr;
+    }
+#else
+    int8 iacc[NKA];
+#pragma unroll
+    for (uint b = 0; b < NKA; ++b) iacc[b] = (int8)(0);
+#pragma unroll
+    for (uint kk = 0; kk < HD / 32u; kk += 2) {   // int8 atoms of 32 dims, two a read
+      short8 qi[2];
+      {
+        ushort t[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)Q, q_w, q_h, q_p,
+                                                  (int2)((int)((h * HD + 32u * kk) / 2u), (int)r0), t);
+        qi[0] = as_short8(vload8(0, t));
+        qi[1] = as_short8(vload8(0, t + 8));
+      }
+#pragma unroll
+      for (uint kq = 0; kq < 2u; ++kq)
+#pragma unroll
+        for (uint b = 0; b < NKA; ++b) {
+          uint kb[8];   // lane = key, its 32 dims as 8 words of 4 (low byte = lowest dim)
+#if defined(KV_PAGED) && !KV8_RAW
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)Kp, KV8F_KV * HD, ph, KV8F_KV * HD,
+              (int2)((int)((j * HD + 32u * (kk + kq)) / 4u), (int)(t0 - pgs + 16u * b)), kb);
+#else
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)Kc, KV8F_KV * HD, (int)depth, KV8F_KV * HD,
+              (int2)((int)((j * HD + 32u * (kk + kq)) / 4u), (int)(t0 + 16u * b)), kb);
+#endif
+          iacc[b] = intel_sub_group_i8_i8_matrix_mad_k32(qi[kq], as_int8(vload8(0, kb)), iacc[b]);
+        }
+    }
+#pragma unroll
+    for (uint b = 0; b < NKA; ++b) sacc[b] = convert_float8(iacc[b]) * qsr;
+#endif
+#else
 #pragma unroll
     for (uint b = 0; b < NKA; ++b) sacc[b] = (float8)(0.0f);
-#if KV8_RAW
+#endif
+#if KV8_I8S
+#elif KV8_RAW
 #pragma unroll
     for (uint kk = 0; kk < NDA; ++kk)
+#if KV8_QLATE
+    {
+      if ((kk & 1u) == 0u) LOAD_Q2(kk)
+#endif
 #pragma unroll
       for (uint b = 0; b < NKA; ++b) {
         uint kb[8];
@@ -1668,9 +2006,16 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
             (int2)((int)((j * HD + 16u * kk) / 2u), (int)(t0 + 16u * b)), kb);
         sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(vload8(0, kb)), sacc[b]);
       }
+#if KV8_QLATE
+    }
+#endif
 #else
 #pragma unroll
     for (uint kk = 0; kk < NDA; kk += 2)
+#if KV8_QLATE
+    {
+      LOAD_Q2(kk)
+#endif
 #pragma unroll
       for (uint b = 0; b < NKA; ++b) {
         uint k4[8], kb[16];
@@ -1692,6 +2037,9 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
         sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(vload8(0, kb)), sacc[b]);
         sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk + 1u], as_int8(vload8(1, kb)), sacc[b]);
       }
+#if KV8_QLATE
+    }
+#endif
 #endif
     // scale by the key's K scale, mask, running max (component r = row r0 + r, lane = key)
     float8 tmax = (float8)(-INFINITY);
@@ -1742,6 +2090,31 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
     for (uint b = 0; b < NKA; b += 2)
 #pragma unroll
       for (uint dd = 0; dd < NDA; dd += 2) {
+#if !KV8_RAW && KV8_I8S_LEAN
+#pragma unroll
+        for (uint c = 0; c < 2u; ++c) {   // a dim half: its 32 keys read, decoded and taken before the next half's
+          uint v4[8], vh[16];             // vh[jj]: key pair jj of the 32 keys
+#ifndef KV_PAGED
+          intel_sub_group_2d_block_read_transform_8b_32r16x1c(
+              (__global void*)Vc, KV8F_KV * HD, (int)depth, KV8F_KV * HD,
+              (int2)((int)(j * HD + 16u * (dd + c)), (int)(t0 + 16u * b)), v4);
+#else
+          intel_sub_group_2d_block_read_transform_8b_32r16x1c(
+              (__global void*)Vp, KV8F_KV * HD, ph, KV8F_KV * HD,
+              (int2)((int)(j * HD + 16u * (dd + c)), (int)(t0 - pgs + 16u * b)), v4);
+#endif
+#pragma unroll
+          for (uint z = 0; z < 8u; ++z) {
+            const uint2 pair = kv8_bf4(v4[z]);
+            vh[2u * z] = pair.s0;
+            vh[2u * z + 1u] = pair.s1;
+          }
+#pragma unroll
+          for (uint ks = 0; ks < 2u; ++ks)
+            o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                pa[b + ks], as_int8(vload8(0, vh + 8u * ks)), o[dd + c]);
+        }
+#else
 #if KV8_RAW
         uint vb[32];
         intel_sub_group_2d_block_read_transform_16b_32r16x2c(
@@ -1775,8 +2148,18 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
           for (uint ks = 0; ks < 2u; ++ks)
             o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(
                 pa[b + ks], as_int8(vload8(0, vb + c * 16u + 8u * ks)), o[dd + c]);
+#endif
       }
   }
+#if FOLD && !KV8_SPLIT
+    if (je == last) break;             // the last span stays open: FOLD_LFIN / FOLD_LAST fold it
+    FOLD_CLOSE(js, r0, m, lsum, o, NDA, 0u, Of, Fm, Fl, true)   // the open span is whole - fold it, open the next
+    m = (float8)(-INFINITY);
+    lsum = (float8)(0.0f);
+#pragma unroll
+    for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
+  }
+#endif
 #if KV8_SPLIT
   const uint c8 = (C + 7u) & ~7u;
   const size_t slot = (size_t)(sp * KV8F_Q + h) * c8;
@@ -1790,14 +2173,21 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
     vstore8(lsum, 0, ML + (size_t)nsp * KV8F_Q * c8 + slot + r0);
   }
 #else
+#if FOLD
+  if (js != 0u) FOLD_LFIN(js, r0, m, lsum, Fm, Fl)
+#endif
   const float8 inv = 1.0f / lsum;
   __global float* Oh = O + (size_t)h * rows * HD;
+#if FOLD
+  FOLD_LAST(js, r0, m, o, NDA, 0u, Oh, Fm, inv)
+#else
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) {
     float8 w = o[dd] * inv;
     intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)Oh, HD * 4, (int)rows, HD * 4,
                                                (int2)((int)(16u * dd), (int)r0), (__private uint*)&w);
   }
+#endif
 #endif
 }
 #endif  // KV8_PAIR

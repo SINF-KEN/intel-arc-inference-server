@@ -28,6 +28,11 @@
 // rounded to fp32, then added), the keys at row pos + m (the pass's own buffer, no ring), and each row's head gate
 // rne(sigmoid(rne(x))) into `gate_out` [M][Q_HEADS], q into `attn_q` as bf16; one sub-group a head (the form's comment
 // at its kernel). With PART_BF16 (LFM3's W8A8 pass) q||k||v||gate arrives as the GEMM's bf16 store, the same words.
+//
+// LFM2 (with LFM3: d1-Omni-2B's audio encoder, an LFM2; undefined on every other command line): kol_attn_prep in the
+// same one-sub-group-a-head form at head_dim 96 - q||k||v alone (no gate columns, no gate output), the per-head norm's
+// Σ² over 96 dims, and RoPE over the whole head as torch computes it on bf16 tensors, three roundings:
+// rne(rne(q·cos) + rne(rot(q)·sin)), rot pairing dim d with d + 48, from a table [max_len][2][48] of bf16 values.
 #ifdef LFM3
 #pragma OPENCL FP_CONTRACT OFF
 #endif
@@ -145,17 +150,28 @@ __kernel void kol_post_add(__global const float* restrict sumsq_a, __global cons
 #error "kol_attn_prep: Q_HEADS, KV_HEADS, HD, SLIDING and RING must be defined"
 #endif
 #ifdef LFM3
+#ifdef LFM2
+#if QKV_N != (Q_HEADS + 2 * KV_HEADS) * HD || !defined(QKV_LD) || QKV_S != 1 || SLIDING || RING
+#error "kol_attn_prep LFM2: q||k||v, (Q_HEADS + 2 KV_HEADS) x HD wide at pitch QKV_LD, S 1, no ring"
+#endif
+#if HD != 96 || defined(PART_BF16)
+#error "kol_attn_prep LFM2: head_dim 96, over the GEMM's fp32 sums"
+#endif
+#else
 #if QKV_N != (Q_HEADS + 2 * KV_HEADS) * HD + Q_HEADS || !defined(QKV_LD) || QKV_S != 1 || SLIDING || RING
 #error "kol_attn_prep LFM3: q||k||v||gate, (Q_HEADS + 2 KV_HEADS) x HD + Q_HEADS wide at pitch QKV_LD, S 1, no ring"
 #endif
 #if HD != 128 || Q_HEADS > 16
 #error "kol_attn_prep LFM3: head_dim 128, at most 16 gates (one a lane)"
 #endif
+#endif
 // LFM3's form: one sub-group a head (sub-groups 0..Q-1 the q heads, then the k heads, then the v heads), grid (1, M),
 // one row a work-group; lane l holds dims l + 16 j in its j-th value. The 128-lane tree's pairs are kept: d + 64,
 // d + 32, d + 16 in the lane's registers, then d + 8 .. d + 1 across the lanes (xor shuffles: the two lanes of a pair
 // add the same two values) - the per-head sums, and so every output, the one-head-a-work-group form's bytes. q goes out
 // as bf16 (attn_q [M][Q_HEADS][HD]); the first v head's sub-group writes the row's gates (lane = head).
+// LFM2 (head_dim 96): a lane holds 6 values, read and written as blocks of 4 and 2; the Σ² pairs are d + 48 in the
+// lane's registers, then the lane's three sums in order ((d, d + 16), d + 32), then d + 8 .. d + 1 across the lanes.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #define HALF (HD / 2)
@@ -174,18 +190,34 @@ inline float gate_in(__global const ushort* restrict p, size_t at) { return bf16
 #define PART_T float
 inline void head_in(__global const float* restrict p, size_t at, float* x) {
   float t[HJ];
+#ifdef LFM2
+  vstore4(as_float4(intel_sub_group_block_read4((const __global uint*)(p + at))), 0, t);
+  vstore2(as_float2(intel_sub_group_block_read2((const __global uint*)(p + at + 64))), 2, t);
+#else
   vstore8(as_float8(intel_sub_group_block_read8((const __global uint*)(p + at))), 0, t);
+#endif
 #pragma unroll
   for (uint j = 0; j < HJ; ++j) x[j] = rf(t[j]);
 }
 inline float gate_in(__global const float* restrict p, size_t at) { return rf(p[at]); }
+#endif
+// A head's HJ values a lane, out
+#ifdef LFM2
+#define head_out(p, t) do { intel_sub_group_block_write_us4((p), vload4(0, (t))); intel_sub_group_block_write_us2((p) + 64, vload2(2, (t))); } while (0)
+#else
+#define head_out(p, t) intel_sub_group_block_write_us8((p), vload8(0, (t)))
+#endif
+#ifdef LFM2
+#define GATE_ARG
+#else
+#define GATE_ARG , __global float* restrict gate_out
 #endif
 __attribute__((reqd_work_group_size(16 * (Q_HEADS + 2 * KV_HEADS), 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict partials,
                             __global const float* restrict qkn, __global const float* restrict rope,
                             __global ushort* restrict attn_q, __global ushort* restrict kv_k,
-                            __global ushort* restrict kv_v, __global float* restrict gate_out) {
+                            __global ushort* restrict kv_v GATE_ARG) {
   const uint sg = get_sub_group_id(), l = get_sub_group_local_id();
   const uint pos = ctrl[CTRL_POS];
   uint n_act = ctrl[CTRL_NACT];
@@ -203,43 +235,68 @@ __kernel void kol_attn_prep(__global const uint* restrict ctrl, __global const P
   if (kind == 2) {   // v: the linear's output, no norm, no rotation; the gates: rne(sigmoid(rne(x))) after v
 #pragma unroll
     for (uint j = 0; j < HJ; ++j) out[j] = rne_bf16(xb[j]);
-    intel_sub_group_block_write_us8(kv_v + (row * KV_HEADS + h) * HD, vload8(0, out));
+    head_out(kv_v + (row * KV_HEADS + h) * HD, out);
+#ifndef LFM2
     if (h == 0 && l < Q_HEADS) {
       const float g = gate_in(partials, (size_t)m * QKV_LD + (Q_HEADS + 2 * KV_HEADS) * HD + l);
       gate_out[(size_t)m * Q_HEADS + l] = rf(1.0f / (1.0f + exp(-g)));
     }
+#endif
     return;
   }
   float w[HJ], s[HJ];
+#ifdef LFM2
+  vstore4(as_float4(intel_sub_group_block_read4((const __global uint*)(qkn + (kind == 0 ? 0 : HD)))), 0, w);
+  vstore2(as_float2(intel_sub_group_block_read2((const __global uint*)(qkn + (kind == 0 ? 0 : HD) + 64))), 2, w);
+#else
   vstore8(as_float8(intel_sub_group_block_read8((const __global uint*)(qkn + (kind == 0 ? 0 : HD)))), 0, w);
+#endif
 #pragma unroll
   for (uint j = 0; j < HJ; ++j) s[j] = fma(xb[j], xb[j], 0.0f);
+#ifdef LFM2
+#pragma unroll
+  for (uint j = 0; j < 3u; ++j) s[j] += s[j + 3u];   // d + 48
+  float t = (s[0] + s[1]) + s[2];
+#else
 #pragma unroll
   for (uint j = 0; j < 4u; ++j) s[j] += s[j + 4u];   // the tree's strides 64, 32, 16
 #pragma unroll
   for (uint j = 0; j < 2u; ++j) s[j] += s[j + 2u];
   float t = s[0] + s[1];
+#endif
 #pragma unroll
   for (uint x = 8u; x > 0u; x >>= 1) t += sub_group_shuffle_xor(t, x);   // 8, 4, 2, 1
   const float rstd = 1.0f / sqrt(t / (float)HD + KOL_EPS);
   float y[HJ];
 #pragma unroll
   for (uint j = 0; j < HJ; ++j) y[j] = bf16f(kol_norm_elem(xb[j], rstd, w[j]));
-  // RoPE from the layer kind's table [max_len][2][64]: dim l + 16 j's cos / sin at l + 16 (j % 4)
+  // RoPE from the layer kind's table [max_len][2][HALF]: dim l + 16 j's cos / sin at l + 16 (j % (HJ / 2))
   const __global float* restrict cs = rope + row * 2 * HALF;
-  float c[4], sn[4];
+  float c[HJ / 2], sn[HJ / 2];
+#ifdef LFM2
+#pragma unroll
+  for (uint j = 0; j < HJ / 2; ++j) {
+    c[j] = as_float(intel_sub_group_block_read((const __global uint*)(cs + 16u * j)));
+    sn[j] = as_float(intel_sub_group_block_read((const __global uint*)(cs + HALF + 16u * j)));
+  }
+#else
   vstore4(as_float4(intel_sub_group_block_read4((const __global uint*)cs)), 0, c);
   vstore4(as_float4(intel_sub_group_block_read4((const __global uint*)(cs + HALF))), 0, sn);
+#endif
 #pragma unroll
   for (uint j = 0; j < HJ; ++j) {
-    const float rot = j < 4u ? -y[j + 4u] : y[j - 4u];
-    const float yc = y[j] * c[j % 4u], rs = rot * sn[j % 4u];
+    const float rot = j < HJ / 2 ? -y[j + HJ / 2] : y[j - HJ / 2];
+    const float yc = y[j] * c[j % (HJ / 2)], rs = rot * sn[j % (HJ / 2)];
+#ifdef LFM2
+    out[j] = rne_bf16(rf(yc) + rf(rs));
+#else
     out[j] = rne_bf16(yc + rs);
+#endif
   }
   if (kind == 0)
-    intel_sub_group_block_write_us8(attn_q + ((size_t)m * Q_HEADS + h) * HD, vload8(0, out));
+    head_out(attn_q + ((size_t)m * Q_HEADS + h) * HD, out);
   else
-    intel_sub_group_block_write_us8(kv_k + (row * KV_HEADS + h) * HD, vload8(0, out));
+    head_out(kv_k + (row * KV_HEADS + h) * HD, out);
 }
 #else  // LFM3
 #if QKV_N != (Q_HEADS + 2 * KV_HEADS) * HD

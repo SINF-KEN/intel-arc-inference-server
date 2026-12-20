@@ -106,11 +106,6 @@ struct PersistentDims {
   // kv_k / kv_v are kv_layout(max_len, desc, fa_layers, kv).bytes() each.
   static PersistentSizes sizes(uint32_t max_len, const model::ModelDesc& desc,
                                KvCache kv = default_kv_cache());
-  // pipeline parallel: one stage's persistent state - the same formulas over
-  // `gdn_layers` GDN and `fa_layers` FA layers instead of the model's. At the descriptor's
-  // own counts it equals sizes() (tests/runtime/pipeline_plan_test.cc pins that).
-  static PersistentSizes stage_sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv,
-                                     uint32_t gdn_layers, uint32_t fa_layers);
 };
 
 // --- DecodeScratch -------------------------------------------------------------------
@@ -228,6 +223,7 @@ struct PrefillLazySizes {
   [[=gs::scratch]] size_t pf_s = 0;
   [[=gs::scratch]] size_t pf_p = 0;
   [[=gs::scratch]] size_t kv8_raw = 0;   // exact, unscaled bf16 K/V for one layer
+  [[=gs::scratch]] size_t pf_split = 0;  // the split flash's span partials for one sequence's deepest short chunk
 };
 struct PrefillScratchSizes : PrefillLazySizes {
   [[=gs::scratch]] size_t ids = 0;
@@ -269,13 +265,17 @@ size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t l
 
 struct PrefillScratchDims {
   // the chunk's row count is a SESSION value, the chunk cap - kCDefault (2048
-  // by default) or kCMax (4096) - and every per-chunk buffer is sized by it. There is no
+  // by default), kCMax (4096), kCLong (8192) or kCHuge (16384) - and every per-chunk buffer is sized by it. There is no
   // single kC any more: a site that bounds a chunk asks the scratch it writes
   // (PrefillScratch::chunk_cap(), Int8State::chunk_cap()).
   static constexpr uint32_t kCDefault = 2048;        // (was 4096)
   static constexpr uint32_t kCMax = 4096;
+  static constexpr uint32_t kCLong = 8192, kCHuge = 16384;   // the wider caps (--prefill-chunk 8k, 16k)
   static constexpr uint32_t kGdnChunk = 64;          // the FLA intra-chunk size
   static constexpr uint32_t kNormGroups = DecodeScratchDims::kNormGroups;
+  // The prompt flash attention's one span (prefill/attn.h kFoldSpan) and the most rows a split chunk has: the split's
+  // partials (pf_split) hold every span of [0, max_len) for a chunk of kSplitMaxRows rows.
+  static constexpr uint32_t kFoldSpan = 2048, kSplitMaxRows = 128;
   static_assert(kCDefault % kGdnChunk == 0 && kCMax % kGdnChunk == 0,
                 "a chunk cap must be a whole number of 64-position GDN chunks");
 
@@ -284,11 +284,11 @@ struct PrefillScratchDims {
 };
 
 // the chunk caps a model may run. Throws std::invalid_argument unless `chunk_cap`
-// is kCDefault or kCMax.
+// is kCDefault, kCMax, kCLong or kCHuge.
 void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap);
 // The cap a `--prefill-chunk C` width needs: 0 for C = 0 (nothing asked), kCDefault for
-// C <= 2048, kCMax for C <= 4096; above 4096, or a cap the model refuses, throws
-// std::invalid_argument with the reason.
+// C <= 2048, kCMax for C <= 4096, kCLong for C <= 8192, kCHuge for C <= 16384; above that, or a cap the model
+// refuses, throws std::invalid_argument with the reason.
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc);
 // The cap an engine uses when nobody set one (Engine::set_prefill_chunk_cap):
 // kCDefault. Only a test moves it, for its whole process (testing:: below, through the
@@ -343,7 +343,9 @@ struct MtpDims {
   // sequences' state 0 is SlotBuffers::states (SlotDims' `mtp` false) and a snapshot stages in
   // EngineSizes::snap_stage.
   static MtpSizes sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv = default_kv_cache(),
-                        uint32_t slots = kSlots, uint32_t seqs = 1, bool pending = false);
+                        uint32_t slots = kSlots, uint32_t seqs = 1, bool pending = false)
+    pre(slots >= kSlots && slots <= kMaxSlots)
+    pre(seqs >= 1 && (seqs == 1 || slots == kSlots));   // the body asserts seqs <= SlotDims::kMaxTpSeqs (below)
   // a tensor-parallel card's - no GDN state slots (`pending`: TpEngine reads each sequence's state 0 alone), the
   // head's KV layer at the head's own (`head`: the one-card descriptor - the MTP head is whole on each card); `seqs`
   // as sizes' (a TpEngine's sequence slots).
@@ -402,13 +404,16 @@ struct SlotDims {
   static constexpr uint32_t kMaxTpSeqs = 8;
   // ... beside the DFlash drafter (runtime::TpTapDrafter's sessions; each slot drafts on its own lists)
   static constexpr uint32_t kMaxTpDflashSeqs = 4;
-  // All zero at seqs = 1. Throws std::invalid_argument outside [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
+  // All zero at seqs = 1. `seqs` in [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
   // every sequence's table as long as the per-request cap, runtime::pool_table_pages. Without MTP a further slot holds one GDN state (
   // beside a drafter too - its committed rows stay pending, EngineSizes::gdn_pend).
-  static SlotSizes sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages = 0);
+  static SlotSizes sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages = 0)
+    pre(seqs >= 1 && seqs <= kMaxTpSeqs);
   // Byte offsets inside SlotBuffers::controls (a Control is 128 B, a row table 256 B).
-  static size_t control_at(uint32_t seqs, uint32_t seq);        // slot seq's Control, 1 <= seq < seqs
-  static size_t head_control_at(uint32_t seqs, uint32_t seq);   // its head's Control (MTP)
+  static size_t control_at(uint32_t seqs, uint32_t seq)        // slot seq's Control
+    pre(seq >= 1 && seq < seqs);
+  static size_t head_control_at(uint32_t seqs, uint32_t seq)   // its head's Control (MTP)
+    pre(seq >= 1 && seq < seqs);
   static size_t rows_control_at(uint32_t seqs);       // the row lists' Control
   static size_t rows_head_control_at(uint32_t seqs);  // the row lists' head Control (MTP)
   static size_t gather_control_at(uint32_t seqs);     // the head's input gather (MTP)

@@ -5,17 +5,7 @@
 #ifndef B70_PF_HAD_H
 #define B70_PF_HAD_H
 
-// The lane-shuffle butterfly stage: lane l keeps v + o, or o - v where bit h of l is set. FWHT_FMA 1 issues it
-// as one fma(v, +-1, o): v x +-1 is exact, so the single rounding is the add's or the subtract's own and every
-// value is the select form's bytes (o - v and o + (-v) round alike, 0 included).
-#ifndef FWHT_FMA
-#define FWHT_FMA 0
-#endif
-#if FWHT_FMA
-#define PF_BFLY(v, o, neg, sh) fma((v), (sh), (o))
-#else
-#define PF_BFLY(v, o, neg, sh) ((neg) ? ((o) - (v)) : ((v) + (o)))
-#endif
+#include "prefill/pf_rotq.h"   // PF_BFLY (FWHT_FMA) and the rq_* pieces below
 
 #ifdef NBLK
 // One sub-group per 1024-block, NBLK sub-groups per token row: sub-group b's lane l holds element 16 j + l of block b
@@ -26,35 +16,9 @@ __attribute__((always_inline)) inline void pf_had_quant(__private float* v, __lo
                                                         __global char* restrict xq, __global float* restrict xs) {
   const uint b = get_sub_group_id();
   const uint l = get_sub_group_local_id();
-#pragma unroll
-  for (uint h = 1u; h < 16u; h <<= 1) {
-#if FWHT_FMA
-    const float sh = (l & h) ? -1.0f : 1.0f;
-#endif
-#pragma unroll
-    for (uint j = 0; j < 64u; ++j) {
-      const float o = sub_group_shuffle_xor(v[j], h);
-      v[j] = PF_BFLY(v[j], o, l & h, sh);
-    }
-  }
-#pragma unroll
-  for (uint hj = 1u; hj < 64u; hj <<= 1) {
-#pragma unroll
-    for (uint j = 0; j < 64u; ++j) {
-      if ((j & hj) == 0u) {
-        const float a = v[j], c = v[j + hj];
-        v[j] = a + c;
-        v[j + hj] = a - c;
-      }
-    }
-  }
-  float amax = 0.0f;
-#pragma unroll
-  for (uint j = 0; j < 64u; ++j) {
-    v[j] *= (1.0f / 32.0f);
-    amax = fmax(amax, fabs(v[j]));
-  }
-  amax = sub_group_reduce_max(amax);
+  rq_fwht(v, 64u);
+  rq_scale(v, 64u, RQ_SCALE_1024);
+  float amax = rq_amax(v, 64u);
   if (l == 0u) red[b] = amax;
   barrier(CLK_LOCAL_MEM_FENCE);
   amax = 0.0f;
@@ -62,20 +26,7 @@ __attribute__((always_inline)) inline void pf_had_quant(__private float* v, __lo
   const float scale = amax / 127.0f;
   const float iv = scale == 0.0f ? 0.0f : 1.0f / scale;
   if (b == 0u && l == 0u) *xs = scale;
-  __global uchar* dst = (__global uchar*)(xq + b * 1024u);
-#pragma unroll
-  for (uint r = 0; r < 8u; ++r) {
-    uchar8 o;
-    o.s0 = (uchar)convert_char_sat_rte(v[8u * r + 0u] * iv);
-    o.s1 = (uchar)convert_char_sat_rte(v[8u * r + 1u] * iv);
-    o.s2 = (uchar)convert_char_sat_rte(v[8u * r + 2u] * iv);
-    o.s3 = (uchar)convert_char_sat_rte(v[8u * r + 3u] * iv);
-    o.s4 = (uchar)convert_char_sat_rte(v[8u * r + 4u] * iv);
-    o.s5 = (uchar)convert_char_sat_rte(v[8u * r + 5u] * iv);
-    o.s6 = (uchar)convert_char_sat_rte(v[8u * r + 6u] * iv);
-    o.s7 = (uchar)convert_char_sat_rte(v[8u * r + 7u] * iv);
-    intel_sub_group_block_write_uc8(dst + r * 128u, o);
-  }
+  rq_store_row(v, 64u, iv, (__global uchar*)(xq + b * 1024u));
 }
 
 #if defined(HAD_SG) && HAD_SG > 1
@@ -94,28 +45,7 @@ __attribute__((always_inline)) inline void pf_had_quant_split(__private float* v
                                                               __global float* restrict xs) {
   const uint sgi = get_sub_group_id(), b = sgi / HAD_SG, s = sgi % HAD_SG;
   const uint l = get_sub_group_local_id();
-#pragma unroll
-  for (uint h = 1u; h < 16u; h <<= 1) {
-#if FWHT_FMA
-    const float sh = (l & h) ? -1.0f : 1.0f;
-#endif
-#pragma unroll
-    for (uint j = 0; j < HAD_J; ++j) {
-      const float o = sub_group_shuffle_xor(v[j], h);
-      v[j] = PF_BFLY(v[j], o, l & h, sh);
-    }
-  }
-#pragma unroll
-  for (uint hj = 1u; hj < HAD_J; hj <<= 1) {
-#pragma unroll
-    for (uint j = 0; j < HAD_J; ++j) {
-      if ((j & hj) == 0u) {
-        const float a = v[j], c = v[j + hj];
-        v[j] = a + c;
-        v[j + hj] = a - c;
-      }
-    }
-  }
+  rq_fwht(v, HAD_J);
   __local float* xb = xch + b * 1024u + l;
 #pragma unroll
   for (uint i = 0; i < HAD_J; ++i) xb[16u * (s * HAD_J + i)] = v[i];
@@ -135,13 +65,8 @@ __attribute__((always_inline)) inline void pf_had_quant_split(__private float* v
       }
     }
   }
-  float amax = 0.0f;
-#pragma unroll
-  for (uint j = 0; j < HAD_J; ++j) {
-    v[j] *= (1.0f / 32.0f);
-    amax = fmax(amax, fabs(v[j]));
-  }
-  amax = sub_group_reduce_max(amax);
+  rq_scale(v, HAD_J, RQ_SCALE_1024);
+  float amax = rq_amax(v, HAD_J);
   if (l == 0u) red[sgi] = amax;
   barrier(CLK_LOCAL_MEM_FENCE);
   amax = 0.0f;

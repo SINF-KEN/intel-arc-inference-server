@@ -28,9 +28,8 @@ class EventPool {
  public:
   EventPool(Context& ctx, uint32_t capacity);  // HOST_VISIBLE | KERNEL_TIMESTAMP
   ~EventPool();
-  EventPool(EventPool&&) noexcept;
-  EventPool(const EventPool&) = delete;
-  EventPool& operator=(const EventPool&) = delete;
+  EventPool(const EventPool&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  EventPool& operator=(const EventPool&) = delete("owns a Level Zero handle it destroys; pass it by reference");
   ze_event_pool_handle_t handle() const { return p_; }
   uint32_t capacity() const { return cap_; }
   // Queried once here so that N events cost one zeDeviceGetProperties, not N.
@@ -48,8 +47,8 @@ class Event {
   Event(EventPool& pool, uint32_t index);
   ~Event();
   Event(Event&&) noexcept;
-  Event(const Event&) = delete;
-  Event& operator=(const Event&) = delete;
+  Event(const Event&) = delete("owns a Level Zero handle it destroys; move it");
+  Event& operator=(const Event&) = delete("owns a Level Zero handle it destroys; move it");
   // Global (wall) kernel timestamps in device cycles, wrap-masked delta.
   // Returns microseconds. Query AFTER the fence that covers the launch:
   // an unsignalled event makes the driver return NOT_READY, which throws.

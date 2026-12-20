@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# One command: LiquidAI/d1-Omni-2B (bf16, text model) -> our W8A8 file: AutoRound INT8_W8A8 over the model rotated
-# by the l0-int8 pass's R_K, written in the engine's own layout. The engine loads this file for the W8A8 pass; the
-# bf16 checkpoint stays the reference the judge compares it against.
+# One command: LiquidAI/d1-Omni-2B or LiquidAI/d1-2B (bf16, text model) -> our W8A8 file: AutoRound INT8_W8A8 over
+# the model rotated by the l0-int8 pass's R_K, written in the engine's own layout. The engine loads this file for the
+# W8A8 pass; the bf16 checkpoint stays the reference the judge compares it against. Which of the two is the
+# snapshot's config.json model_type (lfm3_omni: d1-Omni-2B, lfm3_vl: d1-2B); the file's header names it and its
+# revision, d1_w8a8.py refuses a snapshot at another revision than d1_ref's pin, and each model has its own runs
+# (OUT and `current` below).
 #
 #   tools/quantize/quantize_d1.sh start [FLAGS]      start the run, detached
 #   tools/quantize/quantize_d1.sh status             stages done, AutoRound's block, the result
@@ -21,7 +24,8 @@
 #          sign-SGD ITERS iterations on NSAMPLES x SEQLEN tokens of calib.py's synthetic d1 requests (JSON and text
 #          states, 1-16 questions of every type, packed by d1's prompt and `set` packing; seed 42), batch BATCH;
 #          writes $OUT/d1-w8a8.safetensors (int8 W R_K in VNNI-4 slab order, K padded to 1024 multiples - 8192 for
-#          w2 -, fp32 column scales, a JSON header: revision, R_K, AutoRound and its call, the calibration's hash)
+#          w2 -, fp32 column scales, a JSON header: repository and revision, R_K, AutoRound and its call, the
+#          calibration's hash)
 #   check  d1_w8a8.py check: names, shapes and padding against the checkpoint, every int8 within 1 of a direct
 #          rounding of W R_K at the file's scales; the last line is "D1 W8A8: OK <file>" or "D1 W8A8: FAIL ..."
 #          (also in $OUT/RESULT)
@@ -42,9 +46,10 @@
 # packages once: uv pip install --python $VENVPY accelerate datasets py-cpuinfo pydantic (ar_pin.sh names what is
 # missing).
 #
-# Overridables (environment): MODEL (LiquidAI/d1-Omni-2B or a snapshot dir), QUANT_ROOT ($B70_DATA/quant), OUT
-# (default: the run `current` points at, else QUANT_ROOT/d1-Omni-2B-W8A8-<date>), THREADS (22), SEED (42), CARD (1),
-# RAM_CAP_GB (64), VENVPY, AR_REPO, AR_REF, AR_COMMIT, LOGDIR ($B70_DATA/logs/d1-quant).
+# Overridables (environment): MODEL (LiquidAI/d1-Omni-2B, LiquidAI/d1-2B or a snapshot dir), QUANT_ROOT
+# ($B70_DATA/quant), OUT (default: the run the model's `current` link points at - QUANT_ROOT/d1-current for
+# d1-Omni-2B, QUANT_ROOT/d1-2B-current for d1-2B -, else QUANT_ROOT/<model>-W8A8-<date>), THREADS (22), SEED (42),
+# CARD (1), RAM_CAP_GB (64), VENVPY, AR_REPO, AR_REF, AR_COMMIT, LOGDIR ($B70_DATA/logs/d1-quant).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"         # tools/
@@ -65,7 +70,6 @@ SEED="${SEED:-42}"
 CARD="${CARD:-1}"
 RAM_CAP_GB="${RAM_CAP_GB:-64}"
 . "$HERE/quantize/ar_latest.sh"     # AR_COMMIT = the latest AutoRound (branch AR_REF of AR_REPO), see there
-CURRENT="$QUANT_ROOT/d1-current"
 STAGES=(quant check)
 
 die() { echo "quantize_d1: $*" >&2; exit 2; }
@@ -88,6 +92,17 @@ snapshot() {   # MODEL -> its snapshot directory (refs/main of the HF cache entr
   local e="$HOME/.cache/huggingface/hub/models--${MODEL//\//--}"
   [ -f "$e/refs/main" ] || die "$MODEL is not in the HF cache ($e)"
   echo "$e/snapshots/$(cat "$e/refs/main")"
+}
+
+pick_model() { # the snapshot's model (config.json model_type) -> NAME, and CURRENT, the link to its latest run
+  local s t
+  s=$(snapshot)
+  t=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("model_type"))' "$s/config.json")
+  case "$t" in
+    lfm3_omni) NAME=d1-Omni-2B; CURRENT="$QUANT_ROOT/d1-current" ;;
+    lfm3_vl) NAME=d1-2B; CURRENT="$QUANT_ROOT/d1-2B-current" ;;
+    *) die "$MODEL: model_type $t is not d1-Omni-2B's (lfm3_omni) or d1-2B's (lfm3_vl)" ;;
+  esac
 }
 
 env_py() {     # AutoRound at AR_COMMIT beside VENVPY; sets PKG, PYTHONPATH (the tree for tools.oracle)
@@ -151,7 +166,7 @@ run_stages() {
   done
 }
 
-resolve_out() { [ -n "${OUT:-}" ] || OUT=$( [ -L "$CURRENT" ] && readlink -f "$CURRENT" || true); }
+resolve_out() { pick_model; [ -n "${OUT:-}" ] || OUT=$( [ -L "$CURRENT" ] && readlink -f "$CURRENT" || true); }
 
 case "${1:-}" in
   start)
@@ -169,7 +184,7 @@ case "${1:-}" in
     snapshot > /dev/null
     m=$(mem_avail_gb); [ "$m" -ge "$RAM_CAP_GB" ] || die "MemAvailable ${m} GB < RAM_CAP_GB $RAM_CAP_GB"
     if [ -z "$OUT" ]; then
-      OUT="$QUANT_ROOT/d1-Omni-2B-W8A8-$(date +%F)"
+      OUT="$QUANT_ROOT/$NAME-W8A8-$(date +%F)"
       mkdir -p "$OUT"; ln -sfn "$OUT" "$CURRENT"
       echo "new run: $OUT"
     else

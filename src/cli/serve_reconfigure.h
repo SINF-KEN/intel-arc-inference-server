@@ -65,11 +65,12 @@ template <class Flags>
 server::Reconfigure reconfigure(InPlace in, const server::Options& started) {
   struct State {
     InPlace in;
-    server::Options started;
+    server::Options started;   // its speculative fields only: the whole options would hold the vision tower too
     bool on;
     uint32_t k;
   };
-  auto st = std::make_shared<State>(State{std::move(in), started, false, 0});
+  auto st = std::make_shared<State>(State{std::move(in), {}, false, 0});
+  copy_spec(st->started, started);
   st->on = st->in.spec != "off";
   st->k = st->in.spec_max;
   return [st](const nlohmann::json& settings, server::Options& opts) {

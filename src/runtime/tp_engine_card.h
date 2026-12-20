@@ -94,7 +94,8 @@ struct TpEngine::Card {
   // every sequence's pending delta-net rows (sequence q at q x two parities), null without a proposer.
   std::unique_ptr<l0::Mem> land_w, send_ctr_w, fold_ctr_w, gdn_pend;
   l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
-  std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made and warmed at load)
+  std::optional<l0::CmdList> top_list;   // their verify rows' reads, asynchronous: both cards' started, then waited
   // the link every list is captured with (kept for deep lists) and the 16- and 32-row lists' (their landing and
   // counters), the MTP head's buffers (null without the head; with several slots every slot's head states and hh
   // rows, MtpDims::tp_sizes' `seqs`).

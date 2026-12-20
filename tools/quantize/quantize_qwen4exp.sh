@@ -242,6 +242,199 @@ run_stages() {
 
 resolve_out() { [ -n "${OUT:-}" ] || OUT=$( [ -L "$CURRENT" ] && readlink -f "$CURRENT" || true); }
 
+# ------------------------------------------------------------------------------------------------
+# int3: the routed experts at int3 g64, GPTQ + Hadamard-128 (tools/quantize/qwen4exp/gptq_experts.py).
+#
+#   tools/quantize/quantize_qwen4exp.sh int3 start | status | stop | run [--only S | --from S]
+#
+# Stages of `run` (a finished stage leaves $OUT/.done-<stage>; a rerun skips it; `quant` resumes per block at
+# $OUT/blocks/L<l>/meta.json):
+#   calib    the calibration rows (gptq_experts.py calib): <out>/calib.ids + calib.meta.json, ~2M tokens from
+#            nvidia/OpenCodeInstruct and NousResearch/hermes-function-calling-v1 through the chat template,
+#            HF cache only
+#   quant    gptq_experts.py quant on card CARD under its lock (the one command holds the lock for the whole run),
+#            blocks all or $BLOCKS (a sample: with OVERRIDES=1 the GPTQ3H override files, with ALSO_4BIT=1 the GPTQ4H
+#            ones too, for the judge). One layer a block: the residual stream between blocks is a file of
+#            ~41 GB in $WORK (NVMe), two at a time; a restart continues at the first block without meta.json
+#   package  gptq_experts.py package: <out>/export - the int3 experts, every other tensor of $EXPORT byte for byte
+#   check    gptq_experts.py check (check_gptq_export.py --bits 3 + check.py + the bitwise compare); the last line
+#            "FLASH-NEXT INT3: OK <export>" or "FAIL ...", also in $OUT/RESULT
+#   judge    the whole-model judge on card CARD (box_validate/qwen4exp_oracle.sh forced, ORACLE_DEVICE=xpu):
+#            BF16-ALL / INT4 / INT3 arms into $JUDGE_OUT, then variant_kl.py against BF16-ALL; for a sample
+#            (BLOCKS set) also the GPTQ3H / GPTQ4H arms from $OUT/overrides into $JUDGE_GPU
+#
+# Env: OUT (default QUANT_ROOT/Qwen3.8-Flash-Next-experts-int3-g64-gptq-h128-<date>), MODEL (the bf16 original),
+# EXPORT (our int4 export snapshot), BLOCKS (all), OVERRIDES (0), ALSO_4BIT (0), WORK ($B70_DATA/scratch/fn-int3-gptq/<OUT name>), CARD (1), TOKENS (2000000), SEQLEN (2048),
+# INT3_LOGDIR ($B70_DATA/logs/fn-int3-gptq), VENVPY, JUDGE_OUT ($B70_DATA/oracle-out/flash-next/int3-judge-gpu-whole),
+# JUDGE_GPU ($B70_DATA/oracle-out/flash-next/int3-judge-gpu), RAM_MIN_GB, DISK_MIN_GB.
+int3() {
+  local CMD="${1:-}"; shift || true
+  EXPORT="${EXPORT:-$(ls -d "$HOME"/.cache/huggingface/hub/models--urakozz--Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ/snapshots/*/ | grep -v ple-int8 | head -1)}"
+  EXPORT="${EXPORT%/}"
+  LOGDIR="${INT3_LOGDIR:-${B70_DATA:?set B70_DATA}/logs/fn-int3-gptq}"
+  JUDGE_OUT="${JUDGE_OUT:-${B70_DATA}/oracle-out/flash-next/int3-judge-gpu-whole}"
+  JUDGE_GPU="${JUDGE_GPU:-${B70_DATA}/oracle-out/flash-next/int3-judge-gpu}"
+  TOKENS="${TOKENS:-2000000}"
+  SEQLEN="${SEQLEN:-2048}"
+  BLOCKS="${BLOCKS:-}"
+  ALSO_4BIT="${ALSO_4BIT:-0}"
+  OVERRIDES="${OVERRIDES:-0}"
+  CARD="${CARD:-1}"
+  local I3OUT="$OUT"
+  int3_resolve_out() {
+    [ -n "${OUT:-}" ] || OUT="$QUANT_ROOT/Qwen3.8-Flash-Next-experts-int3-g64-gptq-h128-$(date +%F)${BLOCKS:+-blocks-${BLOCKS//,/-}}"
+  }
+  int3_env() {
+    WORK="${WORK:-${B70_DATA}/scratch/fn-int3-gptq/$(basename "$OUT")}"
+    [ -x "$VENVPY" ] || die "VENVPY=$VENVPY is not an executable python (the auto-round venv: torch + XPU, transformers 5.26)"
+    export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+  }
+  case "$CMD" in
+    start)
+      int3_resolve_out
+      mkdir -p "$QUANT_ROOT" "$LOGDIR" "$OUT"
+      if [ -f "$OUT/run.pid" ] && kill -0 "$(cat "$OUT/run.pid")" 2>/dev/null; then
+        die "already running (pid $(cat "$OUT/run.pid"), $OUT) - see: $SELF int3 status"
+      fi
+      if [ -f "$OUT/.done-check" ]; then die "the run in $OUT is finished ($(cat "$OUT/RESULT" 2>/dev/null)); for a new one: OUT=<new dir> $SELF int3 start"; fi
+      [ -f "$MODEL/config.json" ] || "$VENVPY" "$Q/check_download.py" --repo "$MODEL" || die "the bf16 original's download is not complete"
+      [ -d "$EXPORT" ] || die "EXPORT=$EXPORT is not a snapshot dir (our int4 export)"
+      [ -d "$EXPORT/ple-int8" ] || die "$EXPORT/ple-int8 is missing"
+      local n
+      n=$(ls "$HOME"/.cache/huggingface/hub/datasets--nvidia--OpenCodeInstruct/snapshots/*/data/train-*.parquet 2>/dev/null | wc -l)
+      [ "$n" = 50 ] || die "calibration data: $n of 50 nvidia/OpenCodeInstruct parquet shards in the HF cache"
+      n=$(ls "$HOME"/.cache/huggingface/hub/datasets--NousResearch--hermes-function-calling-v1/snapshots/*/*.json 2>/dev/null | wc -l)
+      [ "$n" -ge 1 ] || die "calibration data: NousResearch/hermes-function-calling-v1 has no json in the HF cache - the owner downloads it (hf download NousResearch/hermes-function-calling-v1 --repo-type dataset)"
+      local m d
+      m=$(mem_avail_gb); [ "$m" -ge "${RAM_MIN_GB:-100}" ] || die "MemAvailable ${m} GB < RAM_MIN_GB ${RAM_MIN_GB:-100}"
+      d=$(disk_free_gb "$QUANT_ROOT"); [ "$d" -ge "${DISK_MIN_GB:-300}" ] || die "$QUANT_ROOT has ${d} GB free < DISK_MIN_GB ${DISK_MIN_GB:-300}"
+      d=$(disk_free_gb "${B70_DATA}"); [ "$d" -ge 60 ] || die "${B70_DATA} has ${d} GB free < 60 (the rows, the resume)"
+      int3_env
+      local log="$LOGDIR/run-$(date +%Y%m%d-%H%M%S).log"
+      ln -sfn "$log" "$OUT/run.log"
+      OUT="$OUT" setsid nohup "$SELF" int3 run > "$log" 2>&1 < /dev/null &
+      echo $! > "$OUT/run.pid"
+      echo "started (pid $!), log $log; progress: $SELF int3 status" ;;
+    status)
+      int3_resolve_out
+      [ -d "$OUT" ] || die "no run yet (OUT unset)"
+      echo "run: $OUT (blocks ${BLOCKS:-all})"
+      local s
+      for s in calib quant package check judge; do printf '  %-8s %s\n' "$s" "$(cat "$OUT/.done-$s" 2>/dev/null || echo -)"; done
+      if [ -f "$OUT/RESULT" ]; then cat "$OUT/RESULT"; fi
+      if [ -f "$OUT/run.pid" ] && kill -0 "$(cat "$OUT/run.pid")" 2>/dev/null; then
+        echo "RUNNING (pid $(cat "$OUT/run.pid")), MemAvailable $(mem_avail_gb) GB, $(disk_free_gb "$QUANT_ROOT") GB free on $QUANT_ROOT, $(disk_free_gb "${B70_DATA:-$HOME}") GB free on the work disk"
+      else
+        echo "NOT RUNNING and not finished - resume with: $SELF int3 start"
+      fi
+      local b m done n tot s_left
+      done=0; tot=0; s_left=0
+      for m in "$OUT"/blocks/L*/meta.json; do
+        [ -e "$m" ] || continue
+        done=$((done + 1))
+        s=$(python3 -c "import json,sys; print(json.load(open('$m'))['seconds'])")
+        tot=$((tot + s))
+      done
+      n=$(ls -d "$OUT"/blocks/L* 2>/dev/null | wc -l)
+      if [ "$done" -gt 0 ]; then
+        local want
+        if [ -n "$BLOCKS" ]; then want=$(echo "$BLOCKS" | tr ',' '\n' | wc -l); else want=48; fi
+        echo "blocks done $done of $want, avg $((tot / done)) s/block, ETA $(( tot / done * (want - done) / 60 )) min"
+      fi
+      [ -e "$OUT/run.log" ] && { echo "-- last log lines:"; tr '\r' '\n' < "$OUT/run.log" | grep -v '^\s*$' | tail -5; } ;;
+    stop)
+      int3_resolve_out
+      [ -f "$OUT/run.pid" ] && kill -0 "$(cat "$OUT/run.pid")" 2>/dev/null || die "no run is running in $OUT"
+      kill -TERM -- "-$(cat "$OUT/run.pid")"
+      echo "stopped the run in $OUT (pid $(cat "$OUT/run.pid") and its children); resume with: $SELF int3 start" ;;
+    run)
+      int3_resolve_out
+      int3_env
+      local SNAP; SNAP=$(snapshot)
+      local only="" from="" hit=0 s
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --only) only=$2; shift 2 ;; --from) from=$2; shift 2 ;;
+          *) die "int3 run: unknown argument $1" ;;
+        esac
+      done
+      mkdir -p "$OUT"
+      echo "int3: $(date -u +%FT%TZ) MODEL=$SNAP EXPORT=$EXPORT OUT=$OUT CARD=$CARD BLOCKS=${BLOCKS:-all} TOKENS=$TOKENS SEQLEN=$SEQLEN OVERRIDES=$OVERRIDES ALSO_4BIT=$ALSO_4BIT WORK=$WORK"
+      for s in calib quant package check judge; do
+        [ "$s" = "$from" ] && hit=1
+        if [ -n "$only" ] && [ "$s" != "$only" ]; then continue; fi
+        if [ -z "$only" ] && [ -n "$from" ] && [ $hit = 0 ]; then continue; fi
+        if [ -z "$only$from" ] && [ -f "$OUT/.done-$s" ]; then echo "== $s: done $(cat "$OUT/.done-$s")"; continue; fi
+        echo "== $s $(date -u +%FT%TZ)"
+        case "$s" in
+          calib)
+            "$VENVPY" "$Q/gptq_experts.py" calib --bf16 "$SNAP" --out "$OUT" --tokens "$TOKENS" --seqlen "$SEQLEN" ;;
+          quant)
+            mkdir -p "$WORK"
+            local cap=(systemd-run --user --scope -q -p "MemoryMax=${RAM_CAP_GB:-115}G" -p MemorySwapMax=0)
+            local qargs=(quant --bf16 "$SNAP" --export "$EXPORT" --out "$OUT" --calib "$OUT/calib.ids" --work "$WORK" --device xpu)
+            [ -z "$BLOCKS" ] || qargs+=(--blocks "$BLOCKS")
+            [ "$OVERRIDES" != 1 ] || qargs+=(--overrides)
+            [ "$ALSO_4BIT" != 1 ] || qargs+=(--also-4bit)
+            if [ -n "${B70_CARD_RUN:-}" ]; then
+              $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$VENVPY" "$Q/gptq_experts.py" "${qargs[@]}"
+            else
+              ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$VENVPY" "$Q/gptq_experts.py" "${qargs[@]}"
+            fi ;;
+          package)
+            "$VENVPY" "$Q/gptq_experts.py" package --export "$EXPORT" --out "$OUT" ;;
+          check)
+            "$VENVPY" "$Q/gptq_experts.py" check --export "$OUT/export" --int4 "$EXPORT" --out "$OUT" ;;
+          judge)
+            int3_judge "$SNAP" ;;
+        esac
+        date -u +%FT%TZ > "$OUT/.done-$s"
+      done ;;
+    *) sed -n '2,10p' "$0"; exit 2 ;;
+  esac
+}
+
+# the judge stage: the whole-model arms on the card (or, with BLOCKS set, the sample's GPTQ3H / GPTQ4H arms)
+int3_judge() {
+  local snap="$1" nl=48
+  mkdir -p "$JUDGE_OUT" "$JUDGE_GPU"
+  local arm outdir
+  if [ -n "${BLOCKS:-}" ]; then
+    # the sample: BF16 and RTN3 already exist in $JUDGE_GPU; add GPTQ3H / GPTQ4H from $OUT/overrides
+    for arm in GPTQ3H GPTQ4H; do
+      [ -e "$OUT/overrides/$arm.L2.safetensors" ] || continue
+      outdir="$JUDGE_GPU/$arm"
+      mkdir -p "$outdir"
+      Q4_EXPERT_OVERRIDE="$OUT/overrides" Q4_OVERRIDE_FORM="$arm" \
+      FORCED_DIR="${B70_DATA}/oracle-out/flash-next/int3-judge/ctx-src" FORCED_OUT="$outdir" \
+      SNAP_Q4EXP_DIR="$EXPORT" ORACLE_DEVICE=xpu ORACLE_CARD="$CARD" ORACLE_BATCH_IDS=65536 \
+        "$HERE/box_validate/qwen4exp_oracle.sh" forced "$nl" >> "$outdir/forced-gpu.log" 2>&1 \
+        || die "int3 judge: the $arm arm failed (see $outdir/forced-gpu.log)"
+    done
+    "$VENVPY" "$HERE/oracle/variant_kl.py" "$JUDGE_GPU" --ref BF16 --variants RTN3,GPTQ3H,GPTQ4H,AR4 \
+      > "$JUDGE_GPU/summary-gptq.txt" || die "int3 judge: variant_kl failed"
+    echo "int3 judge: sample arms in $JUDGE_GPU, table in $JUDGE_GPU/summary-gptq.txt"
+  else
+    # the whole run: BF16-ALL (the bf16 original), INT4 (our int4 export), INT3 (the new export)
+    for arm in BF16-ALL INT4 INT3; do
+      outdir="$JUDGE_OUT/$arm"
+      mkdir -p "$outdir"
+      case "$arm" in
+        BF16-ALL) snapdir="$snap" ;;
+        INT4)    snapdir="$EXPORT" ;;
+        INT3)    snapdir="$OUT/export" ;;
+      esac
+      FORCED_DIR="${B70_DATA}/oracle-out/flash-next/int3-judge/ctx-src" FORCED_OUT="$outdir" \
+      SNAP_Q4EXP_DIR="$snapdir" ORACLE_DEVICE=xpu ORACLE_CARD="$CARD" ORACLE_BATCH_IDS=65536 \
+        "$HERE/box_validate/qwen4exp_oracle.sh" forced "$nl" >> "$outdir/forced-gpu.log" 2>&1 \
+        || die "int3 judge: the $arm arm failed (see $outdir/forced-gpu.log)"
+    done
+    "$VENVPY" "$HERE/oracle/variant_kl.py" "$JUDGE_OUT" --ref BF16-ALL --variants INT4,INT3 \
+      > "$JUDGE_OUT/summary.txt" || die "int3 judge: variant_kl failed"
+    echo "int3 judge: whole-model arms in $JUDGE_OUT, table in $JUDGE_OUT/summary.txt"
+  fi
+}
+
 case "${1:-}" in
   check-download)
     shift
@@ -341,5 +534,9 @@ case "${1:-}" in
     shift
     resolve_out
     run_stages "$@" ;;
+  int3)
+    shift
+    int3 "$@" ;;
   *) sed -n '2,10p' "$0"; exit 2 ;;
 esac
+

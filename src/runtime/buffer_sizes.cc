@@ -151,17 +151,6 @@ PersistentSizes PersistentDims::sizes(uint32_t max_len, const model::ModelDesc& 
   return s;
 }
 
-PersistentSizes PersistentDims::stage_sizes(uint32_t max_len, const model::ModelDesc& desc,
-                                            KvCache kv, uint32_t gdn_layers, uint32_t fa_layers) {
-  PersistentSizes s{};
-  s.control = sizeof(Control);
-  s.gdn_state = size_t{gdn_layers} * desc.gdn_v_heads * Q::kGdnHeadDim * Q::kGdnHeadDim * kFp32;
-  s.conv_ring = size_t{gdn_layers} * kConvRing * desc.gdn_conv_dim() * kBf16;
-  s.kv_k = kv_layout(max_len, desc, fa_layers, kv).bytes();
-  s.kv_v = s.kv_k;
-  return s;
-}
-
 uint32_t DecodeScratchDims::rows(const model::ModelDesc& desc, bool mtp, KvCache kv, uint32_t seqs) {
   const bool qwen = desc.fa_q_heads == 24 && desc.fa_kv_heads == 4 && desc.gdn_layers == 48 &&
                     desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
@@ -229,26 +218,25 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   s.pf_rowsum = size_t{desc.fa_q_heads} * kC * kFp32;
   // The lazy buffers: the L0 slab [intermediate][1024] (one pf_gemm
   // slab of the widest K); the composed attention's S and P, [one GQA group][kC][max_len]
-  // fp32 and bf16, and int8 attention's exact raw K/V widening for one layer.
+  // fp32 and bf16, int8 attention's exact raw K/V widening for one layer, and the split flash's partials.
   s.slab = size_t{desc.intermediate} * kernels::kPfSlabWidth * kBf16;
   s.pf_s = size_t{desc.fa_gqa()} * kC * max_len * kFp32;
   s.pf_p = size_t{desc.fa_gqa()} * kC * max_len * kBf16;
   // The int8 flash path's widening is built at Qwen3.8's heads and a tensor-parallel card's 12 / 2.
-  if ((desc.fa_q_heads == 24 && desc.fa_kv_heads == 4) || (desc.fa_q_heads == 12 && desc.fa_kv_heads == 2))
+  // So is the split flash (prefill/attn.h flash_split_span): its unnormalised O [n][q-heads][c8][256], then m and l
+  // [n][q-heads][c8] each, for the most spans a chunk at most max_len deep holds, (max_len - 1) / kFoldSpan + 1, at
+  // kSplitMaxRows rows - Qwen3.8 one card 101 MB at 65536, 406 MB at 262144; a tp card half that.
+  if ((desc.fa_q_heads == 24 && desc.fa_kv_heads == 4) || (desc.fa_q_heads == 12 && desc.fa_kv_heads == 2)) {
     s.kv8_raw = size_t{max_len} * desc.fa_kv_n() * kBf16 * 2;
+    if (max_len != 0)
+      s.pf_split = size_t{(max_len - 1) / kFoldSpan + 1} * desc.fa_q_heads * kSplitMaxRows * (Q::kFaHeadDim + 2) * kFp32;
+  }
   return s;
 }
 
 MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
                        KvCache kv, uint32_t slots, uint32_t seqs, bool pending) {
-  if (slots < kSlots || slots > kMaxSlots)
-    throw std::invalid_argument("runtime::MtpDims::sizes: " + std::to_string(slots) +
-                                " GDN state slots is outside [" + std::to_string(kSlots) + ", " +
-                                std::to_string(kMaxSlots) + "]");
-  if (seqs == 0 || seqs > SlotDims::kMaxTpSeqs || (seqs > 1 && slots != kSlots))
-    throw std::invalid_argument("runtime::MtpDims::sizes: " + std::to_string(seqs) +
-                                " sequences (1.." + std::to_string(SlotDims::kMaxTpSeqs) +
-                                ", each with kSlots GDN states)");
+  contract_assert(seqs <= SlotDims::kMaxTpSeqs);
   MtpSizes s{};
   s.hctl = sizeof(Control);
   // every further sequence's kSlots states after the first's slots - 1; none on the pending rows.
@@ -285,9 +273,6 @@ constexpr size_t kCtl = sizeof(Control), kTable = size_t{DecodeScratchDims::kWid
 }  // namespace
 
 SlotSizes SlotDims::sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages) {
-  if (seqs == 0 || seqs > kMaxTpSeqs)
-    throw std::invalid_argument("runtime::SlotDims::sizes: " + std::to_string(seqs) + " sequence slots is outside [1, " +
-                                std::to_string(kMaxTpSeqs) + "]");
   SlotSizes s;
   if (seqs == 1) return s;
   const size_t more = seqs - 1;
@@ -387,20 +372,21 @@ size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap
 }
 
 void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap) {
-  if (chunk_cap != PrefillScratchDims::kCDefault && chunk_cap != PrefillScratchDims::kCMax)
-    throw std::invalid_argument("prefill chunk cap " + std::to_string(chunk_cap) + " is neither " +
-                                std::to_string(PrefillScratchDims::kCDefault) + " nor " +
-                                std::to_string(PrefillScratchDims::kCMax));
-  (void)desc;   // every model takes either cap
+  if (chunk_cap != PrefillScratchDims::kCDefault && chunk_cap != PrefillScratchDims::kCMax &&
+      chunk_cap != PrefillScratchDims::kCLong && chunk_cap != PrefillScratchDims::kCHuge)
+    throw std::invalid_argument("prefill chunk cap " + std::to_string(chunk_cap) + " is not 2048, 4096, 8192 or 16384");
+  (void)desc;   // every model takes every cap
 }
 
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc) {
   if (chunk == 0) return 0;
-  if (chunk > PrefillScratchDims::kCMax)
+  if (chunk > PrefillScratchDims::kCHuge)
     throw std::invalid_argument("--prefill-chunk " + std::to_string(chunk) + " exceeds the widest chunk, " +
-                                std::to_string(PrefillScratchDims::kCMax));
-  const uint32_t cap = chunk > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax
-                                                             : PrefillScratchDims::kCDefault;
+                                std::to_string(PrefillScratchDims::kCHuge));
+  const uint32_t cap = chunk > PrefillScratchDims::kCLong   ? PrefillScratchDims::kCHuge
+                       : chunk > PrefillScratchDims::kCMax  ? PrefillScratchDims::kCLong
+                       : chunk > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax
+                                                               : PrefillScratchDims::kCDefault;
   check_prefill_chunk_cap(desc, cap);
   return cap;
 }

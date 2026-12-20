@@ -9,6 +9,7 @@
 
 #include "l0/error.h"
 #include "model/qwen35.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/tp_engine_card.h"
 #include "runtime/tp_gather.h"
 #include "runtime/verify_attn.h"
@@ -124,6 +125,8 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     throw std::invalid_argument("runtime::TpEngine: a crossing needs non-zero bounds");
   if (lens.size() > 1 && crossing_ != model::TpCrossing::Folded)
     throw std::invalid_argument("runtime::TpEngine: sequence slots are built for the folded crossing");
+  if (opt.deterministic && crossing_ != model::TpCrossing::Folded)
+    throw std::invalid_argument("runtime::TpEngine: the deterministic lists are built for the folded crossing");
   if (lens.size() > TpTapDrafter::kMaxSlots && drafter_)
     throw std::invalid_argument("runtime::TpEngine: DFlash under tensor parallel serves up to " +
                                 std::to_string(TpTapDrafter::kMaxSlots) + " requests (" + std::to_string(lens.size()) +
@@ -163,6 +166,7 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     // the head's descriptor - the one-card model's (the head is whole on each card; tp_card_desc is cut
     // from model::qwen38(), the one model TP is built for).
     link.head = mtp_ ? &model::qwen38() : nullptr;
+    link.deterministic = opt.deterministic;
     c.link = link;
     if (wide_ || wide_taps_) {   // the same crossing on the landing laid out for 32 rows
       link.peer_land = peer.land_w->ptr();
@@ -182,6 +186,14 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   for (uint32_t q = 0; q < slots(); ++q) capture_slot(q);
   if (slots() > 1) capture_rows();
   capture_ms_ = ms_since(t0);
+  if (!top_variant_[0].empty() && !top_variant_[1].empty())   // the candidate kernels built and launched once here
+    for (uint32_t r = 0; r < model::kTpSize; ++r) {           // (TopLogits::warm)
+      Card& c = cd(r);
+      c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], rows);
+      c.top_list.emplace(l0::CmdList::immediate_async(c.ctx));
+      c.top->warm(c.imm, c.buffers.logits.ptr(), c.buffers.attn_part.ptr(), c.buffers.attn_part.size());
+      c.top->warm(*c.top_list, c.buffers.logits.ptr(), c.buffers.attn_part.ptr(), c.buffers.attn_part.size());
+    }
   for (uint32_t q = slots(); q-- > 0;) {
     select(q);
     reset();
@@ -417,6 +429,7 @@ void TpEngine::zero_slot() {
     SlotCard& x = s.card[r];
     const size_t state = c.persist.gdn_state.size();
     std::memset(x.ctl, 0, sizeof(Control));   // host memory (slot 0's copy) or shared
+    x.ctl->rope_shift = s.media ? s.media->shift : 0;   // the request's images outlive a reset
     c.imm.fill(x.state0, 0u, state);
     c.imm.fill(x.ring, 0u, c.persist.conv_ring.size());
     if (mtp_) {
@@ -533,7 +546,8 @@ void TpEngine::capture_tap_lists(uint32_t card, Seq& s, const CaptureOptions& op
   const model::ModelDesc& d = *c.model.desc;
   x.wide.reset();
   for (uint32_t M = 1; M <= std::min(drafter_->card(card).max_k(), TapVerifyDims::kSlots - 1) + 1; ++M) {
-    const uint32_t from = opt.force_attn == VerifyAttnForce::Auto && opt.profile == nullptr && !x.bind.pages
+    const uint32_t from = opt.force_attn == VerifyAttnForce::Auto && opt.profile == nullptr && !x.bind.pages &&
+                                  !c.link.deterministic
                               ? verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads)
                               : kDpasNever;
     x.verifies.push_back(build_tp_verify_taps(c.ctx, c.model, c.buffers, x.tv, c.link, M, opt, x.bind));
@@ -567,8 +581,9 @@ void TpEngine::capture_mtp_lists(uint32_t card, Seq& s) {
   const model::ModelDesc& d = *c.model.desc;
   for (uint32_t M = 1; M <= MtpBuffers::kSlots; ++M) {
     x.verifies.push_back(build_tp_verify(c.ctx, c.model, c.buffers, *c.mtp, c.link, M, {}, x.bind));
-    const uint32_t from =
-        x.bind.pages ? kDpasNever : verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads);
+    const uint32_t from = x.bind.pages || c.link.deterministic
+                              ? kDpasNever
+                              : verify_attn_deep_from(M, kv_ == KvCache::Int8, d.fa_q_heads, d.fa_kv_heads);
     x.verify_deep.push_back(from != kDpasNever ? std::make_unique<CapturedStep>(build_tp_verify(
                                                      c.ctx, c.model, c.buffers, *c.mtp, c.link, M,
                                                      attn_forced(VerifyAttnForce::Dpas), x.bind))
@@ -601,6 +616,7 @@ void TpEngine::reset() {
   if (slots() > 1) {   // the selected slot (zero_slot) and the crossing's buffers on both cards
     if (broken_) {
       pending_projection_ = {};   // nothing runs over a failed crossing: a slot's deferred projection is dropped
+      rows_commits_.clear();
       projection_slots_ = 0;
     } else
       flush_projection();   // another slot's deferred projection lands first
@@ -616,6 +632,8 @@ void TpEngine::reset() {
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     cd(r).persist.zero(cd(r).imm);
     cd(r).zero();   // the crossing and the drafter's slots
+    // after zero(): slot 0's Control is the card's host copy, which zero() clears
+    sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a reset
     if (cd(r).mtp) cd(r).mtp->zero(cd(r).imm);   // the head's KV, slots, hidden rows and Control
     if (drafter_) drafter_->card(r).reset(cd(r).imm);   // a cold drafter half
   }
@@ -695,7 +713,15 @@ void TpEngine::run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, 
 
 // what rides at the front of the next submit - each card's deferred projection, and (`tails`) the
 // drafter's pending tails - taken, so a failed submit does not replay them.
+void TpEngine::stage_rows() {
+  if (rows_commits_.empty()) return;
+  const std::array<l0::CmdList*, model::kTpSize> lists = drafter_->rows_projection(rows_commits_);
+  for (uint32_t r = 0; r < model::kTpSize; ++r) pending_projection_[r].push_back(lists[r]);
+  rows_commits_.clear();
+}
+
 TpEngine::Front TpEngine::take_front(bool tails) {
+  stage_rows();
   Front f;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     for (l0::CmdList* l : pending_projection_[r]) f[r].push_back(l);
@@ -708,6 +734,7 @@ TpEngine::Front TpEngine::take_front(bool tails) {
 }
 
 void TpEngine::flush_projection() {
+  stage_rows();
   if (pending_projection_[0].empty() && pending_projection_[1].empty()) return;
   // every committed slot's projection in one submit a card: the last its list, the others in front of it
   std::array<l0::CmdList*, model::kTpSize> lists{};
@@ -766,7 +793,19 @@ void TpEngine::set_token(uint32_t id) {
 
 uint32_t TpEngine::pending() const { return sc(0).ctl->cur_token[0]; }
 
+void TpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m && !cd(0).model.mrope)
+    throw std::logic_error("runtime::TpEngine::set_media: the engine was built without a vision tower "
+                           "(loader::LoadedModel::mrope): its attention writers take no image positions");
+  if (m) qwen4exp::check_media(*m, cd(0).model.desc->hidden);
+  seq().media = std::move(m);
+  for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->rope_shift = media() ? media()->shift : 0;
+}
+
 void TpEngine::ingest(const std::vector<uint32_t>& ids) {
+  if (!qwen4exp::media_decodable(media(), sc(0).ctl->pos, sc(0).ctl->pos + uint32_t(ids.size()),
+                                 cd(0).model.desc->hidden))
+    throw std::logic_error("runtime::TpEngine::ingest: this request's image tokens go through prefill()");
   flush_projection();
   for (uint32_t id : ids) {
     for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->n_active = 1;
@@ -778,7 +817,7 @@ void TpEngine::ingest(const std::vector<uint32_t>& ids) {
   }
 }
 
-std::vector<uint32_t> TpEngine::generate(uint32_t n, const std::function<void(uint32_t)>& on_token) {
+std::vector<uint32_t> TpEngine::generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->n_active = 1;
@@ -793,7 +832,7 @@ std::vector<uint32_t> TpEngine::generate(uint32_t n, const std::function<void(ui
       step_once();
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;
@@ -889,7 +928,10 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
       if (!settle(r))
         throw std::runtime_error("runtime::TpEngine::load_state: card " + std::to_string(r) +
                                  "'s failed step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
-    for (uint32_t r = 0; r < model::kTpSize; ++r) cd(r).zero(slots() == 1);
+    for (uint32_t r = 0; r < model::kTpSize; ++r) {
+      cd(r).zero(slots() == 1);   // one slot: its Control is the card's host copy, cleared here
+      sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a restore
+    }
     broken_ = false;
     drop_ = -1;
   }
@@ -904,6 +946,7 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
   }
   const auto* h = static_cast<const uint8_t*>(host);
   pending_projection_ = {};   // a restore discards a deferred projection (Engine's rule)
+  std::erase_if(rows_commits_, [&](const TapDrafter::RowsCommit& c) { return c.slot == cur_; });
   projection_slots_ = 0;
   pending_tail_ = {};
   tp::scatter_state(*cd(0).model.desc, h, gp, cp);
@@ -1122,8 +1165,8 @@ void TpEngine::set_draft_input(uint32_t i, uint32_t id) {
   }
 }
 
-void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
-                     const std::function<bool(uint32_t, float)>& more) {
+void TpEngine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick,
+                     std::optional<std::function_ref<bool(uint32_t, float)>> more) {
   require_mtp("draft");
   Seq& s = seq();
   const uint32_t pos = sc(0).ctl->pos;
@@ -1155,7 +1198,7 @@ void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     uint32_t d = (vb > va) || (vb == va && b.out_token[0] < a.out_token[0]) ? b.out_token[0] : a.out_token[0];
     if (pick) {
       a.out_token[0] = b.out_token[0] = d;   // what the device drafted, for a sampler that reads it
-      d = pick(i);
+      d = (*pick)(i);
       if (d >= model::Qwen35::kVocab)
         throw std::runtime_error("runtime::TpEngine::draft: picked id " + std::to_string(d) +
                                  " is outside the vocabulary");
@@ -1172,7 +1215,7 @@ void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
       std::memcpy(&mb, &b.draft_stat[0], 4);
       std::memcpy(&sb, &b.draft_stat[1], 4);
       const float m = std::max(ma, mb);
-      if (!more(i, 1.0f / (sa * std::exp(ma - m) + sb * std::exp(mb - m)))) break;
+      if (!(*more)(i, 1.0f / (sa * std::exp(ma - m) + sb * std::exp(mb - m)))) break;
     }
   }
 }
@@ -1253,6 +1296,8 @@ void TpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
   if (next_token >= model::Qwen35::kVocab)
     throw std::runtime_error("runtime::TpEngine::commit: next_token " + std::to_string(next_token) +
                              " is outside the vocabulary");
+  // a row step's rows straight from the row lists' taps, in one rows projection with the other slots' (where built)
+  const bool rows = drafter_ && s.from_rows && s.rows_row0 + j + 1 <= drafter_->rows_projection_rows();
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
     SlotCard& x = sc(r);
@@ -1275,16 +1320,17 @@ void TpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
     // the committed rows' taps (rows 0..j) into each card's half of the ring - before anything rewrites
     // the taps (the next verify), at the front of the next submit when deferred; a row step's rows from the row
     // lists' taps into the slot's session first.
-    if (drafter_) {
+    if (drafter_ && !rows) {
       if (s.from_rows) {
         const size_t row = drafter_->card(r).tap_layers().size() * size_t(c.model.desc->hidden) * 2;
         c.imm.copy(drafter_->card(r).taps().ptr(), drafter_->rows_taps(r).as<uint8_t>() + s.rows_row0 * row,
                    (size_t(j) + 1) * row);
       }
       pending_projection_[r].push_back(&drafter_->card(r).projection(s.verify_pos, j + 1));
-      projection_slots_ |= 1u << cur_;
     }
   }
+  if (rows) rows_commits_.push_back({cur_, s.rows_row0, j + 1, s.verify_pos});
+  if (drafter_) projection_slots_ |= 1u << cur_;
   s.verify_k = kNoVerify;
   if (drafter_ && !defer_projection) flush_projection();
 }
@@ -1358,6 +1404,7 @@ void TpEngine::verify_rows(const std::vector<Run>& runs) {
     const uint32_t live = c0.gdn_live;
     x.src = gdn_index(r.slot, live);
     x.pend = defer ? c0.gdn_pend : 0;
+    x.shift = seqs_[r.slot].media ? seqs_[r.slot].media->shift : 0;   // the rows rope at pos + the request's shift
     for (uint32_t j = 0; j <= r.k; ++j) x.dst.push_back(defer ? x.src : gdn_index(r.slot, (live + j) % s.states));
     rr.push_back(x);
   }
@@ -1413,7 +1460,7 @@ void TpEngine::verify_rows(const std::vector<Run>& runs) {
   }
   Control* rc0 = static_cast<Control*>((W > kMaxRows ? rows_wide_bind_[0] : rows_bind_[0]).control);
   Control* rc1 = static_cast<Control*>((W > kMaxRows ? rows_wide_bind_[1] : rows_bind_[1]).control);
-  run_lists(lists, true, "row step");
+  run_lists(lists, true, "row step", {}, take_front(false));   // the row lists' last commits before it rewrites the taps
   merge_rows(*rc0, *rc1, M, W);
   // Per run: committable as after its own verify(k) - row j's hidden is the saved row r0 + j; a deferred run's
   // committed rows were replayed by the list (a second replay must not: Engine::verify_rows' rule).
@@ -1517,7 +1564,7 @@ void TpEngine::read_draft_rows_logits_into(float* host, uint32_t m) const {
 }
 
 void TpEngine::draft_rows(const std::vector<Run>& runs,
-                          const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick) {
+                          std::optional<std::function_ref<uint32_t(size_t, uint32_t, uint32_t)>> pick) {
   require_mtp("draft_rows");
   const uint32_t M = static_cast<uint32_t>(runs.size());
   if (M < 2 || M - 2 >= draft_rows_steps_[0].size())
@@ -1566,7 +1613,7 @@ void TpEngine::draft_rows(const std::vector<Run>& runs,
       std::memcpy(&vb, &b.out_value[m], 4);
       uint32_t d = (vb > va) || (vb == va && b.out_token[m] < a.out_token[m]) ? b.out_token[m] : a.out_token[m];
       if (pick) {
-        d = pick(m, i, d);
+        d = (*pick)(m, i, d);
         if (d >= model::Qwen35::kVocab)
           throw std::runtime_error("runtime::TpEngine::draft_rows: picked id " + std::to_string(d) +
                                    " is outside the vocabulary");
@@ -1623,14 +1670,28 @@ void TpEngine::top_rows_at(uint32_t row0, uint32_t rows, uint32_t* ids, float* l
     throw std::logic_error("read_top_logits_into: no candidate binary at this vocabulary");
   const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
-    Card& c = cd(r);
+    const Card& c = cd(r);
     if (rows == 0 || size_t(row0 + rows) * N * 4 > c.buffers.logits.size() ||
         TopLogits::scratch_bytes(N, rows) > c.buffers.attn_part.size())
       throw std::out_of_range("read_top_logits_into: " + std::to_string(rows) + " rows");
-    if (!c.top) c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], N);
-    c.top->read(c.imm, c.buffers.logits.as<float>() + size_t(row0) * N, rows, c.buffers.attn_part.ptr(), r * N,
-                ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
   }
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {   // card 1's read starts before card 0's is waited on
+    Card& c = cd(r);
+    c.top->start(*c.top_list, c.buffers.logits.as<float>() + size_t(row0) * N, rows, c.buffers.attn_part.ptr());
+  }
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    Card& c = cd(r);
+    c.top->finish(*c.top_list, r * N, ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
+  }
+}
+
+bool TpEngine::read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n) {
+  if (top_variant_[0].empty() || top_variant_[1].empty() || n == 0) return false;
+  const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    if (TopLogits::scratch_bytes(N, n) > cd(r).buffers.attn_part.size()) return false;
+  top_rows_at(r0, n, ids, logits);
+  return true;
 }
 
 void TpEngine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i) {
@@ -1641,7 +1702,6 @@ void TpEngine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t
   const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
-    if (!c.top) c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], N);
     c.top->read(c.imm, c.mtp->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, c.buffers.attn_part.ptr(),
                 r * N, ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
   }

@@ -376,42 +376,6 @@ int main(int argc, char** argv) {
                                  pos + row, h), "int8-score prompt flash", kOneP, kOnePErr);
         }
     }
-    // the split-K forms (three key spans, then the merge) against the same twins.
-    {
-      constexpr uint32_t spans = 3, span = pos / spans / 64 * 64;
-      std::vector<float> partials(size_t(spans) * C * Q * (HD + 2));
-      auto parts = upload(partials);
-      for (const bool i8s : {false, true}) {
-        l0::Module split_module(ctx, kernels::path(ink::prefill_attn(false) + (i8s ? "_KV8_I8S_PAIR_SPLIT" : "_KV8_PAIR_SPLIT")));
-        auto flash = split_module.kernel("kol_pf_flash_attn");
-        flash.group_size(ink::kPrefillAttnGroup);
-        args(flash, qd.ptr(), kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(), od.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(),
-             gd.ptr(), span, parts.ptr());
-        list.launch(flash, (C + 15) / 16, KV, spans);
-        auto merge = split_module.kernel("kol_pf_flash_merge");
-        merge.group_size(HD);
-        args(merge, parts.ptr(), od.ptr(), C, spans, sd.ptr(), gd.ptr());
-        list.launch(merge, Q, C);
-        std::vector<uint16_t> got(all.size());
-        download(got, od);
-        std::vector<float> q8(qb);
-        if (i8s)
-          for (size_t at = 0; at < qb.size(); at += HD) {
-            float amax = 0.f;
-            for (uint32_t i = 0; i < HD; ++i) amax = std::max(amax, std::abs(qb[at + i]));
-            const float sq = amax / 127.f;
-            for (uint32_t i = 0; i < HD; ++i)
-              q8[at + i] = sq == 0.f ? 0.f : std::min(std::max(std::rint(qb[at + i] / sq), -127.f), 127.f) * sq;
-          }
-        for (uint32_t row : {0u, 4u, 5u, 10u, 11u, C - 1})
-          for (uint32_t h : {0u, 2u, 7u, 23u}) {
-            const size_t at = (size_t(row) * Q + h) * HD;
-            compare(&got[at], twin(cache, &q8[at], &rel[(row * Q + h) * REL], table, sinks[row * 64 + h], &gate[at],
-                                   pos + row, h), i8s ? "split-K int8-score prompt flash" : "split-K prompt flash", kOneP, kOnePErr);
-          }
-      }
-      std::puts("Inkling int8 cache split-K prompt flash (three key spans and the merge) matches its double twins");
-    }
   }
   std::puts("Inkling int8 cache prompt flash matches its double twin and is bitwise across a split");
   std::puts("Inkling int8-score prompt flash matches its double twin on the quantised q and is bitwise across a split");

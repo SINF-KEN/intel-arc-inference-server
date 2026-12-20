@@ -37,6 +37,14 @@
 // unnormalised; ML holds each row's running max m [n][24][c8], then its sum l, the same.
 // pf_flash_merge (FLASH_MERGE=1) folds the spans into pf_o: M = max m_s, w_s = EXPF(m_s - M),
 // O = (sum w_s O_s) * (1 / sum w_s l_s), spans ascending.
+//
+// FOLD=1 (prefill/pf_flash_fold.h is the contract; unset, every token stream above is unchanged): a row's keys in
+// fixed absolute spans of `span` keys (a last argument of the walks; the split's `span`), each span's (m, l, o) from
+// fresh accumulators, the spans folded in ascending order by one fold - so a row's output does not depend on its
+// chunk's start or length. The r8 and PAIR walks fold at every span boundary they cross, their state in pf_o's rows
+// and SLM. SPLIT: grid.z is (GQA / HPW) x n, n = (pos + C - 1) / span + 1 spans of [0, pos + C); a work-group whose
+// span starts past its rows' causal end returns, and the partials of a row with no key in a span are not numbers.
+// pf_flash_merge (pos and span after nsp) folds row r's spans 0 .. (pos + r) / span.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
@@ -135,6 +143,13 @@ inline float sigmoid_f32(float x) { return 1.0f / (1.0f + exp(-x)); }
 #if FA_SKELETON && !PAIR && !WIDE
 #error "pf_flash_attn FA_SKELETON: the PAIR or WIDE form only"
 #endif
+#include "prefill/pf_flash_fold.h"
+#if FOLD && defined(PAIR_QSLM) && PAIR_QSLM
+#error "pf_flash_attn FOLD: no PAIR_QSLM"
+#endif
+#if FOLD && (GATE_EPI || WIDE || FA_SKELETON)
+#error "pf_flash_attn FOLD: the r8, PAIR, SPLIT and merge forms, no GATE_EPI / WIDE / FA_SKELETON"
+#endif
 #if WIDE
 // WIDE=1: 32 rows of a head over four sub-groups, O split by dim quarters - see the header.
 #include "prefill/pf_flash_wide.h"
@@ -171,6 +186,9 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
 #if GATE_EPI
                   , __global const float* restrict G, __global ushort* restrict Out
 #endif
+#if FOLD
+                  , uint span
+#endif
                   ) {
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
   const uint k = s & 1u, hp = s >> 1;                              // key half / dim half; the pair
@@ -186,6 +204,14 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
   __local float sa[HPW * 256];       // [pair][rb][r * 16 + lane]: sub-group 0's p0 + p1
   __local ushort sp[HPW * 1024];     // [pair][rb * 4 + b][r * 16 + lane]: P, bf16
   __local float sl[HPW * 16];        // [pair][16 rows]: l after the walk
+#if FOLD
+  __local float sfm[HPW * 64];       // [sub-group][row block][lane]: the folded spans' M, a slot a lane
+  __local float sfl[HPW * 64];       // [sub-group][row block][lane]: their L (sub-group 1 of a pair)
+  __local float* const Fm = sfm + s * 32u;
+  __local float* const Fl = sfl + s * 32u;
+  __global float* const Of = O + (size_t)h * rows * HD;
+  uint js = 0u, je;                  // the open span's first key and its end (or the walk's)
+#endif
 #if PAIR_QSLM
   // PAIR_QSLM=n (probe-only: does SLM have read bandwidth beside L1's?): Q of dim atoms 0 .. 2n - 1
   // is read once into SLM before the walk and from there every tile; the same values, so bitwise. Unset elsewhere.
@@ -208,7 +234,15 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
     for (uint dd = 0; dd < NDA / 2; ++dd) o[rb][dd] = (float8)(0.0f);
   float8 m[2] = {(float8)(-INFINITY), (float8)(-INFINITY)}, lsum[2] = {(float8)(0.0f), (float8)(0.0f)};
   const uint last = min(depth, pos + r0 + 16u);
+#if FOLD
+  // A span's tiles, then its fold: the tile loop is the plain walk's, the fold outside it. Uniform over the
+  // work-group (last and span are), so every sub-group meets the same barriers.
+  for (;; js = je) {
+  je = min(last, js + span);
+  for (uint t0 = js; t0 < je; t0 += KT) {
+#else
   for (uint t0 = 0; t0 < last; t0 += KT) {
+#endif
     float8 sacc[2][2];
 #pragma unroll
     for (uint rb = 0; rb < 2u; ++rb) sacc[rb][0] = sacc[rb][1] = (float8)(0.0f);
@@ -325,6 +359,24 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
                   pa[rb][b + ks], as_int8(vload8(0, vb + c * 16u + 8u * ks)), o[rb][dd + c]);
       }
   }
+#if FOLD
+    if (je == last) break;           // the last span stays open: FOLD_LFIN / FOLD_LAST fold it
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb) {   // the open span is whole - fold it and open the next
+      if (r0 + 8u * rb < C)          // a block wholly past C has no rows in pf_o
+        FOLD_CLOSE(js, r0 + 8u * rb, m[rb], lsum[rb], o[rb], NDA / 2, 8u * k, Of, Fm + 16u * rb, Fl + 16u * rb,
+                   k == 1)
+      m[rb] = (float8)(-INFINITY);
+      lsum[rb] = (float8)(0.0f);
+#pragma unroll
+      for (uint dd = 0; dd < NDA / 2; ++dd) o[rb][dd] = (float8)(0.0f);
+    }
+  }
+  if (k == 1 && js != 0u) {
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb) FOLD_LFIN(js, r0 + 8u * rb, m[rb], lsum[rb], Fm + 16u * rb, Fl + 16u * rb)
+  }
+#endif
   if (k == 1 && l == 0) {
     vstore8(lsum[0], 0, sl + hp * 16u);
     vstore8(lsum[1], 0, sl + hp * 16u + 8u);
@@ -335,7 +387,9 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
     const uint rr = r0 + 8u * rb;
     if (rr >= C) break;                                            // a block wholly past C is not written
     const float8 inv = 1.0f / vload8(0, sl + hp * 16u + 8u * rb);
-#if GATE_EPI
+#if FOLD
+    FOLD_LAST(js, rr, m[rb], o[rb], NDA / 2, 8u * k, Of, Fm + 16u * rb, inv)
+#elif GATE_EPI
     const int g_w = QKV_N * 4, o_w = OUT_N * 2;
 #pragma unroll
     for (uint dd = 0; dd < NDA / 2; ++dd) {
@@ -385,6 +439,9 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
 #if GATE_EPI
                   , __global const float* restrict G, __global ushort* restrict Out
 #endif
+#if FOLD
+                  , uint span
+#endif
 #ifdef KV_PAGED
                   , __global const uint* restrict pages
 #endif
@@ -402,14 +459,22 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
 
   short8 qa[NDA];                      // Q, 8 rows x 256 dims, as 16 A operands
   // t[c*8 + r] = Q[r0 + r][h*256 + 16 (kk + c) + lane], the 8-row form of pf_gemm's A read.
-#define LOAD_Q()                                                                      \
-  _Pragma("unroll") for (uint kk = 0; kk < NDA; kk += 2) {                            \
+#define LOAD_Q2(kk)                                                                   \
+  {                                                                                   \
     ushort t[16];                                                                     \
     intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)Q, q_w, q_h, q_p,       \
                                               (int2)((int)(h * HD + 16u * kk), (int)r0), t); \
     qa[kk] = as_short8(vload8(0, t));                                                 \
     qa[kk + 1] = as_short8(vload8(0, t + 8));                                         \
   }
+#define LOAD_Q() _Pragma("unroll") for (uint kk = 0; kk < NDA; kk += 2) LOAD_Q2(kk)
+// The one-pass fold walk (FOLD, not SPLIT) reads a tile's Q two dim atoms at a time, just before their K: the same
+// reads and DPAS in the same order, 2 of the 16 A operands in registers in place of all 16 (56 registers fewer while
+// a tile is scored).
+#define FA_QLATE (FOLD && !SPLIT)
+#if FA_QLATE && QREG
+#error "pf_flash_attn FOLD: the one-pass walk at QREG 0"
+#endif
 #if QREG
   LOAD_Q();
 #endif
@@ -418,13 +483,30 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
   for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
   float8 m = (float8)(-INFINITY), lsum = (float8)(0.0f);
   const uint last = min(depth, pos + r0 + 8u);          // keys this SG's rows can see
-#if SPLIT
+#if SPLIT && FOLD
+  if (sp * span >= last) return;                        // the span starts past these rows' causal end
+  const uint kend = min(last, sp * span + span);
+  for (uint t0 = sp * span; t0 < kend; t0 += KT) {
+#elif SPLIT
   const uint kend = sp + 1u == nsp ? last : sp * span + span;   // span starts are < pos
   for (uint t0 = sp * span; t0 < kend; t0 += KT) {
 #else
+#if FOLD
+  __local float sfm[SGS * 16];         // [sub-group][lane]: the folded spans' M, and their L, a slot a lane
+  __local float sfl[SGS * 16];
+  __local float* const Fm = sfm + s * 16u;
+  __local float* const Fl = sfl + s * 16u;
+  __global float* const Of = O + (size_t)h * rows * HD;
+  uint js = 0u, je;                    // the open span's first key and its end (or the walk's)
+  // A span's tiles, then its fold: the tile loop is the plain walk's, the fold outside it.
+  for (;; js = je) {
+  je = min(last, js + span);
+  for (uint t0 = js; t0 < je; t0 += KT) {
+#else
   for (uint t0 = 0; t0 < last; t0 += KT) {
 #endif
-#if !QREG
+#endif
+#if !QREG && !FA_QLATE
     LOAD_Q();
 #endif
 #ifdef KV_PAGED
@@ -440,6 +522,10 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
     for (uint b = 0; b < NKA; ++b) sacc[b] = (float8)(0.0f);
 #pragma unroll
     for (uint kk = 0; kk < NDA; ++kk)
+#if FA_QLATE
+    {
+      if ((kk & 1u) == 0u) LOAD_Q2(kk)
+#endif
 #pragma unroll
       for (uint b = 0; b < NKA; ++b) {
         uint kb[8];
@@ -454,6 +540,9 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
 #endif
         sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(vload8(0, kb)), sacc[b]);
       }
+#if FA_QLATE
+    }
+#endif
     // scale, mask, running max per row (component r = row r0 + r; lane = key t0 + 16 b + l)
     float8 tmax = (float8)(-INFINITY);
 #pragma unroll
@@ -508,6 +597,15 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
                 pa[b + ks], as_int8(vload8(0, vb + c * 16u + 8u * ks)), o[dd + c]);
       }
   }
+#if FOLD && !SPLIT
+    if (je == last) break;             // the last span stays open: FOLD_LFIN / FOLD_LAST fold it
+    FOLD_CLOSE(js, r0, m, lsum, o, NDA, 0u, Of, Fm, Fl, true)   // the open span is whole - fold it, open the next
+    m = (float8)(-INFINITY);
+    lsum = (float8)(0.0f);
+#pragma unroll
+    for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
+  }
+#endif
 #if SPLIT
   // the span's unnormalised O and its m, l (row r0 + r in component r, every lane alike)
   const uint c8 = (C + 7u) & ~7u;
@@ -523,8 +621,13 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
   }
 }
 #else
+#if FOLD
+  if (js != 0u) FOLD_LFIN(js, r0, m, lsum, Fm, Fl)
+#endif
   const float8 inv = 1.0f / lsum;
-#if GATE_EPI
+#if FOLD
+  FOLD_LAST(js, r0, m, o, NDA, 0u, Of, Fm, inv)
+#elif GATE_EPI
   // O / l gated straight into the o_proj input row [C][OUT_N] bf16; pf_o is not written. Rows past C are clipped by
   // the surfaces' height C (the gate reads 0 there and nothing is stored).
   const int g_w = QKV_N * 4, o_w = OUT_N * 2;
@@ -564,10 +667,24 @@ __kernel void pf_flash_merge(__global const float* restrict Op, __global const f
 #if GATE_EPI
                              , __global const float* restrict G, __global ushort* restrict Out
 #endif
+#if FOLD
+                             , uint pos, uint span
+#endif
                              ) {
   const uint r = get_group_id(0), h = get_group_id(1), d = get_local_id(0);
   const uint c8 = (C + 7u) & ~7u;
   const size_t stride = (size_t)FA_QH * c8, at = (size_t)h * c8 + r;
+#if FOLD
+  // pf_flash_fold.h's fold over the row's spans 0 .. (pos + r) / span, the walks' statements on scalars.
+  float mx = ML[at], lsum = ML[nsp * stride + at], acc = Op[at * HD + d];
+  for (uint sp = 1; sp <= (pos + r) / span; ++sp) {
+    const float ms = ML[sp * stride + at];
+    const float mn = FOLD_M(mx, ms), wf = FOLD_W(mx, mn), ws = FOLD_W(ms, mn);
+    lsum = FOLD_ADD(lsum, wf, ML[(nsp + sp) * stride + at], ws);
+    acc = FOLD_ADD(acc, wf, Op[(sp * stride + at) * HD + d], ws);
+    mx = mn;
+  }
+#else
   float mx = -INFINITY;
   for (uint sp = 0; sp < nsp; ++sp) mx = fmax(mx, ML[sp * stride + at]);
   float acc = 0.0f, lsum = 0.0f;
@@ -576,6 +693,7 @@ __kernel void pf_flash_merge(__global const float* restrict Op, __global const f
     lsum += w * ML[(nsp + sp) * stride + at];
     acc += w * Op[(sp * stride + at) * HD + d];
   }
+#endif
 #if GATE_EPI
   const float ov = acc * (1.0f / lsum);
   const float g = bf16f(rne_bf16(G[(size_t)r * QKV_N + (size_t)h * 2 * HD + HD + d]));

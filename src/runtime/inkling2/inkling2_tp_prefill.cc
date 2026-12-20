@@ -13,7 +13,7 @@
 // which waits for them as for an all-reduce: up to 193 crossings a chunk.
 //
 // Two lanes (chunk j's scratch is lane j % 2): the lagging chunk's next unit is recorded once the leading chunk has
-// committed the visit it works on, so its visit v starts after the leader finished visit v (its caches, rings and
+// committed every visit that unit reaches, so its visit v starts after the leader finished visit v (its caches, rings and
 // convolution histories); each unit's crossing then has the other chunk's unit to hide behind. Both cards record the same units in the same order.
 // With the prefix cache's hook a chunk that ends at a mid-prompt block end copies each visit's state slots into a
 // shadow right after the visit (the next chunk rewrites them a visit later) and the host stores that block end while
@@ -26,6 +26,7 @@
 #include <string>
 
 #include "kernels/inkling2_kernels.h"
+#include "runtime/inkling2/inkling2_media.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "runtime/prefill_chunks.h"
 
@@ -42,7 +43,8 @@ std::byte* packed(const PrefillBuffers& s) {
 
 uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
-  for (const auto id : ids) contract_assert(id < D::vocab);
+  // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
+  contract_assert(std::ranges::all_of(ids, [](uint32_t id) { return id < D::vocab; }));
   cap = std::min(cap, chunk_rows(ids.size()));
   const uint32_t base = position(), end = base + uint32_t(ids.size());
   prepare(end, "prefill");
@@ -57,6 +59,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     e.ctrl_->n_active = 1;
   }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
+  for (auto& e : cards_) e->begin_media_stage(media_rows(e->media_.get(), base, end, D::hidden));
   // B70_PREFILL_PROFILE=2: every launch timed on each card, by its stage; a card's device span against the time inside
   // its kernels is what it waited (for the other card's rows, its copy engine, the chunk ahead).
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
@@ -79,11 +82,11 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     chunks = prefill_chunks(lead().desc_, base, uint32_t(ids.size()), cap, prefill_rows_);
   }
   const auto n = uint32_t(chunks.size());
-  std::vector<int> hook_of(n, -1);   // the chunk's mid-prompt block end, by its index
+  std::vector<int> hook_of(n, -1);   // the chunk's mid-prompt snapshot point (a block end or the grid point), by its index
   std::vector<uint32_t> hooked;
   for (uint32_t j = 0; j < n; ++j) {
     const uint32_t at = chunks[j].position + chunks[j].rows;
-    if (block_hook_ && at < end && at % kBlock == 0) {
+    if (block_hook_ && at < end && prefill_hook_point(at, end, kBlock)) {
       hook_of[j] = int(hooked.size());
       hooked.push_back(at);
     }
@@ -141,7 +144,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     for (auto& e : cards_) e->committed_ = hooked[h];   // what the hook stores
     overlap_kv_ = true;
     try {
-      block_hook_(hooked[h], true);
+      block_hook_(hooked[h], hooked[h] % kBlock == 0);
     } catch (...) {
       shadow_ = -1;
       overlap_kv_ = false;
@@ -218,7 +221,8 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
             const auto [from, bytes] = crossing->gather[i];
             const auto* p = static_cast<const std::byte*>(from);
             void* to = nullptr;
-            for (const auto member : {&PrefillBuffers::inputs, &PrefillBuffers::draft_taps, &PrefillBuffers::routes}) {
+            for (const auto member : {&PrefillBuffers::inputs, &PrefillBuffers::draft_taps, &PrefillBuffers::routes,
+                                      &PrefillBuffers::int8_rows, &PrefillBuffers::int8_scales}) {
               const auto& own = mine.*member;
               const auto* base = own ? static_cast<const std::byte*>(own->ptr()) : nullptr;
               if (base && p >= base && p + bytes <= base + own->size())
@@ -246,8 +250,14 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     if (!lead_lane.done) unit(lead_j);
     if (lag_j < n) {
       Lane& lag = lanes[lag_j];
-      // its visit's state (caches, rings, histories) committed by the leader first
-      if (!lag.done && (lead_lane.done || lag.walk[0].visit < lead_lane.walk[0].visit)) unit(lag_j);
+      // every visit its next unit reaches committed by the leader first (caches, rings, histories): its own, and on a
+      // chunk too short to split its glue rows, past its experts' all-reduce, the next visit too - that unit runs on
+      // through the next visit's attention (a split chunk stops at the next visit's gather). A split leader's visit
+      // count moves on at that gather, before the visit's keys: a 52-row tail behind an 832-row chunk read the keys
+      // and histories of a visit the leader had not written (9,076 ids, the last 52 rows' caches differed)
+      const auto& w = lag.walk[0];
+      const size_t reach = w.visit + (w.phase == 2 && Engine::tp_split_rows(w.chunk.rows) == 0 ? 1 : 0);
+      if (!lag.done && (lead_lane.done || reach < lead_lane.walk[0].visit)) unit(lag_j);
     }
     if (lead_lane.done) {
       lead_j = lag_j;
@@ -277,7 +287,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   return lead().ctrl_->out_token[0];
 }
 
-void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
+void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t pass_cap) {
   auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::TpEngine::prefill_runs: " + what); };
   if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
   if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
@@ -285,7 +295,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
   if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
     const Engine::PrefillRunIn& r = runs[0];
     select(r.slot);
-    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_);
+    const uint32_t first = prefill({r.ids, r.n}, pass_cap != 0 ? std::min(pass_cap, prefill_rows_) : prefill_rows_);
     pass_heads_[r.slot] = r.last ? PassHead{position(), 0, UINT32_MAX, first, true} : PassHead{};
     return;
   }
@@ -299,19 +309,18 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
   std::array<std::vector<Part>, 2> parts;
   std::vector<uint32_t> base(runs.size());
   uint32_t fill[2] = {0, 0};
-  for (size_t k = 0; k < runs.size(); ++k) {
+  for (size_t k = 0; k < runs.size(); ++k) {   // every run checked and placed before any takes pages
     const Engine::PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
     for (size_t j = 0; j < k; ++j)
       if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
     if (pending() != 0 || size_t(r.n) > max_len() - position()) bad("slot " + std::to_string(r.slot) + " has no room");
-    for (uint32_t i = 0; i < r.n; ++i) contract_assert(r.ids[i] < D::vocab);
+    // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
+    contract_assert(std::all_of(r.ids, r.ids + r.n, [](uint32_t id) { return id < D::vocab; }));
     base[k] = position();
-    prepare(base[k] + r.n, "prefill");
-    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + r.n);
     uint32_t pos = base[k], left = r.n;
-    uint32_t a = std::min(left, lane_cap - fill[0]);
+    uint32_t a = std::min(left, (pass_cap != 0 ? std::min(pass_cap, lane_cap) : lane_cap) - fill[0]);
     if (a < left) a = a / 64 * 64;
     if (a) {
       parts[0].push_back({k, pos, a, fill[0]});
@@ -324,6 +333,11 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       parts[1].push_back({k, pos, left, fill[1]});
       fill[1] += left;
     }
+  }
+  for (size_t k = 0; k < runs.size(); ++k) {
+    select(runs[k].slot);
+    prepare(base[k] + runs[k].n, "prefill");
+    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + runs[k].n);
   }
   const uint32_t n = parts[1].empty() ? 1 : 2;
   std::array<uint32_t*, 2> staging{};
@@ -339,10 +353,18 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       for (uint32_t r = 0; r < 2; ++r) {
         std::copy(runs[t.k].ids + (t.pos - base[t.k]), runs[t.k].ids + (t.pos - base[t.k]) + t.rows,
                   staging[r] + j * fill[0] + t.row0);
-        pass[r][j].push_back({t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_});
+        pass[r][j].push_back(
+            {t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_, cards_[r]->media_.get()});
       }
     }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
+  for (uint32_t r = 0; r < 2; ++r) {
+    uint64_t image_rows = 0;
+    for (const std::vector<Engine::PassRun>& chunk : pass[r])
+      for (const Engine::PassRun& p : chunk)
+        image_rows += media_rows(p.media, p.position, p.position + p.rows, D::hidden);
+    cards_[r]->begin_media_stage(image_rows);
+  }
   const uint32_t events = 4 * kCrossings * n;
   Engine& e0 = lead();
   if (!chunk_events_ || chunk_events_->size() < events)

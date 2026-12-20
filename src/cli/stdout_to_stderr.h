@@ -25,8 +25,8 @@ class StdoutToStderr {
       ::close(saved_);
     }
   }
-  StdoutToStderr(const StdoutToStderr&) = delete;
-  StdoutToStderr& operator=(const StdoutToStderr&) = delete;
+  StdoutToStderr(const StdoutToStderr&) = delete("restores what it changed when it ends; one per scope");
+  StdoutToStderr& operator=(const StdoutToStderr&) = delete("restores what it changed when it ends; one per scope");
 
  private:
   int saved_ = -1;

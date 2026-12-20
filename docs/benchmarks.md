@@ -43,23 +43,63 @@ own greedy sets on one card (the bf16 releases loaded as int8, the same text) it
 calls against 3.06 and 3.28 on a 12k agentic session against 2.64; code, prose and plain 4k / 32k continuations are
 level.
 
-Several requests at once. BetterBench's concurrency sweep sends 48 requests at each level, at most N at a time. The
-total is all their ids over the level's wall time. The server runs with `--max-num-seqs` set to the largest N in the
-row. Total t/s at each level:
+Several requests at once, in three lanes. The server runs with `--max-num-seqs` set to the largest N in the row and
+the drafter on (`--spec auto`). One run a level, and every answer was read: none loops.
 
-| setup | profile | 1 request | 2 requests | 4 requests | 8 requests |
-|---|---|---:|---:|---:|---:|
-| one card | standard | 278 | 338 | 426 | |
-| two cards `tp` | standard | 319 | 393 | 459 | 464 |
-| two cards `replica` | standard | 274 | 506 | 572 | **750** |
-| two cards `replica` | greedy | 260 | 476 | 501 | **631** |
+**BetterBench, greedy.** Its corpus (29 prompts in 8 categories), 48 requests a level sent at most N at a time,
+temperature 0. The total is all their ids over the level's wall time, in t/s. The one-card and `tp` rows run
+`--max-num-seqs 8 --kv-cache int8`, levels 1 / 2 / 4 / 8 on one load after a warm-up sweep, with the CPU queue paused:
 
-The standard rows are the current build's, each cell the faster of two runs of it (the attention, PLE and indexer
-over every request in one launch lifted 4 requests on one card and every `tp` level); each request at the top level
-gets a median 129 t/s on one card (4 requests), 71 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
-`replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484 greedy); each request
-gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449 (499 greedy), code 606
-and prose 317.
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 289 | 380 | 456 | 555 |
+| two cards `tp` | 332 | 409 | 493 | 597 |
+| two cards `replica` | 277 | 506 | 643 | **802** |
+
+These are the README's cells (48 of 48 requests at every level). Each request's median decode and the median time to
+its first id, by level (1 / 2 / 4 / 8):
+
+| setup | each request's decode t/s | first id, ms |
+|---|---|---|
+| one card | 367 / 242 / 147 / 92 | 66 / 75 / 84 / 94 |
+| two cards `tp` | 459 / 280 / 164 / 102 | 106 / 109 / 117 / 126 |
+| two cards `replica` | 362 / 362 / 235 / 139 | 94 / 97 / 130 / 158 |
+
+The same sweep with the bf16 KV cache (the default), one card at `--max-num-seqs 4` and `tp` at 8, gives 293 / 379 /
+465 on one card and 326 / 411 / 497 / 595 on `tp`. Request by request (`served_compare.py`), the requests that write
+the same text decode x0.985-1.020 as fast with the int8 cache on one card and x0.979-1.018 on `tp`: level.
+
+**BetterBench, standard profile (sampled).** The same corpus, requests and levels at its default sampling:
+temperature 0.7, top-p 0.95, top-k 20, no fixed seed. Total t/s:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 254 | 324 | 387 | |
+| two cards `tp` | 261 | 309 | 364 | 413 |
+| two cards `replica` | 274 | 506 | 572 | **750** |
+
+48 of 48 requests at every level. Each request's median decode by level is 327 / 203 / 121 t/s on one card and
+336 / 192 / 116 / 71 on `tp`; the first id comes after a median 66 / 75 / 85 ms on one card and 108 / 115 / 127 / 138
+on `tp`. The `replica` row was measured on an earlier build, each cell the faster of two runs. The figures below were
+measured for 1.6.1: on `replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484
+greedy); each request gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449
+(499 greedy), code 606 and prose 317.
+
+**Own concurrency set, sampled T 1.0.** The repository's prose, code and cjk prompts (`tests/golden/prompts`) and its
+36 tool-call requests (`tests/golden/toolcall-qwen4`), 39 requests of at most 256 ids, N sent together, at the
+model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) with seed 1234, levels 1 / 2 / 4 on one card
+and 1 / 2 / 4 / 8 on two. The total is all their ids over the requests' summed decode time, times N. One server load a
+setup: a warm-up pass of the set at the top level, then each level from the server's loaded state (its prefix cache
+empty). Total t/s:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 247 | 363 | 498 | |
+| two cards `tp` | 296 | 444 | 592 | 680 |
+
+At every level 30 of the 36 tool-call requests end in a tool call. Greedy on the same set, measured on an earlier build
+(one load a level, after a warm-up run), the totals were 324 / 507 / 665 on one card and 380 / 575 / 766 / 835 on
+`tp`.
 
 Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram table on the drive), t/s:
 
@@ -127,7 +167,7 @@ The prompt pass alone (`b70-decode`: no drafter, no prefix cache), t/s:
 | setup | 4k-token prompt | 32k-token prompt | 128k-token prompt |
 |---|---:|---:|---:|
 | two cards `tp` | 4,833 | 6,754 | 5,434 |
-| two cards `tp`, int8 prompt pass + int8 KV | **5,997** | **8,323** | 5,815 |
+| two cards `tp`, int8 prompt pass + int8 KV | **5,704** | **7,578** | 5,815 |
 | two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~7,600-8,200 `l0-int8` | |
 
 The 4k and 32k figures are the current build's (`b70-decode --bench --prefill-length 4096,32768`); the 128k column
@@ -221,8 +261,8 @@ t/s:
 | setup | 4k | 16k | 32k | 64k |
 |---|---:|---:|---:|---:|
 | one card (bf16) | 5,110 | 4,808 | 4,429 | 3,838 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,641** | **5,029** | **4,791** | **3,915** |
-| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` | **8,454** | **8,397** | **7,958** | **6,817** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,417** | **5,029** | **4,648** | **3,915** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` | **8,514** | **8,397** | **8,102** | **6,817** |
 
 On two cards `l0-int8` runs the experts' gate||up on a 4-bit copy made at load (3.6 GB a card on `tp`). The int8 rows'
 4k and 32k figures are the current build's (`--prefill-length 4096,32768 --max-len 33280`); their 16k and 64k columns
@@ -235,9 +275,9 @@ The prompt pass alone (`b70-decode --bench --prefill-length 4096,32768`: no draf
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card (bf16) | 2,042 | 1,671 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,401** | **2,693** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,329** | **2,761** |
 | two cards `tp` (bf16) | 3,034 | 2,436 |
-| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **4,988** | **4,116** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **5,146** | **4,321** |
 
 With `--prefill-backend l0-int8`, `--max-len auto` sizes one card's context for 4096-row prompt chunks (245,504 with
 the DFlash drafter and the int8 cache; `--max-len 262144` for the full context at 2048-row chunks) and runs them to
@@ -356,9 +396,9 @@ ids before the timed ones, so the 4k pass is not timed on a card still at idle c
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,690 | 8,836 |
-| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 11,150 | 10,436 |
+| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 11,537 | 10,723 |
 | two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16), `--max-len 65536` | 13,416 | 15,320 |
-| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 14,673 | **17,217** |
+| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 14,602 | **17,431** |
 | two cards `replica`, 2 prompts sent together (total), DFlash 2 | 16,773 | |
 | two cards `replica`, 8 prompts sent together (total), DFlash 2 | 13,457 | |
 | two cards `tp`, 4 prompts sent together (total), DFlash 2 | 9,389 | |

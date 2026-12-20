@@ -1,26 +1,25 @@
-// Host-only: lossless sampling with the DFlash drafter's SPARSE draft
-// distribution. The drafter's walk samples each draft from q = softmax(scores / T) over its row's 16 candidates
-// (df_select.cl's Gumbel-argmax); every other id has q = 0. server::accept_sparse is rule over that q.
+// Host-only: sampling with the DFlash drafter. The drafter's walk draws each draft from q = softmax(scores / T) over
+// its row's 16 candidates (df_select.cl's Gumbel-argmax, its noise murmur3(key, p + j + 2^30, id)); the target keeps
+// a draft where its own keyed draw at that row (server::draw: the same noise) picks it, so the emitted ids are the
+// plain steps' whatever the drafts were.
 //
 //   1. dflash_q: the softmax at T over the candidates (a -inf or NaN score is q = 0, never drawn), sums to 1;
 //      dflash_temperature mirrors filter_probs' T (<= 0 is 1.0).
-//   2. Sampled: 10^6 seeded iterations (drafts sampled from q, accepted against p) - the first emitted token is
-//      distributed as the filtered p_0 and the second, given d_1 was kept, as p_1 (chi-square p-value >= 0.01
-//      M4's bar), unfiltered and at top-k 12 / top-p 0.8 / T 0.7; p puts real mass outside the candidates.
-//   3. q = 0 outside the candidates: no accepted draft is ever outside them (over all draws), and a draft outside
-//      them (not sampled from q) is refused as a logic error.
-//   4. The residual stays finite: p equal to q on the candidates (a rejection then leaves max(0, p - q) = 0: the
-//      guard draws from p) and p with no mass on any candidate (every draft rejected: the output is p's).
-//   5. RNG order: the same seed gives the same accept / next sequence.
-//   6. DSpine's rows (scores in the raw row's units, ~rms times its logits): drafts drawn as its walk draws them
-//      (Gumbel-argmax over score / rms / T), q = dflash_q over score / rms, accepted against p at top-k 12 / top-p 0.8
-//      / T 0.7 - the first and second emitted tokens chi-square against the filtered p_0 / p_1 as in 2; q over the
-//      raw scores instead refuses those drafts (it puts all its mass on the top score).
-//   7. A draft tree of deterministic nodes (accept_point_mass_tree): three children at the anchor, two under the first,
-//      one under that - over 10^6 seeded walks the first emitted token chi-square against the filtered p_0, the second
-//      given the first child taken against p of its row, the third given the path anchor -> child -> grandchild against
-//      p of the grandchild's row; at top-k 12 / top-p 0.8 / T 0.7, and with a repetition penalty (each row filtered
-//      over the pending id and its path's ids).
+//   2. Sampled: 10^6 keys (drafts from the walk, kept by the target's draws) - every emitted id is the plain step's
+//      draw at its row, the first emitted token is distributed as the filtered p_0 and the second, given d_1 was kept,
+//      as p_1 (chi-square p-value >= 0.01), unfiltered and at top-k 12 / top-p 0.8 / T 0.7; p puts real mass outside
+//      the candidates. The walk shares the target's noise, so a draft is kept far more often than an independent
+//      draw from q would be.
+//   3. p with no mass on any candidate: every draft refused, the output p's.
+//   4. The same key gives the same accept / next sequence, another key another.
+//   5. DSpine's rows (scores in the raw row's units, ~rms times its logits): drafts drawn as its walk draws them
+//      (Gumbel-argmax over score / rms / T), the first and second emitted tokens chi-square against the filtered
+//      p_0 / p_1 as in 2.
+//   6. A draft tree of deterministic nodes (accept_sampled_tree): three children at the anchor, two under the first,
+//      one under that - over 10^6 keys the first emitted token chi-square against the filtered p_0, the second given
+//      the first child taken against p of its row, the third given the path anchor -> child -> grandchild against p of
+//      the grandchild's row; at top-k 12 / top-p 0.8 / T 0.7, and with a repetition penalty (each row filtered over
+//      the pending id and its path's ids).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -113,9 +112,20 @@ DraftRow draft_row(const float* p_row, uint32_t V, uint64_t seed) {
   }
   return r;
 }
-uint32_t draw_q(const server::SparseQ& q, std::mt19937_64& g) {
-  std::discrete_distribution<uint32_t> d(q.probs, q.probs + q.n);
-  return q.ids[d(g)];
+// The walk's draw at row j of a round whose pending id sits at n (df_select.cl): argmax over the candidates of
+// score / rms / T plus the keyed Gumbel noise at n + j.
+uint32_t walk(const DraftRow& row, float rms, float T, server::Noise n, uint32_t j) {
+  uint32_t best = 0;
+  float bv = -INFINITY;
+  for (uint32_t c = 0; c < 16; ++c) {
+    const float u = server::noise_uniform(n.key, n.pos + j + server::kNoiseSalt, row.cand[c]);
+    const float x = (row.scores[c] / rms) / T - std::log(-std::log1p(-u));
+    if (x > bv) {
+      bv = x;
+      best = c;
+    }
+  }
+  return row.cand[best];
 }
 
 void q_case() {
@@ -142,7 +152,7 @@ void q_case() {
   std::printf("dflash_q: softmax at T over 16 candidates, -inf / NaN scores q = 0, sum 1\n");
 }
 
-// The sampled check (and 3: q = 0 outside the candidates) over 1e6 seeded iterations.
+// The sampled check over 1e6 keys.
 void chi_square_case(const Sampling& s, const char* name) {
   constexpr uint32_t V = 50, K = 2;
   constexpr int kDraws = 1000000;
@@ -154,7 +164,10 @@ void chi_square_case(const Sampling& s, const char* name) {
     rows[i] = draft_row(p.data() + i * V, V, 100 + i);
     q[i] = server::dflash_q(rows[i].cand, rows[i].scores, 16, T);
   }
-  // p puts real mass outside the candidates (else the case would not test the residual's tail)
+  // p puts real mass outside the candidates (else the case would not test the drafts the target never keeps); the
+  // chance an independent draw from q would be kept: sum over the candidates of q * p
+  const server::FilteredProbs f0 = server::filter_probs(p.data(), V, s), f1 = server::filter_probs(p.data() + V, V, s);
+  double independent = 0;
   for (uint32_t i = 0; i < K; ++i) {
     const server::FilteredProbs f = server::filter_probs(p.data() + i * V, V, s);
     double outside = 0;
@@ -163,28 +176,37 @@ void chi_square_case(const Sampling& s, const char* name) {
     std::printf("%s: row %u p mass outside the 16 candidates %.3f\n", name, i, outside);
     if (!s.greedy && s.top_k == 0) CHECK(outside > 0.05);
   }
-  std::mt19937_64 rng(2026), dg(77);
-  std::vector<uint64_t> first(V, 0), second(V, 0);
-  uint64_t outside_drafts = 0, accepted = 0;
-  for (int it = 0; it < kDraws; ++it) {
-    uint32_t d[K];
-    for (uint32_t i = 0; i < K; ++i) d[i] = draw_q(q[i], dg);   // the device's walk, on the host
-    const server::AcceptResult r = server::accept_sparse(p.data(), q, d, K, V, V, s, rng);
-    CHECK(r.accepted <= K && r.next_token < V);
-    for (uint32_t i = 0; i < r.accepted; ++i) outside_drafts += q[i].prob(d[i]) == 0;
-    accepted += r.accepted;
-    ++first[r.accepted >= 1 ? d[0] : r.next_token];
-    if (r.accepted >= 1) ++second[r.accepted >= 2 ? d[1] : r.next_token];
+  double best = 0;
+  for (uint32_t c = 0; c < 16; ++c) {
+    independent += q[0].probs[c] * f0.prob(q[0].ids[c]);
+    best += std::min(q[0].probs[c], f0.prob(q[0].ids[c]));
   }
-  std::printf("%s: %.4f drafts accepted, %llu accepted drafts outside the candidates\n", name,
-              double(accepted) / (double(kDraws) * K), (unsigned long long)outside_drafts);
-  CHECK(outside_drafts == 0);
-  CHECK(chi2_pvalue(first, server::filter_probs(p.data(), V, s), std::string(name) + " first token vs p_0") >= 0.01);
-  CHECK(chi2_pvalue(second, server::filter_probs(p.data() + V, V, s), std::string(name) + " second | d_1 kept vs p_1") >=
-        0.01);
+  std::vector<uint64_t> first(V, 0), second(V, 0);
+  uint64_t kept = 0;
+  for (int it = 0; it < kDraws; ++it) {
+    const server::Noise n{2026u + uint64_t(it), 40};
+    uint32_t d[K];
+    for (uint32_t i = 0; i < K; ++i) d[i] = walk(rows[i], 1.0f, T, n, i);
+    const server::AcceptResult r = server::accept_sampled(p.data(), d, K, V, V, s, n);
+    CHECK(r.accepted <= K && r.next_token < V);
+    const uint32_t t0 = r.accepted >= 1 ? d[0] : r.next_token;
+    CHECK_EQ(t0, server::draw(f0, n));
+    ++first[t0];
+    kept += r.accepted >= 1;
+    if (r.accepted >= 1) {
+      const uint32_t t1 = r.accepted >= 2 ? d[1] : r.next_token;
+      CHECK_EQ(t1, server::draw(f1, n.at(1)));
+      ++second[t1];
+    }
+  }
+  std::printf("%s: d_1 kept %.4f (an independent draw from q: %.4f, at best %.4f)\n", name, double(kept) / kDraws,
+              independent, best);
+  CHECK(double(kept) / kDraws > independent);
+  CHECK(chi2_pvalue(first, f0, std::string(name) + " first token vs p_0") >= 0.01);
+  CHECK(chi2_pvalue(second, f1, std::string(name) + " second | d_1 kept vs p_1") >= 0.01);
 }
 
-void refusal_and_residual_case() {
+void no_candidate_case() {
   constexpr uint32_t V = 50;
   Sampling s;
   s.greedy = false;
@@ -193,67 +215,43 @@ void refusal_and_residual_case() {
   s.temperature = 1.0f;
   const std::vector<float> p = random_rows(2, V, 5, 1.0f);
   const DraftRow row = draft_row(p.data(), V, 9);
-  const server::SparseQ q = server::dflash_q(row.cand, row.scores, 16, 1.0f);
-  std::mt19937_64 rng(1);
-  // a draft that q could not have drawn
-  uint32_t outside = 0;
-  while (q.prob(outside) != 0) ++outside;
-  bool threw = false;
-  try {
-    (void)server::accept_sparse(p.data(), &q, &outside, 1, V, V, s, rng);
-  } catch (const std::logic_error&) {
-    threw = true;
-  }
-  CHECK(threw);
-  // p == q on the candidates: p's logits ARE the scores there and -inf elsewhere
-  std::vector<float> pe(2 * V, -INFINITY);
-  for (int c = 0; c < 16; ++c) pe[row.cand[c]] = row.scores[c];
-  for (uint32_t id = 0; id < V; ++id) pe[V + id] = p[V + id];
-  uint64_t rej = 0;
-  for (int it = 0; it < 20000; ++it) {
-    const uint32_t d = draw_q(q, rng);
-    const server::AcceptResult r = server::accept_sparse(pe.data(), &q, &d, 1, V, V, s, rng);
-    CHECK(r.next_token < V && std::isfinite(double(r.next_token)));
-    rej += r.accepted == 0;
-  }
-  CHECK(rej < 200);   // p / q = 1 up to fp32 rounding: accepted almost always, the guard covers the rest
-  // p with no mass on any candidate: every draft rejected, the output p's
+  // p with no mass on any candidate: every draft refused, the output p's
   std::vector<float> pz(2 * V);
-  for (uint32_t id = 0; id < V; ++id) pz[id] = q.prob(id) > 0 ? -INFINITY : p[id];
+  for (uint32_t id = 0; id < V; ++id) pz[id] = p[id];
+  for (uint32_t c = 0; c < 16; ++c) pz[row.cand[c]] = -INFINITY;
   for (uint32_t id = 0; id < V; ++id) pz[V + id] = p[V + id];
   std::vector<uint64_t> cnt(V, 0);
   for (int it = 0; it < 200000; ++it) {
-    const uint32_t d = draw_q(q, rng);
-    const server::AcceptResult r = server::accept_sparse(pz.data(), &q, &d, 1, V, V, s, rng);
-    CHECK(r.accepted == 0 && q.prob(r.next_token) == 0);
+    const server::Noise n{uint64_t(it), 0};
+    const uint32_t d = walk(row, 1.0f, 1.0f, n, 0);
+    const server::AcceptResult r = server::accept_sampled(pz.data(), &d, 1, V, V, s, n);
+    CHECK(r.accepted == 0 && std::isinf(pz[r.next_token]) == false);
     ++cnt[r.next_token];
   }
   CHECK(chi2_pvalue(cnt, server::filter_probs(pz.data(), V, s), "no candidate in p's support: output vs p") >= 0.01);
 }
 
-void rng_order_case() {
+void key_case() {
   constexpr uint32_t V = 50, K = 3;
   Sampling s;
   s.greedy = false;
   const std::vector<float> p = random_rows(K + 1, V, 41, 1.2f);
-  server::SparseQ q[K];
-  for (uint32_t i = 0; i < K; ++i) {
-    const DraftRow row = draft_row(p.data() + i * V, V, 50 + i);
-    q[i] = server::dflash_q(row.cand, row.scores, 16, server::dflash_temperature(s));
-  }
-  auto run = [&]() {
-    std::mt19937_64 rng(99), dg(98);
+  DraftRow rows[K];
+  for (uint32_t i = 0; i < K; ++i) rows[i] = draft_row(p.data() + i * V, V, 50 + i);
+  auto run = [&](uint64_t key) {
     std::vector<uint32_t> out;
-    for (int it = 0; it < 1000; ++it) {
+    for (uint32_t it = 0; it < 1000; ++it) {
+      const server::Noise n{key, it * 4};
       uint32_t d[K];
-      for (uint32_t i = 0; i < K; ++i) d[i] = draw_q(q[i], dg);
-      const server::AcceptResult r = server::accept_sparse(p.data(), q, d, K, V, V, s, rng);
+      for (uint32_t i = 0; i < K; ++i) d[i] = walk(rows[i], 1.0f, 1.0f, n, i);
+      const server::AcceptResult r = server::accept_sampled(p.data(), d, K, V, V, s, n);
       out.push_back(r.accepted);
       out.push_back(r.next_token);
     }
     return out;
   };
-  CHECK(run() == run());
+  CHECK(run(99) == run(99));
+  CHECK(run(99) != run(100));
 }
 
 }  // namespace
@@ -269,34 +267,18 @@ void dspine_case() {
   s.temperature = 0.7f;
   const std::vector<float> p = random_rows(K + 1, V, 13, 1.5f);
   const float T = server::dflash_temperature(s);
-  server::SparseQ q[K];
   DraftRow rows[K];
   for (uint32_t i = 0; i < K; ++i) {
     rows[i] = draft_row(p.data() + i * V, V, 200 + i);
     for (float& x : rows[i].scores) x *= kRms[i];   // the raw row's units
-    q[i] = server::dflash_q(rows[i].cand, rows[i].scores, kRms[i], 16, T);
   }
-  // the walk's draw: argmax over c of (score / rms) / T + Gumbel
-  std::mt19937_64 rng(2027), dg(78);
-  std::uniform_real_distribution<double> ud(0.0, 1.0);
-  const auto walk = [&](uint32_t i) {
-    uint32_t best = 0;
-    double bv = -INFINITY;
-    for (uint32_t c = 0; c < 16; ++c) {
-      const double x = double(rows[i].scores[c] / kRms[i]) / T - std::log(-std::log1p(-ud(dg)));
-      if (x > bv) {
-        bv = x;
-        best = c;
-      }
-    }
-    return rows[i].cand[best];
-  };
   std::vector<uint64_t> first(V, 0), second(V, 0);
   uint64_t accepted = 0;
   for (int it = 0; it < kDraws; ++it) {
+    const server::Noise n{2027u + uint64_t(it), 12};
     uint32_t d[K];
-    for (uint32_t i = 0; i < K; ++i) d[i] = walk(i);
-    const server::AcceptResult r = server::accept_sparse(p.data(), q, d, K, V, V, s, rng);
+    for (uint32_t i = 0; i < K; ++i) d[i] = walk(rows[i], kRms[i], T, n, i);
+    const server::AcceptResult r = server::accept_sampled(p.data(), d, K, V, V, s, n);
     accepted += r.accepted;
     ++first[r.accepted >= 1 ? d[0] : r.next_token];
     if (r.accepted >= 1) ++second[r.accepted >= 2 ? d[1] : r.next_token];
@@ -305,23 +287,7 @@ void dspine_case() {
               double(accepted) / (double(kDraws) * K));
   CHECK(chi2_pvalue(first, server::filter_probs(p.data(), V, s), "DSpine first token vs p_0") >= 0.01);
   CHECK(chi2_pvalue(second, server::filter_probs(p.data() + V, V, s), "DSpine second | d_1 kept vs p_1") >= 0.01);
-  // q over the raw scores: (all but) one-hot on the top score, so the walk's other draws have q = 0 there
-  server::SparseQ raw[K];
-  for (uint32_t i = 0; i < K; ++i) raw[i] = server::dflash_q(rows[i].cand, rows[i].scores, 16, T);
-  bool refused = false;
-  for (int it = 0; it < 1000 && !refused; ++it) {
-    uint32_t d[K];
-    for (uint32_t i = 0; i < K; ++i) d[i] = walk(i);
-    try {
-      (void)server::accept_sparse(p.data(), raw, d, K, V, V, s, rng);
-    } catch (const std::logic_error&) {
-      refused = true;
-    }
-  }
-  CHECK(refused);
-  std::printf("DSpine rows: q over the raw scores refuses the walk's draws\n");
 }
-
 void tree_case(float penalty) {
   constexpr uint32_t V = 50, kRows = 7;
   constexpr int kDraws = 1000000;
@@ -349,14 +315,17 @@ void tree_case(float penalty) {
     return server::filter_probs(p.data() + r * V, V, s, penalty != 1.0f ? std::span<const uint32_t>(tail)
                                                                          : std::span<const uint32_t>{});
   };
-  std::mt19937_64 rng(4242);
   std::vector<uint64_t> first(V, 0), second(V, 0), third(V, 0);
   uint64_t deep = 0;
+  const server::FilteredProbs f0 = filtered(0, {x});
   for (int it = 0; it < kDraws; ++it) {
-    const server::TreeAcceptResult r = server::accept_point_mass_tree(p.data(), kRows, parent, id, V, V, s, rng, x);
+    const server::Noise n{1004245u + uint64_t(it) * 0x9E3779B97F4A7C15ull, 30};
+    const server::TreeAcceptResult r =
+        server::accept_sampled_tree(p.data(), kRows, parent, id, V, V, s, n, x);
     std::vector<uint32_t> out;
     for (size_t d = 1; d < r.path.size(); ++d) out.push_back(id[r.path[d]]);
     out.push_back(r.next_token);
+    CHECK_EQ(out[0], server::draw(f0, n));   // the plain step's draw at the anchor's row
     ++first[out[0]];
     if (r.path.size() >= 2 && r.path[1] == 1) ++second[out[1]];
     if (r.path.size() >= 3 && r.path[1] == 1 && r.path[2] == 4) ++third[out[2]];
@@ -384,8 +353,8 @@ int main() {
   s.top_p = 0.8f;
   s.temperature = 0.7f;
   chi_square_case(s, "top_k 12, top_p 0.8, T 0.7");
-  refusal_and_residual_case();
-  rng_order_case();
+  no_candidate_case();
+  key_case();
   std::printf("dflash_accept_test OK\n");
   return 0;
 }

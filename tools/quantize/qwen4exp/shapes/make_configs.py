@@ -7,8 +7,10 @@
 
   q4d.config.json  Qwen4Config, the dense model; the widths are a guess at Qwen4-27B (no checkpoint is public):
                    Qwen3.8-27B's hidden 5120 / 64 layers, attention 24 / 4 x 256, GDN 16 / 48 x 128, intermediate
-                   17408; the class's indexer (16 x 256) and hyper-connections (4 / 320); no PLE (the class has
-                   none); output_gate_type unset (silu: the class's hidden_act); partial rotary 0.25, theta 1e7
+                   17408; the class's indexer (16 x 256); no PLE (the class has none); output_gate_type unset
+                   (silu: the class's hidden_act); partial rotary 0.25, theta 1e7. The hyper-connections 4 / 640 are
+                   Qwen4-27B's own (an Intel OpenVINO change tested with Qwen4-27B int4 gives hidden 5120, 4 streams
+                   and low rank 640); the context, 1048576, is Qwen4-35B-A3B's (q4m.config.json)
 
 It keeps the MTP head (mtp_num_hidden_layers 1) and the Qwen3.5 family's vocabulary and EOS. q4m.config.json beside it
 is not written here: it is Qwen/Qwen4-35B-A3B's own config.json (snapshot c06f0c19), copied unchanged. make_synth.py
@@ -30,7 +32,7 @@ def configs():
     q4d = Qwen4Config(text_config=dict(COMMON, hidden_size=5120, num_hidden_layers=64, num_attention_heads=24,
                                        num_key_value_heads=4, linear_num_key_heads=16, linear_num_value_heads=48,
                                        intermediate_size=17408, indexer_n_heads=16, indexer_head_dim=256,
-                                       hc_count=4, hc_lowrank=320, max_position_embeddings=262144),
+                                       hc_count=4, hc_lowrank=640, max_position_embeddings=1048576),
                       architectures=["Qwen4ForConditionalGeneration"])
     return {"q4d": q4d}
 
