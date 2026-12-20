@@ -150,16 +150,19 @@ void check_memory() {
   const double raw128 = gb(size_t{131072} * 4 * 256 * 2 * 2);
   const double states12 = gb(size_t{12} * 150994944);
   const double stage = gb(runtime::EngineDims::sizes(q, KvCache::Int8, 1, true, false).snap_stage);
+  // The split flash's partials at the longest slot (PrefillScratchSizes::pf_split): every 2048-key span of the slot,
+  // 24 q-heads x 128 rows x 258 floats each - 0.203 GB at 131072, 0.101 GB at 65536.
+  const auto split = [](uint32_t len) { return gb(size_t{(len - 1) / 2048 + 1} * 24 * 128 * 258 * 4); };
   CHECK_NEAR(gb(qd.weights), 17.70, 0.015);
-  CHECK_NEAR(gb(qd.scratch), 1.038 + stage + raw128, 0.015);   // the decode scratch at 16 rows
-  CHECK_NEAR(gb(qd.total()), 29.323 - states12 + stage + raw128, 0.015);
+  CHECK_NEAR(gb(qd.scratch), 1.038 + stage + raw128 + split(131072), 0.015);   // the decode scratch at 16 rows
+  CHECK_NEAR(gb(qd.total()), 29.323 - states12 + stage + raw128 + split(131072), 0.015);
   // The spare rows are priced against the 1 GB reserve (runtime::kDefaultReserveGb, 1.5 GB before): 0.5 GB more
   // spare than at the 1.5 GB reserve's 1.707 and 0.574; the layouts themselves are unchanged.
-  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB, 2.207 + states12 - stage - raw128, 0.015);
+  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB, 2.207 + states12 - stage - raw128 - split(131072), 0.015);
   const runtime::BatchMemory q4 = runtime::batch_memory(q, mk(4, 65536, 65536, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 4 x 65536, MTP", q4);
   CHECK_NEAR((double(kBudget) - double(q4.total())) / kGB,
-             1.074 + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2), 0.015);
+             1.074 + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2) - split(65536), 0.015);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP, bf16 KV",
         runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Bf16, kQwenInt8Weights, kMtpWeights));
   print("Qwen3.8 1 x 131072 (today's engine), MTP",

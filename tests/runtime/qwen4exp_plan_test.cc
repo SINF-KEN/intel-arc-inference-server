@@ -217,6 +217,7 @@ struct CliTower {
   size_t refused = 0;      // refused beside the tower where it started without (TowerAsk::may_refuse), naming it
   size_t zero_cache = 0;   // plans whose expert tier keeps no routed expert on a card
   size_t refused_without = 0;   // TowerAsk::may_refuse asks refused without the tower too
+  size_t unbuilt = 0;   // --prefill-chunk asks past the widest built, refused naming it
 };
 // The flags a cli_tower call varies beyond b70-serve's defaults: the cards' memory, --prefill-chunk, and whether the
 // plan may be refused beside the tower (an explicit --max-len it no longer holds).
@@ -271,6 +272,22 @@ void cli_tower(CliTower& st, const Qwen4ExpDesc& d, bool tp, bool layers_auto, c
   cli::qwen4exp::DecodeArgs a = serve_args(d, tp, layers_auto, len, mtp, df);
   a.pp_chunk = ask.pp_chunk;
   const std::array<size_t, model::kQ4TpCards> caps = ask.caps, less = runtime::less_vision(caps, vision);
+  // a --prefill-chunk wider than this build's prompt-pass binaries (none in a B70_DEVICE_KERNELS=OFF build) is refused
+  // naming the widest built, with the tower or without: settle reads the same files
+  const uint32_t widest = rq::pf_widest_built(d, tp, false, [](const std::string& v) {
+    return std::ifstream(kernels::path(v)).good();
+  });
+  if (ask.pp_chunk != 0 && rq::pf_wide_rows(ask.pp_chunk) > widest) {
+    a.vision_bytes = vision;
+    try {
+      settle_quiet(d, a, snapshot, caps);
+      CHECK(false);
+    } catch (const std::exception& e) {
+      CHECK(std::string(e.what()).find(std::format("binaries are built up to {:d} rows", widest)) != std::string::npos);
+    }
+    ++st.unbuilt;
+    return;
+  }
   if (ask.may_refuse) {   // starts without the tower: with it, it starts (and is checked below) or names the tower
     try {
       settle_quiet(d, a, snapshot, caps);
@@ -1895,8 +1912,9 @@ int main(int argc, char** argv) {
                 "it in %zu combinations\n", refused);
     std::printf("  at --max-len 262144, cards 4 GB apart, --prefill-chunk 2048 / 4096 and towers of 0.6 / 3 GB (%zu "
                 "combinations): every plan fits beside the tower, 262144 refused naming it in %zu; %zu plans keep no "
-                "routed expert on a card; %zu refused without the tower too\n", flag_cases, served.refused,
-                served.zero_cache, served.refused_without);
+                "routed expert on a card; %zu refused without the tower too; %zu --prefill-chunk asks past the "
+                "widest built binaries refused naming it\n", flag_cases, served.refused, served.zero_cache,
+                served.refused_without, served.unbuilt);
     CHECK(served.moved > 0 && refused > 0 && flag_cases > 0);
   }
   // --- 18. The vision tower's bytes on device 0 (Flash-Next's images) - every mode, pass, KV form, proposer ----------
@@ -2125,8 +2143,9 @@ int main(int argc, char** argv) {
                 "it in %zu combinations\n", refused);
     std::printf("  at --max-len 262144, cards 4 GB apart, --prefill-chunk 2048 / 4096 and towers of 0.6 / 3 GB (%zu "
                 "combinations): every plan fits beside the tower, 262144 refused naming it in %zu; %zu plans keep no "
-                "routed expert on a card; %zu refused without the tower too\n", flag_cases, served.refused,
-                served.zero_cache, served.refused_without);
+                "routed expert on a card; %zu refused without the tower too; %zu --prefill-chunk asks past the "
+                "widest built binaries refused naming it\n", flag_cases, served.refused, served.zero_cache,
+                served.refused_without, served.unbuilt);
     CHECK(served.moved > 0 && refused > 0 && flag_cases > 0);
   }
   std::filesystem::remove_all(snapshot);

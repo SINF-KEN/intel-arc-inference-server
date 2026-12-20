@@ -6055,6 +6055,7 @@ add_executable(image_test vision/image_test.cc)
 target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(image_test PRIVATE b70_vision)
 add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
 # host: the hostile image files tools/oracle/hostile_image_corpus.py wrote (tests/vision/hostile): each decodes or is
 # refused as cases.json says (a deflate bomb, lying headers, huge dimensions, CMYK, 16-bit, palette, animated GIF and
 # WebP), none crashes; every decode path's peak resident memory is within what the server charges for it.
@@ -6063,6 +6064,7 @@ target_include_directories(hostile_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(hostile_image_test PRIVATE b70_vision)
 add_test(NAME hostile_image_test COMMAND hostile_image_test ${CMAKE_SOURCE_DIR}/tests/vision/hostile
          ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(hostile_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
 # the same files on a server without libwebp7: a libwebp.so.7 that holds none of its symbols first on the library path
 # (b70-serve opens libwebp at run time) - every WebP refused with a 400 naming libwebp7, every other file as before.
 # (Built by the compiler alone: every CMake target links the contract handler's object, which is not position
@@ -6092,6 +6094,7 @@ target_include_directories(inkling_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(inkling_image_test PRIVATE b70_vision)
 add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
          ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(inkling_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
 
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under

@@ -106,6 +106,10 @@ int main(int argc, char** argv) {
   CHECK(argc == 3 || (argc == 4 && std::strcmp(argv[3], "no-webp") == 0));
   g_dir = argv[1];
   const bool webp = vision::webp_available();
+  if (!webp && argc == 3) {
+    std::printf("SKIP: libwebp7 (libwebp.so.7) is not installed; the WebP cases need it\n");
+    return 77;
+  }
   CHECK(webp == (argc == 3));
   const vision::ProcessorConfig cfg = vision::processor_config(argv[2]);
   std::ifstream in(g_dir + "/cases.json");

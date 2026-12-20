@@ -326,6 +326,10 @@ void picture_cases() {
 
 int main(int argc, char** argv) {
   CHECK(argc == 3);
+  if (!vision::webp_available()) {
+    std::printf("SKIP: libwebp7 (libwebp.so.7) is not installed; the WebP fixtures need it\n");
+    return 77;
+  }
   g_dir = argv[1];
   g_qwen = argv[2];
   processor_config_cases();

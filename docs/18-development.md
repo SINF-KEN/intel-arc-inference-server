@@ -54,4 +54,5 @@ Tests labelled `host` need neither a GPU nor `B70_DATA`. They build and run with
 `cmake --build build --target host_tests` and `ctest --test-dir build -L host`. The workflow `.github/workflows/host-tests.yml`
 does exactly that on every push to `main` and every pull request, inside the Dockerfile's `toolchain` stage (GCC 16.2,
 CMake, the Intel compute stack), with the toolchain and a ccache directory kept in the GitHub Actions cache. A new test
-that needs no device joins the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`. With `CI` set at configure time (GitHub Actions sets it) a test that finds no Level Zero GPU is reported skipped; without it, as on the box, it fails.
+that needs no device joins the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`. With `CI` set at configure time (GitHub Actions sets it) a test that finds no Level Zero GPU is reported skipped; without it, as on the box, it fails. The image tests decode WebP through libwebp 7 (`libwebp7`, which the `toolchain`
+stage installs); on a machine without it they are reported skipped.

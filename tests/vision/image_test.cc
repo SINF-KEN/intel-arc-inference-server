@@ -585,6 +585,10 @@ void memory_cases() {
 
 int main(int argc, char** argv) {
   CHECK(argc == 2);
+  if (!vision::webp_available()) {
+    std::printf("SKIP: libwebp7 (libwebp.so.7) is not installed; the WebP fixtures need it\n");
+    return 77;
+  }
   g_dir = argv[1];
   smart_resize_sweep();
   min_pixels_cases();
