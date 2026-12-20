@@ -289,6 +289,7 @@ struct Scheduler::Impl {
   std::vector<PassCost> cost;
   std::vector<double> call_t0;
   std::vector<uint32_t> call_rows;
+  uint32_t sub_block = 0;   // validated B70_PREFIX_SUB_BLOCK stride cached at startup
   bool step_log = false;   // B70_STEP_LOG=1: each tick's prefill call and decode step on stderr
   std::atomic<double> kv_usage{0};            // SchedulerOptions::kv_usage: written by the tick thread
   PoolStatus pool_status;                     // SchedulerOptions::pool_status: written by the tick thread under mu
@@ -306,6 +307,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     : engine_(engine), opts_(std::move(opts)), cache_(cache), impl_(std::make_unique<Impl>()) {
   impl_->n_slots = engine_.slots();
   if (impl_->n_slots == 0) throw std::invalid_argument("Scheduler: the engine has no slots");
+  impl_->sub_block = runtime::prefix_sub_block(engine_.block(), engine_.restore_grid());
   impl_->max_len = 0;
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     impl_->slot_len.push_back(engine_.slot_max_len(s));
@@ -823,6 +825,12 @@ void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, s
 // The next prefill call's chunk for a prefilling request: up to len (or len - 1 under
 // split-last, then the replay of the last id), cut by the engine's rule when it has one,
 // else at `chunk` when `cut` (Interleave while rows decode); at most prefill_rows when set.
+static uint32_t staged_rows(uint32_t base, uint32_t rows, uint32_t first_snap, uint32_t win) {
+  if (win == 0) return rows;
+  const uint32_t before = first_snap ? first_snap - base : rows;
+  return rows - before + std::min(before, win);
+}
+
 BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   const uint32_t len = static_cast<uint32_t>(j.req.prompt.size());
   const uint32_t slot = static_cast<uint32_t>(j.slot);
@@ -837,20 +845,22 @@ BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   // merge them into one pass so weights and host experts stream once while each mid-pass state is copied into a shadow.
   std::array<uint32_t, BatchEngineIface::Chunk::kMaxSnaps> snaps{};
   uint32_t n_snaps = 0;
-  uint32_t pass_cap = opts_.prefill_rows != 0 && engine_.pass_rows() != 0
-                          ? std::min(opts_.prefill_rows, engine_.pass_rows())
-                          : (opts_.prefill_rows != 0 ? opts_.prefill_rows : engine_.pass_rows());
-  if (const uint32_t df_cap = engine_.df_staging_cap(); df_cap != 0)
-    pass_cap = pass_cap != 0 ? std::min(pass_cap, df_cap) : df_cap;
+  const uint32_t pass_cap = opts_.prefill_rows != 0 && engine_.pass_rows() != 0
+                                ? std::min(opts_.prefill_rows, engine_.pass_rows())
+                                : (opts_.prefill_rows != 0 ? opts_.prefill_rows : engine_.pass_rows());
+  const uint32_t df_cap = engine_.df_staging_cap();
+  const uint32_t df_win = engine_.df_window();
   while (engine_cut != 0 && cache_ && engine_.pass_snaps() && engine_.restore_grid() > 1 &&
          j.prefilled + n < end && n_snaps < BatchEngineIface::Chunk::kMaxSnaps) {
     const uint32_t at = j.prefilled + n;
     const bool is_grid = (at == runtime::prefill_grid_point(end));
-    const bool is_sub = runtime::is_tail_sub_block(at, end, engine_.block(), engine_.restore_grid());
+    const bool is_sub = runtime::is_tail_sub_block(at, end, engine_.block(), engine_.restore_grid(), impl_->sub_block);
     if (!is_grid && !is_sub) break;
     const uint32_t more_cut = engine_.prefill_cut(slot, at, end - at);
     const uint32_t more = more_cut != 0 ? more_cut : end - at;
     if (pass_cap != 0 && n + more > pass_cap) break;
+    const uint32_t first_snap = n_snaps > 0 ? snaps[0] : at;
+    if (df_cap != 0 && staged_rows(j.prefilled, n + more, first_snap, df_win) > df_cap) break;
     snaps[n_snaps++] = at;
     n += more;
     if (is_grid) break;
@@ -985,27 +995,40 @@ void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
   call.jobs.clear();
   call.chunks.clear();
   const uint32_t df_cap = engine_.df_staging_cap();
+  const uint32_t df_win = engine_.df_window();
   uint32_t df_used = 0;
   for (size_t i = 0; i < jobs.size(); ++i) {
     const Job& j = *jobs[i];
     BatchEngineIface::Chunk c = cuts[i];
     c.n = std::min(c.n, share[i]);
     if (c.n == 0) continue;   // waits for a later pass
-    if (df_cap != 0 && df_used + c.n > df_cap) {
-      const uint32_t avail = df_cap > df_used ? df_cap - df_used : 0u;
-      const uint32_t aligned = avail / kPassRowAlign * kPassRowAlign;
-      if (aligned == 0 || (aligned < kMinPassRun && !call.chunks.empty())) continue;
-      c.n = std::min(c.n, aligned);
+    const auto trim_snaps = [&](BatchEngineIface::Chunk& ch) {
+      uint32_t kept = 0;
+      for (uint32_t s = 0; s < ch.n_snaps; ++s)
+        if (ch.snaps[s] < j.prefilled + ch.n) ch.snaps[kept++] = ch.snaps[s];
+      ch.n_snaps = kept;
+      if (kept > 0) ch.snap = ch.snaps[kept - 1];
+      else if (j.prefilled + ch.n <= ch.snap) ch.snap = 0;
+    };
+    trim_snaps(c);
+    uint32_t need = 0;
+    if (df_cap != 0) {
+      const uint32_t first_snap = c.n_snaps > 0 ? c.snaps[0] : c.snap;
+      need = staged_rows(j.prefilled, c.n, first_snap, df_win);
+      if (df_used + need > df_cap) {
+        const uint32_t avail = df_cap > df_used ? df_cap - df_used : 0u;
+        const uint32_t aligned = avail / kPassRowAlign * kPassRowAlign;
+        if (aligned == 0 || (aligned < kMinPassRun && !call.chunks.empty())) continue;
+        c.n = std::min(c.n, aligned);
+        trim_snaps(c);
+        const uint32_t trimmed_first = c.n_snaps > 0 ? c.snaps[0] : c.snap;
+        need = staged_rows(j.prefilled, c.n, trimmed_first, df_win);
+        if (df_used + need > df_cap) continue;
+      }
     }
-    uint32_t kept = 0;
-    for (uint32_t s = 0; s < c.n_snaps; ++s)
-      if (c.snaps[s] < j.prefilled + c.n) c.snaps[kept++] = c.snaps[s];
-    c.n_snaps = kept;
-    if (kept > 0) c.snap = c.snaps[kept - 1];
-    else if (j.prefilled + c.n <= c.snap) c.snap = 0;
     c.last = !j.split && j.prefilled + c.n == j.req.prompt.size();
     if (pooled(c.slot) && !engine_.take_pages(c.slot, j.prefilled + c.n)) continue;   // sits out this call
-    df_used += c.n;
+    df_used += need;
     call.jobs.push_back(jobs[i]);
     call.chunks.push_back(c);
   }

@@ -143,6 +143,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(l0::Context& ctx, loader::Q4LoadedModel model, ui
                                 std::to_string(max_seqs(1)) + " on one card");
   const bool spec = mtp || drafter_;
   const uint32_t spec_rows = mtp ? kWideRows : kDfRows;
+  sub_block_ = runtime::prefix_sub_block(kBlock);
   if (pooled(d)) {   // several requests: one KV page pool (the head's in it), one host pool for all
     kv_pool_ = std::make_unique<Qwen4ExpPool>(ctx, d, p, 0, max_len, mtp ? &d : nullptr);
     pool_.emplace(pool_pages(d, max_len), seqs, kv_pages(max_len));
@@ -1019,6 +1020,8 @@ uint32_t Qwen4ExpEngine::df_staging_cap() const {
   const size_t rows = df_staging_->size() / tap_row;
   return rows > 256 ? uint32_t(rows - 256) : 0u;
 }
+
+uint32_t Qwen4ExpEngine::df_window() const { return drafter_ ? uint32_t(drafter_->window()) : 0u; }
 
 void Qwen4ExpEngine::save_state(void* host) {
   const std::shared_lock running = snap_lock();   // not under another request's prefill

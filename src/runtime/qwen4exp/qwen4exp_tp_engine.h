@@ -310,6 +310,7 @@ class Qwen4ExpTpEngine {
   void snap_view(bool on);
   void snap_view_at(uint32_t at);
   uint32_t df_staging_cap() const;
+  uint32_t df_window() const;
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);
@@ -630,6 +631,7 @@ class Qwen4ExpTpEngine {
   std::function<void(bool wait)> pf_lend_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
+  uint32_t sub_block_ = 0;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};
 };
 

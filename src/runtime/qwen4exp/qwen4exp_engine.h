@@ -272,6 +272,7 @@ class Qwen4ExpEngine {
   void snap_view(bool on);
   void snap_view_at(uint32_t at);
   uint32_t df_staging_cap() const;
+  uint32_t df_window() const;
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);
@@ -790,6 +791,7 @@ class Qwen4ExpEngine {
   // it points into. The deleter is set where the state is made (b70_qwen4exp_prefill), so this header names no
   // prefill symbol. pf_bytes_: the prefill scratch and its own allocations, for memory_use().
   size_t pf_bytes_ = 0;
+  uint32_t sub_block_ = 0;
   std::unique_ptr<Qwen4ExpPrefillState, void (*)(Qwen4ExpPrefillState*)> pf_{nullptr, nullptr};
 };
 

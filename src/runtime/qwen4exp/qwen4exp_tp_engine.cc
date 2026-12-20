@@ -78,6 +78,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     }
   if (pooled(d)) pool_.emplace(pool_pages(d, max_len), seqs, kv_pages(max_len));
   // several requests: a drafter session each (on card 0, beside its layers), its verify lists' taps its own
+  sub_block_ = runtime::prefix_sub_block(kBlock);
   if (drafter_ && seqs > 1) drafter_->add_turn_sessions(d0, seqs);
   // each request built in turn as the selected one (request 0 selected last)
   for (seq_ = 0; seq_ < seqs; ++seq_) {
@@ -959,6 +960,8 @@ uint32_t Qwen4ExpTpEngine::df_staging_cap() const {
   const size_t rows = df_staging_->size() / tap_row;
   return rows > 256 ? uint32_t(rows - 256) : 0u;
 }
+
+uint32_t Qwen4ExpTpEngine::df_window() const { return drafter_ ? uint32_t(drafter_->window()) : 0u; }
 
 void Qwen4ExpTpEngine::load_state(const void* host, uint32_t p) {
   const std::lock_guard running(run_mu_);   // not beside another request's prompt (its hooks re-enter here)

@@ -697,8 +697,10 @@ struct MockBatchEngine : server::BatchEngineIface {
   bool snaps = false;
   uint32_t restore_grid() override { return grid; }
   uint32_t staging_cap = 0;
+  uint32_t staging_win = 0;
   bool pass_snaps() override { return snaps; }
   uint32_t df_staging_cap() override { return staging_cap; }
+  uint32_t df_window() override { return staging_win; }
   void snap_view(uint32_t i, bool on) override {
     if (on && slot.at(i).snap_at == 0) throw std::logic_error("mock: no snapshot point in the slot's last chunk");
     slot.at(i).snap_view = on;

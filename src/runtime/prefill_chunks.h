@@ -40,6 +40,7 @@ inline uint64_t restore_grid_point(uint64_t end, uint32_t grid) {
 inline uint64_t prefill_grid_point(uint64_t end) { return restore_grid_point(end, kRestoreGrid); }
 // Whether a hooked prefill's chunk that ends at `at`, inside a call that ends at `end`, ends at a snapshot point: a
 // block end or the call's grid point.
+inline constexpr uint32_t kSubBlockFromEnv = UINT32_MAX;
 // Optional sub-block snapshot stride inside the final partial block (B70_PREFIX_SUB_BLOCK, default 0 = off).
 // Must be 0 or a multiple of kRestoreGrid; applies where it is a multiple of `grid` and strictly divides `block`.
 inline uint32_t prefix_sub_block(uint32_t block, uint32_t grid = kRestoreGrid) {
@@ -54,15 +55,20 @@ inline uint32_t prefix_sub_block(uint32_t block, uint32_t grid = kRestoreGrid) {
   const uint32_t sb = uint32_t(n);
   return (sb >= grid && sb % grid == 0 && sb < block && block % sb == 0) ? sb : 0;
 }
-inline bool is_tail_sub_block(uint64_t at, uint64_t end, uint32_t block, uint32_t grid = kRestoreGrid) {
-  const uint32_t sb = prefix_sub_block(block, grid);
+inline uint32_t resolve_sub_block(uint32_t block, uint32_t grid, uint32_t sb) {
+  return sb == kSubBlockFromEnv ? prefix_sub_block(block, grid) : sb;
+}
+inline bool is_tail_sub_block(uint64_t at, uint64_t end, uint32_t block, uint32_t grid = kRestoreGrid,
+                              uint32_t sb_cached = kSubBlockFromEnv) {
+  const uint32_t sb = resolve_sub_block(block, grid, sb_cached);
   if (sb == 0 || at == 0 || at >= end) return false;
   const uint64_t last_block = (end / block) * block;
   return at > last_block && at % sb == 0 && at < restore_grid_point(end, grid);
 }
-inline bool prefill_hook_point(uint64_t at, uint64_t end, uint32_t block, bool grid = true, bool sub_blocks = false) {
+inline bool prefill_hook_point(uint64_t at, uint64_t end, uint32_t block, bool grid = true, bool sub_blocks = false,
+                               uint32_t sb_cached = kSubBlockFromEnv) {
   return at % block == 0 || (grid && at == prefill_grid_point(end)) ||
-         (grid && sub_blocks && is_tail_sub_block(at, end, block, kRestoreGrid));
+         (grid && sub_blocks && is_tail_sub_block(at, end, block, kRestoreGrid, sb_cached));
 }
 
 // The hook's stride for a prefill unit of `rows` (one chunk, or a TP pair of two): the block - the rule of every
@@ -88,7 +94,8 @@ inline uint32_t prefill_hook_stride(uint32_t rows, const uint32_t block, bool wi
 // snapshot point. `end` must be the prompt's end: a call that holds one unit of a longer prompt passes tail 0.
 // The point is past `pos` unless `pos` is at the end already, and never past the end.
 inline uint64_t prefill_snapshot_point(const uint32_t pos, const uint64_t end, uint32_t stride, uint32_t block,
-                                       uint32_t tail, bool grid = true, bool sub_blocks = false)
+                                       uint32_t tail, bool grid = true, bool sub_blocks = false,
+                                       uint32_t sb_cached = kSubBlockFromEnv)
   pre(block != 0 && stride != 0 && stride % block == 0)
   post(r: r <= end && (r > pos || r == end)) {
   uint64_t next = std::min<uint64_t>(end, (uint64_t(pos) / stride + 1) * stride);
@@ -101,7 +108,7 @@ inline uint64_t prefill_snapshot_point(const uint32_t pos, const uint64_t end, u
     const uint64_t g = prefill_grid_point(end);
     if (pos < g) next = std::min(next, g);
     if (sub_blocks) {
-      if (const uint32_t sb = prefix_sub_block(block, kRestoreGrid); sb != 0) {
+      if (const uint32_t sb = resolve_sub_block(block, kRestoreGrid, sb_cached); sb != 0) {
         const uint64_t last_block = (end / block) * block;
         if (pos < last_block) {
           if (last_block < g) next = std::min(next, last_block);
@@ -121,14 +128,14 @@ inline uint64_t prefill_snapshot_point(const uint32_t pos, const uint64_t end, u
 // pass the prompt's whole rest as `remaining` when it passes a `tail`. A chunk is never empty while ids remain.
 inline uint32_t prefill_chunk_rows(uint32_t pos, const size_t remaining, const uint32_t chunk, bool hooked,
                                    uint32_t block, bool wide_stride = false, uint32_t tail = 0, bool grid = true,
-                                   bool sub_blocks = false)
+                                   bool sub_blocks = false, uint32_t sb_cached = kSubBlockFromEnv)
   pre(chunk != 0)
   post(r: r <= chunk && r <= remaining && (r != 0 || remaining == 0)) {
   uint32_t c = uint32_t(std::min<size_t>(chunk, remaining));
   if (hooked) {
     const uint64_t at = prefill_snapshot_point(pos, uint64_t(pos) + remaining,
                                                prefill_hook_stride(chunk, block, wide_stride), block, tail, grid,
-                                               sub_blocks);
+                                               sub_blocks, sb_cached);
     c = uint32_t(std::min<uint64_t>(c, at - pos));
   }
   return c;

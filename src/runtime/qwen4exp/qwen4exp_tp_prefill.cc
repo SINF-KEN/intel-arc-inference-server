@@ -703,29 +703,36 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
     const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true, 0, true,
-                                          /*sub_blocks=*/true);
+                                          /*sub_blocks=*/true, sub_block_);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
-  uint32_t tail_at = 0;   // the last chunk start at or below N - kPrefillTail (0: none)
-  for (uint32_t p = base; hooked && N > kPrefillTail && p <= N - kPrefillTail; p += chunk_rows(p))
-    if (p > base) tail_at = p;
-  // the drafter's taps (card 1): the call's last window() positions, each chunk's rows from the window on into the
-  // staging, projected into the ring once both cards have finished the chunk - before its hook (save_state reads the
-  // ring): the chunk's rows into card 0's finished chunk scratch in one copy, then at prefill width there, waited for
-  // (the next set's walk reuses it), else 8 rows a replay
-  uint32_t ws = 0;
-  if (drafter_) {
-    uint32_t earliest_at = N;
-    if (hooked) {
-      if (const uint32_t sb = prefix_sub_block(kBlock); sb != 0) {
-        const uint32_t lb = (N / kBlock) * kBlock;
-        if (lb + sb < prefill_grid_point(N)) earliest_at = std::min(earliest_at, lb + sb);
-      }
-      if (const uint64_t g = prefill_grid_point(N); g > base && g < N) earliest_at = std::min(earliest_at, uint32_t(g));
-    }
-    ws = uint32_t(std::max<int64_t>(int64_t(base), int64_t(earliest_at) - int64_t(drafter_->window())));
+  std::vector<uint32_t> all_pos, all_C;
+  for (uint32_t p = base; p < N;) {
+    const uint32_t c = chunk_rows(p);
+    all_pos.push_back(p);
+    all_C.push_back(c);
+    p += c;
   }
+  uint32_t tail_at = 0;   // the last chunk start at or below N - kPrefillTail (0: none)
+  for (size_t j = 0; hooked && N > kPrefillTail && j < all_pos.size() && all_pos[j] <= N - kPrefillTail; ++j)
+    if (all_pos[j] > base) tail_at = all_pos[j];
+  // Per-chunk drafter tap start: rows needed by the earliest snapshot point at or after the chunk's end (or N).
   const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
+  const uint32_t stage_cap = (drafter_ && tap_row > 0) ? std::min(df_staging_cap(), uint32_t(drafter_->window())) : 0u;
+  std::vector<uint32_t> chunk_need_from(all_pos.size(), N);
+  if (drafter_) {
+    uint32_t ns = N;
+    const int64_t w = int64_t(drafter_->window());
+    for (size_t j = all_pos.size(); j-- > 0;) {
+      const uint32_t c_end = all_pos[j] + all_C[j];
+      if (hooked && c_end < N &&
+          (c_end == tail_at || c_end == last_end ||
+           prefill_hook_point(c_end, N, kBlock, true, /*sub_blocks=*/true, sub_block_)))
+        ns = c_end;
+      const int64_t need = std::max<int64_t>(int64_t(all_pos[j]), int64_t(ns) - w);
+      chunk_need_from[j] = uint32_t(std::min<int64_t>(need, int64_t(c_end)));
+    }
+  }
   // `own`: the first rows card 0 tapped itself (the gated residuals split by rows), at the same rows of `staging0`
   const auto project = [&](const void* staging, const void* staging0, uint32_t at, uint32_t rows, uint32_t own) {
     Q4TpPrefillState::Dev& D = *P.dev[0];
@@ -836,14 +843,23 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   // own that reads every weight again for those rows; so it never leads a set.
   const uint32_t grid = hooked ? uint32_t(prefill_grid_point(N)) : 0;
   const auto grid_tail = [&](uint32_t p) { return hooked && p == grid && p > base && p < N; };
-  for (size_t off = 0; off < ids.size();) {
+  for (size_t idx = 0; idx < all_pos.size();) {
     uint32_t pos[kTpPfChunks], C[kTpPfChunks], n = 0;
-    for (size_t o = off; n < kTpPfChunks && o < ids.size(); ++n) {
-      const uint32_t p = base + uint32_t(o), c = chunk_rows(p);
-      if (n > 0 && n + 1 == kTpPfChunks && grid_tail(p + c)) break;   // it leads the next set, the tail beside it
+    uint32_t set_taps = 0;
+    for (; n < kTpPfChunks && idx + n < all_pos.size(); ++n) {
+      const uint32_t p = all_pos[idx + n], c = all_C[idx + n];
+      const uint32_t c_taps = drafter_ ? (p + c) - chunk_need_from[idx + n] : 0u;
+      if (n > 0 && drafter_ && stage_cap > 0 && set_taps + c_taps > stage_cap) break;
+      if (n > 0 && grid_tail(p + c)) {
+        if (n + 1 == kTpPfChunks) break;   // it leads the next set, the tail beside it
+        if (drafter_ && stage_cap > 0 && idx + n + 1 < all_pos.size()) {
+          const uint32_t tail_taps = (all_pos[idx + n + 1] + all_C[idx + n + 1]) - chunk_need_from[idx + n + 1];
+          if (set_taps + c_taps + tail_taps > stage_cap) break;
+        }
+      }
       pos[n] = p;
       C[n] = c;
-      o += c;
+      set_taps += c_taps;
     }
     // the walks: the chunks, the grid tail inside the one before it (wC its rows)
     const bool two_runs = n >= 2 && grid_tail(pos[n - 1]) && C[n - 2] + C[n - 1] <= P.dev[0]->tp[wide][n - 2].rows;
@@ -854,20 +870,10 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     P.reset_events();
     std::array<Q4PfTaps, kTpPfChunks> taps{}, taps0{};   // card 1's; card 0's own rows under the row split
     if (drafter_) {
-      const uint32_t stage_cap = std::min(df_staging_cap(), uint32_t(drafter_->window()));
-      uint32_t set_rows = 0;
-      for (uint32_t h = 0; h < n; ++h) {
-        const uint32_t r0 = ws > pos[h] ? std::min(ws - pos[h], C[h]) : 0;
-        set_rows += C[h] - r0;
-      }
-      const uint32_t set_end = pos[n - 1] + C[n - 1];
-      const uint32_t set_ws = (stage_cap > 0 && set_rows > stage_cap)
-                                  ? std::max(ws, set_end > stage_cap ? set_end - stage_cap : 0u)
-                                  : ws;
       size_t off1 = 0;
       for (uint32_t h = 0; h < n; ++h) {
         Q4PfTaps& t = taps[h];
-        t.r0 = set_ws > pos[h] ? std::min(set_ws - pos[h], C[h]) : 0;
+        t.r0 = chunk_need_from[idx + h] - pos[h];
         if (t.r0 < C[h]) {
           t.dst = df_staging_->as<uint8_t>() + off1 * tap_row;
           taps0[h] = t;
@@ -879,6 +885,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
         t.stride = taps0[h].stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
         t.layers = taps0[h].layers = &drafter_->tap_layers();
       }
+      contract_assert(stage_cap == 0 || off1 <= stage_cap);
     }
     std::array<std::array<Q4TpChunk, 2>, kTpPfChunks> k{};
     std::array<std::array<Q4PfRing, 2>, kTpPfChunks> rv{};   // the read ahead: chunk A copies the first layers, the last releases
@@ -964,9 +971,9 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     std::vector<Snap> snaps;
     for (uint32_t h = 1; hooked && h < n; ++h)
       if (pos[h] == tail_at || pos[h] == last_end || pos[h] == prefill_grid_point(N) ||
-          is_tail_sub_block(pos[h], N, kBlock))
+          is_tail_sub_block(pos[h], N, kBlock, runtime::kRestoreGrid, sub_block_))
         snaps.push_back({pos[h], h, nullptr, {}});
-    if (hooked && end < N && prefill_hook_point(end, N, kBlock, true, /*sub_blocks=*/true))
+    if (hooked && end < N && prefill_hook_point(end, N, kBlock, true, /*sub_blocks=*/true, sub_block_))
       snaps.push_back({end, n, nullptr, {}});
     contract_assert(snaps.size() <= kTpPfChunks);
     for (uint32_t k = 0; k < snaps.size(); ++k) {
@@ -1044,7 +1051,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
                 rsplit[h] && taps[h].r0 < tp_rows_cut(C[h]) ? tp_rows_cut(C[h]) - taps[h].r0 : 0);
     }
     for (const Snap& m : snaps) hooks.emplace_back(m.at, m.sh);
-    off = end - base;
+    idx += n;
     last_C = wC[nw - 1];
     last_h = nw - 1;
     last_R = C[n - 1];

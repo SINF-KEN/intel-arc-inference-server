@@ -320,6 +320,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     // Pinned readback rows (EngineAdapter's): q [max_rows][V] (each row's drafts), p [kMaxRows][V] (one run's rows).
     host_ = std::make_unique<l0::Mem>(Traits::context(engine), l0::MemKind::Host,
                                       size_t(e_.max_rows() + E::kMaxRows) * V * 4);
+    sub_block_ = runtime::prefix_sub_block(E::kBlock, restore_grid());
   }
 
   // Tests and the record.
@@ -404,7 +405,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   uint32_t prefill_cut(uint32_t /*slot*/, uint32_t pos, uint32_t remaining) override {
     return runtime::prefill_chunk_rows(pos, remaining, Traits::prefill_cap(e_), hooked_, E::kBlock,
                                        /*wide_stride=*/true, Traits::prefill_tail(e_), restore_grid() > 1,
-                                       /*sub_blocks=*/kSnaps);
+                                       /*sub_blocks=*/kSnaps, sub_block_);
   }
   // An engine with prompt passes: a call's rows shared by the scheduler, at most its chunk cap a pass.
   // the engine copies a run's state at a point inside it during the pass (PrefillRunIn::snap)
@@ -427,6 +428,10 @@ class SlotsEngineT : public server::BatchEngineIface {
   }
   uint32_t df_staging_cap() override {
     if constexpr (requires { e_.df_staging_cap(); }) return e_.df_staging_cap();
+    return 0;
+  }
+  uint32_t df_window() override {
+    if constexpr (requires { e_.df_window(); }) return e_.df_window();
     return 0;
   }
   uint32_t pass_rows() override {
@@ -1113,6 +1118,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   E& e_;
   uint32_t vocab_used_;
   bool hooked_;
+  uint32_t sub_block_ = 0;
   uint32_t mtp_active_max_;
   bool df_ = false;   // --spec dflash: the engine's drafter proposes
   bool df_built_;     // ... built so (set_spec switches df_)

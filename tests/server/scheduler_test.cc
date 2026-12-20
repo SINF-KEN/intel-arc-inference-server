@@ -2027,7 +2027,7 @@ void test_pass_sub_block_snaps() {
     }
   } guard;
 
-  // Invalid B70_PREFIX_SUB_BLOCK values are refused.
+  // Invalid B70_PREFIX_SUB_BLOCK values are refused at startup (both directly and by Scheduler).
   for (const char* bad : {"foo", "100", "64x"}) {
     setenv("B70_PREFIX_SUB_BLOCK", bad, 1);
     bool threw = false;
@@ -2037,6 +2037,16 @@ void test_pass_sub_block_snaps() {
       threw = true;
     }
     CHECK(threw);
+    MockBatchEngine bad_eng(2, 4096);
+    bad_eng.blk = 2048;
+    bad_eng.grid = 64;
+    bool sched_threw = false;
+    try {
+      Scheduler bad_sched(bad_eng, opts());
+    } catch (const std::invalid_argument&) {
+      sched_threw = true;
+    }
+    CHECK(sched_threw);
   }
   // Sub-block cuts stay off unless the caller opts in (sub_blocks=true).
   setenv("B70_PREFIX_SUB_BLOCK", "512", 1);
@@ -2132,6 +2142,27 @@ void test_pass_sub_block_snaps() {
     }
     same_as_alone("df_staging_cap aggregate, X", {P(231, 900), 4, {}}, x, 8192);
     same_as_alone("df_staging_cap aggregate, Y", {P(232, 900), 4, {}}, y, 8192);
+  }
+  // When df_window() < run length and there are no mid-run snaps, pack_pass() charges only df_window() staged rows.
+  {
+    unsetenv("B70_PREFIX_SUB_BLOCK");
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 2048;
+    eng.pass = 4096;
+    eng.grid = 1;
+    eng.snaps = true;
+    eng.staging_cap = 1024;
+    eng.staging_win = 512;
+    Scheduler s(eng, opts());
+    Out x, y;
+    CHECK(s.submit(make({P(233, 2048), 4, {}}, x, eng)) != nullptr);
+    CHECK(s.submit(make({P(234, 2048), 4, {}}, y, eng)) != nullptr);
+    drain(s);
+    const auto calls = pass_calls(eng);
+    CHECK_EQ(calls.size(), size_t(1));   // both 2048-row runs stage only 512 rows each -> 1024 <= staging_cap
+    CHECK_EQ(calls[0].size(), size_t(2));
   }
   std::printf("pass sub-block snapshots: 4 mid-chunk shadows in one pass, wide cuts, aggregate df_staging_cap, restore at sub-block\n");
 }
