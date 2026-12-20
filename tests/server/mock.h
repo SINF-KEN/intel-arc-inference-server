@@ -682,7 +682,9 @@ struct MockBatchEngine : server::BatchEngineIface {
       if (snaps) {
         if (const uint32_t sb = runtime::prefix_sub_block(blk, grid); sb != 0) {
           const uint64_t last_block = (end / blk) * blk;
-          if (at >= last_block) {
+          if (at < last_block) {
+            if (last_block < g) r = std::min<uint32_t>(r == 0 ? remaining : r, uint32_t(last_block - at));
+          } else {
             const uint64_t sub_next = (uint64_t(at) / sb + 1) * sb;
             if (sub_next < g) r = std::min<uint32_t>(r == 0 ? remaining : r, uint32_t(sub_next - at));
           }
@@ -694,7 +696,9 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t grid = 1;
   bool snaps = false;
   uint32_t restore_grid() override { return grid; }
+  uint32_t staging_cap = 0;
   bool pass_snaps() override { return snaps; }
+  uint32_t df_staging_cap() override { return staging_cap; }
   void snap_view(uint32_t i, bool on) override {
     if (on && slot.at(i).snap_at == 0) throw std::logic_error("mock: no snapshot point in the slot's last chunk");
     slot.at(i).snap_view = on;

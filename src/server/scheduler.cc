@@ -840,10 +840,8 @@ BatchEngineIface::Chunk Scheduler::next_chunk(Job& j, bool cut) {
   uint32_t pass_cap = opts_.prefill_rows != 0 && engine_.pass_rows() != 0
                           ? std::min(opts_.prefill_rows, engine_.pass_rows())
                           : (opts_.prefill_rows != 0 ? opts_.prefill_rows : engine_.pass_rows());
-  if (const uint32_t dw = engine_.dflash_window(); dw != 0) {
-    const uint32_t df_cap = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(std::max<uint32_t>(1u, engine_.slots())) * dw));
+  if (const uint32_t df_cap = engine_.df_staging_cap(); df_cap != 0)
     pass_cap = pass_cap != 0 ? std::min(pass_cap, df_cap) : df_cap;
-  }
   while (engine_cut != 0 && cache_ && engine_.pass_snaps() && engine_.restore_grid() > 1 &&
          j.prefilled + n < end && n_snaps < BatchEngineIface::Chunk::kMaxSnaps) {
     const uint32_t at = j.prefilled + n;
@@ -986,11 +984,19 @@ void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
   }
   call.jobs.clear();
   call.chunks.clear();
+  const uint32_t df_cap = engine_.df_staging_cap();
+  uint32_t df_used = 0;
   for (size_t i = 0; i < jobs.size(); ++i) {
     const Job& j = *jobs[i];
     BatchEngineIface::Chunk c = cuts[i];
     c.n = std::min(c.n, share[i]);
     if (c.n == 0) continue;   // waits for a later pass
+    if (df_cap != 0 && df_used + c.n > df_cap) {
+      const uint32_t avail = df_cap > df_used ? df_cap - df_used : 0u;
+      const uint32_t aligned = avail / kPassRowAlign * kPassRowAlign;
+      if (aligned == 0 || (aligned < kMinPassRun && !call.chunks.empty())) continue;
+      c.n = std::min(c.n, aligned);
+    }
     uint32_t kept = 0;
     for (uint32_t s = 0; s < c.n_snaps; ++s)
       if (c.snaps[s] < j.prefilled + c.n) c.snaps[kept++] = c.snaps[s];
@@ -999,6 +1005,7 @@ void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
     else if (j.prefilled + c.n <= c.snap) c.snap = 0;
     c.last = !j.split && j.prefilled + c.n == j.req.prompt.size();
     if (pooled(c.slot) && !engine_.take_pages(c.slot, j.prefilled + c.n)) continue;   // sits out this call
+    df_used += c.n;
     call.jobs.push_back(jobs[i]);
     call.chunks.push_back(c);
   }

@@ -1012,6 +1012,14 @@ void Qwen4ExpEngine::snap_view_at(uint32_t at) {
   throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::snap_view_at: no snapshot at " + std::to_string(at));
 }
 
+uint32_t Qwen4ExpEngine::df_staging_cap() const {
+  if (!drafter_ || !df_staging_) return 0;
+  const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
+  if (tap_row == 0) return 0;
+  const size_t rows = df_staging_->size() / tap_row;
+  return rows > 256 ? uint32_t(rows - 256) : 0u;
+}
+
 void Qwen4ExpEngine::save_state(void* host) {
   const std::shared_lock running = snap_lock();   // not under another request's prefill
   settle_all("save_state");

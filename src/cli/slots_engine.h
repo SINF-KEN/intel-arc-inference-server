@@ -425,6 +425,10 @@ class SlotsEngineT : public server::BatchEngineIface {
       e_.snap_view(at != 0);
     }
   }
+  uint32_t df_staging_cap() override {
+    if constexpr (requires { e_.df_staging_cap(); }) return e_.df_staging_cap();
+    return 0;
+  }
   uint32_t pass_rows() override {
     if constexpr (kPass) return Traits::pass_rows(e_);
     return 0;

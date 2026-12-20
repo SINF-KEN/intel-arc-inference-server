@@ -309,6 +309,7 @@ class Qwen4ExpTpEngine {
   void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   void snap_view(bool on);
   void snap_view_at(uint32_t at);
+  uint32_t df_staging_cap() const;
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);

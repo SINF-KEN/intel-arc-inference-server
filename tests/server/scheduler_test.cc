@@ -2089,7 +2089,51 @@ void test_pass_sub_block_snaps() {
   CHECK(restored_3584);
   same_as_alone("pass sub-block snaps, A", {pa, 8, {}}, a, 8192);
   same_as_alone("pass sub-block snaps, B", {pb, 8, {}}, b, 8192);
-  std::printf("pass sub-block snapshots: 4 mid-chunk shadows in one pass, restore at sub-block, strict env validation\n");
+  // Wide 4096-row cap with block=2048 cuts at last_block=2048 so sub-block snapshots are not skipped.
+  CHECK_EQ(runtime::prefill_chunk_rows(0, 3774, 4096, true, 2048, true, 0, true, true), 2048u);
+  {
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 4096;
+    eng.pass = 4096;
+    eng.grid = 64;
+    eng.snaps = true;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 16 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    Out w;
+    CHECK(s.submit(make({pa, 4, {}}, w, eng)) != nullptr);
+    drain(s);
+    bool seen_wide = false;
+    for (const std::string& e : eng.events)
+      if (e.find("@2560@3072@3584@3712") != std::string::npos) seen_wide = true;
+    CHECK(seen_wide);
+  }
+  // Aggregate df_staging_cap() bounds total packed rows across concurrent prefill runs in pack_pass().
+  {
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.blk = 2048;
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.grid = 64;
+    eng.snaps = true;
+    eng.staging_cap = 1024;
+    Scheduler s(eng, opts());
+    Out x, y;
+    CHECK(s.submit(make({P(231, 900), 4, {}}, x, eng)) != nullptr);
+    CHECK(s.submit(make({P(232, 900), 4, {}}, y, eng)) != nullptr);
+    drain(s);
+    for (const auto& call : pass_calls(eng)) {
+      uint32_t sum = 0;
+      for (const auto& [sl, nrows] : call) sum += nrows;
+      CHECK(sum <= 1024u);
+    }
+    same_as_alone("df_staging_cap aggregate, X", {P(231, 900), 4, {}}, x, 8192);
+    same_as_alone("df_staging_cap aggregate, Y", {P(232, 900), 4, {}}, y, 8192);
+  }
+  std::printf("pass sub-block snapshots: 4 mid-chunk shadows in one pass, wide cuts, aggregate df_staging_cap, restore at sub-block\n");
 }
 
 void test_pass_packing() {

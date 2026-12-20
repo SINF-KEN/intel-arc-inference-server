@@ -103,7 +103,9 @@ inline uint64_t prefill_snapshot_point(const uint32_t pos, const uint64_t end, u
     if (sub_blocks) {
       if (const uint32_t sb = prefix_sub_block(block, kRestoreGrid); sb != 0) {
         const uint64_t last_block = (end / block) * block;
-        if (pos >= last_block) {
+        if (pos < last_block) {
+          if (last_block < g) next = std::min(next, last_block);
+        } else {
           const uint64_t sub_next = (uint64_t(pos) / sb + 1) * sb;
           if (sub_next < g) next = std::min(next, sub_next);
         }

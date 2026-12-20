@@ -271,6 +271,7 @@ class Qwen4ExpEngine {
   void prefill_runs(std::span<const PrefillRunIn> runs);
   void snap_view(bool on);
   void snap_view_at(uint32_t at);
+  uint32_t df_staging_cap() const;
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);

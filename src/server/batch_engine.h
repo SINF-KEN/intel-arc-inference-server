@@ -108,6 +108,8 @@ struct BatchEngineIface {
   virtual bool pass_snaps() { return false; }
   virtual void snap_view(uint32_t /*slot*/, bool /*on*/) {}
   virtual void snap_view_at(uint32_t slot, uint32_t at) { snap_view(slot, at != 0); }
+  // Max tapped rows the drafter staging buffer holds in one prefill call (0: no drafter / unbounded).
+  virtual uint32_t df_staging_cap() { return 0; }
   // An engine that runs one call's chunks as ONE prompt pass (runtime::Engine::prefill_runs: the linears once over
   // every chunk's rows): the rows a pass carries, and the passes one call runs. 0 (the default): no pass - the
   // scheduler's Interleave, one chunk of the oldest prefilling request a call. With a pass the scheduler shares a
