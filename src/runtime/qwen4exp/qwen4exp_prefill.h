@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -325,6 +326,7 @@ struct Q4LendState {
   // same-layer host experts in-place (bounded by max_swaps), and retarget reclaimed scratch slots globally
   // when B70_Q4_DYNAMIC_LEND=1. Returns true if level_ or table rows changed.
   bool dynamic_on() const { return dynamic_; }
+  bool sample_decode_step(uint32_t rows);
   void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
   bool retarget(std::span<const uint32_t> counts, uint32_t sample_rows = 1, uint32_t max_swaps = 0);
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
@@ -403,6 +405,8 @@ struct Q4LendState {
   std::vector<uint8_t> perm_;     // [layer][expert]: currently resident in a permanent VRAM slot
   std::vector<uint8_t> eligible_; // [layer][expert]: currently in host RAM (eligible for swap or lending)
   std::vector<float> dyn_score_;     // [layer][expert]: decayed L2 routing rate (%) + startup prior
+  std::mutex dec_mu_;                // guards dec_step_, dec_counts_, and dec_rows_ across concurrent decode threads
+  uint32_t dec_step_ = 0;            // single-row decode sampling stride counter
   std::vector<uint32_t> dec_counts_; // [layer][expert]: accumulated decode-step routing hits since last retarget
   uint32_t dec_rows_ = 0;            // decode rows sampled into dec_counts_
   std::unique_ptr<l0::Mem> swap_stage_;   // lazy pinned host staging buffer for in-place VRAM <-> host swaps

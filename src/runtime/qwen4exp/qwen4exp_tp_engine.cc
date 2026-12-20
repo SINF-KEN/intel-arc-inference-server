@@ -2003,6 +2003,9 @@ void Qwen4ExpTpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
       bad = "card " + std::to_string(r) + "'s verify over several requests did not finish within " +
             std::to_string(opt_.timeout_ms) + " ms";
   for (uint32_t r = 0; r < 2 && bad.empty(); ++r) bad = crossing_error(*gr.cards[r], r, "verify over several requests");
+  if (bad.empty() && pf_decode_route_)
+    for (uint32_t r = 0; r < 2; ++r)
+      pf_decode_route_(r, gr.cards[r]->imm, gr.cards[r]->buffers, all);
   restore();
   if (!bad.empty()) {
     for (const Run& x : runs) {

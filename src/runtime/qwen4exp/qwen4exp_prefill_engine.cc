@@ -252,10 +252,9 @@ void Qwen4ExpEngine::prepare_prefill() {
     return due;
   };
   if (ps->dev->lend && ps->dev->lend->dynamic_on()) {
-    pf_decode_route_ = [this, ps, step = uint32_t{0}](l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows) mutable {
+    pf_decode_route_ = [this, ps](l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows) {
       Q4LendState* const L = ps->dev->lend.get();
-      if (!L || rows == 0 || model_.desc.dense()) return;
-      if (rows == 1 && (++step & 3u) != 0) return;   // sample every 4th single-row step (~0.004 ms amortized)
+      if (!L || model_.desc.dense() || !L->sample_decode_step(rows)) return;
       const model::Qwen4ExpDesc& d = model_.desc;
       std::vector<uint32_t> buf(size_t(rows) * kRouteWords);
       std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);

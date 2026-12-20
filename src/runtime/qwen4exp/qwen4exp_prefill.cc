@@ -2347,9 +2347,17 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   eligible_.assign(size_t(n) * E, 0);
   dyn_score_.assign(size_t(n) * E, 0.0f);
   dec_counts_.assign(size_t(n) * E, 0);
-  if (const char* dv = std::getenv("B70_Q4_DYNAMIC_LEND"); dv && *dv && std::strcmp(dv, "0") != 0) dynamic_ = true;
+  if (const char* dv = std::getenv("B70_Q4_DYNAMIC_LEND"); dv && *dv) {
+    if (std::strcmp(dv, "1") == 0) dynamic_ = true;
+    else if (std::strcmp(dv, "0") != 0)
+      throw std::invalid_argument("B70_Q4_DYNAMIC_LEND must be '0' or '1', got '" + std::string(dv) + "'");
+  }
   dynamic_lru_ = dynamic_;
-  if (const char* lv = std::getenv("B70_Q4_DYNAMIC_LRU"); lv && *lv && std::strcmp(lv, "0") == 0) dynamic_lru_ = false;
+  if (const char* lv = std::getenv("B70_Q4_DYNAMIC_LRU"); lv && *lv) {
+    if (std::strcmp(lv, "0") == 0) dynamic_lru_ = false;
+    else if (std::strcmp(lv, "1") != 0)
+      throw std::invalid_argument("B70_Q4_DYNAMIC_LRU must be '0' or '1', got '" + std::string(lv) + "'");
+  }
   // int3 experts are all resident at decode (the planner's rule): nothing to lend to, and no int3-sized slots
   if (tier.rank.empty() || card.forms.any_int3()) return;
   for (uint32_t i = 0; i < n; ++i)
@@ -2612,8 +2620,16 @@ bool Q4LendState::reclaim(bool staged, uint32_t walk) {
   set_level(level);
   return true;
 }
+bool Q4LendState::sample_decode_step(uint32_t rows) {
+  if (!dynamic_ || rows == 0) return false;
+  if (rows > 1) return true;
+  std::lock_guard<std::mutex> lk(dec_mu_);
+  return (++dec_step_ & 3u) == 0;
+}
 void Q4LendState::observe_decode(std::span<const uint32_t> counts, uint32_t rows) {
-  if (!dynamic_ || rows == 0 || counts.size() < dec_counts_.size()) return;
+  if (!dynamic_ || rows == 0) return;
+  std::lock_guard<std::mutex> lk(dec_mu_);
+  if (counts.size() < dec_counts_.size()) return;
   for (size_t j = 0; j < dec_counts_.size(); ++j) dec_counts_[j] += counts[j];
   dec_rows_ += rows;
 }
@@ -2621,13 +2637,16 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
   if (!dynamic_ || copies.empty() || filling_ || counts.size() < size_t(layers_) * E_) return false;
   const size_t total_e = size_t(layers_) * E_;
   // Fold accumulated decode-time routing statistics into L2 heat first so active generation domains stay hot.
-  if (dec_rows_ > 0) {
-    constexpr float kDecDecay = 0.70f;
-    const float dec_scale = 75.0f / float(dec_rows_);
-    for (size_t j = 0; j < total_e; ++j)
-      dyn_score_[j] = dyn_score_[j] * kDecDecay + float(dec_counts_[j]) * dec_scale;
-    std::fill(dec_counts_.begin(), dec_counts_.end(), 0u);
-    dec_rows_ = 0;
+  {
+    std::lock_guard<std::mutex> lk(dec_mu_);
+    if (dec_rows_ > 0) {
+      constexpr float kDecDecay = 0.70f;
+      const float dec_scale = 75.0f / float(dec_rows_);
+      for (size_t j = 0; j < total_e; ++j)
+        dyn_score_[j] = dyn_score_[j] * kDecDecay + float(dec_counts_[j]) * dec_scale;
+      std::fill(dec_counts_.begin(), dec_counts_.end(), 0u);
+      dec_rows_ = 0;
+    }
   }
   // Short single-turn prompts (< 128 rows) update L2 gently so rapid domain ping-pong does not evict permanent
   // experts, while the L1 scratch score below reacts immediately to the current prompt.

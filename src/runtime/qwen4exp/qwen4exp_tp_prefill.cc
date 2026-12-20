@@ -191,7 +191,7 @@ void require(bool ok, const std::string& what) {
 }
 void retarget_tp_lend_from_routes(l0::CmdList& imm, const Qwen4ExpPrefillScratch& s, Q4LendState& L,
                                   Q4PfRingState* ring, const model::Qwen4ExpDesc& d, uint32_t wrows, uint32_t nrows,
-                                  uint32_t max_swaps) {
+                                  uint32_t max_swaps, const std::function<void()>& sync_cpu) {
   if (!L.dynamic_on() || nrows == 0) return;
   const uint32_t take = std::min(nrows, std::min(wrows, 512u));
   const uint32_t r0 = nrows > take ? nrows - take : 0;
@@ -210,8 +210,9 @@ void retarget_tp_lend_from_routes(l0::CmdList& imm, const Qwen4ExpPrefillScratch
     }
   }
   const uint32_t eff_swaps = std::min(max_swaps, std::max<uint32_t>(64u, take * 3u));
-  L.retarget(counts, take, eff_swaps);
+  const bool changed = L.retarget(counts, take, eff_swaps);
   if (ring) replan_levels(L, *ring);
+  if (changed && sync_cpu) sync_cpu();
 }
 }  // namespace
 
@@ -406,11 +407,9 @@ void Qwen4ExpTpEngine::prepare_prefill() {
       }
   };
   if (ps->dev[0]->lend && ps->dev[0]->lend->dynamic_on()) {
-    pf_decode_route_ = [this, ps, step = std::array<uint32_t, 2>{0, 0}](uint32_t r, l0::CmdList& imm,
-                                                                       const Qwen4ExpBuffers& bufs, uint32_t rows) mutable {
+    pf_decode_route_ = [this, ps](uint32_t r, l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows) {
       Q4LendState* const L = ps->dev[r]->lend.get();
-      if (!L || rows == 0 || model_.desc.dense()) return;
-      if (rows == 1 && (++step[r] & 3u) != 0) return;
+      if (!L || model_.desc.dense() || !L->sample_decode_step(rows)) return;
       const model::Qwen4ExpDesc& d = model_.desc;
       std::vector<uint32_t> buf(size_t(rows) * kRouteWords);
       std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);
@@ -1120,7 +1119,10 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     auto& D = P.dev[r];
     if (D->lend) {
       retarget_tp_lend_from_routes(q().cards[r]->imm, D->s, *D->lend, D->ring.get(), q().cards[r]->desc,
-                                   D->tp[wide][last_h].rows, last_C, 384u);
+                                   D->tp[wide][last_h].rows, last_C, 384u, [&] {
+                                     for (const std::unique_ptr<Seq>& sq : seqs_)
+                                       if (sq->cpu) sq->cpu->set_rows(r, D->lend->rows());
+                                   });
       D->lend->fill();
     }
   }
@@ -1426,7 +1428,10 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     if (D->lend) {
       const bool any_last = std::any_of(runs.begin(), runs.end(), [](const PrefillRunIn& x) { return x.last; });
       retarget_tp_lend_from_routes(q().cards[r]->imm, D->s, *D->lend, D->ring.get(), q().cards[r]->desc,
-                                   D->tp[wide][n - 1].rows, C[n - 1], any_last ? 384u : 128u);
+                                   D->tp[wide][n - 1].rows, C[n - 1], any_last ? 384u : 128u, [&] {
+                                     for (const std::unique_ptr<Seq>& sq : seqs_)
+                                       if (sq->cpu) sq->cpu->set_rows(r, D->lend->rows());
+                                   });
     }
   }
   // each run's tapped rows into its session's ring: card 1's staged rows into card 0's finished pass scratch by card
