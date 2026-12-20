@@ -43,6 +43,7 @@ The page has four parts:
 | `B70_REQUIRE_GPU_LOCK` | both CLIs | unset | set on a machine whose card jobs must hold a lock: opening a card then fails unless `B70_GPU_LOCK_HELD` is also set (the lock helper sets it for the command it runs) |
 | `B70_PREFILL_LAYER_SLICE` | `b70-serve`, Qwen4 single-card and `tp` prompt passes | `0` (off) | integer `0..255` validated at engine load (empty is the same as unset; any other value is refused): when `0 < N < layers` and another request is actively decoding, drains the prefill list every `N` layers and yields to run `decode_round()` while keeping full pass width in `pack_pass()` |
 | `B70_PREFIX_SUB_BLOCK` | `b70-serve`, Qwen4 prompt passes with `--prefix-cache` | `0` (off) | sub-block snapshot stride inside the final partial prefix-cache block (e.g. `512` captures up to 4 mid-pass shadows inside one 2048-row block); empty is the same as unset, must be `0` or a positive multiple of `64` (any other value is refused); takes effect where it strictly divides the model's prefix block size |
+| `B70_CHECK_SPILL` | every `l0::Kernel` creation | unset | `warn` logs any kernel whose `zeKernelGetProperties().spillMemSize` is non-zero; `error` destroys the handle and throws; property-query errors propagate; empty is the same as unset, any other value is refused |
 
 ## Switches for experiments: single models
 
