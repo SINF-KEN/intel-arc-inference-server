@@ -10,7 +10,8 @@ top-level field; enable_thinking and preserve_thinking are the kwargs' (absent: 
 encoder's ids are written with each case, or "error" where it raises (a conflict, an unknown effort): the server
 answers those with a 400. Cases: every effort and none, with and without tools; enable_thinking alone; protocol
 tokens inside content, reasoning, tool results and call arguments (plain text: never the control ids); a history
-with reasoning, tool calls and reordered tool results, with preserve_thinking true and false; the golden text prompts
+with reasoning, tool calls and reordered tool results, with preserve_thinking true and false; image parts in a user
+turn, alone, in a past assistant turn and in a tool result (one pad each); the golden text prompts
 (tests/golden/prompts/{prose,code,cjk}.txt as one user turn), q4exp_agentic.json and every tests/golden/toolcall
 case (these by count and sha256 of the ids, read from their own files by the test).
 
@@ -162,6 +163,28 @@ for preserve in [True, False, None]:
 add("history_unicode_whitespace", {"messages": [
     USER, {"role": "assistant", "reasoning_content": "　why ", "content": " answer\n "},
     {"role": "user", "content": "again"}]})
+# images: one pad each between its markers, in any role's content; a past assistant turn's outer whitespace is
+# stripped up to its first image. The URLs are never decoded by the encoder (the server's /tokenize expands the pads,
+# so the test compares these through the pieces).
+PNG = "data:image/png;base64,iVBORw0KGgo="
+add("image_user", {"messages": [SYSTEM, {"role": "user", "content": [
+    {"type": "text", "text": "What is in this picture?"}, {"type": "image_url", "image_url": {"url": PNG}},
+    {"type": "text", "text": " Answer briefly."}]}]})
+add("image_only", {"messages": [{"role": "user", "content": [{"type": "image", "image": PNG}]}]})
+add("image_two_turns", {"messages": [
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": PNG}}, {"type": "text", "text": "Describe it."}]},
+    {"role": "assistant", "reasoning_content": "A cat.", "content": [
+        {"type": "text", "text": "  Look:  "}, {"type": "image_url", "image_url": {"url": PNG}},
+        {"type": "text", "text": "  a cat.  "}]},
+    {"role": "user", "content": [{"type": "text", "text": "And this one?"},
+                                 {"type": "image_url", "image_url": {"url": PNG}}]}]})
+add("image_in_tool_result", {"messages": [
+    USER,
+    {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"shot\"}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "screenshot:"},
+                                                       {"type": "image_url", "image_url": {"url": PNG}}]}],
+    "tools": TOOLS})
 
 for name in ["prose", "code", "cjk"]:
     text = open(os.path.join(repo, "tests", "golden", "prompts", name + ".txt"), encoding="utf-8").read()

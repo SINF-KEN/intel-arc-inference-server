@@ -50,6 +50,11 @@ struct QuantConfig {
   // auto-round `extra_config`: one object per module, `bits: 16` meaning "left
   // in fp", `bits: 4` meaning "quantised, and here are its parameters".
   size_t extra_excluded = 0, extra_quantised = 0;
+  // Set by loader::check_qwen4exp_checkpoint_config only (parse never accepts bits 3): the routed experts' int3 g64
+  // rule (`<prefix>layers.*.mlp.experts.*` {bits 3, group_size 64, sym true}) and its expert_rotation's Hadamard
+  // block (128), both 0 when the export has none.
+  size_t extra_int3 = 0;
+  uint32_t expert_rot_block = 0;
   // Takes the whole config.json value and reads its quantization_config.
   // Throws unless bits==4, group_size is 64 or 128, sym, and desc_act is false
   // or absent; throws on any "+:" dynamic rule that is not an exact restatement

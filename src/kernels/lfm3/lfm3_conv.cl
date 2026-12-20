@@ -4,18 +4,19 @@
 //   lfm3_short_conv(partials, taps, y, C)   grid (HIDDEN / 256, C), WG 256; work-item = (row t, channel c)
 //     partials  fp32 [C][LD]       in_proj's sums, columns B | C | x (HIDDEN each, in that order); PART_BF16: the
 //                                  W8A8 GEMM's bf16 store of them (rne(partials), the words read below)
-//     taps      fp32 [7][HIDDEN]   the depthwise weights (bf16 values), tap-major (the checkpoint's [HIDDEN][7]
-//                                  transposed: one tap's channels contiguous), tap 0 the oldest
+//     taps      fp32 [TAPS][HIDDEN]  the depthwise weights (bf16 values), tap-major (the checkpoint's
+//                                  [HIDDEN][TAPS] transposed: one tap's channels contiguous), tap 0 the oldest
 //     y         bf16 [C][HIDDEN]   out_proj's A operand
 //
 //   b, c, x = rne(partials)                             the linear's bf16 output
 //   bx[t']  = rne(b[t'] x[t'])                         B * x, bf16
-//   acc     = Σ_{k = 0..6, t + k - 6 >= 0} bx[t + k - 6] · taps[c][k]   fp32, k ascending: each product rounded
-//             to fp32, then added (no fused multiply-add) - the GPU kernel LFM3 serves with (transformers'
+//   acc     = Σ_{k < TAPS, t + k - L >= 0} bx[t + k - L] · taps[c][k]   L = TAPS - 1; fp32, k ascending: each product
+//             rounded to fp32, then added (no fused multiply-add) - the GPU kernel LFM3 serves with (transformers'
 //             integrations/lfm3.py `_prefill`, Triton with fp fusion off), one bf16 rounding of acc
 //   y[t][c] = rne(c[t] · rne(acc))                     C * conv, bf16
 //
 // One pass is one sequence (rows 0 .. C - 1 from position 0): a row's window never reaches past row 0.
+// TAPS is the kernel's length: 7 in LFM3's text model (the default), 3 in d1-Omni-2B's audio encoder (HIDDEN 768).
 //
 //   CONV_QUANT (W8A8, with PART_BF16):
 //   lfm3_short_conv_quant(partials, taps, sgn, xq, xs)   grid (1, C), HIDDEN / 1024 x HAD_SG sub-groups a row
@@ -29,7 +30,9 @@
 #ifndef LD
 #define LD (3 * HIDDEN)
 #endif
+#ifndef TAPS
 #define TAPS 7
+#endif
 #define WG_CONV 256
 #if HIDDEN % WG_CONV
 #error "lfm3_conv: HIDDEN is whole work-groups"
@@ -62,7 +65,7 @@ __kernel void lfm3_short_conv(__global const PART_T* restrict partials, __global
   if (t >= C) return;
   float acc = 0.0f;
   for (uint k = 0; k < TAPS; ++k) {
-    if (t + k < TAPS - 1) continue;   // position t + k - 6 before row 0
+    if (t + k < TAPS - 1) continue;   // position t + k - (TAPS - 1) before row 0
     const size_t row = (size_t)(t + k - (TAPS - 1)) * LD;
     const float bx = rf(PART(row + c) * PART(row + 2 * HIDDEN + c));
     const float p = bx * taps[(size_t)k * HIDDEN + c];

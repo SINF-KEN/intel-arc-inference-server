@@ -12,6 +12,9 @@ using json = nlohmann::json;
 using ojson = nlohmann::ordered_json;
 
 const char* const kEfforts[] = {"xhigh", "high", "low", "off"};
+// An assistant message's reasoning ids (qwen4_prompt's reasoning_ids), carried on the message through the reorder; a
+// key of that name the request itself sent is removed first.
+const char* const kReasoningIds = "b70.reasoning_ids";
 
 // Python's json.dumps(v, ensure_ascii=False): ", " and ": " between items, non-ASCII kept, keys in their order.
 std::string py_dumps(const ojson& v) {
@@ -71,6 +74,7 @@ std::string rstrip(const std::string& s) {
 
 struct Pieces {
   std::vector<PromptPiece> out;
+  std::vector<std::string> images;   // the image parts' URLs, in the order of their pads
   void sp(const std::string& text) {
     if (!text.empty()) out.push_back({text, true});
   }
@@ -79,14 +83,21 @@ struct Pieces {
   }
 };
 
-// _render_content: text parts as data (the request path refused every media part before this).
+// _render_content: text parts as data, an image part as its markers around one pad (the request path brought every
+// image part to the image_url form and refused video and audio before this).
 void content(Pieces& p, const ojson& c) {
   if (c.is_null()) return;
   if (c.is_string()) return p.dt(c.get<std::string>());
   if (c.is_array()) {
     for (const ojson& part : c) {
-      if (part.is_string()) p.dt(part.get<std::string>());
-      else p.dt(part.value("text", std::string()));
+      if (part.is_string()) {
+        p.dt(part.get<std::string>());
+      } else if (part.contains("type") && part.at("type") == "image_url") {
+        p.sp("<|vision_start|><|image_pad|><|vision_end|>");
+        p.images.push_back(part.at("image_url").at("url").get<std::string>());
+      } else {
+        p.dt(part.value("text", std::string()));
+      }
     }
     return;
   }
@@ -216,16 +227,21 @@ void assistant(Pieces& p, const ojson& m) {
   p.sp("<|im_start|>assistant\n");
   Pieces block;
   content(block, m.value("content", ojson()));
-  // the content's outer whitespace (Python's str.strip), so a past turn re-encodes to the same ids
+  // the content's outer whitespace (Python's str.strip), so a past turn re-encodes to the same ids - each end up to
+  // the first image's markers
   for (PromptPiece& piece : block.out)
-    if (!(piece.text = lstrip(piece.text)).empty()) break;
+    if (piece.special || !(piece.text = lstrip(piece.text)).empty()) break;
   for (auto it = block.out.rbegin(); it != block.out.rend(); ++it)
-    if (!(it->text = rstrip(it->text)).empty()) break;
+    if (it->special || !(it->text = rstrip(it->text)).empty()) break;
   const ojson reasoning = m.contains("reasoning_content") ? m.at("reasoning_content") : m.value("reasoning", ojson());
   p.sp("<think>");
-  p.dt(rstrip(lstrip(reasoning_text(reasoning))));
+  if (const auto ids = m.find(kReasoningIds); ids != m.end())
+    p.out.push_back({rstrip(lstrip(reasoning_text(reasoning))), false, ids->get<std::vector<uint32_t>>()});
+  else
+    p.dt(rstrip(lstrip(reasoning_text(reasoning))));
   p.sp("</think>");
-  for (PromptPiece& piece : block.out) p.dt(piece.text);
+  for (PromptPiece& piece : block.out) piece.special ? p.sp(piece.text) : p.dt(piece.text);
+  p.images.insert(p.images.end(), block.images.begin(), block.images.end());
   if (m.contains("tool_calls") && m.at("tool_calls").is_array())
     for (const ojson& tc : m.at("tool_calls")) tool_call(p, tc);
   p.sp("<|im_end|>");
@@ -270,13 +286,16 @@ Qwen4Controls qwen4_controls(const json& kwargs, const json& reasoning_effort) {
   return c;
 }
 
-std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools, const Qwen4Controls& controls) {
+std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools, const Qwen4Controls& controls,
+                                      std::vector<std::string>* images,
+                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids) {
   ojson msgs = ojson::array();
   for (ojson m : messages) {
     if (m.value("role", std::string()) == "developer") m["role"] = "system";
     const std::string role = m.value("role", std::string());
     if (role != "system" && role != "user" && role != "assistant" && role != "tool")
       throw std::invalid_argument("unsupported message role '" + role + "': system, developer, user, assistant or tool");
+    if (m.is_object()) m.erase(kReasoningIds);
     msgs.push_back(std::move(m));
   }
   // preserve_thinking false: the reasoning of the assistant turns before the last user turn is dropped
@@ -287,6 +306,10 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
   // the drop is decided on the request's order, before the tool results are reordered (as the release's encoder)
   for (size_t i = 0; i + 1 < last_user; ++i)
     if (msgs[i].at("role") == "assistant") msgs[i]["reasoning_content"] = ojson::array();
+  if (reasoning_ids)
+    for (const auto& [i, ids] : *reasoning_ids)
+      if (i < msgs.size() && msgs[i].at("role") == "assistant" && i + 1 >= last_user && !ids.empty())
+        msgs[i][kReasoningIds] = ids;
   msgs = reorder_tool_results(msgs);
   const ojson tools_norm = normalize_tools(tools);
 
@@ -316,6 +339,7 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
   p.sp("<|im_start|>assistant\n");
   p.sp("<think>");
   if (controls.effort == "off") p.sp("</think>");
+  if (images) *images = std::move(p.images);
   return p.out;
 }
 

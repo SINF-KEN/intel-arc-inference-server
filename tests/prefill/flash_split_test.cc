@@ -15,12 +15,27 @@
 //                               rotating order after a warm-up, 7 rounds, medians. A span of 0 is
 //                               today's path; int8 arms: today's widen + raw, widen + raw split,
 //                               in-place split.
+//   flash_split_test --fold     the span-fold builds (prefill/pf_flash_fold.h, `_FOLD`), BITWISE: rows at
+//                               positions 1004 .. 131072 computed inside a 2048-row chunk by the walk a
+//                               whole chunk binds (the pair on 24 / 4 unpaged, else the r8 form; the
+//                               int8-score pair) and as a 16 / 40 / 64 / 71 / 128-row chunk by every split
+//                               form with pf_flash_merge - the same pf_o words, at spans of 512 and 1024
+//                               keys. The short chunks start on and off the long chunk's 8-row blocks, end
+//                               at its end, and cross a span boundary. Three caches: bf16; int8 with bf16
+//                               scores (in place and widened); int8 with int8 scores (in place and
+//                               widened). Qwen3.8's 24 / 4 heads and a tensor-parallel card's 12 / 2, the
+//                               cache contiguous and in pages behind a reversed table - the paged whole
+//                               chunk also BITWISE the contiguous one (on 24 / 4: the r8 walk against the
+//                               pair). Each whole chunk also stays within 1 % of today's kernel's largest
+//                               output (the fold re-associates the softmax; a wrong fold does not).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -339,10 +354,306 @@ int time_arms(Dev2& d, const std::vector<uint32_t>& poss, const std::vector<uint
   return 0;
 }
 
+// ---- --fold ---------------------------------------------------------------------------------------------------
+struct Heads {
+  uint32_t q, kv;
+};
+constexpr uint32_t kPage = kernels::kKvPage, kBig = 2048;   // the long chunk: one launch of the engine's
+
+bool have(const std::string& variant) { return std::ifstream(kernels::path(variant)).good(); }
+
+// One binary by its variant name: its flash (or merge) kernel and, a widening one, its kv8_widen.
+struct Bin {
+  l0::Module m;
+  l0::Kernel k;
+  std::unique_ptr<l0::Kernel> widen;
+  Bin(l0::Context& ctx, const std::string& v)
+      : m(ctx, kernels::path(v)),
+        k(m, v.rfind("pf_flash_merge", 0) == 0 ? "pf_flash_merge"
+             : v.find("kv8") != std::string::npos ? "pf_flash_attn_kv8" : "pf_flash_attn") {
+    k.group_size(v.rfind("pf_flash_merge", 0) == 0 ? 256 : v.find("_pair") != std::string::npos ? 64 : 96);
+    if (v.find("_raw") != std::string::npos) {
+      widen = std::make_unique<l0::Kernel>(m, "kv8_widen");
+      widen->group_size(256);
+    }
+  }
+};
+
+// The sequence on the host: `depth` positions of K / V (bf16, and int8 + fp16 scales) and the long chunk's q
+// (bf16, and int8 + fp32 scales).
+struct Host {
+  uint32_t depth = 0;
+  std::vector<uint16_t> q, kb, vb, ks, vs;
+  std::vector<int8_t> q8, k8, v8;
+  std::vector<float> qs;
+};
+
+Host make_fold(Heads hd, uint32_t pos) {
+  Host c;
+  c.depth = pos + kBig;
+  Lcg r(pos * 131u + hd.q);
+  c.q.resize(size_t(kBig) * hd.q * kHD);
+  c.q8.resize(c.q.size());
+  for (size_t i = 0; i < c.q.size(); ++i) {
+    c.q[i] = common::f32_to_bf16(r.uni() * 3.4f);
+    c.q8[i] = int8_t(int(r.next() % 255u) - 127);
+  }
+  c.qs.resize(size_t(kBig) * hd.q);
+  for (auto& e : c.qs) e = float(1 + r.next() % 100u) / 2048.0f;
+  const size_t n = size_t(c.depth) * hd.kv * kHD;
+  c.kb.resize(n);
+  c.vb.resize(n);
+  c.k8.resize(n);
+  c.v8.resize(n);
+  for (size_t i = 0; i < n; ++i) {
+    c.kb[i] = common::f32_to_bf16(r.uni() * 1.7f);
+    c.vb[i] = common::f32_to_bf16(r.uni() * 1.7f);
+    c.k8[i] = int8_t(int(r.next() % 255u) - 127);
+    c.v8[i] = int8_t(int(r.next() % 255u) - 127);
+  }
+  c.ks.resize(size_t(c.depth) * hd.kv);
+  c.vs.resize(c.ks.size());
+  for (size_t i = 0; i < c.ks.size(); ++i) {
+    c.ks[i] = common::kv8::f32_to_f16_rne(float(1 + r.next() % 100u) / 4096.0f);
+    c.vs[i] = common::kv8::f32_to_f16_rne(float(1 + r.next() % 100u) / 4096.0f);
+  }
+  return c;
+}
+
+// `v` ([depth][row]) as the cache holds it: contiguous (no table), or position p at row table[p / page] x page +
+// p % page.
+template <class T>
+std::vector<T> cache_rows(const std::vector<T>& v, size_t row, uint32_t depth, const std::vector<uint32_t>& table) {
+  if (table.empty()) return v;
+  std::vector<T> out(table.size() * kPage * row, T(0));
+  for (uint32_t p = 0; p < depth; ++p)
+    std::memcpy(&out[(size_t(table[p / kPage]) * kPage + p % kPage) * row], &v[size_t(p) * row], row * sizeof(T));
+  return out;
+}
+
+enum Kind { kB, kI8, kI8S };   // bf16 cache; int8 cache with bf16 scores; int8 cache with int8 scores
+const char* kind_name(Kind k) { return k == kB ? "bf16" : k == kI8 ? "int8" : "int8 scores"; }
+
+// The device side of one sequence, contiguous or paged, and the launches over it.
+struct Seq {
+  pf_harness::Dev& d;
+  Heads hd;
+  uint32_t pos, depth;
+  std::vector<uint32_t> table;   // empty: contiguous
+  l0::Mem q, q8, qs, kb, vb, k8, v8, ks, vs, pages, raw, part, o;
+  std::map<std::string, std::unique_ptr<Bin>> bins;
+  Seq(pf_harness::Dev& d_, const Host& c, Heads hd_, uint32_t pos_, bool paged, size_t part_floats)
+      : d(d_), hd(hd_), pos(pos_), depth(c.depth),
+        table(reversed(paged ? (c.depth + kPage - 1) / kPage : 0)),
+        q(pf_harness::upload(d.ctx, d.imm, c.q)), q8(pf_harness::upload(d.ctx, d.imm, c.q8)),
+        qs(pf_harness::upload(d.ctx, d.imm, c.qs)),
+        kb(up(c.kb, size_t(hd.kv) * kHD)), vb(up(c.vb, size_t(hd.kv) * kHD)),
+        k8(up(c.k8, size_t(hd.kv) * kHD)), v8(up(c.v8, size_t(hd.kv) * kHD)),
+        ks(up(c.ks, hd.kv)), vs(up(c.vs, hd.kv)),
+        pages(d.ctx, l0::MemKind::Device, std::max<size_t>(table.size(), 1) * sizeof(uint32_t)),
+        raw(d.ctx, l0::MemKind::Device, c.kb.size() * 2 * sizeof(uint16_t)),
+        part(d.ctx, l0::MemKind::Device, part_floats * sizeof(float)),
+        o(d.ctx, l0::MemKind::Device, size_t(hd.q) * kBig * kHD * sizeof(float)) {
+    if (paged) d.imm.copy(pages.ptr(), table.data(), table.size() * sizeof(uint32_t));
+  }
+  // page n - 1 - p holds the sequence's page p
+  static std::vector<uint32_t> reversed(uint32_t n) {
+    std::vector<uint32_t> t(n);
+    for (uint32_t p = 0; p < n; ++p) t[p] = n - 1 - p;
+    return t;
+  }
+  template <class T>
+  l0::Mem up(const std::vector<T>& v, size_t row) {
+    return pf_harness::upload(d.ctx, d.imm, cache_rows(v, row, depth, table));
+  }
+  Bin& bin(const std::string& v) {
+    auto& b = bins[v];
+    if (!b) b = std::make_unique<Bin>(d.ctx, v);
+    return *b;
+  }
+  uint16_t* kraw() { return raw.as<uint16_t>(); }
+  uint16_t* vraw() { return raw.as<uint16_t>() + size_t(depth) * hd.kv * kHD; }
+
+  // One attention over rows [off, off + C) of the long chunk as a chunk at pos + off, by `variant` (its name says
+  // the form): into pf_o's [q-heads][pad256(C)][256]. `span` 0: a binary without the fold (a whole chunk only).
+  std::vector<float> run(const std::string& variant, Kind kind, uint32_t off, uint32_t C, uint32_t span) {
+    const bool split = variant.find("_split") != std::string::npos, pair = variant.find("_pair") != std::string::npos;
+    const bool widened = variant.find("_raw") != std::string::npos, paged = !table.empty();
+    const uint32_t p0 = pos + off, rows = pad256(C), c8 = c8_of(C);
+    const uint32_t n = split ? (p0 + C - 1) / span + 1 : 1;
+    CHECK(!split || size_t(n) * hd.q * c8 * (kHD + 2) * sizeof(float) <= part.size());
+    float* const ml = part.as<float>() + size_t(n) * hd.q * c8 * kHD;
+    Bin& b = bin(variant);
+    d.imm.fill(o.ptr(), 0x7FC00000u, o.size());   // NaN: a row not written differs
+    auto list = l0::CmdList::regular(d.ctx);
+    if (widened) {
+      const uint32_t count = (p0 + C) * hd.kv * kHD;
+      b.widen->arg_ptr(0, k8.ptr());
+      b.widen->arg_ptr(1, v8.ptr());
+      b.widen->arg_ptr(2, kraw());
+      b.widen->arg_ptr(3, vraw());
+      b.widen->arg(4, count);
+      if (paged) b.widen->arg_ptr(5, pages.ptr());
+      list.launch(*b.widen, (count + 4095u) / 4096u, 1, 1);
+    }
+    uint32_t a = 0;
+    if (kind == kI8S) {
+      b.k.arg_ptr(a++, q8.as<int8_t>() + size_t(off) * hd.q * kHD);
+      b.k.arg_ptr(a++, qs.as<float>() + size_t(off) * hd.q);
+    } else {
+      b.k.arg_ptr(a++, q.as<uint16_t>() + size_t(off) * hd.q * kHD);
+    }
+    if (kind == kB) {
+      b.k.arg_ptr(a++, kb.ptr());
+      b.k.arg_ptr(a++, vb.ptr());
+    } else {
+      b.k.arg_ptr(a++, widened ? static_cast<void*>(kraw()) : k8.ptr());
+      b.k.arg_ptr(a++, ks.ptr());
+      b.k.arg_ptr(a++, widened ? static_cast<void*>(vraw()) : v8.ptr());
+      b.k.arg_ptr(a++, vs.ptr());
+    }
+    b.k.arg_ptr(a++, split ? part.ptr() : o.ptr());
+    b.k.arg(a++, p0);
+    b.k.arg(a++, C);
+    b.k.arg(a++, rows);
+    if (split) b.k.arg_ptr(a++, ml);
+    if (span) b.k.arg(a++, span);
+    if (paged) b.k.arg_ptr(a++, pages.ptr());
+    if (pair) list.launch(b.k, (C + 15u) / 16u, hd.kv, hd.q / hd.kv / kernels::kPfFlashPairHeads);
+    else list.launch(b.k, (C + 7u) / 8u, hd.kv, n);
+    if (split) {
+      Bin& mg = bin(kernels::span_fold(kernels::pf_flash_merge_variant(hd.q, hd.kv)));
+      mg.k.arg_ptr(0, part.ptr());
+      mg.k.arg_ptr(1, ml);
+      mg.k.arg_ptr(2, o.ptr());
+      mg.k.arg(3, C);
+      mg.k.arg(4, rows);
+      mg.k.arg(5, n);
+      mg.k.arg(6, p0);
+      mg.k.arg(7, span);
+      list.launch(mg.k, C, hd.q, 1);
+    }
+    list.close();
+    d.q.execute(list, &d.fence);
+    d.fence.wait();
+    std::vector<float> out(size_t(hd.q) * rows * kHD);
+    d.imm.copy(out.data(), o.ptr(), out.size() * sizeof(float));
+    return out;
+  }
+};
+
+// The walk a whole chunk binds, and the split forms of a short one.
+std::string whole_variant(Heads hd, Kind k, bool paged) {
+  const bool pair = hd.q == 24 && !paged;   // the tp card and a paged KV keep the r8 form
+  std::string v = k == kB    ? (pair ? kernels::pf_flash_attn_pair_variant(hd.q, hd.kv)
+                                     : kernels::pf_flash_attn_variant(hd.q, hd.kv))
+                  : k == kI8 ? (pair ? kernels::pf_flash_attn_kv8_raw_pair_variant(hd.q, hd.kv)
+                                     : kernels::pf_flash_attn_kv8_raw_variant(hd.q, hd.kv))
+                             : kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(hd.q, hd.kv);
+  return paged ? kernels::kv_paged(v) : v;
+}
+std::vector<std::string> split_variants(Heads hd, Kind k, bool paged) {
+  std::vector<std::string> v;
+  if (k == kB) v = {kernels::pf_flash_attn_split_variant(hd.q, hd.kv)};
+  else if (k == kI8)
+    v = {kernels::pf_flash_attn_kv8_split_variant(hd.q, hd.kv), kernels::pf_flash_attn_kv8_raw_split_variant(hd.q, hd.kv)};
+  else
+    v = {kernels::pf_flash_attn_kv8_split_i8s_variant(hd.q, hd.kv),
+         kernels::pf_flash_attn_kv8_raw_split_i8s_variant(hd.q, hd.kv)};
+  for (auto& e : v) e = kernels::span_fold(paged ? kernels::kv_paged(e) : e);
+  return v;
+}
+
+int check_fold(pf_harness::Dev& d) {
+  struct Short { uint32_t off, C; };
+  struct Case { uint32_t pos; std::vector<Short> shorts; };
+  // the long chunk's rows are positions pos .. pos + 2047; a short chunk is its rows off .. off + C - 1.
+  const std::vector<Case> cases = {
+      {0, {{1024, 16}, {1024, 71}, {960, 128}, {1920, 128}}},        // the shallowest split; across key 1024; the end
+      {1004, {{0, 40}, {20, 71}, {1044, 16}}},                       // key 1024 inside the long chunk's 8-row block
+      {30720, {{448, 71}, {1024, 16}, {1920, 128}}},                 // across key 31232 (a 512 boundary only)
+      {129024, {{64, 40}, {960, 128}, {1024, 16}, {1984, 64}}}};     // across key 130048; up to 131072
+  const uint32_t spans[] = {512, 1024};
+  bool ok = true, ran = false;
+  for (Heads hd : {Heads{24, 4}, Heads{12, 2}})
+    for (const Case& cs : cases) {
+      const Host c = make_fold(hd, cs.pos);
+      size_t part_floats = 0;   // the largest partials area of the case
+      for (const Short& sh : cs.shorts)
+        part_floats = std::max(part_floats, size_t((cs.pos + sh.off + sh.C - 1) / spans[0] + 1) * hd.q * c8_of(sh.C) *
+                                                (kHD + 2));
+      std::map<std::string, std::vector<float>> contiguous;   // the unpaged whole chunks, by kind and span
+      for (bool paged : {false, true}) {
+        if (!have(kernels::span_fold(whole_variant(hd, kB, paged))) ||
+            !have(kernels::span_fold(kernels::pf_flash_merge_variant(hd.q, hd.kv)))) {
+          std::printf("fold %u / %u heads%s: not built, skipped\n", hd.q, hd.kv, paged ? " paged" : "");
+          continue;
+        }
+        ran = true;
+        Seq s(d, c, hd, cs.pos, paged, part_floats);
+        for (Kind k : {kB, kI8, kI8S}) {
+          const std::string wv = whole_variant(hd, k, paged);
+          const auto today = s.run(wv, k, 0, kBig, 0);
+          double mag = 0;
+          for (float x : today) mag = std::max(mag, double(std::fabs(x)));
+          for (uint32_t span : spans) {
+            const auto whole = s.run(kernels::span_fold(wv), k, 0, kBig, span);
+            size_t nonfinite = 0;
+            double drift = 0;
+            for (size_t i = 0; i < whole.size(); ++i) {
+              nonfinite += !std::isfinite(whole[i]);
+              drift = std::max(drift, double(std::fabs(whole[i] - today[i])));
+            }
+            const std::string key = std::string(kind_name(k)) + " " + std::to_string(span);
+            size_t pdiff = 0;
+            if (!paged) contiguous[key] = whole;
+            else if (contiguous.count(key))
+              for (size_t i = 0; i < whole.size(); ++i) pdiff += std::memcmp(&whole[i], &contiguous[key][i], 4) != 0;
+            const bool wpass = nonfinite == 0 && drift <= 0.01 * mag && pdiff == 0;
+            std::printf("fold %2u / %u%s pos %6u %-11s span %4u whole %-44s: fold - today max %.3g of %.3g, %zu not"
+                        " finite%s -- %s\n",
+                        hd.q, hd.kv, paged ? " paged" : "      ", cs.pos, kind_name(k), span,
+                        kernels::span_fold(wv).c_str(), drift, mag, nonfinite,
+                        paged ? (", " + std::to_string(pdiff) + " words differ from the contiguous whole").c_str() : "",
+                        wpass ? "ok" : "FAIL");
+            ok = ok && wpass;
+            for (const Short& sh : cs.shorts)
+              for (const std::string& sv : split_variants(hd, k, paged)) {
+                const auto got = s.run(sv, k, sh.off, sh.C, span);
+                const uint32_t rows = pad256(sh.C);
+                size_t diff = 0;
+                for (uint32_t h = 0; h < hd.q; ++h)
+                  for (uint32_t r = 0; r < sh.C; ++r)
+                    for (uint32_t x = 0; x < kHD; ++x)
+                      diff += std::memcmp(&got[(size_t(h) * rows + r) * kHD + x],
+                                          &whole[(size_t(h) * kBig + sh.off + r) * kHD + x], 4) != 0;
+                std::printf("fold %2u / %u%s pos %6u %-11s span %4u rows %4u + %3u %-46s: %zu of %u words differ"
+                            " from the whole chunk's -- %s\n",
+                            hd.q, hd.kv, paged ? " paged" : "      ", cs.pos, kind_name(k), span, sh.off, sh.C,
+                            sv.c_str(), diff, hd.q * sh.C * kHD, diff ? "FAIL" : "ok");
+                ok = ok && diff == 0;
+              }
+            std::fflush(stdout);
+          }
+        }
+      }
+    }
+  if (!ran) {
+    std::puts("flash_split_test --fold: no span-fold binary built, skipped");
+    return 77;
+  }
+  std::puts(ok ? "flash_split_test --fold: PASS" : "flash_split_test --fold: FAIL");
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   int a = 1;
+  if (a < argc && std::string(argv[a]) == "--fold") {
+    pf_harness::Dev d;
+    return check_fold(d);
+  }
   const bool timing = a < argc && std::string(argv[a]) == "--time";
   std::vector<uint32_t> poss, rowsv = {1, 16, 64, 128, 256, 512}, spans = {0, 512, 1024, 2048, 4096, 8192, 16384};
   if (timing) {

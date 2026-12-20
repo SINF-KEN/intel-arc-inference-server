@@ -21,8 +21,8 @@ class SessionLookup {
    public:
     explicit Request(SessionLookup* owner);
     ~Request();
-    Request(const Request&) = delete;
-    Request& operator=(const Request&) = delete;
+    Request(const Request&) = delete("counts itself in its SessionLookup until it ends; pass it by reference");
+    Request& operator=(const Request&) = delete("counts itself in its SessionLookup until it ends; pass it by reference");
     const std::shared_ptr<SessionStore>& store() const { return store_; }
 
    private:

@@ -43,12 +43,20 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_int4_slab_variant(6144, 2560, true), std::string("pf_int4_slab_K6144_N2560"));   // a tail: no _BS form
   CHECK_EQ(kq::pf_qsa_variant(kq::kPfCWide), std::string("q4_qsa_M4096_T512_W256_PF_I4H"));
   CHECK_EQ(kq::pf_qsa_variant(), std::string("q4_qsa_M2048_T512_W256_PF_I4H"));
+  // loaded with the vision tower (kFlashNextMr): the target's M-RoPE twin, the head's plain
+  CHECK_EQ(kq::pf_qsa_variant(kq::kPfC, false, kq::kFlashNextMr), std::string("q4_qsa_M2048_T512_W256_MR_PF_I4H"));
+  CHECK_EQ(kq::pf_qsa_variant(kq::kPfC, false, kq::kFlashNextMr, true), std::string("q4_qsa_M2048_T512_W256_PF_I4H"));
   CHECK_EQ(kq::pf_qsa_variant(kq::kPfC, true), std::string("q4_qsa_M2048_T512_W256_PF"));
   CHECK_EQ(kq::pf_ple_gather_variant(true), std::string("q4_ple_gather_M2048_BF16_PF"));
   CHECK_EQ(kq::pf_hc_up_mix_variant(), std::string("q4_hc_up_mix_M2048_I_D512_R4C64_Q8"));
   CHECK_EQ(kq::pf_hc_up_mix_variant(kq::kPfC, false), std::string("q4_hc_up_mix_M2048_I_D512_R4C64"));
   CHECK_EQ(kq::pf_hc_up_gemm_variant(), std::string("q4_hc_up_gemm_M2048_D512"));
   CHECK_EQ(kq::pf_hc_slab_variant(), std::string("q4_hc_slab_i8_N336"));
+  // q4d's down||inject pitch: its 656 rows past 512 (the runtime's down_f32 at pf_ld(hc_down_rows()))
+  CHECK_EQ(kq::pf_hc_up_mix_variant(kq::kPfC, true, kq::kQwen4Dense),
+           std::string("q4_hc_up_mix_M2048_I_D768_R4C64_Q8_D5120L640"));
+  CHECK_EQ(kq::pf_hc_up_gemm_variant(kq::kPfC, kq::kQwen4Moe), std::string("q4_hc_up_gemm_M2048_D512_D2048L256"));
+  CHECK_EQ(kq::pf_hc_slab_variant(kq::kQwen4Dense), std::string("q4_hc_slab_i8_N656_D5120L640"));
   CHECK_EQ(kq::pf_hc_combine_norm_variant(kq::HcSrc::Slices, true), std::string("q4_hc_combine_norm_M2048_S1"));
   CHECK_EQ(kq::pf_embed_variant(), std::string("pf_embed_gather_D2560"));
   CHECK_EQ(kq::pf_ab_variant(), std::string("pf_ab_proj_D2560"));
@@ -58,6 +66,8 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_gated_head_q4_variant(), std::string("pf_gated_head_SIG_OB"));
   CHECK_EQ(kq::pf_flash_q4_variant(), std::string("pf_flash_attn_Q24KV2"));
   CHECK_EQ(kq::pf_attn_prep_q4_variant(), std::string("pf_attn_prep_q16_Q24KV2"));
+  CHECK_EQ(kq::pf_attn_prep_q4_variant(kq::kFlashNextMr), std::string("pf_attn_prep_q16_Q24KV2_MR"));
+  CHECK_EQ(kq::pf_attn_prep_q4_variant(kq::kFlashNextMr, true), std::string("pf_attn_prep_q16_Q24KV2"));   // the head's
   CHECK_EQ(kq::pf_gate_q4_variant(), std::string("pf_attn_Q24KV2"));
   std::set<std::string> bound;
   for (bool ple_bf16 : {false, true})

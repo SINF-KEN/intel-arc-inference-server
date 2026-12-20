@@ -13,7 +13,9 @@
 //   3. the golden text prompts and every tests/golden/toolcall case (and q4exp_agentic.json) by count and sha256;
 //   4. encode_pieces with the serial memo over the cases in order equals the encode without it;
 //   5. the output parser: a prompt ending in "<think>" opens with reasoning, "<think></think>" (effort off) does not;
-//      a Qwen XML call comes back as a call.
+//      a Qwen XML call comes back as a call;
+//   6. image parts (a user turn, alone, a past assistant turn, a tool result): /tokenize gives the encoder's ids with
+//      each image's one pad expanded to the image's tokens (a fake vision side's: 6 an image).
 //
 // usage: qwen4_chat_test <source dir> <tokenizer.json>   (exit 77 without the tokenizer)
 #include <cstdint>
@@ -61,6 +63,31 @@ struct RealTok : server::TokIface {
   server::PieceMemo memo;
 };
 
+// every image a 4 x 6 patch grid: 6 tokens after the 2 x 2 merge
+struct FakeVision : server::VisionIface {
+  static constexpr uint32_t kTokens = 6;
+  uint32_t pad_id() const override { return 248056; }
+  uint32_t merge() const override { return 2; }
+
+ protected:
+  static void check(const std::string& url) {
+    if (url != "data:image/png;base64,iVBORw0KGgo=") throw std::invalid_argument("not the cases' image: " + url);
+  }
+  Header header(const std::string& url) override {
+    check(url);
+    return {kTokens, 24};
+  }
+  Decoded decode(const std::string& url) override {
+    check(url);
+    Decoded d;
+    d.image.grid_t = 1;
+    d.image.grid_h = 4;
+    d.image.grid_w = 6;
+    return d;
+  }
+  std::vector<uint16_t> run(const Decoded&) override { return std::vector<uint16_t>(kTokens * 8, uint16_t(0)); }
+};
+
 struct NoTemplate : server::TemplateIface {
   std::string render(const ojson&, const ojson&, bool) override {
     std::fprintf(stderr, "the Qwen4 format rendered through the Jinja template\n");
@@ -79,6 +106,7 @@ struct Fixture {
     o.port = 0;
     o.served_model = "qwen4";
     cli::qwen4exp::chat_options(o, {248046, 248044}, "qwen4_moe");
+    o.vision = std::make_shared<FakeVision>();
     return o;
   }
   RealTok tok;
@@ -166,7 +194,12 @@ int main(int argc, char** argv) {
       ++failures;
       continue;
     }
-    compare(name, ids, c.at("ids").get<std::vector<uint32_t>>());
+    // 6: an image's one pad is its tokens
+    std::vector<uint32_t> want;
+    for (const uint32_t id : c.at("ids").get<std::vector<uint32_t>>())
+      want.insert(want.end(), id == 248056 ? FakeVision::kTokens : 1, id);
+    if (name.starts_with("image")) CHECK(want.size() > c.at("ids").size());
+    compare(name, ids, want);
     ++matched;
   }
 

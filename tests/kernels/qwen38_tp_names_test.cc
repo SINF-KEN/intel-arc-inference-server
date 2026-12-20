@@ -1,6 +1,9 @@
 // Every binary Qwen3.8's tensor-parallel lists bind (runtime::tp_decode_names: decode, MTP verify and draft, tap
 // verify; runtime::tp_prefill_names: the prompt pass) is compiled, and every row of the tp kernel table
-// (kernels::tp::kVariants) is bound by them or is a named exception. Host only (names, no device).
+// (kernels::tp::kVariants) is bound by them or is a named exception. A start without a vision tower binds no M-RoPE
+// build (`_MR`); with one, every target KV writer is its `_MR` twin and nothing else changes. Host only (names, no
+// device).
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -42,39 +45,93 @@ int main() {
     return u;
   }();
 
-  const std::set<std::string>& decode = runtime::tp_decode_names();
-  const std::set<std::string>& prefill = runtime::tp_prefill_names();
+  // [0] without a vision tower, [1] with one (loader::LoadedModel::mrope)
+  const std::set<std::string>* decode[2] = {&runtime::tp_decode_names(false), &runtime::tp_decode_names(true)};
+  const std::set<std::string>* prefill[2] = {&runtime::tp_prefill_names(false), &runtime::tp_prefill_names(true)};
+  const auto bound = [&](const std::string& n) {
+    return decode[0]->contains(n) || decode[1]->contains(n) || prefill[0]->contains(n) || prefill[1]->contains(n);
+  };
   int bad = 0;
-  for (const std::set<std::string>* names : {&decode, &prefill})
+  for (const std::set<std::string>* names : {decode[0], decode[1], prefill[0], prefill[1]})
     for (const std::string& n : *names)
       if (!kernel_declared(n)) {
         std::fprintf(stderr, "the tp lists bind %s, which no CMake line declares\n", n.c_str());
         ++bad;
       }
   for (const std::string& b : built)
-    if (!decode.contains(b) && !prefill.contains(b) && !unbound.contains(b)) {
+    if (!bound(b) && !unbound.contains(b)) {
       std::fprintf(stderr, "%s is a row of the tp kernel table but no tp list binds it\n", b.c_str());
       ++bad;
     }
   for (const auto& [n, why] : unbound)
-    if (decode.contains(n) || prefill.contains(n)) {
+    if (bound(n)) {
       std::fprintf(stderr, "%s is listed as unbound (%s) but a tp list binds it\n", n.c_str(), why);
       ++bad;
     }
+  // The M-RoPE tag: "_MR" not followed by a digit (tp_sum's _MR<rows> is a row count).
+  const auto mr_at = [](const std::string& n) {
+    for (size_t at = n.find("_MR"); at != std::string::npos; at = n.find("_MR", at + 1))
+      if (at + 3 == n.size() || !std::isdigit(static_cast<unsigned char>(n[at + 3]))) return at;
+    return std::string::npos;
+  };
+  size_t writers = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    const std::set<std::string>& off = pass ? *prefill[0] : *decode[0];
+    const std::set<std::string>& on = pass ? *prefill[1] : *decode[1];
+    for (const std::string& n : off)
+      if (mr_at(n) != std::string::npos) {
+        std::fprintf(stderr, "without a vision tower the tp lists bind %s, an M-RoPE build\n", n.c_str());
+        ++bad;
+      }
+    // with the tower: the same names but each target KV writer's _MR twin (the card's 12 / 2 heads; the MTP head's
+    // writers, _S1 and the prompt pass's at its own 24 / 4, keep index positions)
+    std::set<std::string> plain;
+    for (const std::string& n : on) {
+      const size_t at = mr_at(n);
+      const bool writer = (n.starts_with("attn_prep_M") || n.starts_with("pf_attn_prep_")) &&
+                          n.find("_Q12KV2") != std::string::npos && n.find("_S1") == std::string::npos;
+      if ((at != std::string::npos) != writer) {
+        std::fprintf(stderr, "with a vision tower the tp lists bind %s: %s\n", n.c_str(),
+                     writer ? "a target KV writer without its M-RoPE build" : "an M-RoPE build of no target writer");
+        ++bad;
+      }
+      writers += at != std::string::npos;
+      plain.insert(at == std::string::npos ? n : n.substr(0, at) + n.substr(at + 3));
+    }
+    if (plain != off) {
+      std::fprintf(stderr, "the %s names with a vision tower are not the plain ones' twins\n",
+                   pass ? "prompt-pass" : "decode");
+      ++bad;
+    }
+  }
+  // the verify lists keep their rows pending (gdn_step_defer): no tp list binds a state slot build
+  for (const std::string& n : *decode[1]) CHECK(n.rfind("gdn_step_slots_", 0) != 0);
   CHECK_EQ(bad, 0);
+  CHECK(writers > 0);
   // A few names spelled out, so a change in a helper is seen here and not only as a missing file on the cards.
   for (const char* n : {"tp_cross_M1_K5120_G20_S2_X_R1", "tp_cross_M4_K5120_G20_S4_F_R0", "gdn_step_M1_GK8V24",
-                        "gdn_step_slots_M3_GK8V24", "gdn_step_slots_M8_N8_GK8V24", "attn_v2_M8_T8_Q12KV2_KV8",
+                        "gdn_step_defer_M3_GK8V24", "gdn_step_defer_M8_GK8V24", "attn_v2_M8_T8_Q12KV2_KV8",
                         "attn_verify_dpas_M8_T8_Q12KV2_SW2", "tp_argmax_M1_N124160_U123917_B124160",
                         "draft_prob_N124160_U123917", "prep_silu_mul_M1_I8704",
-                        "attn_prep_M1_Q12KV2_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_SW2_PG2048", "gdn_step_rows_M8_GK8V24",
-                        "attn_v2_M5_T32_Q12KV2_KV8_ROWS_PG2048", "attn_prep_M3_S1_ROWS_PG2048"})
-    CHECK(decode.contains(n));
-  for (const char* n : {"pf_tp_res_fold_K5120_G20", "pf_gdn_scan_GK8V24_OB_V16", "pf_flash_attn_kv8_raw_split_own_Q12KV2",
-                        "pf_dequant_slab_K8704_N5120_L0_BS"})
-    CHECK(prefill.contains(n));
-  std::printf("qwen38_tp_names_test OK: %zu decode and %zu prompt-pass names bound, %zu tp table rows (%zu unbound by "
-              "name)\n",
-              decode.size(), prefill.size(), built.size(), unbound.size());
+                        "attn_prep_M1_Q12KV2_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_SW2_PG2048",
+                        "gdn_step_rows_M8_GK8V24", "attn_v2_M5_T32_Q12KV2_KV8_ROWS_PG2048",
+                        "attn_prep_M3_S1_ROWS_PG2048", "attn_prep_M3_Q12KV2_KV8_ROWS_PG2048"})
+    CHECK(decode[0]->contains(n));
+  for (const char* n : {"attn_prep_M1_Q12KV2_MR_PG2048", "attn_prep_M3_Q12KV2_MR_KV8_ROWS_PG2048",
+                        "attn_prep_M3_S1_ROWS_PG2048"})
+    CHECK(decode[1]->contains(n));
+  for (const char* n : {"pf_tp_res_fold_K5120_G20", "pf_gdn_scan_GK8V24_OB_V16",
+                        "pf_flash_attn_kv8_raw_split_I8S_Q12KV2_FOLD", "pf_dequant_slab_K8704_N5120_L0_BS",
+                        "pf_attn_prep_q16_Q12KV2", "pf_attn_prep_kv8_I8S_Q12KV2", "pf_flash_merge_Q12KV2_FOLD",
+                        "pf_attn_prep_q16_Q12KV2_PG2048", "pf_flash_attn_split_Q12KV2_PG2048_FOLD"})
+    CHECK(prefill[0]->contains(n));
+  for (const char* n : {"pf_flash_attn_Q12KV2", "pf_flash_attn_kv8_raw_split_own_Q12KV2", "pf_attn_prep_kv8_own_Q12KV2"})
+    CHECK(!prefill[0]->contains(n));   // the plain flash forms are flash_split_test's references; no own-rows reads
+  for (const char* n : {"pf_attn_prep_q16_Q12KV2_MR", "pf_attn_prep_kv8_I8S_Q12KV2_MR",
+                        "pf_attn_prep_q16_Q12KV2_MR_PG2048"})
+    CHECK(prefill[1]->contains(n));
+  std::printf("qwen38_tp_names_test OK: %zu decode and %zu prompt-pass names bound without a vision tower, %zu M-RoPE "
+              "writers with one, %zu tp table rows (%zu unbound by name)\n",
+              decode[0]->size(), prefill[0]->size(), writers, built.size(), unbound.size());
   return 0;
 }

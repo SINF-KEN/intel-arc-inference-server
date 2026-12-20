@@ -4,17 +4,21 @@
 // off (--prefix-cache-gb 0, today's reset() + full prefill); the responses must be equal,
 // and the cached run's `cached_tokens` must be what the plan says.
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "runtime/prefill_chunks.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
 #include "server/server.h"
@@ -36,8 +40,14 @@ struct MallocAlloc : server::HostAlloc {
 };
 
 struct Fixture {
-  explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "") {
+  // `grid` above 1: the engine's restore grid (StateMockEngine::grid) and a block of 8 times it, a multiple of the
+  // grid as the engines' 2048 is of 64, wide enough that the grid point (runtime::kGridMargin ids before the prompt's
+  // end) of these tests' prompts lies above their last block end
+  explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "", uint32_t grid = 1,
+                   bool recompute = false) {
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
+    engine.grid = grid;
+    if (grid > 1) engine.blk = 8 * grid;
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
@@ -45,6 +55,7 @@ struct Fixture {
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = split;   // the mechanism tests run the opt-in split
+    options.recompute_answers = recompute;
     options.prefix_disk.dir = disk_dir;
     options.prefix_disk.cap_bytes = size_t(1) << 30;
     options.prefix_disk.model = "mock";
@@ -139,7 +150,7 @@ void test_rewind_without_snapshots() {
   engine.words = {1, 2, 3};
   server::PrefixSession session(engine, 0, nullptr);
   const std::vector<uint32_t> ids{1, 2, 3, 4};
-  const auto serve = [&] { return session.begin(ids, false, false, true).restart; };
+  const auto serve = [&] { return session.begin(ids, false, false, {}, nullptr, true).restart; };
   CHECK_EQ(serve(), 0u);
   const uint64_t cold = engine.state;
   engine.consume(5);
@@ -152,7 +163,7 @@ void test_rewind_without_snapshots() {
   CHECK_EQ(serve(), 0u);
   bool threw = false;
   try {
-    session.begin({1, 7, engine.bad_id}, false, false, true);
+    session.begin({1, 7, engine.bad_id}, false, false, {}, nullptr, true);
   } catch (const std::runtime_error&) {
     threw = true;
   }
@@ -164,7 +175,7 @@ void test_rewind_without_snapshots() {
   // preserve the long prompt, including every row the reply wrote over.
   const std::vector<uint32_t> review(1000, 7), title{8, 9, 10, 11};
   const auto ask = [&](const std::vector<uint32_t>& prompt, uint32_t limit) {
-    return session.begin(prompt, false, false, true, limit).restart;
+    return session.begin(prompt, false, false, {}, nullptr, true, limit).restart;
   };
   CHECK_EQ(ask(review, 8), 0u);
   const uint64_t expected = engine.state;
@@ -252,6 +263,35 @@ void test_failure() {
   CHECK(r2.cached >= uint32_t(r1.prompt_ids.size() + 6));
   std::printf("failure: after a failed prefill the next request restores at %u, never"
               " continues (Review Focus 3) OK\n", r2.cached);
+}
+
+// A client that hangs up during its prompt pass stops it at the next snapshot point (every 4 ids here), not at the
+// prompt's end: the same request again restores from the last block the pass stored and answers as a server with no
+// cache does, and the request after it runs normally.
+void test_hang_up_mid_prompt() {
+  Pair t;
+  const json conv = json::array({msg("system", words("sys", 60)), msg("user", "a long question")});
+  std::atomic<bool> hung_up{false};
+  t.on.engine.on_prefill_id = [&](uint32_t pos) {
+    if (pos != 10 || hung_up) return;
+    while (!hung_up) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the client's close reaches the server's socket
+  };
+  {
+    httplib::Client client("127.0.0.1", t.on.server->bound_port());
+    client.set_read_timeout(0, 200 * 1000);
+    const json body = {{"model", "mock-model"}, {"messages", conv}, {"max_tokens", 5},
+                       {"chat_template_kwargs", {{"enable_thinking", false}}}};
+    CHECK(!client.Post("/v1/chat/completions", body.dump(), "application/json"));
+  }   // the connection closed
+  hung_up = true;
+  const auto again = t.both(conv, 5);   // waits for the cancelled request's turn to end
+  CHECK_EQ(again.cached, 12u);          // the pass stopped at 12: its snapshot there is the deepest stored
+  CHECK(again.prompt_ids.size() > 40);
+  const auto next = t.both(json::array({msg("user", "a short one")}), 5);
+  CHECK_EQ(next.status, 200);
+  std::printf("hang-up mid-prompt: the pass stopped at 12 of %zu ids, the retry restores there and answers as the "
+              "cold server OK\n", again.prompt_ids.size());
 }
 
 void test_sampling() {
@@ -348,6 +388,86 @@ void test_chat_unsplit() {
   std::printf("chat without the split: the repeat restores at %u of %u OK\n", b.cached, len);
 }
 
+// An engine with a restore grid (8 here; the gated delta rule's 64): a prompt that holds an earlier prompt whole
+// restores at that prompt's grid point - the prompt pass stores a snapshot there - and prefills from it as a cold run
+// does, so it answers as the server without a cache. Its prompt-end snapshot, off the grid, is a restore point only
+// for the same prompt whole; continuing a prefill from there gives the mock (as the engines) another state. A prompt
+// that resends the earlier answer restores the request end, the state decode wrote: the one hit that keeps no such
+// promise (not compared).
+void test_grid() {
+  constexpr uint32_t kGrid = 8;
+  Fixture on(size_t(1) << 20, false, "", kGrid), off(0, false, "", kGrid);
+  const auto both = [&](const json& conv) {
+    const auto a = on.chat(conv, 6), b = off.chat(conv, 6);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.out_ids == b.out_ids);
+    return a;
+  };
+  json first;
+  Fixture::Reply r1;
+  for (int n = 30;; ++n) {   // a prompt whose end is off the grid
+    first = json::array({msg("system", words("sys", n)), msg("user", "first question here")});
+    r1 = both(first);
+    if (r1.prompt_ids.size() % kGrid != 0) break;
+  }
+  const uint32_t len = uint32_t(r1.prompt_ids.size());
+  // the first prompt whole, then an assistant turn the model did not write and a new question
+  json second = first;
+  second.push_back(msg("assistant", "zzz yyy"));
+  second.push_back(msg("user", "second question"));
+  const auto r2 = both(second);
+  CHECK_EQ(r2.cached, runtime::restore_grid_point(len, kGrid));
+  // the first answer resent: the request end (decode's state) restores off the grid
+  json third = first;
+  third.push_back(msg("assistant", r1.content));
+  third.push_back(msg("user", "third"));
+  const auto r3 = on.chat(third, 6);
+  CHECK_EQ(r3.status, 200);
+  CHECK_EQ(r3.cached, len + 6);
+  std::printf("grid %u: a prompt of %u ids held whole restores at %u, as the cold server answers; an answer resent "
+              "restores its request end at %u OK\n", kGrid, len, r2.cached, r3.cached);
+}
+
+// recompute_answers on the same grid: the answer resent restores the grid point below the first prompt's end and the
+// prompt pass computes the answer again, so the follow-up answers as the server without a cache - the hit the default
+// leaves to decode's state. With --prefix-split-last (its last prompt id through decode, outside the promise) the
+// restore is the grid point below len - 1, never the len - 1 snapshot.
+void test_grid_recompute() {
+  constexpr uint32_t kGrid = 8;
+  for (const bool split : {false, true}) {
+    Fixture on(size_t(1) << 20, split, "", kGrid, true), off(0, split, "", kGrid);
+    json first;
+    Fixture::Reply r1;
+    for (int n = 30;; ++n) {   // a prompt whose end is off the grid
+      first = json::array({msg("system", words("sys", n)), msg("user", "first question here")});
+      r1 = on.chat(first, 6);
+      CHECK_EQ(r1.status, 200);
+      if (r1.prompt_ids.size() % kGrid != 0) break;
+    }
+    const uint32_t len = uint32_t(r1.prompt_ids.size());
+    json second = first;
+    second.push_back(msg("assistant", r1.content));
+    second.push_back(msg("user", "third"));
+    const auto a = on.chat(second, 6), b = off.chat(second, 6);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(split || a.out_ids == b.out_ids);
+    const uint32_t pass_end = split ? len - 1 : len;
+    CHECK_EQ(a.cached, runtime::restore_grid_point(pass_end, kGrid));
+    // and its own follow-up again: the second prompt's grid point (split last: its prompt end len - 1, a restore point
+    // wherever it sits)
+    json third = second;
+    third.push_back(msg("assistant", a.content));
+    third.push_back(msg("user", "fourth"));
+    const auto c = on.chat(third, 6), d = off.chat(third, 6);
+    CHECK(c.status == 200 && d.status == 200);
+    CHECK(split || c.out_ids == d.out_ids);
+    CHECK_EQ(c.cached, split ? a.prompt_ids.size() - 1 : runtime::restore_grid_point(a.prompt_ids.size(), kGrid));
+    std::printf("grid %u, recompute answers%s: an answer resent restores at %u of %u (the first prompt's %u), the next "
+                "at %u%s OK\n", kGrid, split ? " (split last)" : "", a.cached,
+                uint32_t(a.prompt_ids.size()), len, c.cached, split ? "" : ", both as the cold server answers");
+  }
+}
+
 void test_small_budget() {
   // A budget below one session's entries: requests still succeed and agree.
   Fixture tiny(96);
@@ -368,6 +488,31 @@ void test_small_budget() {
     }
   }
   std::printf("small budget: 4 turns under a 96-byte budget agree with the cold server OK\n");
+}
+
+// Thinking budget 0 without the split: the close is fed before the first id, after the prompt-end hook whose snapshot
+// stores its state and KV only after the first id is out. That snapshot must still hold the state at the prompt's end -
+// a prompt that continues the first one restores there and answers as the cold server does, which it could not if the
+// stored state had already read the close.
+void test_budget_zero_unsplit() {
+  Fixture on(size_t(1) << 20, /*split=*/false), off(0, false);
+  on.tmpl.think_tag = off.tmpl.think_tag = true;
+  const json think = {{"chat_template_kwargs", {{"enable_thinking", true}}}, {"reasoning_budget_tokens", 0}};
+  const auto a1 = on.chat(json::array({msg("user", "hi")}), 9, think);
+  const auto b1 = off.chat(json::array({msg("user", "hi")}), 9, think);
+  CHECK_EQ(a1.status, 200);
+  const std::vector<uint32_t> close = on.tok.encode("\n</think>\n\n");
+  CHECK(a1.out_ids.size() > close.size() && std::equal(close.begin(), close.end(), a1.out_ids.begin()));
+  CHECK(a1.out_ids == b1.out_ids);
+  // the first prompt's ids, then more: its prompt-end snapshot is the deepest restore point
+  const json conv = json::array({msg("user", "hi\nassistant:\n<think>\n more")});
+  const auto a2 = on.chat(conv, 9, think);
+  const auto b2 = off.chat(conv, 9, think);
+  CHECK(std::equal(a1.prompt_ids.begin(), a1.prompt_ids.end(), a2.prompt_ids.begin()));
+  CHECK_EQ(a2.cached, uint32_t(a1.prompt_ids.size()));
+  CHECK(a2.out_ids == b2.out_ids);
+  std::printf("thinking budget 0 without the split: the next prompt restores at %u, the reply a cache-off server's OK\n",
+              a2.cached);
 }
 
 // A restarted server (a new Server over the same disk directory) restores turn 2 of a conversation from the files its
@@ -411,12 +556,16 @@ int main() {
   test_rewind_without_snapshots();
   test_conversation();
   test_failure();
+  test_hang_up_mid_prompt();
   test_sampling();
   test_same_prompt();
   test_history_drops_last_id();
   test_completions_unsplit();
   test_chat_unsplit();
+  test_grid();
+  test_grid_recompute();
   test_small_budget();
+  test_budget_zero_unsplit();
   test_disk_restart(false);
   test_disk_restart(true);
   std::printf("prefix_server_test OK\n");

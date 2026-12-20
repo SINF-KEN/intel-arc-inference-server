@@ -38,8 +38,9 @@ Module::Module(Context& ctx, const std::string& bin_path) {
         if (line.starts_with(key)) target = line.substr(key.size());
       const uint32_t ip = ctx.ip_version();
       throw std::runtime_error(std::format("zeModuleCreate({}) -> {}: {} (device ID 0x{:04X}, IP version {}), "
-                                           "kernel build target {}\n{}", bin_path, result_name(r), ctx.name(),
-                                           ctx.props().deviceId,
+                                           "kernel build target {}: the kernels are built for another GPU die; "
+                                           "rebuild with -DB70_OCLOC_DEVICE=<ocloc device of this card>\n{}",
+                                           bin_path, result_name(r), ctx.name(), ctx.props().deviceId,
                                            ip ? std::format("0x{:08X}", ip) : "unavailable", target, text));
     }
     throw std::runtime_error("zeModuleCreate(" + bin_path + ") -> " + result_name(r) + "\n" + text);

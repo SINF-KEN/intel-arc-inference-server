@@ -10,8 +10,8 @@ class Queue {
  public:
   explicit Queue(Context& ctx, uint32_t ordinal = 0);
   ~Queue();
-  Queue(const Queue&) = delete;
-  Queue& operator=(const Queue&) = delete;
+  Queue(const Queue&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  Queue& operator=(const Queue&) = delete("owns a Level Zero handle it destroys; pass it by reference");
 
   ze_command_queue_handle_t handle() const { return q_; }
   Context& context() const { return *ctx_; }

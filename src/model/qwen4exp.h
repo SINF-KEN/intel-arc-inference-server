@@ -46,11 +46,23 @@ enum class Q4Form { Int4, Bf16 };
 const char* q4_form_name(Q4Form f);
 // A descriptor's forms: (a) the dense projections (GDN in_proj_qkv / in_proj_z / out_proj, QSA
 // q / k / v / o_proj), (b) the shared experts, (c) the MTP head's routed experts. The main model's routed
-// experts are always int4 g64.
+// experts are int4 g64, or a layer at a time int3 g64 (routed_bits).
 //   the model (ours)      {Int4, Int4, per-expert .weight} - loader::q4_forms refuses any other dense / shared form
 //   the MTP head's layer  {Bf16, Bf16, -}           - loader::q4_mtp_desc
 struct Q4Forms {
   Q4Form dense = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
+  // The main model's routed experts a layer, from each layer's qweight shape (loader::q4_forms): 4 - int4 g64 - or 3 -
+  // int3 g64, GPTQ, each matrix's input rotated by a block-diagonal orthonormal Hadamard-128 (the export's
+  // quantization_config.expert_rotation; the card rotates the inputs, loader/qwen4exp_layout.h's int3 tiles). Empty:
+  // every layer int4. An int3 export still being quantised holds both (the layers done int3, the rest int4). The MTP
+  // head's experts are int4 always.
+  std::vector<uint8_t> routed_bits;
+  bool int3(uint32_t layer) const { return layer < routed_bits.size() && routed_bits[layer] == 3; }
+  bool any_int3() const {
+    for (uint8_t b : routed_bits)
+      if (b == 3) return true;
+    return false;
+  }
 };
 
 // The family's GEMV rows that are not routed experts (the routed experts are the loader's blocks).
@@ -147,9 +159,18 @@ struct Qwen4ExpDesc {
   // pool_sizes) and the pool's pages (0: one request's context, shared - runtime::qwen4exp::pool_pages).
   uint32_t seqs = 1;
   uint32_t pool_pages = 0;
+  // Not the checkpoint's either: the pool's growth into the expert cache (runtime::qwen4exp::elastic_plan) - the
+  // pages of one segment it borrows (the pool's pages a whole number of them; 0: the pool never grows) and the
+  // segments it may borrow (the expert cache down to its floor, at most every request's KV at the cap).
+  uint32_t pool_seg = 0;
+  uint32_t pool_borrow = 0;
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;
+  // Not the checkpoint's either: a vision tower is loaded (`--vision`), so the target's attention and indexer preps
+  // bind their M-RoPE twins (kernels::qwen4exp::shapes_of gives the set's kMropeSets form) and every prompt chunk
+  // stages its rotary positions; false binds the plain binaries at index positions.
+  bool mrope = false;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

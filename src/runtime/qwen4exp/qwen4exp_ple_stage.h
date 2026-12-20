@@ -25,8 +25,8 @@ class Q4PleStage {
   static size_t row_bytes(const model::Qwen4ExpDesc& d) { return size_t(kHeads) * d.ple_dim; }
   Q4PleStage(l0::Context& ctx, loader::Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows);
   ~Q4PleStage();
-  Q4PleStage(const Q4PleStage&) = delete;
-  Q4PleStage& operator=(const Q4PleStage&) = delete;
+  Q4PleStage(const Q4PleStage&) = delete("owns card memory and Level Zero objects; pass it by reference");
+  Q4PleStage& operator=(const Q4PleStage&) = delete("owns card memory and Level Zero objects; pass it by reference");
   void* rows() const { return mem_.ptr(); }
 
   // Rows m .. m + n - 1 of the next list (position pos + r) will carry toks[r]; toks[0 .. m + n - 1] are known: their

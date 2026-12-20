@@ -320,7 +320,7 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
         return;
       }
       case State::Body: {
-        const size_t i = buf_.find(kCallBegin);
+        const size_t i = parse_calls_ ? buf_.find(kCallBegin) : std::string::npos;
         if (i != std::string::npos) {
           content(out, buf_.substr(0, i));
           held_ws_.clear();
@@ -342,7 +342,7 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
           held_ws_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kCallBegin);
+        const size_t keep = parse_calls_ ? tag_prefix_suffix(buf_, kCallBegin) : 0;
         content(out, buf_.substr(0, buf_.size() - keep));
         buf_.erase(0, buf_.size() - keep);
         return;

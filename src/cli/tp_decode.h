@@ -74,12 +74,10 @@ int run_tp_decode(const TpDecodeArgs& a) {
         "every crossing writes the other card's VRAM. Peer access needs the P2P-capable kernel and both cards under "
         "one root complex (docs/01-hardware.md)");
 
-  // the prefill's chunk cap (2048, or 4096 when --prefill-chunk asks for more) is planned on each card.
+  // the prefill's chunk cap (2048, the one --prefill-chunk asks for, or the planner's pick below) is planned on each card.
   runtime::PrefillPath path;
   path.prefill = a.prefill;
   path.backend = a.backend;
-  path.chunk_cap = a.chunk > runtime::PrefillScratchDims::kCDefault ? runtime::PrefillScratchDims::kCMax
-                                                                     : runtime::PrefillScratchDims::kCDefault;
   const uint32_t load_len = cli::load_len(a.max_len, a.trained);
   std::array<loader::LoadedModel, 2> cards = [&] {
     Redirect redirect;
@@ -88,10 +86,14 @@ int run_tp_decode(const TpDecodeArgs& a) {
         loader::load_tp(d1, a.path, loader::TpSlice{1, a.crossing}, load_len, a.lm_head, a.mtp)};
   }();
   const model::ModelDesc& card = *cards[0].desc;
+  path.chunk_cap = a.chunk != 0 ? runtime::prefill_chunk_cap_for(a.chunk, card) : runtime::PrefillScratchDims::kCDefault;
   const std::array<size_t, 2> weights{cards[0].report.total() - cards[0].report.rope_bytes,
                                       cards[1].report.total() - cards[1].report.rope_bytes};
   const std::array<size_t, 2> dev{d0.memory_bytes(), d1.memory_bytes()};
   uint32_t len = a.max_len.value;
+  // nothing asked: an explicit --max-len takes the widest chunk both cards hold beside it, as b70-serve's one request does
+  if (a.chunk == 0 && a.prefill && !a.max_len.is_auto)
+    path.chunk_cap = runtime::tp_chunk_cap_that_fits(card, a.crossing, len, weights, dev, a.reserve, a.kv, path, a.mtp);
   if (a.max_len.is_auto) {
     len = runtime::tp_max_len_that_fits(card, a.crossing, weights, dev, a.reserve, cards[0].trained_max_len, a.kv,
                                         path, a.mtp);

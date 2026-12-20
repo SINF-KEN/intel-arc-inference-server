@@ -54,7 +54,7 @@ struct ProfileEvents {
 // the closed list itself. Replay is `Queue::execute(step.list, &fence)`; the
 // host mutates nothing in it, ever.
 struct CapturedStep {
-  l0::CmdList list;                                            // closed, in-order
+  l0::CmdList list;                                            // closed; in order but for its groups (l0::CmdList::group)
   size_t kernel_count = 0;                                     // 774 at M = 1
   std::map<std::string, std::unique_ptr<l0::Module>> modules;  // by variant name
   std::vector<std::unique_ptr<l0::Kernel>> kernels;            // append order
@@ -337,6 +337,10 @@ struct TpLink {
   uint32_t spin_limit = 0;
   uint32_t vocab_used = 0;          // the real rows of this card's head half (its first id: rank x rows)
   const model::ModelDesc* head = nullptr;   // the MTP head's descriptor (the one-card one), or null
+  // `--deterministic` (folded only): one form at every row count, so a row's bits do not depend on the list that
+  // computes it - the crossing's wire in bf16 at every M (at M <= 8 the linear plain and tp_send after it, not its
+  // fold-send tail), gate||up at the shape's S at 32 rows too, and one sequence's lists on the pool's attention form
+  bool deterministic = false;
 };
 // `slot` (every tp builder): the sequence slot's state on this card, SlotBind's contract - all null binds exactly the
 // list a one-sequence TpEngine captures; set, the slot's Control, GDN states, conv ring, head Control, hh rows and KV
@@ -356,7 +360,8 @@ size_t tp_launches(const model::ModelDesc& d, bool folded);
 //
 // build_tp_verify: build_verify's contract on one TP card - build_tp's walk at M rows (positions pos .. pos + M - 1,
 // ids cur_token[0..M) of the card's Control; the crossings at M rows, whose counters keep every row's count level),
-// gdn_step's SPEC_SLOTS build at the card's heads over mtp.gdn_spec, then tp.cl's argmax at M rows (each row's winner
+// gdn_step's DEFERRED build at the card's heads over the slot's pending rows (SlotBind::gdn_pend: no state slot a
+// row, a tp card has no gdn_spec), then tp.cl's argmax at M rows (each row's winner
 // of the card's half and its value: the host merges, TpEngine), the rows' post-final-norm hidden into hh rows 1..M
 // and the head's KV fill of M rows at hctl.pos - tail at the head's shapes. tp_verify_launches(d) launches.
 // `opt` as build_verify's (deep list: CaptureOptions::force_attn).
@@ -375,14 +380,13 @@ size_t tp_verify_launches(const model::ModelDesc& d);
 // --- a tap drafter under tensor parallel (DFlash) ----------------------------------------------------
 //
 // build_tp_verify_taps: build_verify_taps' contract on one TP card - build_tp's walk at M rows (positions pos .. pos +
-// M - 1, ids cur_token[0..M) of the card's Control; the crossings at M rows), gdn_step's SPEC_SLOTS build at the
-// card's heads over the drafter's `tv.slots` (8) state slots (gdn_step_slots_M<M>_N8_GK8V24), tp.cl's argmax at M rows
+// M - 1, ids cur_token[0..M) of the card's Control; the crossings at M rows), gdn_step's DEFERRED build at the
+// card's heads over the slot's pending rows (gdn_step_defer_M<M>_GK8V24, SlotBind::gdn_pend), tp.cl's argmax at M rows
 // (each row's winner of the card's half and its value: the host merges, TpEngine), and the TAPS from the card's own
 // residual: after every fold both cards hold the same residual bitwise (TpEngine's T1), so each card copies every
 // row's taps into its own drafter half's buffer and nothing crosses for them. No MTP head. tp_launches(d, true)
 // launches (the taps are copies). `opt` as build_verify_taps' (the deep list: CaptureOptions::force_attn; `profile` at
-// `profile_m`: per-launch events, the probe's crossings' share). A slot's (`slot.gdn_spec` set) binds its own
-// tv.slots - 1 speculative states in place of tv.gdn_spec.
+// `profile_m`: per-launch events, the probe's crossings' share).
 CapturedStep build_tp_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TapVerify& tv,
                                   const TpLink& link, uint32_t M, const CaptureOptions& opt = {},
                                   const SlotBind& slot = {});

@@ -78,13 +78,13 @@ std::vector<std::pair<std::string, TensorInfo>> SafetensorsSet::parse_header(con
 SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir) : SafetensorsSet(snapshot_dir, false) {}
 
 SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file_ok)
-    : SafetensorsSet(snapshot_dir, single_file_ok, nullptr) {}
+    : SafetensorsSet(snapshot_dir, single_file_ok, std::nullopt) {}
 
-SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, const std::function<bool(const std::string&)>& skip)
+SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, std::function_ref<bool(const std::string&)> skip)
     : SafetensorsSet(snapshot_dir, false, skip) {}
 
 SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file_ok,
-                               const std::function<bool(const std::string&)>& skip)
+                               std::optional<std::function_ref<bool(const std::string&)>> skip)
     : dir_(snapshot_dir) {
   std::ifstream ixf(snapshot_dir + "model.safetensors.index.json");
   if (!ixf && single_file_ok && std::ifstream(snapshot_dir + "model.safetensors")) {
@@ -119,7 +119,7 @@ SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file
   std::set<std::string> unread;
   if (skip) {
     std::set<std::string> read;
-    for (const auto& [tensor, filev] : wm) (skip(tensor) ? unread : read).insert(filev.str());
+    for (const auto& [tensor, filev] : wm) ((*skip)(tensor) ? unread : read).insert(filev.str());
     for (const std::string& f : read) unread.erase(f);
   }
 

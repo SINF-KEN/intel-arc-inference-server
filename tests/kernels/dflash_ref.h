@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <mdspan>
 #include <string>
 #include <thread>
 #include <vector>
@@ -141,14 +142,16 @@ inline void bridge_codes(const float* p, uint32_t code, float beps, uint16_t* co
 inline float (*sigmoid_exp)(float) = [](float x) { return std::exp(x); };
 inline void bridge_message(const float* packed, const uint16_t* tsv_anchor, const float* bias, uint32_t rows,
                            uint32_t rank, uint16_t* msg) {
+  const std::mdspan pk(packed, rows, 3 * rank);
+  const std::mdspan out(msg, rows, rank);
   for (uint32_t j = 0; j < rank; ++j) msg[j] = 0;
   for (uint32_t t = 1; t < rows; ++t)
     for (uint32_t j = 0; j < rank; ++j) {
-      const float s = t == 1 ? bf(tsv_anchor[j]) : rf(packed[size_t(t - 1) * 3 * rank + rank + j]);
-      const float v = t == 1 ? bf(tsv_anchor[rank + j]) : rf(packed[size_t(t - 1) * 3 * rank + 2 * rank + j]);
-      const float q = rf(packed[size_t(t) * 3 * rank + j]);
+      const float s = t == 1 ? bf(tsv_anchor[j]) : rf(pk[t - 1, rank + j]);
+      const float v = t == 1 ? bf(tsv_anchor[rank + j]) : rf(pk[t - 1, 2 * rank + j]);
+      const float q = rf(pk[t, j]);
       const float g = 1.0f / (1.0f + sigmoid_exp(-((q + s) + bias[j])));
-      msg[size_t(t) * rank + j] = rne(g * v);
+      out[t, j] = rne(g * v);
     }
 }
 // ds_bridge_out, row r: resid += rms · delta (r >= 1), then df_norm with the next norm's weight.
@@ -164,15 +167,16 @@ inline void bridge_out(float* resid, const float* delta, float rms, uint32_t r, 
 inline void conv(const float* src, const float* co_side, uint32_t co_stride, const float* base, uint32_t rows,
                  uint32_t H, uint32_t group, uint32_t taps, float* out) {
   const uint32_t G = H / group;
+  const std::mdspan x(src, rows, H);
+  const std::mdspan y(out, rows, H);
+  const std::mdspan bs(base, taps, H);
   for (uint32_t r = 0; r < rows; ++r)
     for (uint32_t i = 0; i < H; ++i) {
       const uint32_t g = i / group;
-      float o = (base[i] + co_side[size_t(r) * co_stride + g]) * src[size_t(r) * H + i];
+      float o = (base[i] + co_side[size_t(r) * co_stride + g]) * x[r, i];
       for (uint32_t t = 1; t < taps; ++t)
-        if (r >= t)
-          o = o + (base[size_t(t) * H + i] + co_side[size_t(r) * co_stride + size_t(t) * G + g]) *
-                      src[size_t(r - t) * H + i];
-      out[size_t(r) * H + i] = o;
+        if (r >= t) o = o + (bs[t, i] + co_side[size_t(r) * co_stride + size_t(t) * G + g]) * x[r - t, i];
+      y[r, i] = o;
     }
 }
 
@@ -180,12 +184,13 @@ inline void conv(const float* src, const float* co_side, uint32_t co_stride, con
 inline std::vector<float> rope_table(double theta, uint32_t hd, uint32_t rows) {
   const uint32_t half = hd / 2;
   std::vector<float> t(size_t(rows) * hd);
+  const std::mdspan tv(t.data(), rows, hd);
   for (uint32_t p = 0; p < rows; ++p)
     for (uint32_t j = 0; j < half; ++j) {
       const double inv = 1.0 / std::pow(theta, double(2 * j) / double(hd));
       const double a = double(p) * inv;
-      t[size_t(p) * hd + j] = float(std::cos(a));
-      t[size_t(p) * hd + half + j] = float(std::sin(a));
+      tv[p, j] = float(std::cos(a));
+      tv[p, half + j] = float(std::sin(a));
     }
   return t;
 }
@@ -238,10 +243,11 @@ inline void split3_f(float x, float t[3]) {
 // (df_prep.cl: bf16 hi, mid, lo [M / 8][NH][HD / 16][3][8][16]) - the floats a q buffer is uploaded from.
 inline std::vector<float> q_image(const std::vector<float>& q, uint32_t M, uint32_t NH, uint32_t HD) {
   std::vector<uint16_t> split(q.size() * 3);
+  const std::mdspan qv(q.data(), M, NH, HD);
   for (uint32_t r = 0; r < M; ++r)
     for (uint32_t h = 0; h < NH; ++h)
       for (uint32_t d = 0; d < HD; ++d) {
-        const float x = q[(size_t(r) * NH + h) * HD + d];
+        const float x = qv[r, h, d];
         const uint16_t hi = rne(x);
         const float r1 = x - bf(hi);
         const uint16_t mid = rne(r1);
@@ -259,20 +265,22 @@ inline void dpas_block(const AttnDims& a, const float* qr, const float* ring_k, 
                        uint32_t r, uint32_t K, uint32_t kvh, uint32_t b, uint32_t ks,
                        const std::function<float(float)>& expf_, float& m_out, float& l_out, float* acc_out) {
   const uint32_t HD = a.HD, KA = a.PB / 16, KPS = KA / ks;
-  std::vector<float> qt(size_t(3) * HD);
-  for (uint32_t i = 0; i < HD; ++i) split3_f(qr[i], &qt[size_t(3) * i]);
+  std::vector<float> qt_data(size_t(3) * HD);
+  const std::mdspan qt(qt_data.data(), HD, 3);
+  const std::mdspan rk(ring_k, a.RING, a.NKV, HD), rv(ring_v, a.RING, a.NKV, HD);
+  for (uint32_t i = 0; i < HD; ++i) split3_f(qr[i], &qt[i, 0]);
   std::vector<float> s(a.PB, -INFINITY);
   for (uint32_t t = 0; t < a.PB; ++t) {
     const uint32_t off = b * a.PB + t;
     const int64_t pos = int64_t(p) - int64_t(a.RING) + off;
     const int64_t lo = int64_t(p) + r - int64_t(a.WIN - 1);
     const uint32_t slot = uint32_t((uint64_t(p) + off) % a.RING);
-    const float* k = ring_k + (size_t(slot) * a.NKV + kvh) * HD;
+    const float* k = &rk[slot, kvh, 0];
     float acc = 0.0f;
     for (uint32_t at = 0; at < HD / 16; ++at)
       for (uint32_t term = 0; term < 3; ++term) {
         double step = 0;
-        for (uint32_t i = at * 16; i < at * 16 + 16; ++i) step += double(qt[size_t(3) * i + term]) * double(k[i]);
+        for (uint32_t i = at * 16; i < at * 16 + 16; ++i) step += double(qt[i, term]) * double(k[i]);
         acc = float(double(acc) + step);
       }
     if (pos >= 0 && pos >= lo && r <= K) s[t] = acc * a.scale;
@@ -297,7 +305,7 @@ inline void dpas_block(const AttnDims& a, const float* qr, const float* ring_k, 
           double step = 0;
           for (uint32_t j = 0; j < 16; ++j) {
             const uint32_t slot = uint32_t((uint64_t(p) + b * a.PB + ka * 16 + j) % a.RING);
-            step += double(pt[j][term]) * double(ring_v[(size_t(slot) * a.NKV + kvh) * HD + d]);
+            step += double(pt[j][term]) * double(rv[slot, kvh, d]);
           }
           sacc[d] = float(double(sacc[d]) + step);
         }
@@ -317,15 +325,20 @@ inline void attention(const AttnDims& a, const float* q, const float* kb, const 
                       const std::function<float(float)>& expf_ = attn_exp, uint32_t dpas_ks = 0) {
   const uint32_t HD = a.HD, G = a.g();
   std::fill(out, out + size_t(a.M) * a.NH * HD, 0.0f);
+  const std::mdspan qv(q, a.M, a.NH, HD);
+  const std::mdspan o(out, a.M, a.NH, HD);
+  const std::mdspan kv(kb, a.M, a.NKV, HD), vv(vb, a.M, a.NKV, HD);
+  const std::mdspan rk(ring_k, a.RING, a.NKV, HD), rv(ring_v, a.RING, a.NKV, HD);
   for (uint32_t h = 0; h < a.NH; ++h) {
     const uint32_t kvh = h / G;
     for (uint32_t r = 0; r < a.M && r <= K; ++r) {
-      const float* qr = q + (size_t(r) * a.NH + h) * HD;
+      const float* qr = &qv[r, h, 0];
       // the blocks' partials
-      std::vector<float> bm(a.tgt()), bl(a.tgt()), bacc(size_t(a.tgt()) * HD, 0.0f);
+      std::vector<float> bm(a.tgt()), bl(a.tgt()), bacc_data(size_t(a.tgt()) * HD, 0.0f);
+      const std::mdspan bacc(bacc_data.data(), a.tgt(), HD);
       for (uint32_t b = 0; b < a.tgt(); ++b) {
         if (dpas_ks) {
-          dpas_block(a, qr, ring_k, ring_v, p, r, K, kvh, b, dpas_ks, expf_, bm[b], bl[b], &bacc[size_t(b) * HD]);
+          dpas_block(a, qr, ring_k, ring_v, p, r, K, kvh, b, dpas_ks, expf_, bm[b], bl[b], &bacc[b, 0]);
           continue;
         }
         std::vector<float> s(a.PB, -INFINITY);
@@ -335,7 +348,7 @@ inline void attention(const AttnDims& a, const float* q, const float* kb, const 
           const int64_t lo = int64_t(p) + r - int64_t(a.WIN - 1);
           if (pos < 0 || pos < lo) continue;
           const uint32_t slot = uint32_t((uint64_t(p) + off) % a.RING);
-          const float* k = ring_k + (size_t(slot) * a.NKV + kvh) * HD;
+          const float* k = &rk[slot, kvh, 0];
           float d = 0.0f;
           for (uint32_t i = 0; i < HD; ++i) d = d + qr[i] * k[i];
           s[t] = d * a.scale;
@@ -354,9 +367,9 @@ inline void attention(const AttnDims& a, const float* q, const float* kb, const 
           for (uint32_t t = 0; t < a.PB; ++t) {
             if (e[t] == 0.0f) continue;
             const uint32_t slot = uint32_t((uint64_t(p) + b * a.PB + t) % a.RING);
-            acc = acc + e[t] * ring_v[(size_t(slot) * a.NKV + kvh) * HD + d];
+            acc = acc + e[t] * rv[slot, kvh, d];
           }
-          bacc[size_t(b) * HD + d] = acc;
+          bacc[b, d] = acc;
         }
         bm[b] = m;
         bl[b] = l;
@@ -365,7 +378,7 @@ inline void attention(const AttnDims& a, const float* q, const float* kb, const 
       std::vector<float> sb(a.M, -INFINITY);
       for (uint32_t j = 0; j < a.M && j <= K; ++j) {
         if (causal && j > r) continue;
-        const float* k = kb + (size_t(j) * a.NKV + kvh) * HD;
+        const float* k = &kv[j, kvh, 0];
         float d = 0.0f;
         for (uint32_t i = 0; i < HD; ++i) d = d + qr[i] * k[i];
         sb[j] = d * a.scale;
@@ -385,10 +398,10 @@ inline void attention(const AttnDims& a, const float* q, const float* kb, const 
       }
       for (uint32_t d = 0; d < HD; ++d) {
         float acc = 0.0f;
-        for (uint32_t b = 0; b < a.tgt(); ++b) acc = acc + bacc[size_t(b) * HD + d] * wb[b];
+        for (uint32_t b = 0; b < a.tgt(); ++b) acc = acc + bacc[b, d] * wb[b];
         for (uint32_t j = 0; j < a.M; ++j)
-          if (wj[j] != 0.0f) acc = acc + wj[j] * vb[(size_t(j) * a.NKV + kvh) * HD + d];
-        out[size_t(r) * a.NH * HD + size_t(h) * HD + d] = acc / l;
+          if (wj[j] != 0.0f) acc = acc + wj[j] * vv[j, kvh, d];
+        o[r, h, d] = acc / l;
       }
     }
   }
@@ -534,15 +547,16 @@ inline void gemv_i8w(const int8_t* q, const float* scales, uint32_t K, uint32_t 
                      float* out) {
   std::vector<float> xf(size_t(M) * K);
   for (size_t i = 0; i < xf.size(); ++i) xf[i] = bf(x[i]);
+  const std::mdspan xm(xf.data(), M, K), y(out, M, N);
   parallel_cols(N, [&](uint32_t n0, uint32_t n1) {
     for (uint32_t n = n0; n < n1; ++n) {
       std::vector<size_t> at(K / 16);   // each 16-k step's offset of column n (the loader's order, blocked k-major too)
       for (uint32_t k16 = 0; k16 < K / 16; ++k16) at[k16] = i8_index(K, N, k16 * 16, n);
       for (uint32_t m = 0; m < M; ++m) {
-        const float* xr = &xf[size_t(m) * K];
+        const float* xr = &xm[m, 0];
         float a = 0.0f;
         for (uint32_t k = 0; k < K; ++k) a = a + float(q[at[k / 16] + (k % 16) * 16]) * xr[k];
-        out[size_t(m) * N + n] = a * scales[n];
+        y[m, n] = a * scales[n];
       }
     }
   });
@@ -581,12 +595,13 @@ inline void gemv_bf16(const uint16_t* w, uint32_t K, uint32_t N, uint32_t ksplit
   const uint32_t k8_per = K / 8 / ksplit;
   std::vector<float> xf(size_t(M) * K);
   for (size_t i = 0; i < xf.size(); ++i) xf[i] = bf(x[i]);
+  const std::mdspan xm(xf.data(), M, K), y(out, M, N);
   parallel_cols(N, [&](uint32_t n0, uint32_t n1) {
     std::vector<float> red(ksplit);
     for (uint32_t n = n0; n < n1; ++n) {
       const uint16_t* col = w + size_t(n / 16) * (K / 8) * 128 + n % 16;   // + (k / 8) 128 + (k % 8) 16
       for (uint32_t m = 0; m < M; ++m) {
-        const float* xr = &xf[size_t(m) * K];
+        const float* xr = &xm[m, 0];
         for (uint32_t qq = 0; qq < ksplit; ++qq) {
           float a = 0.0f;
           for (uint32_t k = qq * k8_per * 8; k < (qq + 1) * k8_per * 8; ++k)
@@ -595,7 +610,7 @@ inline void gemv_bf16(const uint16_t* w, uint32_t K, uint32_t N, uint32_t ksplit
         }
         for (uint32_t stride = ksplit / 2; stride > 0; stride >>= 1)
           for (uint32_t qq = 0; qq < stride; ++qq) red[qq] = red[qq] + red[qq + stride];
-        out[size_t(m) * N + n] = red[0];
+        y[m, n] = red[0];
       }
     }
   });
@@ -607,28 +622,31 @@ inline void gemv_int4(const uint32_t* qw, const uint16_t* scales, uint32_t K, ui
                       uint32_t M, float* out, uint32_t slices = 1, bool contracted = false) {
   std::vector<float> xf(size_t(M) * K);
   for (size_t i = 0; i < xf.size(); ++i) xf[i] = bf(x[i]);
+  const std::mdspan xm(xf.data(), M, K), y(out, M, N);
+  const std::mdspan qm(qw, K / 8, N);
+  const std::mdspan sm(scales, K / 64, N);
   parallel_cols(N, [&](uint32_t n0, uint32_t n1) {
     for (uint32_t n = n0; n < n1; ++n)
       for (uint32_t m = 0; m < M; ++m) {
-        const float* xr = &xf[size_t(m) * K];
+        const float* xr = &xm[m, 0];
         float sum = 0.0f;
         for (uint32_t s = 0; s < slices; ++s) {
           float acc = 0.0f;
           for (uint32_t g = s * (K / 64 / slices); g < (s + 1) * (K / 64 / slices); ++g) {
             float gacc = 0.0f;
             for (uint32_t j = 0; j < 8; ++j) {
-              const uint32_t word = qw[size_t(g * 8 + j) * N + n];
+              const uint32_t word = qm[g * 8 + j, n];
               float a = 0.0f;
               for (uint32_t t = 0; t < 8; ++t)
                 a = a + float(int((word >> (4 * t)) & 0xFu) - 8) * xr[g * 64 + j * 8 + t];
               gacc = gacc + a;
             }
-            const float scale = common::f16_to_f32(scales[size_t(g) * N + n]);
+            const float scale = common::f16_to_f32(sm[g, n]);
             acc = contracted ? std::fma(gacc, scale, acc) : acc + gacc * scale;
           }
           sum = sum + acc;
         }
-        out[size_t(m) * N + n] = sum;
+        y[m, n] = sum;
       }
   });
 }
@@ -670,12 +688,15 @@ struct Lin {
   // y [M][N] = W x for M rows; xb the bf16 rows (Engine), xf the fp32 rows (Reference).
   void apply(const uint16_t* xb, const float* xf, uint32_t M, float* y, uint32_t split_override = 0) const {
     if (!f32.empty()) {
+      const std::mdspan w(f32.data(), N, K);
+      const std::mdspan x(xf, M, K);
+      const std::mdspan out(y, M, N);
       parallel_cols(N, [&](uint32_t n0, uint32_t n1) {
         for (uint32_t m = 0; m < M; ++m)
           for (uint32_t n = n0; n < n1; ++n) {
             float a = 0.0f;
-            for (uint32_t k = 0; k < K; ++k) a = a + f32[size_t(n) * K + k] * xf[size_t(m) * K + k];
-            y[size_t(m) * N + n] = a;
+            for (uint32_t k = 0; k < K; ++k) a = a + w[n, k] * x[m, k];
+            out[m, n] = a;
           }
       });
     } else if (!i8.empty()) {

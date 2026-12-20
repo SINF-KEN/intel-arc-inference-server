@@ -68,6 +68,7 @@ Code from other projects keeps its own license. Neither the AGPL nor the commerc
 | `third_party/httplib/` | cpp-httplib | MIT |
 | `third_party/json/` | nlohmann/json | MIT |
 | `third_party/minja/` | minja (with local patches, listed in `third_party/VERSIONS`) | MIT |
+| `third_party/stb/` | stb_image (with local patches, listed in `third_party/VERSIONS`) | MIT or public domain |
 | `tools/oracle/third_party/kolibri1/` | a transformers port of Aleph Alpha's vLLM plugin | Apache-2.0 |
 | `tools/oracle/third_party/kolibri1_1/` | a transformers port of Aleph Alpha's vLLM plugin | Apache-2.0 |
 

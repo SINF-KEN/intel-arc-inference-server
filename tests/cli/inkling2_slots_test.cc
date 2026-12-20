@@ -13,11 +13,19 @@
 //   S7  rows the lookup answers keep the step's rows: four rows dealt K 1, each proposer answering 7 drafts, fill the
 //       16-row step (7, 3, 1, 1 drafts); two rows keep the 8-row step (5, 1);
 //   S8  the row budget: 8 rows for two decoding requests, the engine's 16 from three; four requests at K 3 (16-row
-//       steps) give each request its ids alone.
+//       steps) give each request its ids alone;
+//   S9  a lone round's deferred commit is made before another request's call: the engine commits a lone verify from
+//       the step scratch (the convolution rows, the drafter's taps), which the other request's split-last replay (a
+//       one-row verify) rewrites - the mock checks a lone verify's commit is the last one's.
+//   S10 set_media reaches the selected slot's request only, and null takes it away again.
+//   S11 a greedy request with a mask (tool_choice none: redraw_banned) gives the ids the model gives with the banned
+//       ids replaced by the row's best other id - its first id, inside a lone round and inside a row step of three -
+//       while the other two requests keep their ids alone.
 #include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <inplace_vector>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -52,8 +60,10 @@ struct MockInk {
   struct Seq {
     std::vector<uint32_t> h;          // committed ids
     std::vector<uint32_t> verified;   // the last verify's ids, uncommitted
+    bool lone = false;                // they are a lone verify's (not a row step's run)
     runtime::dflash::DFlashDraftOut out{};
     uint32_t cur[kRows] = {};
+    std::shared_ptr<const runtime::PromptMedia> media;
   };
   explicit MockInk(l0::Context& c, uint32_t n) : ctx(c), seqs(n) {}
   l0::Context& ctx;
@@ -61,6 +71,9 @@ struct MockInk {
   uint32_t cur = 0;
   std::vector<uint32_t> row_ids, row_pred;
   uint64_t row_steps = 0, lone_verifies = 0;
+  // the request whose lone verify the step scratch holds: the engine commits a lone verify from that scratch (the
+  // convolution rows, the drafter's taps), which any other request's verify or row step rewrites
+  uint32_t scratch = UINT32_MAX;
   // the drafter: the model's ids, but a draft misses where (position + index) % 5 == 4
   void draft(Seq& q, uint32_t anchor) {
     std::vector<uint32_t> h = q.h;
@@ -88,11 +101,18 @@ struct MockInk {
   std::span<const uint32_t> verify(std::span<const uint32_t> ids, bool = false) {
     ++lone_verifies;
     s().verified.assign(ids.begin(), ids.end());
+    s().lone = true;
+    scratch = cur;
     row_pred = predict(s(), ids);
     return row_pred;
   }
   void commit(uint32_t rows) {
     CHECK(rows >= 1 && rows <= s().verified.size());
+    if (s().lone && scratch != cur) {
+      std::fprintf(stderr, "request %u's lone verify committed after request %u's call rewrote the step scratch\n", cur,
+                   scratch);
+      CHECK(false);
+    }
     s().h.insert(s().h.end(), s().verified.begin(), s().verified.begin() + rows);
     s().verified.clear();
   }
@@ -105,14 +125,17 @@ struct MockInk {
     s().h.insert(s().h.end(), ids.begin(), ids.end());
     return model_next(s().h);
   }
-  void read_logits(uint32_t r, std::span<float> out) {
+  // a row's logits: its id first, the next id (model_next + 1) second
+  static void row(uint32_t id, std::span<float> out) {
     std::fill(out.begin(), out.end(), -1.f);
-    out[row_pred.at(r)] = 1.f;
+    out[id] = 1.f;
+    out[id + 1] = 0.5f;
   }
-  void read_prefill_logits(std::span<float> out) {
-    std::fill(out.begin(), out.end(), -1.f);
-    out[model_next(s().h)] = 1.f;
+  void read_logits(uint32_t r, std::span<float> out) {   // the engine's rule: the last verify's rows until their commit
+    CHECK(r < s().verified.size() && s().lone);
+    row(row_pred.at(r), out);
   }
+  void read_prefill_logits(std::span<float> out) { row(model_next(s().h), out); }
   uint32_t head_id() { return model_next(s().h); }
   std::span<const uint32_t> propose(uint32_t anchor, uint32_t count, float = 0.f, uint64_t = 0) {
     draft(s(), anchor);
@@ -120,7 +143,12 @@ struct MockInk {
   }
   const runtime::dflash::DFlashDraftOut& draft_out() const { return seqs[cur].out; }
   uint32_t step_drafted(uint32_t, uint32_t, std::vector<uint32_t>&) { throw std::logic_error("not served"); }
-  void reset() { s() = Seq{}; }
+  void reset() {
+    auto media = std::move(s().media);   // reset() keeps the request's images
+    s() = Seq{};
+    s().media = std::move(media);
+  }
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) { s().media = std::move(m); }
   uint32_t position() const { return uint32_t(seqs[cur].h.size()); }
   uint32_t max_len() const { return 16384; }
   bool drafter() const { return true; }
@@ -160,24 +188,27 @@ struct MockInk {
     for (const RowRun& r : runs) rows += r.ids.size();
     if (rows < 2 || rows > max_rows()) throw std::invalid_argument("Inkling verify_rows: a row step carries 2..16 rows");
     row_ids.clear();
+    scratch = UINT32_MAX;
     for (const RowRun& r : runs) {
       Seq& q = seqs[r.slot];
       q.verified.assign(r.ids.begin(), r.ids.end());
+      q.lone = false;
       const auto p = predict(q, q.verified);
       row_ids.insert(row_ids.end(), p.begin(), p.end());
     }
     return row_ids;
   }
-  void read_row_logits(uint32_t row, std::span<float> out) {
-    std::fill(out.begin(), out.end(), -1.f);
-    out[row_ids.at(row)] = 1.f;
-  }
+  void read_row_logits(uint32_t r, std::span<float> out) { row(row_ids.at(r), out); }
 };
 
 }  // namespace
 
 namespace cli {
 template <> struct SlotsTraits<MockInk> : InklingSlotsTraits<MockInk> {};
+// tp's prompt passes are two chunks in flight (TpEngine::prefill_runs' two lanes of chunk_rows(prefill_rows())): the
+// scheduler's room is both lanes less the 64-grid split, or a call of 4,096 rows overflows the second lane
+static_assert(SlotsTraits<runtime::inkling2::TpEngine>::kPasses == 2);
+static_assert(SlotsTraits<runtime::inkling2::Engine>::kPasses == 1);
 }  // namespace cli
 
 namespace {
@@ -201,6 +232,48 @@ std::vector<std::vector<uint32_t>> decode(cli::SlotsEngineT<MockInk>& e, const s
     for (uint32_t s : slots) rows.push_back({s, &greedy, &rng, k});
     const auto runs = e.step_spec(rows);
     for (size_t r = 0; r < slots.size(); ++r) out[r].insert(out[r].end(), runs[r].begin(), runs[r].end());
+  }
+  return out;
+}
+
+// The ids a masked greedy request gives: the model's, a banned id replaced by the row's second (model_next + 1).
+std::vector<uint32_t> masked_ids(std::vector<uint32_t> h, size_t n, const std::vector<uint32_t>& banned) {
+  std::vector<uint32_t> out;
+  while (out.size() < n) {
+    uint32_t x = model_next(h);
+    if (std::ranges::find(banned, x) != banned.end()) ++x;
+    out.push_back(x);
+    h.push_back(x);
+  }
+  return out;
+}
+
+// decode() as the scheduler runs a request with a mask: redraw_banned before each step, a run cut just before its
+// first banned id.
+std::vector<std::vector<uint32_t>> decode_masked(cli::SlotsEngineT<MockInk>& e, const std::vector<uint32_t>& slots,
+                                                 uint32_t n, uint32_t masked_slot, const server::Sampling& mask) {
+  static const server::Sampling greedy;
+  static std::mt19937_64 rng;
+  std::vector<std::vector<uint32_t>> out(slots.size());
+  for (uint32_t i = 0; i < n; ++i) {
+    std::vector<server::BatchEngineIface::SpecRow> rows;
+    const uint32_t k = std::min<uint32_t>(3, kRows / uint32_t(slots.size()) - 1);
+    for (uint32_t s : slots) {
+      if (s == masked_slot) e.redraw_banned(s, mask);
+      rows.push_back({s, &greedy, &rng, k});
+    }
+    auto runs = e.step_spec(rows);
+    for (size_t r = 0; r < slots.size(); ++r) {
+      std::vector<uint32_t>& run = runs[r];
+      if (slots[r] == masked_slot)
+        for (size_t at = 1; at < run.size(); ++at)
+          if (std::ranges::find(*mask.banned, run[at]) != mask.banned->end()) {
+            e.truncate_to(slots[r], e.pos(slots[r]) - uint32_t(run.size() - at));
+            run.resize(at);
+            break;
+          }
+      out[r].insert(out[r].end(), run.begin(), run.end());
+    }
   }
   return out;
 }
@@ -345,6 +418,78 @@ int main() {
       CHECK(n > 6 && std::equal(four[s].begin(), four[s].begin() + n, alone[s].begin()));
     }
     std::printf("S8: 8 rows for two requests, 16 from three; four requests' 16-row steps give each its ids alone\n");
+  }
+  // S9: a lone round's commit stays deferred in its request's adapter; another request's prompt then ends through
+  // the split-last replay (a one-row verify): the deferred commit is made before that verify rewrites the step
+  // scratch, and both requests keep their ids alone
+  {
+    MockInk m(ctx, 4);
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+    const auto p0 = prompt(0, 40);
+    e.prefill({{0, p0.data(), uint32_t(p0.size()), true}});
+    auto s0 = decode(e, {0}, 1)[0];   // a lone round, its commit deferred
+    const auto p1 = prompt(1, 47);
+    e.prefill({{1, p1.data(), uint32_t(p1.size()) - 1, false}});
+    server::BatchEngineIface::Chunk last{1, p1.data() + p1.size() - 1, 1, true};
+    last.replay = true;
+    e.prefill({last});
+    const auto more = decode(e, {0}, 3)[0];
+    s0.insert(s0.end(), more.begin(), more.end());
+    CHECK(std::equal(s0.begin(), s0.end(), alone[0].begin()));
+    const auto s1 = decode(e, {1}, 3)[0];
+    CHECK(std::equal(s1.begin(), s1.end(), alone[1].begin()));
+    std::printf("S9: a lone round's deferred commit made before another request's split-last replay\n");
+  }
+  // S10: a slot's media is its own request's; reset keeps it, null clears it
+  {
+    MockInk m(ctx, 4);
+    cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+    const auto media = std::make_shared<runtime::PromptMedia>();
+    e.set_media(2, media);
+    CHECK(m.seqs[2].media == media && !m.seqs[0].media && !m.seqs[1].media);
+    e.reset(2);
+    CHECK(m.seqs[2].media == media);
+    e.set_media(2, nullptr);
+    CHECK(!m.seqs[2].media);
+    std::printf("S10: set_media reaches the selected slot's request, reset keeps it, null clears it\n");
+  }
+  // S11: request 0 with a mask, alone and beside two others. The banned ids: its first id alone, and the ids at three
+  // later places of the stream that ban gives (each a fresh id there, so each is reached).
+  {
+    const auto p0 = prompt(0, 40);
+    std::vector<uint32_t> banned{alone[0][0]};
+    for (size_t at : {3, 7, 12}) {
+      const auto ids = masked_ids(p0, at + 1, banned);
+      if (std::ranges::find(ids.begin(), ids.end() - 1, ids[at]) == ids.end() - 1) banned.push_back(ids[at]);
+    }
+    CHECK(banned.size() == 4);
+    server::Sampling mask;
+    mask.ban(banned);
+    const auto want = masked_ids(p0, 24, banned);
+    for (const bool together : {false, true}) {
+      MockInk m(ctx, 4);
+      cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+      CHECK(e.redraws_banned());
+      const server::Sampling greedy0;
+      const uint32_t n = together ? 3 : 1;
+      for (uint32_t s = 0; s < n; ++s) {
+        const auto p = prompt(s, 40 + 7 * s);
+        e.prefill({{s, p.data(), uint32_t(p.size()), true, false, &greedy0, 0, s == 0 ? &mask : nullptr}});
+      }
+      CHECK(*e.pending_id(0, greedy0) == want[0]);   // the first id redrawn at the prompt's end
+      std::vector<uint32_t> slots{0};
+      if (together) slots = {0, 1, 2};
+      const auto got = decode_masked(e, slots, 16, 0, mask);
+      CHECK(got[0].size() >= want.size() / 2 &&
+            std::equal(got[0].begin(), got[0].begin() + std::min(got[0].size(), want.size()), want.begin()));
+      for (size_t r = 1; r < slots.size(); ++r) {
+        const size_t k = std::min(got[r].size(), alone[r].size());
+        CHECK(k > 8 && std::equal(got[r].begin(), got[r].begin() + k, alone[r].begin()));
+      }
+      CHECK(together ? m.row_steps > 0 : m.row_steps == 0);
+    }
+    std::printf("S11: a masked request's banned ids replaced by the row's next best - first id, lone rounds, row "
+                "steps - the others' ids unchanged\n");
   }
   std::printf("inkling2_slots_test OK\n");
   return 0;

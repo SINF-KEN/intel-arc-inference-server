@@ -407,7 +407,7 @@ void check_dense_bf16(const loader::Q4HostWeight& w, const Tensors& ts, const st
 
 // Names-only checkpoints for q4_forms' refusals: every tensor 8 bytes, the experts' shapes real.
 void check_forms_refusals() {
-  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16});
+  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}});
   const auto names_ckpt = [&](const std::string& tag, const std::vector<std::string>& names,
                               const std::map<std::string, std::vector<uint64_t>>& shapes) {
     Tensors ts;
@@ -684,7 +684,7 @@ void check_form(const Q4Forms& want, bool mtp) {
 
 int main() {
   check_forms_refusals();
-  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
+  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}}, true);   // ours, with the MTP head
 
   // 10. the real descriptor's derived bytes (the formulas the planner and the loader share).
   const Qwen4ExpDesc& d = model::qwen4exp();

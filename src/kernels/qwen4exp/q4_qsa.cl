@@ -41,10 +41,10 @@
 // **RUNS** (with KV_PAGED and QSA_I4H, the decode form at IDX_DIM 128; undefined on every other command line): the list
 // over several requests' runs of at most 4 rows in one launch of the build at the list's rows (M) - q4_qsa_prep,
 // q4_qsa_score, q4_qsa_cand and q4_qsa_select_cand. The segment table is two words after the other arguments: byte z of
-// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, at most 4); row
-// g is the last run's whose first row is at or below it. Its Control and (prep, score) page table are that request's -
-// request 0's the plain arguments, 1.. the three after them (q4_qsa_prep: ctrl1..3, tail1..3, pages1..3; q4_qsa_score:
-// ctrl1..3, pages1..3; the select's: ctrl1..3) - and the row's buffers (idx_f32, idx_q, scores, cand, list, diag) are
+// `run_r0` is request z's first row in the list and byte z of `run_n` its rows (the runs back to back, RUNS 4 or 8 of
+// them: src/kernels/runs_table.h); row g is the last run's whose first row is at or below it. Its Control and (prep,
+// score) page table are that request's - request 0's the plain arguments, 1.. the RUNS - 1 after them (q4_qsa_prep:
+// ctrl1.., tail1.., pages1..; q4_qsa_score: ctrl1.., pages1..; the select's: ctrl1..) - and the row's buffers (idx_f32, idx_q, scores, cand, list, diag) are
 // rebased to its run's first row, so a work-group's code is the one-request launch's at its row m = g - first row:
 // every row bitwise its request's own launch. q4_qsa_select is not built under RUNS.
 //
@@ -156,39 +156,40 @@ inline uint key_slot(__global const uint* restrict pages, uint b) {
 #endif
 
 #include "bf16.h"
+// -DMROPE (Qwen4's M-RoPE, mrope.h): the decode, verify and wide forms rope row p at p + Control::rope_shift; the
+// prompt pass's (MROPE_ROWS) reads each frequency's position from the last argument `rpos`, u32 [pos % BLK + C][3]
+// from the group start before the chunk. Unset, ROPE_ARG is the table row of position p and the source below is byte
+// for byte what it was.
+#ifdef MROPE
+#include "mrope.h"
+#if MROPE_BLK != BLK
+#error "q4_qsa: MROPE_BLK is the indexer's block"
+#endif
+#define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#else
+#define ROPE_P(p) p
+#endif
+#ifdef MROPE_ROWS
+#define ROPE_ARG(rope, p, row) rope, rpos + (size_t)(row) * 3
+#else
+#define ROPE_ARG(rope, p, row) rope + (size_t)ROPE_P(p) * 2 * ROT_HALF
+#endif
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
 inline uint n_rows(__global const uint* restrict ctrl) {
   const uint n = ctrl[CTRL_NACT];
   return n > M ? M : n;
 }
 #ifdef RUNS
-// row g's request in the segment table (header, RUNS)
-inline uint run_of(uint g, uint run_r0) {
-  uint z = 0;
-  for (uint i = 1; i < 4; ++i) {
-    const uint r0 = (run_r0 >> (8 * i)) & 0xFFu;
-    if (r0 != 0 && g >= r0) z = i;
-  }
-  return z;
-}
-#define RUN_BYTE(w, z) (((w) >> (8 * (z))) & 0xFFu)
+#include "runs_table.h"   // row g's request in the segment table (header, RUNS)
 // row g's run z, its first row r0 and its rows' bound (n_active and the run's rows); then each kernel rebases its row
 // buffers by r0 rows and runs as the one-request launch at m = g - r0 (header, RUNS)
 #define RUN_ROW(g)                                                    \
   const uint run_z = run_of(g, run_r0), run_0 = RUN_BYTE(run_r0, run_z); \
-  if (run_z == 1) ctrl = ctrl1;                                       \
-  if (run_z == 2) ctrl = ctrl2;                                       \
-  if (run_z == 3) ctrl = ctrl3;                                       \
+  RUN_PICK(ctrl, ctrl, run_z);                                        \
   const uint run_rows = min(n_rows(ctrl), RUN_BYTE(run_n, run_z))
-#define RUNS_CTRL_ARGS                                                                                          \
-  , __global const uint *restrict ctrl1, __global const uint *restrict ctrl2, __global const uint *restrict ctrl3
-#define RUNS_PAGES_ARGS                                                                                         \
-  , __global const uint *restrict pages1, __global const uint *restrict pages2, __global const uint *restrict pages3
-#define RUNS_TABLE_ARGS , const uint run_r0, const uint run_n
-#define RUN_PAGES()                \
-  if (run_z == 1) pages = pages1;  \
-  if (run_z == 2) pages = pages2;  \
-  if (run_z == 3) pages = pages3
+#define RUNS_CTRL_ARGS RUNS_PTRS(__global const uint* restrict, ctrl)
+#define RUNS_PAGES_ARGS RUNS_PTRS(__global const uint* restrict, pages)
+#define RUN_PAGES() RUN_PICK(pages, pages, run_z)
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -196,7 +197,11 @@ inline uint run_of(uint g, uint run_r0) {
 // The 128-lane head norm and torch's bf16 RoPE of one head held in v (lane i: v[i] = x_i, bf16 values) at the
 // table row cs ([2][32] cos then sin, fp32): returns lane i's output (bf16 value).
 inline float norm_rope(__local float* v, __local float* red, float x, __global const float* restrict w,
+#ifdef MROPE_ROWS
+                       __global const float* restrict rope, __global const uint* restrict p3, uint i) {
+#else
                        __global const float* restrict cs, uint i) {
+#endif
   red[i] = x * x;
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = WG_PREP / 2; stride > 0; stride >>= 1) {
@@ -209,6 +214,9 @@ inline float norm_rope(__local float* v, __local float* red, float x, __global c
   float o = v[i];
   if (i < 2 * ROT_HALF) {
     const uint ii = i % ROT_HALF;
+#ifdef MROPE_ROWS
+    __global const float* restrict cs = rope + (size_t)p3[mrope_axis(ii)] * 2 * ROT_HALF;
+#endif
     const float c = rf(cs[ii]), s = rf(cs[ROT_HALF + ii]);
     const float rot = i < ROT_HALF ? -v[i + ROT_HALF] : v[i - ROT_HALF];
     o = rf(rf(v[i] * c) + rf(rot * s));
@@ -269,8 +277,10 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
                           , __global const uint* restrict pages
 #endif
 #ifdef RUNS
-                          RUNS_CTRL_ARGS, __global ushort* restrict tail1, __global ushort* restrict tail2,
-                          __global ushort* restrict tail3 RUNS_PAGES_ARGS RUNS_TABLE_ARGS
+                          RUNS_CTRL_ARGS RUNS_PTRS(__global ushort* restrict, tail) RUNS_PAGES_ARGS RUNS_TABLE_ARGS
+#endif
+#ifdef MROPE_ROWS
+                          , __global const uint* restrict rpos
 #endif
                           ) {
   const uint h = get_group_id(0);
@@ -278,9 +288,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #ifdef RUNS
   RUN_ROW(get_group_id(1));
   RUN_PAGES();
-  if (run_z == 1) tail = tail1;
-  if (run_z == 2) tail = tail2;
-  if (run_z == 3) tail = tail3;
+  RUN_PICK(tail, tail, run_z);
   const uint m = get_group_id(1) - run_0;
   if (m >= run_rows) return;   // uniform
   idx_f32 += (size_t)run_0 * IDX_LD;
@@ -295,7 +303,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
   if (h < IDX_HEADS) {
     const float x = rf(idx_f32[(size_t)m * IDX_LD + h * IDX_DIM + i]);
 #ifdef QSA_I4H
-    const float o = norm_rope(v, red, x, small + IDX_QNORM_OFF, rope + (size_t)p * 2 * ROT_HALF, i);
+    const float o = norm_rope(v, red, x, small + IDX_QNORM_OFF, ROPE_ARG(rope, p, (pos % BLK) + m), i);
     __global uchar* restrict row = (__global uchar*)idx_q + (size_t)m * I4_ROW_BYTES;
 #if IDX_DIM == 128
     i4_pack(v, red, o, i, row + h * I4_NIB, (__global float*)(row + IDX_HEADS * I4_NIB) + h * 2);
@@ -304,7 +312,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #endif
 #else
     idx_q[((size_t)m * IDX_HEADS + h) * IDX_DIM + i] =
-        norm_rope(v, red, x, small + IDX_QNORM_OFF, rope + (size_t)p * 2 * ROT_HALF, i);
+        norm_rope(v, red, x, small + IDX_QNORM_OFF, ROPE_ARG(rope, p, (pos % BLK) + m), i);
 #endif
     return;
   }
@@ -318,7 +326,7 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
                        : bf16f(tail[(size_t)(q % TAIL) * IDX_DIM + i]);
     }
     const float mean = rf((((k4[0] + k4[1]) + k4[2]) + k4[3]) / 4.0f);
-    const float o = norm_rope(v, red, mean, small + IDX_KNORM_OFF, rope + (size_t)(b * BLK) * 2 * ROT_HALF, i);
+    const float o = norm_rope(v, red, mean, small + IDX_KNORM_OFF, ROPE_ARG(rope, (b * BLK), b * BLK - pos + pos % BLK), i);
 #if defined(QSA_I4H) && defined(KV_PAGED)
     __global uchar* restrict slot = (__global uchar*)idx_keys + (size_t)key_slot(pages, b) * I4_KEY_BYTES;
     i4_pack(v, red, o, i, slot, (__global float*)(slot + I4_NIB));

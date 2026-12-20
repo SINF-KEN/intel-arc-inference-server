@@ -1,8 +1,6 @@
 // the model descriptor, and a real Qwen3.8 export's config.json held to it (tests/loader/ct/). Host-only (no device, no
 // checkpoint).
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -210,11 +208,10 @@ int main() {
   CHECK(agnes_refused);
 
   // config.json: a real export passes; one GDN width off is refused naming the key and both values.
-  std::ifstream f(std::string(B70_SOURCE_DIR) + "/tests/loader/ct/redhatai-qwen3.8-27b-int4.config.json");
-  CHECK(f.good());
-  std::stringstream ss;
-  ss << f.rdbuf();
-  std::string config = ss.str();
+  static constexpr char kConfig[] = {
+#embed "../loader/ct/redhatai-qwen3.8-27b-int4.config.json" suffix(, 0)
+  };
+  std::string config = kConfig;
   model::check_qwen38_config(q, common::json::parse(config));
   const std::string heads = "\"linear_num_value_heads\": 48";
   const size_t at = config.find(heads);

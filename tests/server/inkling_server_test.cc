@@ -191,6 +191,15 @@ void case_off_call(const std::string& dir) {
     CHECK_EQ(r.finish, std::string("tool_calls"));
   }
   std::printf("off with tools: a call block after the text block is a tool call (body and stream)\n");
+  for (bool stream : {false, true}) {
+    Fixture f(dir);
+    f.script(reply);
+    const Reply r = post(f, body({{"chat_template_kwargs", {{"enable_thinking", false}}}}, stream));
+    CHECK(r.calls.empty());
+    CHECK_EQ(r.content, std::string("Searching.grep{\"name\":\"grep\",\"args\":{\"pattern\":\"Sintra\"}}"));
+    CHECK_EQ(r.finish, std::string("stop"));
+  }
+  std::printf("off without tools: the call block is content, finish_reason stop (body and stream)\n");
 }
 
 }  // namespace

@@ -4,6 +4,7 @@
 // engine with the same calls. This header names no Level Zero type.
 //
 // What it forwards:
+//   - set_media: the request's images, rows the engine's prompt passes copy over the image tokens' embeddings;
 //   - prefill / step / reset / pos / max_len: the engine's prefill (4096-row chunks, the planned width) and its
 //     one-row verify + commit. Greedy is the device argmax over the live vocabulary (200058 ids: the head's six
 //     padding rows are never ranked); sampled reads the step's logits row (the release's softcap applied, as
@@ -12,8 +13,8 @@
 //     (sampled), once a request, by whichever call reads it first - pending_id() too;
 //   - the DSpark drafter (`spec_k` > 0, the checkpoint's mtp.safetensors): step_many proposes K drafts from the
 //     pending id (Engine::propose, greedy over the drafter's Markov head), verifies them at K + 1 rows and keeps the
-//     longest agreeing prefix (greedy) or the point-mass rule (sampled: the drafts are deterministic,
-//     server::accept_point_mass - lossless). The commit is deferred to the next call that touches the engine, so
+//     longest agreeing prefix (greedy) or, sampled, the target's own draws at the rows (server::accept_sampled: the ids
+//     the plain steps draw there). The commit is deferred to the next call that touches the engine, so
 //     truncate_to may keep fewer;
 //   - the DFlash 2 drafter (`--spec dflash`): the same round over its draft pass, with two differences. Of the K
 //     drafts the window asked for, the round verifies the count with the most expected ids per cost (server::dflash_stop,
@@ -24,8 +25,8 @@
 //     server::LiveCost, the table by depth) - so an unsure stretch costs fewer verify rows where rows are dear, and
 //     few are cut where they are cheap (drafted()
 //     says how many were verified).
-//     A sampled request's walk draws its drafts from that softmax (a fresh device key a round from the request's
-//     RNG) and keeps them by server::accept_sparse, the exact rule: lossless whatever the drafter proposes;
+//     A sampled request's walk draws its drafts from that softmax with the request's key (the target's noise at the
+//     same rows) and keeps them by server::accept_sampled: the plain steps' ids whatever the drafter proposes;
 //   - prompt lookup inside it (dflash_window(): the drafter's window): step_drafts_or_many verifies the
 //     matcher's drafts through the same verify rows (up to 7: Inkling's verify lists hold 8 rows, so no wide lookup
 //     verify), the drafter's draft pass skipped - its context projection runs on every commit, whoever proposed;
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <print>
 #include <random>
@@ -49,6 +51,7 @@
 
 #include "cli/round_times.h"
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut: a plain struct
+#include "runtime/prefill_chunks.h"   // kRestoreGrid (header-only)
 #include "server/adaptive_k.h"
 #include "server/deps.h"
 #include "server/dflash2_calib_seed.h"
@@ -94,12 +97,16 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     pending_ = false;
     eng.reset();
     fresh_ = false;
+    masked_ = nullptr;
   }
+
+  // The request's images (the engine's set_media: rows over the image tokens' embeddings; reset() keeps them).
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { eng.set_media(std::move(m)); }
 
   void prefill(const std::vector<uint32_t>& ids) override {
     prefill_begin();
-    if constexpr (requires { Engine::chunk_rows(ids.size()); })   // tp: the prompt's chunk up to the planned width
-      prefill_end(eng.prefill(ids, std::min(chunk_, Engine::chunk_rows(ids.size()))));
+    if constexpr (requires { eng.chunk_rows(ids.size()); })   // tp: the prompt's chunk up to the planned width
+      prefill_end(eng.prefill(ids, std::min(chunk_, eng.chunk_rows(ids.size()))));
     else
       prefill_end(eng.prefill(ids, chunk_));
   }
@@ -108,12 +115,14 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   void prefill_begin() {
     report();
     flush_commit();
-    rng_seeded_ = false;
+    key_set_ = false;
+    masked_ = nullptr;
   }
   void prefill_end(uint32_t first) {
     next_ = first;
     fresh_ = true;
     head_host_ = false;
+    row_ = Row::Prompt;
     gen_start_ = std::chrono::steady_clock::now();
   }
 
@@ -121,16 +130,25 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     flush_commit();
     settle_first(sampling);
     const uint32_t id = next_;
-    if (sampling.greedy) {
+    row_ = Row::Settled;
+    if (sampling.greedy && !masked_) {
       next_ = eng.append(id);   // the greedy plain step (its candidate head), committed in the same submission
+    } else if (sampling.greedy) {   // a masked request: the full head, its row read before the commit ends it
+      next_ = unbanned(eng.verify({&id, 1})[0], 0);
+      eng.commit(1);
     } else {
       eng.verify({&id, 1});
-      if (const auto top = read_top(sampling, 1, 0)) {   // the row as candidates where the filter is exact on them
-        seed_rng(sampling);
-        next_ = server::draw(*top, 0, vocab_used_, sampling, rng_);
+      const uint32_t at = eng.position();   // the verified row's: id's position
+      if (const auto top = read_top(sampling, 1, 0)) {   // the row as candidates where the filter allows
+        seed_key(sampling);
+        const auto whole = [&](uint32_t) {
+          eng.read_logits(0, host_logits_);
+          return static_cast<const float*>(host_logits_.data());
+        };
+        next_ = server::draw(*top, 0, vocab_used_, sampling, noise(at), {&id, 1}, whole);
       } else {
         eng.read_logits(0, host_logits_);
-        next_ = draw(sampling, host_logits_.data(), {&id, 1});
+        next_ = draw(sampling, host_logits_.data(), at, {&id, 1});
       }
       eng.commit(1);
     }
@@ -168,25 +186,23 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     }
     float T = 0.f;
     uint64_t seed = 0;
-    if (!sampling.greedy) {   // RNG order: the walk's device key, then the acceptance's uniforms and its one draw
-      seed_rng(sampling);
+    if (!sampling.greedy) {   // the walk's noise: the request's key (verify_run's draws at the same rows)
+      seed_key(sampling);
       T = server::dflash_temperature(sampling);
-      seed = rng_();
+      seed = key_;
     }
     rt_.begin();
     const auto proposed = eng.propose(next_, k, T, seed);
     const runtime::dflash::DFlashDraftOut& o = eng.draft_out();
-    server::SparseQ q[kMaxK];
     float p[kMaxK];
-    for (uint32_t j = 0; j < k; ++j) {
-      q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T > 0.f ? T : 1.f);
-      p[j] = float(q[j].prob(proposed[j]));
-    }
+    for (uint32_t j = 0; j < k; ++j)
+      p[j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T > 0.f ? T : 1.f)
+                       .prob(proposed[j]));
     if (live_) k = server::dflash_stop(calib_, live_->at(n), p, k);   // the best K <= k
     verified_ = k;
     ++iters_at_k_[k];
     rt_.drafted();
-    auto out = verify_run(sampling, n, std::vector<uint32_t>(proposed.begin(), proposed.begin() + k), T > 0.f ? q : nullptr);
+    auto out = verify_run(sampling, n, std::vector<uint32_t>(proposed.begin(), proposed.begin() + k));
     const uint32_t kept = uint32_t(out.size() - 1);
     for (uint32_t j = 0; j < k && j <= kept; ++j) calib_.observe(j, p[j], j < kept);   // up to the first rejection
     return out;
@@ -203,15 +219,45 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     const uint32_t m = p - pending_pos_ - 1;
     gen_tokens_ -= pending_j_ - m;
     pending_ = false;
+    next_ = m < pending_j_ ? unbanned(pending_drafts_[m], m) : unbanned(pending_next_, pending_j_);
     eng.commit(m + 1);
-    next_ = m < pending_j_ ? pending_drafts_[m] : pending_next_;
+    row_ = Row::Settled;
   }
 
   void flush_commit() {
     if (!pending_) return;
     pending_ = false;
+    next_ = unbanned(pending_next_, pending_j_);
     eng.commit(pending_j_ + 1);
-    next_ = pending_next_;
+    row_ = Row::Settled;
+  }
+
+  // EngineIface::redraw_banned: the pending id - a deferred run's next id (verify row pending_j_), else the prompt's -
+  // redrawn from its own logits row with the mask when banned. The engine reads a verify's rows only until their
+  // commit, so from the first call on the request's mask is kept and a step's, truncate_to's or a commit's id is
+  // redrawn before the commit (unbanned); its greedy steps run the full head (the candidate head writes no rows), so
+  // the request keeps the device path and its drafter.
+  bool redraws_banned() override { return true; }
+  void redraw_banned(const server::Sampling& masked) override {
+    if (masked_ == nullptr) {   // the request's mask, held here: a commit after the request has ended still reads it
+      mask_ids_ = *masked.banned;
+      mask_ = masked;
+      mask_.banned = &mask_ids_;
+      masked_ = &mask_;
+    }
+    if (pending_) {
+      pending_next_ = unbanned(pending_next_, pending_j_);
+      return;
+    }
+    if (row_ == Row::Settled || std::ranges::find(mask_ids_, next_) == mask_ids_.end()) return;
+    if (row_ == Row::Prompt) eng.read_prefill_logits(host_logits_);
+    next_ = server::draw(server::filter_probs(host_logits_.data(), vocab_used_, mask_), noise(pos() - 1));
+  }
+  // `id` at pending row `r` of the last verify: the row's masked argmax when the request's mask bans it
+  uint32_t unbanned(uint32_t id, uint32_t r) {
+    if (masked_ == nullptr || std::ranges::find(*masked_->banned, id) == masked_->banned->end()) return id;
+    eng.read_logits(r, host_logits_);
+    return server::draw(server::filter_probs(host_logits_.data(), vocab_used_, *masked_), noise(eng.position() + r));
   }
 
   // prompt lookup inside the drafter.
@@ -240,6 +286,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
 
   // --- the prefix cache --------------------------------------------------------------------------------------------
   uint32_t block() override { return Engine::kBlock; }
+  uint32_t restore_grid() override { return runtime::kRestoreGrid; }
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
   uint64_t kv_form() override { return kInkling2StoreKey | (eng.kv8() ? 1 : 0); }
@@ -251,6 +298,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     pending_ = false;
     eng.load_state(host, p);
     fresh_ = false;
+    masked_ = nullptr;
   }
   void save_kv(uint32_t b, uint32_t e, void* host) override {
     flush_commit();
@@ -269,23 +317,26 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   }
   void load_head(const void* host) override {
     report();
-    rng_seeded_ = false;
+    key_set_ = false;
     const auto* h = static_cast<const std::byte*>(host);
     std::memcpy(host_logits_.data(), h, size_t(vocab_used_) * sizeof(float));
     std::memcpy(&next_, h + size_t(vocab_used_) * sizeof(float), sizeof(next_));
     fresh_ = head_host_ = true;
+    row_ = Row::Host;
+    masked_ = nullptr;
     gen_start_ = std::chrono::steady_clock::now();
   }
   // --prefix-split-last: the last prompt id through one decode replay.
   void ingest(const std::vector<uint32_t>& ids) override {
     flush_commit();
-    rng_seeded_ = false;
+    key_set_ = false;
     for (size_t i = 0; i < ids.size(); ++i) {
       next_ = eng.verify({&ids[i], 1})[0];
       if (i + 1 == ids.size()) eng.read_logits(0, host_logits_);
       eng.commit(1);
     }
     fresh_ = head_host_ = true;
+    row_ = Row::Host;
   }
 
   void report() {
@@ -313,16 +364,18 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   uint64_t spec_accepted() const { return accepted_; }
 
   // Several requests (cli::SlotsEngineT over the engine's pool form): the request's first id settled from the prompt's
-  // last row now - another request's step rewrites that row before this one's first step; its generator, seeded as its
-  // own steps seed it; a row step's round counted as its own; the pending id after the batched engine committed its run.
+  // last row now - another request's step rewrites that row before this one's first step; its key, taken as its own
+  // steps take it; a row step's round counted as its own; the pending id after the batched engine committed its run.
   void sample_first(const server::Sampling& sampling) { settle_first(sampling); }
-  void seed_rng(const server::Sampling& sampling) {
-    if (!rng_seeded_) {
-      rng_.seed(sampling.has_seed ? sampling.seed : std::random_device{}());
-      rng_seeded_ = true;
+  void seed_key(const server::Sampling& sampling) {
+    if (!key_set_) {
+      key_ = server::noise_key(sampling);
+      key_set_ = true;
     }
   }
-  std::mt19937_64& rng() { return rng_; }
+  uint64_t key() const { return key_; }
+  // the request's noise at a row's position (server::Noise)
+  server::Noise noise(uint32_t pos) const { return {key_, pos}; }
   void count_round(uint32_t k, uint32_t accepted, uint32_t ids) {
     ++iters_at_k_[k];
     if (k > 0) {
@@ -334,12 +387,13 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   }
   // A sampled acceptance's p rows [row0, row0 + rows) of the last verify or row step as candidates (server::TopRows:
   // each row's best kTopLogits ids and their capped logits, 0.5 KB a row read back instead of ~0.8 MB) where the engine
-  // reads them and the request's filter is exact on them (server::top_rows_exact: top-k at most kTopLogits, no
-  // penalty); nullopt: the caller reads the whole rows.
+  // reads them and the request's filter allows (server::top_rows_usable: top-k at most kTopLogits, no penalty or one
+  // that only lowers logits - a row its candidates cannot decide is then read whole); nullopt: the caller reads the
+  // whole rows.
   std::optional<server::TopRows> read_top(const server::Sampling& sampling, uint32_t rows, uint32_t row0) {
     if constexpr (requires { eng.read_top_logits(0u, 1u, (uint32_t*)nullptr, (float*)nullptr); }) {
       const uint32_t w = eng.top_logits_width(vocab_used_);
-      if (w == 0 || !server::top_rows_exact(sampling, Engine::kTopLogits)) return std::nullopt;
+      if (w == 0 || !server::top_rows_usable(sampling, Engine::kTopLogits)) return std::nullopt;
       top_ids_.resize(size_t(rows) * w);
       top_logits_.resize(size_t(rows) * w);
       eng.read_top_logits(row0, rows, top_ids_.data(), top_logits_.data());
@@ -352,7 +406,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   void resume(uint32_t next) {
     pending_ = false;
     fresh_ = false;
-    next_ = next;
+    next_ = next;   // cli::SlotsEngineT redraws a row step's banned id from the step's rows before it lands here
   }
 
   Engine& eng;
@@ -368,13 +422,13 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   uint32_t room() const {
     const uint32_t left = eng.max_len() - eng.position();
     const uint32_t r = left > 1 ? std::min(kMaxK, left - 1) : 0;
-    if constexpr (requires { eng.max_verify_k(); }) return std::min(r, eng.max_verify_k());
-    return r;
+    return std::min(r, eng.max_verify_k());
   }
 
-  uint32_t draw(const server::Sampling& sampling, const float* row, std::span<const uint32_t> tail = {}) {
-    seed_rng(sampling);
-    return server::draw(server::filter_probs(row, vocab_used_, sampling, tail), rng_);
+  // the draw from `row`, the logits at position `at`
+  uint32_t draw(const server::Sampling& sampling, const float* row, uint32_t at, std::span<const uint32_t> tail = {}) {
+    seed_key(sampling);
+    return server::draw(server::filter_probs(row, vocab_used_, sampling, tail), noise(at));
   }
 
   // The first id after a prefill / ingest / head restore: the prompt's last row, kept (greedy: the device argmax)
@@ -386,19 +440,22 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     if (sampling.greedy) return;
     if (!std::exchange(head_host_, false)) {
       if (const auto top = read_top(sampling, 1, 0)) {
-        seed_rng(sampling);
-        next_ = server::draw(*top, 0, vocab_used_, sampling, rng_);
+        seed_key(sampling);
+        const auto whole = [&](uint32_t) {
+          eng.read_prefill_logits(host_logits_);
+          return static_cast<const float*>(host_logits_.data());
+        };
+        next_ = server::draw(*top, 0, vocab_used_, sampling, noise(eng.position() - 1), {}, whole);
         return;
       }
       eng.read_prefill_logits(host_logits_);
     }
-    next_ = draw(sampling, host_logits_.data());
+    next_ = draw(sampling, host_logits_.data(), eng.position() - 1);
   }
 
-  // x = next_ and `drafts` verified at positions n .. n + k; the commit deferred. `q`: the drafts were drawn from these
-  // sparse rows (the DFlash 2 walk), the exact rule; none: deterministic drafts, the point-mass rule.
-  std::vector<uint32_t> verify_run(const server::Sampling& sampling, uint32_t n, const std::vector<uint32_t>& drafts,
-                                   const server::SparseQ* q = nullptr) {
+  // x = next_ and `drafts` verified at positions n .. n + k; the commit deferred. Sampled: the target's draws at the
+  // rows, whoever proposed the drafts.
+  std::vector<uint32_t> verify_run(const server::Sampling& sampling, uint32_t n, const std::vector<uint32_t>& drafts) {
     const uint32_t k = uint32_t(drafts.size()), x = next_;
     std::vector<uint32_t> rows{x};
     rows.insert(rows.end(), drafts.begin(), drafts.end());
@@ -406,7 +463,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     // tp's head is split across the cards, whole.
     std::span<const uint32_t> pred;
     if constexpr (requires { eng.verify(rows, true); })
-      pred = eng.verify(rows, sampling.greedy);
+      pred = eng.verify(rows, sampling.greedy && !masked_);
     else
       pred = eng.verify(rows);
     rt_.verified(k + 1);
@@ -414,18 +471,21 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     if (sampling.greedy) {
       a = server::accept_greedy(pred.data(), drafts.data(), k);
     } else {
-      seed_rng(sampling);
+      seed_key(sampling);
       if (const auto top = read_top(sampling, k + 1, 0)) {
-        a = q ? server::accept_sparse(*top, q, drafts.data(), k, vocab_used_, sampling, rng_)
-              : server::accept_point_mass(*top, drafts.data(), k, vocab_used_, sampling, rng_);
+        const auto whole = [&](uint32_t r) {
+          float* row = spec_logits_.data() + size_t(r) * vocab_used_;
+          eng.read_logits(r, {row, vocab_used_});
+          return static_cast<const float*>(row);
+        };
+        const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
+        a = server::accept_sampled(*top, drafts.data(), k, vocab_used_, sampling, noise(n), history, whole);
       } else {
         for (uint32_t r = 0; r <= k; ++r)
           eng.read_logits(r, {spec_logits_.data() + size_t(r) * vocab_used_, vocab_used_});
         const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
-        a = q ? server::accept_sparse(spec_logits_.data(), q, drafts.data(), k, vocab_used_, vocab_used_, sampling,
-                                      rng_, history)
-              : server::accept_point_mass(spec_logits_.data(), drafts.data(), k, vocab_used_, vocab_used_, sampling,
-                                          rng_, history);
+        a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_used_, vocab_used_, sampling, noise(n),
+                                   history);
       }
     }
     rt_.checked();
@@ -447,11 +507,19 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   std::vector<float> host_logits_, spec_logits_;
   std::vector<uint32_t> top_ids_;   // read_top's candidate rows
   std::vector<float> top_logits_;
-  std::mt19937_64 rng_;
-  bool rng_seeded_ = false;
+  uint64_t key_ = 0;   // the request's noise key (seed_key)
+  bool key_set_ = false;
   uint32_t next_ = 0;         // the pending id: what the next step returns
   bool fresh_ = false;        // a prefill / ingest / head restore left next_; its row not yet settled
   bool head_host_ = false;    // host_logits_ holds that row
+  // with no deferred run, where the pending id's logits row is (redraw_banned): the prompt pass's head
+  // (read_prefill_logits), host_logits_ (an ingest or head restore), or none: a step settled it with the mask
+  enum class Row : uint8_t { Prompt, Host, Settled };
+  Row row_ = Row::Prompt;
+  // the request's mask (redraw_banned; a copy, kept until the next request): its greedy steps run the full head
+  const server::Sampling* masked_ = nullptr;
+  server::Sampling mask_;
+  std::vector<uint32_t> mask_ids_;
   uint32_t gen_tokens_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};
   uint32_t k_;

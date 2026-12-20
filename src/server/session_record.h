@@ -29,8 +29,8 @@ class SessionDirectory {
  public:
   explicit SessionDirectory(const std::string& vocab, const char* flag);
   ~SessionDirectory();
-  SessionDirectory(const SessionDirectory&) = delete;
-  SessionDirectory& operator=(const SessionDirectory&) = delete;
+  SessionDirectory(const SessionDirectory&) = delete("holds an open file and its lock; pass it by reference");
+  SessionDirectory& operator=(const SessionDirectory&) = delete("holds an open file and its lock; pass it by reference");
 
   const std::string& dir() const { return dir_; }
 
@@ -57,8 +57,8 @@ class SessionRecord {
   // directory cannot be used.
   SessionRecord(std::string vocab_id, std::string model_name);
   ~SessionRecord();
-  SessionRecord(const SessionRecord&) = delete;
-  SessionRecord& operator=(const SessionRecord&) = delete;
+  SessionRecord(const SessionRecord&) = delete("holds an open file and its lock; pass it by reference");
+  SessionRecord& operator=(const SessionRecord&) = delete("holds an open file and its lock; pass it by reference");
 
   const std::string& dir() const { return directory_.dir(); }
   // Appends one record, one write; safe from several request threads (one mutex).

@@ -11,6 +11,8 @@
 #include "kernels/inkling2_kernels.h"
 #include "kernels/kolibri_kernels.h"
 #include "kernels/prefill/pf_kernels.h"
+#include "runtime/inkling2/inkling2_media.h"
+#include "runtime/prefill/fp32_operands.h"
 #include "runtime/prefill_chunks.h"
 
 namespace runtime::inkling2 {
@@ -48,8 +50,10 @@ void Engine::report_profile(const std::string& what, double wall) {
 
 uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
-  for (const auto id : ids) contract_assert(id < D::vocab);
+  // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
+  contract_assert(std::ranges::all_of(ids, [](uint32_t id) { return id < D::vocab; }));
   std::copy(ids.begin(), ids.end(), staging);
+  begin_media_stage(media_rows(media_.get(), committed_, committed_ + uint32_t(ids.size()), D::hidden));
 
   const auto first = kernels_.size();
   const uint32_t end = committed_ + uint32_t(ids.size());
@@ -89,7 +93,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       overlap_kv_ = true;
       shadow_ = image;
       try {
-        block_hook_(at, true);
+        block_hook_(at, at % kBlock == 0);
       } catch (...) {
         overlap_kv_ = shadow_ = false;
         list.host_synchronize();
@@ -98,9 +102,10 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       }
       overlap_kv_ = shadow_ = false;
     };
-    // A store-only hook (set_block_hook's): a mid-prompt block end's state goes into the shadow image at its chunk's
-    // end, and the hook runs once the next chunk is recorded - the device keeps prefilling while the host stores it.
-    uint32_t hooked = 0;   // the block end whose hook waits for the next chunk (0: none)
+    // A store-only hook (set_block_hook's): a mid-prompt snapshot point's state (a block end or the grid point) goes
+    // into the shadow image at its chunk's end, and the hook runs once the next chunk is recorded - the device keeps
+    // prefilling while the host stores it.
+    uint32_t hooked = 0;   // the snapshot point whose hook waits for the next chunk (0: none)
     for (const auto& chunk : chunks) {
       const uint32_t chunk_end = chunk.position + chunk.rows;
       record_prefill_chunk(list, chunk, staging + (chunk.position - base), chunk_end == end);
@@ -108,7 +113,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
         shadowed_->host_wait(UINT64_MAX);
         store(std::exchange(hooked, 0u), true);
       }
-      if (block_hook_ && chunk_end < end && chunk_end % kBlock == 0) {
+      if (block_hook_ && chunk_end < end && prefill_hook_point(chunk_end, end, kBlock)) {
         if (store_only_hook_) {
           if (!shadowed_) shadowed_ = std::make_unique<l0::SyncEvent>(ctx_, std::vector<const l0::Context*>{&ctx_});
           shadowed_->host_reset();
@@ -150,6 +155,7 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
   std::vector<PassRun> pass;
   uint32_t rows = 0;
+  // every run checked before any takes pages, so a refused call holds none
   for (size_t k = 0; k < runs.size(); ++k) {
     const PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
@@ -157,17 +163,26 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
       if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
     if (pending_ != 0 || size_t(r.n) > max_len_ - committed_) bad("slot " + std::to_string(r.slot) + " has no room");
-    for (uint32_t i = 0; i < r.n; ++i) contract_assert(r.ids[i] < D::vocab);
+    rows += r.n;
+  }
+  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
+  rows = 0;
+  for (const PrefillRunIn& r : runs) {
+    select(r.slot);
+    // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
+    contract_assert(std::all_of(r.ids, r.ids + r.n, [](uint32_t id) { return id < D::vocab; }));
     flush_rows();
     const uint32_t end = committed_ + r.n;
     need_pages(end, "prefill");
     written_ = std::max(written_, end);
-    pass.push_back({rows, r.n, committed_, end, view_});
+    pass.push_back({rows, r.n, committed_, end, view_, media_.get()});
     std::copy(r.ids, r.ids + r.n, staging + rows);
     rows += r.n;
   }
-  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
   const auto first = kernels_.size();
+  uint64_t image_rows = 0;
+  for (const PassRun& r : pass) image_rows += media_rows(r.media, r.position, r.position + r.rows, D::hidden);
+  begin_media_stage(image_rows);
   {
     auto list = l0::CmdList::immediate_async(ctx_);
     PrefillWalk w = prefill_walk(PrefillChunk{pass[0].position, rows, desc_.visits}, staging, false, buffers_.prefill);
@@ -237,17 +252,25 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
     // The int8 pass: the input rotated and quantised once (rows reused by the linears that share it), then
     // pf_gemm_i8 against the rotated int8 copy; rows past `rows` and columns past N read as zeros and are not stored.
     const auto [offset, K, N, columns] = it->second;
-    if (quantized_ != input) {
-      launch(list, "ink_int8_K" + std::to_string(K), "ink_quant_rot", 16 * K / 256, rows, 1, input,
-             s.int8_rows->ptr(), s.int8_scales->ptr());
+    const void* xq = s.int8_rows->ptr();
+    const void* xs = s.int8_scales->ptr();
+    if (const auto g = std::ranges::find(glue_q_, input, &GlueRows::input); g != glue_q_.end()) {
+      xq = g->xq;   // the glue's own int8 rows of this stream (ink_mix / ink_ctrl)
+      xs = g->xs;
+    } else if (quantized_ != input) {
+      // ink_wo: the flash's gated output as fp32 rows (int8_f32), the `_F32` quantiser
+      const bool f32_rows = s.int8_f32 && input == s.int8_f32->ptr();
+      launch(list, "ink_int8_K" + std::to_string(K) + (f32_rows ? "_F32" : ""), "ink_quant_rot", 16 * K / 256, rows,
+             1, input, s.int8_rows->ptr(), s.int8_scales->ptr());
       quantized_ = input;
+      glue_q_ = {};
     }
     auto* rotated = static_cast<std::byte*>(buffers_.weights.prompt_int8->ptr()) + offset;
     // the work-group's rows; its 16-lane sub-groups wgm / 32 along m by 4 along n
     const uint32_t wgm = kernels::pf_gemm_i8_wg_m(K, N, (rows + 255) / 256 * 256);
     const std::string gemm = kernels::pf_gemm_i8_variant(false);
     launch(list, wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gemm) : gemm, "pf_gemm_i8", wgm / 32 * 4 * 16,
-           (rows + wgm - 1) / wgm, columns / kernels::kPfGemmI8WgN, s.int8_rows->ptr(), s.int8_scales->ptr(), rotated,
+           (rows + wgm - 1) / wgm, columns / kernels::kPfGemmI8WgN, xq, xs, rotated,
            rotated + size_t(K) * columns, output, rows, K, N, K / 2, columns, N);
     profile_stage_ = stage;
     return;
@@ -361,6 +384,30 @@ void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk&
   }
 }
 
+void Engine::begin_media_stage(uint64_t rows) {
+  media_staged_ = 0;
+  if (rows * D::hidden * f32 > (media_stage_ ? media_stage_->size() : 0))
+    media_stage_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, rows * D::hidden * f32);
+}
+
+void Engine::inject_media(l0::CmdList& list, void* x, const PassRun& run) {
+  if (!run.media) return;
+  constexpr size_t H = D::hidden;
+  for (const PromptMedia::Rows& r : run.media->rows) {
+    const uint32_t a = std::max(r.at, run.position);
+    const uint32_t b = std::min<uint32_t>(r.at + r.bf16.size() / H, run.position + run.rows);
+    if (a >= b) continue;
+    contract_assert((media_staged_ + (b - a)) * H * f32 <= media_stage_->size());
+    // bf16 to fp32 is a shift: the rows reach x exactly as the tower made them
+    auto* to = media_stage_->as<uint32_t>() + media_staged_ * H;
+    const uint16_t* from = r.bf16.data() + size_t(a - r.at) * H;
+    for (size_t i = 0; i < size_t(b - a) * H; ++i) to[i] = uint32_t(from[i]) << 16;
+    list.copy(static_cast<std::byte*>(x) + size_t(run.row0 + a - run.position) * H * f32, to,
+              size_t(b - a) * H * f32);
+    media_staged_ += b - a;
+  }
+}
+
 void Engine::record_prefill_chunk(l0::CmdList& list, const PrefillChunk& chunk, const uint32_t* ids, bool head) {
   auto walk = prefill_walk(chunk, ids, head, buffers_.prefill);
   while (!walk.done) {
@@ -382,11 +429,16 @@ Engine::PrefillWalk Engine::prefill_walk(const PrefillChunk& chunk, const uint32
 std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, PrefillWalk& w) {
   pf_ = w.s;
   quantized_ = w.quantized;
+  glue_q_ = w.glue_q;
   struct Keep {   // the walk's int8 input, kept for its next part
     PrefillWalk& w;
     const void*& quantized;
-    ~Keep() { w.quantized = quantized; }
-  } keep{w, quantized_};
+    std::array<GlueRows, 3>& glue_q;
+    ~Keep() {
+      w.quantized = quantized;
+      w.glue_q = glue_q;
+    }
+  } keep{w, quantized_, glue_q_};
   const auto& s = *w.s;
   const auto& p = buffers_.persistent;
   const auto& chunk = w.chunk;
@@ -402,14 +454,40 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   const auto residual = [&](uint32_t slot) { return at(*s.residual, slot * hidden); };
   const auto bank = [&](uint32_t slot) { return at(*s.block_bank, slot * hidden); };
   const auto activ = [&](uint32_t slot) { return at(*s.inputs, slot * arow); };
+  // The int8 prompt pass's operands from fp32 (runtime/prefill/fp32_operands.h): the glue's norms and controller
+  // rotate and quantise their rows themselves (the `_Q` builds; `_Q64` a 64-k group's scale, the experts' rows), the
+  // flash stores its gated output as fp32 for wo's quantiser.
+  const bool mix_q = int8_pass_ && fp32_op(prefill::kInkMix, tp_);
+  const bool ctrl_q = int8_pass_ && fp32_op(prefill::kInkCtrl, tp_);
+  const bool wo_f32 = int8_pass_ && fp32_op(prefill::kInkWo, tp_);
+  constexpr uint32_t glue_q_group = 144;   // the `_Q` row kernels' nine sub-groups (ink_glue.cl WG_Q)
+  constexpr uint32_t g64 = D::hidden / 64;
+  // stream `slot`'s int8 rows and scales (`per` a row: 1, or a 64-k group's), at the chunk's row `r`
+  const auto glue_xq = [&](uint32_t slot, uint32_t r = 0) {
+    return static_cast<std::byte*>(s.int8_rows->ptr()) + (size_t(slot) * m + r) * D::hidden;
+  };
+  const auto glue_xs = [&](uint32_t slot, uint32_t per, uint32_t r = 0) {
+    return static_cast<std::byte*>(s.int8_scales->ptr()) + (size_t(slot) * m + r) * per * f32;
+  };
+  const auto glue_wrote = [&](uint32_t streams, uint32_t per) {
+    quantized_ = nullptr;
+    for (uint32_t i = 0; i < 3; ++i)
+      glue_q_[i] = i < streams ? GlueRows{activ(i), glue_xq(i), glue_xs(i, per), per} : GlueRows{};
+  };
   // tp: a long enough chunk's glue rows split between the cards - card 0 the rows before `half`, card 1 the rest -
   // each part's glue output gathered onto both before the column-split linears read it (one card: every row).
   const uint32_t half = tp_.on() && w.runs.empty() ? tp_split_rows(m) : 0;   // prefill_runs' chunks: every row
   const uint32_t row0 = half && tp_.rank ? half : 0, own = half ? (tp_.rank ? m - half : half) : m;
   const auto gather = [&](std::initializer_list<uint32_t> slots) {
     Crossing x;
-    for (const auto slot : slots)
+    for (const auto slot : slots) {
       x.gather[x.ranges++] = {at(*s.inputs, slot * arow + size_t(row0) * D::hidden * bf16), size_t(own) * D::hidden * bf16};
+      if (glue_q_[slot].input == activ(slot)) {   // and the glue's int8 rows of the stream, their scales
+        const uint32_t per = glue_q_[slot].per;
+        x.gather[x.ranges++] = {glue_xq(slot, row0), size_t(own) * D::hidden};
+        x.gather[x.ranges++] = {glue_xs(slot, per, row0), size_t(own) * per * f32};
+      }
+    }
     return x;
   };
   void*& current = w.current;
@@ -420,28 +498,39 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   // the requests of the pass (prefill_runs), or the selected request's chunk: each one's rows, positions and buffers
   const bool multi = w.runs.size() > 1;
   std::vector<PassRun> runs = w.runs;
-  if (runs.empty()) runs.push_back({0, m, chunk.position, prefill_end_, view_});
+  if (runs.empty()) runs.push_back({0, m, chunk.position, prefill_end_, view_, media_.get()});
   // a run's rows of a [rows][width] buffer at the chunk's stride (several requests: each one's own rows)
   const auto run_rows = [](void* base, const PassRun& r, size_t width, size_t bytes) -> void* {
     return base ? static_cast<std::byte*>(base) + size_t(r.row0) * width * bytes : nullptr;
   };
 
-  if (w.visit == 0 && w.phase == 0)
+  if (w.visit == 0 && w.phase == 0) {
     launch(list, glue, "ink_embed_norm", 128, m, 1, w.ids, weight(root + "embed.weight"),
            weight(root + "embed_norm.weight"), current, desc_.eps);
+    for (const PassRun& run : runs) inject_media(list, current, run);
+  }
   const auto mix_norm = [&](const void* last, const void* query, uint32_t queries, const void* q,
                             const void* k = nullptr, const void* v = nullptr) {
     if (profile_pool_) profile_stage_ = queries == 1 ? "1 query" : "3 queries";
-    launch(list, glue, "ink_depth_mix_norm", 128, queries, own, bank(0), query, activ(0),
-           finished + 1, m, desc_.eps, q, k, v, last, row0);
+    if (mix_q) {
+      launch(list, glue + "_Q", "ink_depth_mix_norm", glue_q_group, queries, own, bank(0), query, activ(0),
+             finished + 1, m, desc_.eps, q, k, v, last, row0, glue_xq(0), glue_xs(0, 1));
+      glue_wrote(queries, 1);
+    } else {
+      launch(list, glue, "ink_depth_mix_norm", 128, queries, own, bank(0), query, activ(0),
+             finished + 1, m, desc_.eps, q, k, v, last, row0);
+    }
     profile_stage_.clear();
   };
   size_t history_at = 0;   // the visit's attention history's offset in a request's slice (set per visit)
   const auto controller = [&](void* last, const void* query, const void* messages,
                              const std::string& layer, std::span<const char* const> names,
-                             std::array<const void*, 3> norms, bool shared_mix,
+                             std::array<const void*, 3> norms, bool shared_mix, const std::string& form,
                              const void* raw = nullptr, const void* history = nullptr,
                              const void* taps = nullptr, const void* prior = nullptr) {
+    // `form` "_Q" / "_Q64": the controller rotates and quantises its rows (its mixes fp32 between the two kernels)
+    const std::string cg = glue + form;
+    const size_t mixed_bytes = form.empty() ? bf16 : f32;
     auto* mixed = at(*s.controller);
     auto* cat = at(*s.controller, 3 * hidden);
     auto* low = at(*s.controller, 12 * hidden);
@@ -449,18 +538,18 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
     const auto streams = uint32_t(names.size());
     if (profile_pool_) profile_stage_ = streams == 1 ? "mlp" : shared_mix ? "attn shared" : "attn";
     if (shared_mix && streams == 3)   // a window visit's attention controller: one x for its three streams
-      launch(list, glue, "ink_prefill_mix_cat", 128, own, 1, bank(0), last, query, messages, mixed, cat, finished + 1,
+      launch(list, cg, "ink_prefill_mix_cat", 128, own, 1, bank(0), last, query, messages, mixed, cat, finished + 1,
              m, desc_.eps, row0);
     else if (multi && raw)   // several requests: each one's rows over its own history of o_proj's rows
       for (const PassRun& r : runs)
-        launch(list, glue, "ink_mix_cat", 128, streams, r.rows, run_rows(bank(0), r, D::hidden, f32),
+        launch(list, cg, "ink_mix_cat", 128, streams, r.rows, run_rows(bank(0), r, D::hidden, f32),
                run_rows(last, r, D::hidden, f32), query, run_rows(const_cast<void*>(messages), r, D::hidden, bf16),
-               run_rows(mixed, r, D::hidden, bf16), run_rows(cat, r, 2 * D::hidden, bf16), finished + 1, m,
+               run_rows(mixed, r, D::hidden, mixed_bytes), run_rows(cat, r, 2 * D::hidden, bf16), finished + 1, m,
                uint32_t(shared_mix), desc_.eps, run_rows(const_cast<void*>(raw), r, D::hidden, f32),
                at(p.conv_attn, r.view.conv_h + history_at), taps, run_rows(const_cast<void*>(prior), r, D::hidden, f32),
                0u);
     else
-      launch(list, glue, "ink_mix_cat", 128, streams, own, bank(0), last, query, messages,
+      launch(list, cg, "ink_mix_cat", 128, streams, own, bank(0), last, query, messages,
              mixed, cat, finished + 1, m, uint32_t(shared_mix), desc_.eps, raw, history, taps, prior, row0);
     for (uint32_t i = 0; i < streams; ++i) {
       const auto prefix = layer + "controllers." + names[i] + ".";
@@ -476,9 +565,17 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       gates[i] = weight(prefix + "forget_weight");
       gates[3 + i] = weight(prefix + "gain_weight");
     }
-    launch(list, glue, "ink_prefill_controller", 128, (own + 7) / 8, streams, low, mixed, messages, activ(0),
-           gates[0], gates[1], gates[2], gates[3], gates[4], gates[5], norms[0], norms[1], norms[2], m, desc_.eps,
-           row0);
+    if (form.empty()) {
+      launch(list, cg, "ink_prefill_controller", 128, (own + 7) / 8, streams, low, mixed, messages, activ(0),
+             gates[0], gates[1], gates[2], gates[3], gates[4], gates[5], norms[0], norms[1], norms[2], m, desc_.eps,
+             row0);
+    } else {
+      const uint32_t per = form == "_Q64" ? g64 : 1;
+      launch(list, cg, "ink_prefill_controller", 128, (own + 7) / 8, streams, low, mixed, messages, activ(0),
+             gates[0], gates[1], gates[2], gates[3], gates[4], gates[5], norms[0], norms[1], norms[2], m, desc_.eps,
+             row0, glue_xq(0), glue_xs(0, per));
+      glue_wrote(streams, per);
+    }
     profile_stage_.clear();
   };
 
@@ -501,6 +598,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
 
     if (w.phase == 0 && !w.gathered) {
       quantized_ = nullptr;   // this visit rewrites the linears' inputs
+      glue_q_ = {};
       if (l == D::core_start) {
         if (v.pass == 0) {
           list.copy(residual(2), current, hidden);
@@ -520,13 +618,17 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       const auto qnorm = layer + (v.window ? "attn_norm.weight" : "q_input_norm.weight");
       const auto knorm = v.window ? qnorm : layer + "k_input_norm.weight";
       const auto vnorm = v.window ? qnorm : layer + "v_input_norm.weight";
-      if (l == 0) {
+      if (l == 0 && mix_q) {
+        launch(list, glue + "_Q", "ink_norm", glue_q_group, m, 1, current, nullptr, weight(qnorm), activ(0), desc_.eps,
+               glue_xq(0), glue_xs(0, 1));
+        glue_wrote(1, 1);
+      } else if (l == 0) {
         launch(list, glue, "ink_norm", 128, m, 1, current, nullptr, weight(qnorm), activ(0), desc_.eps);
       } else {
         const auto* query = weight(root + "attn_res.attn_queries." + std::to_string(l - 1));
         if (v.controller) {
           controller(current, query, s.messages->ptr(), layer, std::array{"attn", "k", "v"},
-                     {weight(qnorm), weight(knorm), weight(vnorm)}, bool(v.window));
+                     {weight(qnorm), weight(knorm), weight(vnorm)}, bool(v.window), ctrl_q ? "_Q" : "");
         } else {
           mix_norm(current, query, v.window ? 1 : 3, weight(qnorm),
                    v.window ? nullptr : weight(knorm), v.window ? nullptr : weight(vnorm));
@@ -587,6 +689,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       const std::string prep_variant(tp_.on() ? k::kTpPrefillPrep : k::kPrefillPrep);
       const auto attn_variant = [&](bool local) { return tp_.on() ? k::tp_prefill_attn(local) : k::prefill_attn(local); };
       const uint32_t heads = tp_.q_heads() + 2 * tp_.kv_heads();
+      const std::string fo = wo_f32 ? "_F32" : "";
       // The ring holds kPrefillAttentionRows rows and their window: a longer chunk writes and reads its keys in
       // parts, each part's convolution history the previous part's last rows.
       for (uint32_t r0 = 0; r0 < run.rows; r0 += kPrefillAttentionRows) {
@@ -599,11 +702,13 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         void* part_hv = r0 ? static_cast<std::byte*>(part_v) - 3 * tp_.kv_n() * f32 : hist_v;
         auto* part_q = row(q, tp_.q_n()), *part_rel = row(relative, tp_.rel_n());
         auto* part_sinks = static_cast<std::byte*>(row(sinks, 64)) + q0 * f32;
-        auto* attn_out = row(s.attention->ptr(), tp_.q_n(), bf16);
+        // ink_wo: the gated output as fp32 rows (the flash's `_F32` form), wo's quantiser reads them
+        auto* attn_out = wo_f32 ? row(s.int8_f32->ptr(), tp_.q_n()) : row(s.attention->ptr(), tp_.q_n(), bf16);
         const uint32_t at_pos = run.position + r0;
-        // a short part deep in the cache walks its keys in spans (a full visit on one card; the window's
-        // keys are few, tp's half heads keep one span).
-        const uint32_t spans = ring || tp_.on() ? 1 : attention_spans(n, at_pos), span = at_pos / spans / 64 * 64;
+        // Every part walks its keys in one span, at every row count: a short part split into key spans and merged
+        // rounded its rows apart from the same rows inside a longer part, so a prefix cache walk's short chunk at the
+        // grid point parted from the cold run (9,076 ids cut at 9,024: last logits differ). One span costs a 52-row
+        // part at 30,016 positions 110.7 ms against 102.2 split; 163 and 512 rows, and every part at 9,024, level.
         if (kv8 && pool_) {   // several requests: the request's pages
           launch(list, prep_variant + "_KV8_PAGED", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
@@ -611,18 +716,9 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                  desc_.log_alpha, pages);
           if (profile_pool_) profile_stage_ = "full";
           const auto flash = attn_variant(false) + (int8_pass_ ? "_KV8_I8S_PAIR" : "_KV8_PAIR");
-          if (spans > 1) {
-            launch_3d(list, flash + "_SPLIT_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16,
-                      D::kv_heads, spans, part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel,
-                      weight(a + "rel_logits_proj.proj"), part_sinks, row(gate, D::q_n), span, s.split_parts->ptr(),
-                      pages);
-            launch(list, flash + "_SPLIT_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, n,
-                   s.split_parts->ptr(), attn_out, n, spans, part_sinks, row(gate, D::q_n));
-          } else {
-            launch_3d(list, flash + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(),
-                      1, part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"),
-                      part_sinks, row(gate, tp_.q_n()), pages);
-          }
+          launch_3d(list, flash + "_PAGED" + fo, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16,
+                    tp_.kv_heads(), 1, part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel,
+                    weight(a + "rel_logits_proj.proj"), part_sinks, row(gate, tp_.q_n()), pages);
         } else if (kv8) {
           launch(list, prep_variant + "_KV8", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
@@ -630,17 +726,9 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                  desc_.log_alpha);
           if (profile_pool_) profile_stage_ = "full";
           const auto flash = attn_variant(false) + (int8_pass_ ? "_KV8_I8S_PAIR" : "_KV8_PAIR");
-          if (spans > 1) {
-            launch_3d(list, flash + "_SPLIT", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, D::kv_heads,
-                      spans, part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"),
-                      part_sinks, row(gate, D::q_n), span, s.split_parts->ptr());
-            launch(list, flash + "_SPLIT", "kol_pf_flash_merge", D::head_dim, D::q_heads, n, s.split_parts->ptr(),
-                   attn_out, n, spans, part_sinks, row(gate, D::q_n));
-          } else {
-            launch_3d(list, flash, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1, part_q,
-                      ck, cv, ks, vs, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
-                      row(gate, tp_.q_n()));
-          }
+          launch_3d(list, flash + fo, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1,
+                    part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"),
+                    part_sinks, row(gate, tp_.q_n()));
         } else if (pool_) {   // several requests: a full visit through the request's pages, a window its own ring
           launch(list, prep_variant + "_PAGED", "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv,
@@ -648,21 +736,14 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                  desc_.log_alpha, pages);
           if (profile_pool_) profile_stage_ = ring ? "window" : "full";
           const auto flash = attn_variant(bool(ring)) + "_PAIR";
-          if (spans > 1) {
-            launch_3d(list, flash + "_SPLIT_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16,
-                      D::kv_heads, spans, part_q, ck, cv, attn_out, at_pos, n, part_rel,
-                      weight(a + "rel_logits_proj.proj"), part_sinks, row(gate, D::q_n), span, s.split_parts->ptr(),
-                      pages);
-            launch(list, flash + "_SPLIT_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, n,
-                   s.split_parts->ptr(), attn_out, n, spans, part_sinks, row(gate, D::q_n));
-          } else if (ring) {
-            launch_3d(list, flash, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1, part_q,
-                      ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
+          if (ring) {
+            launch_3d(list, flash + fo, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1,
+                      part_q, ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
                       row(gate, tp_.q_n()));
           } else {
-            launch_3d(list, flash + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(),
-                      1, part_q, ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
-                      row(gate, tp_.q_n()), pages);
+            launch_3d(list, flash + "_PAGED" + fo, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16,
+                      tp_.kv_heads(), 1, part_q, ck, cv, attn_out, at_pos, n, part_rel,
+                      weight(a + "rel_logits_proj.proj"), part_sinks, row(gate, tp_.q_n()), pages);
           }
         } else {
           launch(list, prep_variant, "ink_qkv_prep", k::kPrefillPrepGroup, heads, n, part_q, part_rel, q_scale, r_scale,
@@ -671,27 +752,20 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                  desc_.log_alpha);
           if (profile_pool_) profile_stage_ = ring ? "window" : "full";
           const auto flash = attn_variant(bool(ring)) + "_PAIR";
-          if (spans > 1) {
-            launch_3d(list, flash + "_SPLIT", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, D::kv_heads,
-                      spans, part_q, ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"),
-                      part_sinks, row(gate, D::q_n), span, s.split_parts->ptr());
-            launch(list, flash + "_SPLIT", "kol_pf_flash_merge", D::head_dim, D::q_heads, n, s.split_parts->ptr(),
-                   attn_out, n, spans, part_sinks, row(gate, D::q_n));
-          } else {
-            launch_3d(list, flash, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1, part_q,
-                      ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
-                      row(gate, tp_.q_n()));
-          }
+          launch_3d(list, flash + fo, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1,
+                    part_q, ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
+                    row(gate, tp_.q_n()));
         }
         profile_stage_.clear();
       }
       }
+      const void* attention = wo_f32 ? s.int8_f32->ptr() : s.attention->ptr();
       if (tp_.on()) {   // this card's heads' share of o_proj; both cards' into raw_attn
-        prefill_linear(list, a + "wo_ud.weight", m, s.attention->ptr(), s.tp_part->ptr());
+        prefill_linear(list, a + "wo_ud.weight", m, attention, s.tp_part->ptr());
         w.phase = 1;
         return Crossing{s.tp_part->ptr(), raw_attn, m, half};
       }
-      prefill_linear(list, a + "wo_ud.weight", m, s.attention->ptr(), raw_attn);
+      prefill_linear(list, a + "wo_ud.weight", m, attention, raw_attn);
       w.phase = 1;
     }
 
@@ -701,15 +775,32 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       const auto* mlp_norm = weight(layer + "mlp_norm.weight");
       const auto* post_taps = weight(layer + "attn_sconv.weight");
       const auto* prior = v.block_boundary ? nullptr : current;
+      // two cards' int8 pass on an NVFP4 layer: the experts' rows a 64-k group's scale, from the glue (`_Q64`)
+      const bool mlp_q = s4_experts_[l] != nullptr && (v.controller ? ctrl_q : mix_q);
       if (v.controller) {
         controller(next, mlp_query, at(*s.messages, 3 * message), layer, std::array{"mlp"},
-                   {mlp_norm, nullptr, nullptr}, true, raw_attn, hist_attn, post_taps, prior);
+                   {mlp_norm, nullptr, nullptr}, true, mlp_q ? "_Q64" : "", raw_attn, hist_attn, post_taps, prior);
       } else if (multi) {   // several requests: each one's rows over its own history of o_proj's rows
         for (const PassRun& r : runs)
-          launch(list, glue, "ink_post_mix_norm", 128, r.rows, 1, run_rows(bank(0), r, D::hidden, f32),
-                 run_rows(next, r, D::hidden, f32), mlp_query, run_rows(activ(0), r, D::hidden, bf16), mlp_norm,
-                 finished + 1, m, desc_.eps, run_rows(raw_attn, r, D::hidden, f32), at(p.conv_attn, r.view.conv_h + ah_at),
-                 post_taps, run_rows(const_cast<void*>(prior), r, D::hidden, f32), 0u);
+          if (mlp_q)
+            launch(list, glue + "_Q64", "ink_post_mix_norm", glue_q_group, r.rows, 1,
+                   run_rows(bank(0), r, D::hidden, f32), run_rows(next, r, D::hidden, f32), mlp_query,
+                   run_rows(activ(0), r, D::hidden, bf16), mlp_norm, finished + 1, m, desc_.eps,
+                   run_rows(raw_attn, r, D::hidden, f32), at(p.conv_attn, r.view.conv_h + ah_at), post_taps,
+                   run_rows(const_cast<void*>(prior), r, D::hidden, f32), 0u, glue_xq(0, r.row0),
+                   glue_xs(0, g64, r.row0));
+          else
+            launch(list, glue, "ink_post_mix_norm", 128, r.rows, 1, run_rows(bank(0), r, D::hidden, f32),
+                   run_rows(next, r, D::hidden, f32), mlp_query, run_rows(activ(0), r, D::hidden, bf16), mlp_norm,
+                   finished + 1, m, desc_.eps, run_rows(raw_attn, r, D::hidden, f32),
+                   at(p.conv_attn, r.view.conv_h + ah_at), post_taps,
+                   run_rows(const_cast<void*>(prior), r, D::hidden, f32), 0u);
+        if (mlp_q) glue_wrote(1, g64);
+      } else if (mlp_q) {
+        launch(list, glue + "_Q64", "ink_post_mix_norm", glue_q_group, own, 1, bank(0), next, mlp_query, activ(0),
+               mlp_norm, finished + 1, m, desc_.eps, raw_attn, hist_attn, post_taps, prior, row0, glue_xq(0),
+               glue_xs(0, g64));
+        glue_wrote(1, g64);
       } else {
         launch(list, glue, "ink_post_mix_norm", 128, own, 1, bank(0), next, mlp_query, activ(0), mlp_norm,
                finished + 1, m, desc_.eps, raw_attn, hist_attn, post_taps, prior, row0);
@@ -752,11 +843,12 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       // Two cards' int8 pass on an NVFP4 layer: the rows rotated and quantised a 64-k group, read in place through
       // the sort's row table by the gate||up on the layer's rotated s4 copy, its epilogue the SwiGLU into expert_hidden.
       const auto* s4 = s4_experts_[l];
-      if (s4) {
+      if (s4 && glue_q_[0].input != activ(0)) {   // (else the glue wrote the experts' rows: `_Q64`)
         launch(list, "ink_int8_K" + std::to_string(D::hidden), "ink_quant_rot_g64", 16 * D::hidden / 256, m, 1,
                activ(0), s.int8_rows->ptr(), s.int8_scales->ptr());
         quantized_ = nullptr;   // int8_rows holds the experts' rows now
-      } else {
+        glue_q_ = {};
+      } else if (!s4) {
         launch(list, moe, "kol_pf_gather", 64, tiles * kPrefillExpertTile, 1, activ(0), hdr, row_tok,
                s.expert_inputs->ptr());
       }
@@ -765,7 +857,8 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       };
       if (profile_pool_) profile_stage_ = std::string(fmt == desc_.expert_format[0] ? "fp4" : "fp8") + " w13";
       if (s4)
-        launch(list, std::string(k::kTpPrefillExpertI8), "pf_moe_i8_gu", 16 * k::kTpPrefillExpertI8WgN / 32,
+        launch(list, std::string(k::kTpPrefillExpertI8), "pf_moe_i8_gu",
+               16 * k::kTpPrefillExpertI8WgN / 32 * k::kTpPrefillExpertI8Wgr,
                2 * tp_.inter() / k::kTpPrefillExpertI8WgN, 4 * items, work, s.int8_rows->ptr(), s.int8_scales->ptr(), s4,
                nullptr, s.expert_hidden->ptr(), nullptr, nullptr, row_tok, 2u);
       else

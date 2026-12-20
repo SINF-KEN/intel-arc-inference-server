@@ -41,8 +41,6 @@ l0::Kernel& dequant_kernel(KernelCache& kc, PrefillScratch& s, const loader::Dev
 bool wide_chunk(uint32_t M) { return pad256(M) > PrefillScratchDims::kCDefault; }
 }  // namespace
 
-size_t linear_l0_launches(const model::GemvShape& sh) { return 2 * (size_t(sh.N) / kNs); }
-
 void linear_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::DeviceWeight& w,
                const uint16_t* x, uint32_t M, float* out, bool bf16_out) {
   const model::GemvShape& sh = w.shape;

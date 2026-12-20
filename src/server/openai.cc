@@ -125,13 +125,16 @@ struct Body {
   std::string id, object;
   uint64_t created;
   std::string model;
+  std::optional<std::string> system_fingerprint{};
   std::vector<Choice> choices{};
   std::optional<UsageOut> usage{};
   std::optional<std::vector<uint32_t>> prompt_token_ids{};
 };
 
 Body base(const Request& r, const std::string& id, uint64_t created, const char* object) {
-  return {.id = id, .object = object, .created = created, .model = r.model};
+  Body body{.id = id, .object = object, .created = created, .model = r.model};
+  if (!r.system_fingerprint.empty()) body.system_fingerprint = r.system_fingerprint;
+  return body;
 }
 
 UsageOut usage_out(const Request& r, Usage u) {
@@ -161,8 +164,27 @@ ToolCallOut tool_call_out(const ToolCall& call) {
           .function = {call.name, call.arguments.dump(-1, ' ', false, json::error_handler_t::replace)}};
 }
 
+// The image a content part names: OpenAI's image_url ({"url": ...} or the URL alone), the Responses API's
+// input_image (its image_url), transformers' image (its image / url / base64 field). Null: not an image part.
+const ojson* image_ref(const ojson& part) {
+  const std::string type =
+      part.contains("type") && part.at("type").is_string() ? part.at("type").get<std::string>() : "";
+  if (type == "image_url" || type == "input_image") {
+    const ojson* info = part.contains("image_url") ? &part.at("image_url") : nullptr;
+    if (info && info->is_object()) info = info->contains("url") ? &info->at("url") : nullptr;
+    if (!info) invalid("content part of type '" + type + "' holds no image_url");
+    return info;
+  }
+  if (type == "image") {
+    for (const char* key : {"image", "url", "base64"})
+      if (part.contains(key)) return &part.at(key);
+    invalid("content part of type 'image' holds no image (its image, url or base64 field)");
+  }
+  return nullptr;
+}
+
 // Messages as OpenAI clients send them: content may be null (an assistant turn
-// holding only tool calls) or a list of text parts; tool-call arguments arrive as a
+// holding only tool calls) or a list of text and image parts; tool-call arguments arrive as a
 // JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads).
 ojson normalize_message(const ojson& message) {
   ojson out = message;
@@ -170,21 +192,27 @@ ojson normalize_message(const ojson& message) {
   if (out.at("role") == "developer") out["role"] = "system";
   const ojson& content = message.at("content");
   if (content.is_array()) {
-    for (const ojson& part : content) {
-      // an image / video / audio part is refused by name - no served model loads its encoder.
-      // A text-bearing part of another type (input_text) stays text.
-      static const char* const kMedia[] = {"image", "image_url", "input_image", "video", "video_url", "input_video",
-                                           "audio", "input_audio", "file", "input_file"};
+    for (size_t i = 0; i < content.size(); ++i) {
+      const ojson& part = content[i];
+      // an image part in any of its forms becomes {"type": "image_url", "image_url": {"url": ...}} - the server takes
+      // it where the model's vision tower is loaded and refuses it otherwise. A video / audio / file part is refused
+      // by name - no served model loads its encoder. A text-bearing part of another type (input_text) stays text.
+      if (const ojson* url = part.is_object() ? image_ref(part) : nullptr) {
+        if (!url->is_string()) invalid("an image part's URL must be a string");
+        out["content"][i] = ojson{{"type", "image_url"}, {"image_url", {{"url", *url}}}};
+        continue;
+      }
+      static const char* const kMedia[] = {"video", "video_url", "input_video", "audio", "input_audio", "file",
+                                           "input_file"};
       const bool media = part.is_object() && part.contains("type") && part.at("type").is_string() &&
                          std::any_of(std::begin(kMedia), std::end(kMedia),
                                      [&](const char* m) { return part.at("type") == m; });
       if (media) {
         invalid("content part of type '" + part.at("type").get<std::string>() +
-                "' is refused: this server serves text only - the vision encoder (images, video) and any audio "
-                "encoder are not loaded");
+                "' is refused: this server takes text and images - no video or audio encoder is loaded");
       }
       if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) {
-        invalid("content parts must be text parts");
+        invalid("content parts must be text or image parts");
       }
     }
   } else if (!content.is_string() && !content.is_null()) {
@@ -297,6 +325,16 @@ Sampling override_generation(Sampling s, const json& o) {
   return s;
 }
 
+Sampling with_loop_default(const Request& r, float loop_presence, bool override_presence) {
+  Sampling s = r.sampling;
+  if (!r.names_presence) {
+    if (!override_presence && !s.greedy) s.presence_penalty = loop_presence;
+    s.presence_exempt = s.presence_penalty != 0.0f;
+  }
+  if (!r.names_frequency) s.frequency_exempt = s.frequency_penalty != 0.0f;
+  return s;
+}
+
 std::vector<uint32_t> generation_eos_ids(const json& g) {
   if (!g.is_object() || !g.contains("eos_token_id"))
     throw std::invalid_argument("generation_config.json has no eos_token_id");
@@ -319,22 +357,19 @@ std::vector<uint32_t> generation_eos_ids(const json& g) {
   return ids;
 }
 
-std::vector<std::string> generation_stop_strings(const json& g) {
-  std::vector<std::string> out;
-  if (!g.is_object() || !g.contains("stop_strings") || g.at("stop_strings").is_null()) return out;
-  const json& v = g.at("stop_strings");
-  if (v.is_string()) {
-    out.push_back(v.get<std::string>());
-    return out;
+void set_tool_choice(Request& r, Request::ToolChoice choice, const std::string& name) {
+  using C = Request::ToolChoice;
+  if ((choice == C::Required || choice == C::Named) && (!r.tools.is_array() || r.tools.empty()))
+    invalid("tool_choice " + std::string(choice == C::Named ? "names a tool" : "requires a call") + " but tools is empty");
+  if (choice == C::Named) {
+    bool held = false;
+    for (const ojson& t : r.tools)
+      held = held || (t.is_object() && t.contains("function") && t.at("function").is_object() &&
+                      t.at("function").value("name", "") == name);
+    if (!held) invalid("tool_choice names \"" + name + "\", which is not in tools");
   }
-  if (!v.is_array())
-    throw std::invalid_argument("generation_config.json stop_strings is neither a string nor a list of strings");
-  for (const json& s : v) {
-    if (!s.is_string())
-      throw std::invalid_argument("generation_config.json stop_strings holds a non-string entry: " + s.dump());
-    out.push_back(s.get<std::string>());
-  }
-  return out;
+  r.tool_choice = choice;
+  r.tool_choice_name = name;
 }
 
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults) {
@@ -371,6 +406,20 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     out.messages = ojson::array();
     for (const ojson& message : messages) out.messages.push_back(normalize_message(message));
     out.tools = request.contains("tools") ? std::move(request.at("tools")) : ojson(nullptr);
+    // "auto", "none", "required" or {"type": "function", "function": {"name": ...}}; null and allowed_tools are auto
+    if (const auto c = request.find("tool_choice"); c != request.end() && !c->is_null()) {
+      using C = Request::ToolChoice;
+      if (*c == "none") set_tool_choice(out, C::None);
+      else if (*c == "required") set_tool_choice(out, C::Required);
+      else if (c->is_object() && c->value("type", "") == "function") {
+        const auto f = c->find("function");
+        if (f == c->end() || !f->is_object() || !f->contains("name") || !f->at("name").is_string())
+          invalid("tool_choice.function.name must be a string");
+        set_tool_choice(out, C::Named, f->at("name").get<std::string>());
+      } else if (*c != "auto" && !(c->is_object() && c->value("type", "") == "allowed_tools")) {
+        invalid("tool_choice must be \"none\", \"auto\", \"required\" or a function");
+      }
+    }
     ChatFields fields;
     json_struct::read(request, fields, invalid);
     if (fields.chat_template_kwargs) {
@@ -378,6 +427,22 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       out.template_kwargs = request.at("chat_template_kwargs");
     }
     out.reasoning_effort = std::move(fields.reasoning_effort);
+    // The `thinking` object other OpenAI-shaped APIs take ({"type": "enabled" | "disabled"}, Anthropic's
+    // "budget_tokens" with it): an agent harness configured for one of them sends it to us as well. Its switch where
+    // chat_template_kwargs.enable_thinking does not say, its budget where none of the budget fields below does.
+    std::optional<int64_t> thinking_budget;
+    if (const auto t = request.find("thinking"); t != request.end() && t->is_object()) {
+      const auto type = t->find("type");
+      const bool given = fields.chat_template_kwargs && fields.chat_template_kwargs->enable_thinking;
+      if (type != t->end() && type->is_string() && !given) {
+        if (*type == "disabled") out.enable_thinking = false;
+        if (*type == "enabled") out.enable_thinking = true;
+      }
+      if (const auto b = t->find("budget_tokens"); b != t->end() && !b->is_null()) {
+        if (!b->is_number_integer() || b->get<int64_t>() < 0) invalid("thinking.budget_tokens must be an integer, 0 or more");
+        thinking_budget = b->get<int64_t>();
+      }
+    }
     // The first of the names clients use that the body carries (null is absent; -1 leaves it to the server's flag).
     for (const char* key : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"}) {
       if (!request.contains(key) || request.at(key).is_null()) continue;
@@ -386,10 +451,18 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       if (v.get<int64_t>() >= 0) out.reasoning_budget = v.get<int64_t>();
       break;
     }
+    if (!out.reasoning_budget && thinking_budget) out.reasoning_budget = thinking_budget;
   } else {
     if (!request.contains("prompt")) invalid("missing prompt");
     if (!request.at("prompt").is_string()) invalid("prompt must be a string");
     out.prompt = request.at("prompt").get<std::string>();
+  }
+  // structured output (server/structured_output.h): a strict schema the grammar cannot enforce is refused here
+  try {
+    if (const auto rf = request.find("response_format"); rf != request.end()) read_response_format(*rf, out.structured);
+    if (chat) read_strict_tools(out.tools, out.structured);
+  } catch (const SchemaError& e) {
+    invalid(e.what());
   }
 
   Tail tail;
@@ -408,6 +481,8 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
   out.sampling.top_k = tail.top_k.value_or(out.sampling.top_k);
   if (tail.top_p) out.sampling.top_p = static_cast<float>(*tail.top_p);
   if (tail.repetition_penalty) out.sampling.repetition_penalty = static_cast<float>(*tail.repetition_penalty);
+  out.names_presence = tail.presence_penalty.has_value();
+  out.names_frequency = tail.frequency_penalty.has_value();
   if (tail.presence_penalty) out.sampling.presence_penalty = static_cast<float>(*tail.presence_penalty);
   if (tail.frequency_penalty) out.sampling.frequency_penalty = static_cast<float>(*tail.frequency_penalty);
   if (tail.min_p) out.sampling.min_p = static_cast<float>(*tail.min_p);
@@ -426,7 +501,10 @@ std::string error_body(const std::string& message, const std::string& type) {
   struct ErrorBody {
     Error error;
   };
-  return json_struct::write(ErrorBody{{message, type, nullptr, nullptr}}).dump();
+  // a message that is not valid UTF-8 (a refusal quoting the request) has the bad bytes replaced: the error path
+  // must not throw
+  return json_struct::write(ErrorBody{{message, type, nullptr, nullptr}}).dump(-1, ' ', false,
+                                                                               json::error_handler_t::replace);
 }
 
 std::string completion_body(const Request& r, const std::string& id, uint64_t created,

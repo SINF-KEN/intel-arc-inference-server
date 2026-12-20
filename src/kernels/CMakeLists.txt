@@ -314,6 +314,45 @@ add_ocloc_kernel(prep_gated_head_M1 SOURCE ${PREP_CL} DEFINES M=1)
 # numbers below match is proved end to end by argmax_test / embed_gather_test,
 # whose every assertion reads or writes a *named struct field*.
 set(CTRL_DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18)
+# Qwen4's M-RoPE (src/kernels/mrope.h; a shape set built with MR below): the section ends over the 32 rotary frequencies
+# (mrope_section [11, 11, 10]: h at i % 3 == 1 below 33, w at i % 3 == 2 below 30), the indexer's block, and
+# runtime::Control::rope_shift's word (the decode forms' shift; control.h's static_assert on offsetof(Control,
+# rope_shift) holds it at 192). MROPE_DECODE_DEFINES: the decode, verify and wide forms; MROPE_ROWS_DEFINES: the prompt
+# pass's, which read each row's positions from a last argument.
+set(MROPE_DECODE_DEFINES MROPE=1 CTRL_SHIFT=192 MROPE_H_END=33 MROPE_W_END=30 MROPE_BLK=4)
+set(MROPE_ROWS_DEFINES MROPE=1 MROPE_ROWS=1 MROPE_H_END=33 MROPE_W_END=30 MROPE_BLK=4)
+# BROW_SHIFT: the row table's shift word (runtime::BatchRow::shift; kernels::batch_row::kShift), what the `_ROWS` builds with
+# MROPE rope each row at beside its position.
+set(MROPE_BROW_DEFINES BROW_SHIFT=7)
+# add_mr_twin(NAME MR_NAME ROWS_FORM): the M-RoPE build of kernel NAME, named MR_NAME, from NAME's command line (as
+# add_ocloc_kernel recorded it) plus the MROPE defines of the form it is: ROWS_FORM 0 the decode, verify and wide builds
+# (MROPE_DECODE_DEFINES, and with `_ROWS` the row table's shift word), 1 the prompt pass's (MROPE_ROWS_DEFINES). A twin
+# another block builds (q4_set_kernel's, the same command line) is that block's. Where NAME is a row of a kernel table
+# (b70_variant) the twin is a row of it too: an engine binds NAME without a vision tower and MR_NAME with one.
+function(add_mr_twin NAME MR_NAME ROWS_FORM)
+  if(NOT TARGET kernel_${MR_NAME})
+    get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME})
+    if(NOT _a)
+      message(FATAL_ERROR "add_mr_twin(${NAME}): no add_ocloc_kernel line builds it")
+    endif()
+    cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${_a})
+    if(ROWS_FORM)
+      set(_d ${MROPE_ROWS_DEFINES})
+    else()
+      set(_d ${MROPE_DECODE_DEFINES})
+      if(NAME MATCHES "_ROWS")
+        list(APPEND _d ${MROPE_BROW_DEFINES})
+      endif()
+    endif()
+    add_ocloc_kernel(${MR_NAME} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} ${_d}
+                     DEPENDS ${P_DEPENDS} ${B70_KERNEL_SRC_DIR}/mrope.h OPTIONS ${P_OPTIONS})
+  endif()
+  get_property(_t GLOBAL PROPERTY B70_VARIANT_TABLE_OF_${NAME})
+  get_property(_tm GLOBAL PROPERTY B70_VARIANT_TABLE_OF_${MR_NAME})
+  if(_t AND NOT _tm)
+    b70_variant(${_t} NAME ${MR_NAME})
+  endif()
+endfunction()
 # Inkling's row steps (several requests): the row table's words (runtime::BatchRow) its kernels read - BROW_ACC a run's
 # accepted rows at its commit (BatchRow::pad[0]).
 set(INK_BROW_DEFINES BATCH_ROWS=1 BROW_WORDS=8 BROW_POS=0 BROW_KVB=1 BROW_SLOT=4 BROW_ACC=6)
@@ -816,6 +855,21 @@ b70_variant(dflash ROLE attn_seqs_reduce 32 NAME df_attn_M32_Q32KV8_D128_R2048_W
 b70_variant(dflash ROLE select_seqs 32 1 NAME df_select_M32_K16_Q16_RK256_V248320_H16_SEQS BUILD_IF DFLASH_BUILT SOURCE ${DF_DIR}/df_select.cl
                  DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} FOLD=1 MAXR=8 ROWS=32 TOPK=16 QS=16 V2=1 RANK=256 VROWS=248320
                          SEQS=4)
+# the same at 16 rows (kernels::dflash::kSeqsRowsHalf): up to four blocks packed into two 8-row DPAS row blocks, a
+# block's DPAS rows the 8-row block that holds its row0 (the linears at 16 and the 2-bit head at 15 are kSmallMTuning's)
+b70_variant(dflash ROLE prep_seqs 16 1 NAME df_prep_M16_H5120_I17408_Q32KV8_D128_G16T2_R2048_V248320_F8Q4R4U8C16H16K8_SEQS BUILD_IF DFLASH_BUILT
+                 SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} FOLD=1 M=16 H=5120 WG=256 EPS=1e-06f VOCAB=248320 GROUP=16
+                         CTAPS=2 INTER=17408 NH=32 NKV=8 HD=128 RING=2048 SEQS=4)
+b70_variant(dflash ROLE attn_seqs_part 16 NAME df_attn_M16_Q32KV8_D128_R2048_W2048_P64_dpas_g256_SEQS BUILD_IF DFLASH_BUILT SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64 KS=1 SEQS=4
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(dflash ROLE attn_seqs_reduce 16 NAME df_attn_M16_Q32KV8_D128_R2048_W2048_P64_H1_B4_SEQS BUILD_IF DFLASH_BUILT SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64 WGA=128
+                         CAUSAL=0 HPW=1 RPW=4 SEQS=4)
+b70_variant(dflash ROLE select_seqs 16 1 NAME df_select_M16_K16_Q16_RK256_V248320_H16_SEQS BUILD_IF DFLASH_BUILT SOURCE ${DF_DIR}/df_select.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} FOLD=1 MAXR=8 ROWS=16 TOPK=16 QS=16 V2=1 RANK=256 VROWS=248320
+                         SEQS=4)
 b70_variant(dflash ROLE select_v1 NAME df_select_v1_M8_K16 BUILD_IF DFLASH_BUILT SOURCE ${DF_DIR}/df_select.cl
                  DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} MAXR=8 TOPK=16 QS=16 V2=0)
 if(DFLASH_BUILT)
@@ -1282,8 +1336,8 @@ endif()
 # Additive only: new names (attn_verify_dpas.cl takes the per-card 12 / 2 heads by define; its default lines keep
 # their preprocessed source). What a card's verify list at M = 1..4 binds (runtime::build_tp_verify, capture.cc) at
 # model::tp_card_desc's shapes beyond the tensor-parallel M = 1 list - the folded crossing only (runtime::kTpDefaultCrossing):
-#   GDN      gdn_step_slots_M<M>_GK8V24 (SPEC_SLOT_STRIDE one card's slot: 48 x 24 x 128 x 128 floats), M = 1..4;
-#            prep_gated_head_M<M>_GK8V24, M = 2..4
+#   GDN      gdn_step_defer_M<M>_GK8V24 (the DFlash block below: the list keeps its rows pending, no state slot a
+#            row), M = 1..4; prep_gated_head_M<M>_GK8V24, M = 2..4
 #   FA       attn_prep / attn_v2 at M = 2..4, 12 q / 2 kv, and their _KV8 twins; attn_verify_dpas at 12 / 2 with the
 #            one-card M = 2..4 lines' levers (the PAIR split, PVX by M)
 #   MLP      prep_silu_mul_M<M>_I8704 (gate||up at S 8: the per-card gemm_sm row has no 2x8 work-group)
@@ -1293,11 +1347,6 @@ endif()
 # and its verify-tail KV fill bind binaries, and the draft's lm_head is the card's int8 vocabulary half
 # (the tensor-parallel gemv_i8w_M1_K5120_N124160 and tp_argmax_M1).
 if(B70_TP AND B70_MTP)
-  set(TP_GDN_SLOT_DEFINES ${CTRL_DEFINES} NEGA_OFF=20480 DTBIAS_OFF=20504 ${TP_GDN_HEADS}
-                          SPEC_SLOTS=1 CTRL_LIVE=19 SPEC_SLOT_STRIDE=18874368)
-  foreach(MM 1 2 3 4)
-    b70_variant(tp NAME gdn_step_slots_M${MM}_GK8V24 SOURCE ${GDN_CL} DEFINES ${TP_GDN_SLOT_DEFINES} M=${MM})
-  endforeach()
   foreach(MM 2 3 4)
     b70_variant(tp NAME prep_gated_head_M${MM}_GK8V24 SOURCE ${PREP_CL} DEFINES M=${MM} ${TP_GDN_HEADS})
     b70_variant(tp NAME prep_silu_mul_M${MM}_I8704 SOURCE ${PREP_CL} DEFINES M=${MM} INTERMEDIATE=8704)
@@ -1343,19 +1392,14 @@ endif()
 # Additive only: new names; no engine binds
 # any of these without a drafter. What a card's tap verify list (runtime::build_tp_verify_taps) binds at M = 1..8 beyond
 # M = 1..4 lists, at model::tp_card_desc's shapes (the folded crossing):
-#   GDN      gdn_step_slots_M<M>_N8_GK8V24, M = 1..8 (the drafter's 8 state slots at the card's stride: 48 x 24 x
-#            128 x 128 floats); prep_gated_head_M<M>_GK8V24, M = 5..8
+#   GDN      gdn_step_defer_M<M>_GK8V24, M = 1..8 (below: the list keeps its rows pending, no state slot a row);
+#            prep_gated_head_M<M>_GK8V24, M = 5..8
 #   FA       attn_prep / attn_v2 at M = 5..8, 12 q / 2 kv, and their _KV8 twins; attn_verify_dpas at 12 / 2 with the
 #            one-card M = 5..8 lines' levers (SOLO: the PAIR split of 2..4 rows does not fit 6+ row blocks)
 #   MLP      prep_silu_mul_M<M>_I8704, M = 5..8
 #   tp.cl    tp_cross at M = 5..8 (folded, S4) per rank, tp_argmax at M = 5..8 per vocabulary half
 #   linears  the per-card gemm_sm rows (kernels::kSmallMTuning's rows, now at M = 2..8: the small-M GEMM block below)
 if(B70_TP AND B70_MTP AND B70_VERIFY_M8)
-  set(TP_GDN_SLOT8_DEFINES ${CTRL_DEFINES} NEGA_OFF=20480 DTBIAS_OFF=20504 ${TP_GDN_HEADS}
-                           SPEC_SLOTS=1 CTRL_LIVE=19 SPEC_SLOT_STRIDE=18874368 N_SLOTS=8)
-  foreach(MM 1 2 3 4 5 6 7 8)
-    b70_variant(tp NAME gdn_step_slots_M${MM}_N8_GK8V24 SOURCE ${GDN_CL} DEFINES ${TP_GDN_SLOT8_DEFINES} M=${MM})
-  endforeach()
   # a sequence's own verify lists (the MTP head's at M = 1..4, the drafter's at 1..8) keep its committed delta-net rows
   # pending, as one card's do: gdn_step_defer_M<M> at the card's 8 / 24 heads (GDN_COLS 64, grid (24, 2), 256
   # registers; PEND_PAR one parity of the card's 48 layers' pending rows). M = 1 is the flush of those rows and of the
@@ -1524,6 +1568,20 @@ foreach(R 0 1)
                    SOURCE ${TP_CL} DEFINES TP_CROSS=1 M=32 K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_SUM=4
                                            TP_MROWS=32 TP_CHUNK_FLAG=1)
 endforeach()
+# and at 16 rows (kernels::dflash::kSeqsRowsHalf: up to four blocks in two 8-row DPAS row blocks); its crossing is
+# DSpine's 16-row one below, the selector walk the whole drafter's df_select_M16_..._SEQS
+b70_variant(dflash ROLE prep_seqs 16 1 16 NAME df_prep_M16_H5120_I8704_Q16KV4_D128_G16T2_R2048_V248320_F8Q4R4U8C16H16K8_SEQS
+                 BUILD_IF DFLASH_TP_BUILT SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} FOLD=1 M=16 H=5120 WG=256 EPS=1e-06f VOCAB=248320 GROUP=16
+                         CTAPS=2 INTER=8704 NH=16 NKV=4 HD=128 RING=2048 SEQS=4)
+b70_variant(dflash ROLE attn_seqs_part 16 16 NAME df_attn_M16_Q16KV4_D128_R2048_W2048_P64_dpas_g256_SEQS
+                 BUILD_IF DFLASH_TP_BUILT SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=16 NKV=4 HD=128 RING=2048 WIN=2048 PB=64 KS=1 SEQS=4
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(dflash ROLE attn_seqs_reduce 16 16 NAME df_attn_M16_Q16KV4_D128_R2048_W2048_P64_H1_B4_SEQS
+                 BUILD_IF DFLASH_TP_BUILT SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=16 NH=16 NKV=4 HD=128 RING=2048 WIN=2048 PB=64 WGA=128
+                         CAUSAL=0 HPW=1 RPW=4 SEQS=4)
 # DSpine's halves under tp (kernels::dflash::tp_spine_draft_variants, kQwen38SpineTp): the one-card 16-row builds at
 # the card's 16 q / 4 kv heads and 8704 MLP (df_prep FOLD, the causal DPAS part at PB 128 KS 1 and its reduce), the
 # crossing after o and down at 16 rows on the 32-row landing (a flag a chunk, TP_CHUNK_FLAG: the target's 16-row lists'
@@ -1790,6 +1848,9 @@ function(add_q4_decode_rows MM)
   add_ocloc_kernel(prep_gated_head_M${MM}_SIG SOURCE ${PREP_CL} DEFINES M=${MM} GDN_GATE_SIGMOID=1)
   add_ocloc_kernel(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
   add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+  # the target's M-RoPE twin (MROPE_DECODE_DEFINES; the MTP head's _S1 keeps index positions)
+  add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
   # q4_hc.cl: the combine + grouped norm by what it folds (_E embedding, _S<S> the mixer's slices, _Y the MoE's y,
   # _X nothing; _NN without the norm) and the up-mix (_I with the 4 inject rows; the final mixer without).
   add_ocloc_kernel(q4_hc_combine_norm_M${MM}_E SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=0 HC_NORM=1)
@@ -1854,6 +1915,9 @@ function(add_q4_decode_rows MM)
   # _I4H: the indexer scored in int4 x int4 on DPAS after the 128-point Hadamard - the engine's form
   add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1)
+  add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024_MR_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1
+                   ${MROPE_DECODE_DEFINES})
   if(MM EQUAL 1)   # the bf16 form: the kernel test's and bench's reference
     add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024 SOURCE ${Q4_CL}/q4_qsa.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES})
@@ -1903,14 +1967,24 @@ if(B70_Q4EXP)
   add_ocloc_kernel(q4_ple_block_M1 SOURCE ${Q4_CL}/q4_ple.cl DEFINES ${CTRL_DEFINES} M=1 PLE_BLOCK=1)   # the PLE block
   # the expert tier's load check (sampled block words through the table, once at construction)
   add_ocloc_kernel(q4_expert_check SOURCE ${Q4_CL}/q4_expert_check.cl)
+  # the int3 routed experts (_X3: EXP_BITS 3, their inputs rotated - q4_exp_rot.cl): the one-card row for the kernels
+  # test's host twin and --bench-moe (an int3 export runs under tp only), and the rotations
+  add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I640_SH4_X3 SOURCE ${Q4_CL}/q4_moe.cl
+                   DEFINES M=1 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=0 EXP_BITS=3 EXP_ROT=1)
+  add_ocloc_kernel(q4_rot_x_D2560 SOURCE ${Q4_CL}/q4_exp_rot.cl DEFINES ROT_X=1 HIDDEN=2560)
+  # the rotation ending in the rotated rows' 64-k group quantiser, from the hyper-connection fin's fp32 x (ROT_Q64)
+  add_ocloc_kernel(q4_rot_x_quant_D2560 SOURCE ${Q4_CL}/q4_exp_rot.cl DEFINES ROT_X=1 HIDDEN=2560 ROT_Q64=1)
+  add_ocloc_kernel(q4_rot_h_M1_I640 SOURCE ${Q4_CL}/q4_exp_rot.cl DEFINES ROT_H=1 ROT_ROWS=0 M=1 MOE_K=10 INTER=640)
 endif()
 # ==== Qwen3.8-Flash-Next decode ==== (end) ====
 
 # ==== Qwen3.8-Flash-Next tensor parallel decode (`--parallel tp`) ==== (begin) ====
 # Additive only: new names; q4_qsa_attn.cl's Q4_Q_HEADS / Q4_KV_HEADS and q4_moe.cl's MOE_TP_PART are unset in every
 # existing binary. A card's M = 1 decode list at model::q4_tp_card's shapes (runtime/qwen4exp/qwen4exp_capture.cc, tp):
-#   linears  qkv||z 2560 x 8192 S1, q||gate||k||v 2560 x 6656 S2, out_proj / o_proj 3072 x 2560 S2 (the card's K rows),
-#            all int4 L0; the int8 head's vocabulary half 2560 x 124160; a||b, the HCs, router, indexer, PLE one card's
+#   linears  qkv||z 2560 x 8192 S1, q||gate||k||v 2560 x 6656 S2, out_proj / o_proj 3072 x 2560 (the card's K rows),
+#            all int4 L0; the int8 head's vocabulary half 2560 x 124160 - bound on gemm_sm (the gemm_sm block's
+#            GEMM_SM_Q4EXP_TP16 and GEMM_SM_Q4_TP_HEAD rows), as at every row count of the card's lists, out_proj /
+#            o_proj with the send and tp_sum over its one slice (_S1 _W32); a||b, the HCs, router, indexer, PLE one card's
 #   GDN      gdn_step_M1_GK8V24 (Qwen3.8's card: the same 8 / 24 heads and conv 5120) and prep_gated_head _SIG at 8 / 24
 #   QSA      attn_prep at 12 q / 1 kv heads (S2), q4_qsa_attn + _reduce at 12 / 1
 #   MoE      q4_moe at the half width 320 (DN_KS 1: 5 groups), each slot's fp32 partial (MOE_TP_PART), direct and _TBL,
@@ -1918,10 +1992,9 @@ endif()
 #   tp.cl    tp_send + tp_sum at hidden 2560 per rank, the slices form: out_proj / o_proj's 4 local slices summed in one
 #            card's S8 order into one row (the combine's _S1). With these and the MoE's wired sums every value is one
 #            card's, bit for bit. tp_argmax per vocabulary half is Qwen3.8's
-#   folded   the decode lists bind out_proj / o_proj's gemv with tp_send folded in (_TP, GEMV_TP_SEND: chunk = one
-#            work-group's 64 columns of a slice) and tp_sum waiting on those chunks (_sum_W64, TP_WIRE_COLS 64): the
-#            same sums, one launch and one pass fewer a layer. The plain gemv and _sum stay: qwen4exp_tp_wire_test's
-#            control
+#   folded   out_proj / o_proj's gemv with tp_send folded in (_TP, GEMV_TP_SEND: chunk = one work-group's 64 columns
+#            of a slice) and tp_sum waiting on those chunks (_sum_W64, TP_WIRE_COLS 64), the plain gemv and _sum:
+#            qwen4exp_tp_wire_test's (no list binds the gemv rows: their sum order is not gemm_sm's)
 if(B70_Q4EXP AND B70_TP)
   add_gemv_variant(1 2560 8192 1 0)
   add_gemv_variant(1 2560 6656 2 0)
@@ -1933,6 +2006,8 @@ if(B70_Q4EXP AND B70_TP)
   add_ocloc_kernel(prep_gated_head_M1_GK8V24_SIG SOURCE ${PREP_CL}
                    DEFINES M=1 GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
   add_ocloc_kernel(attn_prep_M1_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+  add_ocloc_kernel(attn_prep_M1_Q12KV1_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=1 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_attn_M1_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                    DEFINES ${CTRL_DEFINES} M=1 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
   foreach(R 0 1)
@@ -1944,6 +2019,14 @@ if(B70_Q4EXP AND B70_TP)
       # under tp: the card's host-RAM half experts computed on the CPU (q4_moe.cl CPU_ROUTE; M >= 2: the union's)
       add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L_CPU SOURCE ${Q4_CL}/q4_moe.cl
                        DEFINES ${_tl} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+      # an int3 layer's (_X3; no CPU route): the card's half experts and the SwiGLU rows' rotation, its block across the
+      # cut finished through the MoE crossing's box (q4_exp_rot.cl ROT_TP)
+      add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L_X3 SOURCE ${Q4_CL}/q4_moe.cl
+                       DEFINES ${_tl} EXP_BITS=3 EXP_ROT=1)
+      add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L_X3 SOURCE ${Q4_CL}/q4_moe.cl
+                       DEFINES ${_tl} Q4_EXPERT_TABLE=1 EXP_BITS=3 EXP_ROT=1)
+      add_ocloc_kernel(q4_rot_h_M1_I320_TP SOURCE ${Q4_CL}/q4_exp_rot.cl
+                       DEFINES ROT_H=1 ROT_ROWS=0 M=1 MOE_K=10 INTER=320 ROT_TP=1)
     endif()
     foreach(S 4 2)   # the S2 pair: control
       add_ocloc_kernel(tp_cross_M1_K2560_G20_S${S}_X_R${R}_sum SOURCE ${TP_CL}
@@ -1951,6 +2034,11 @@ if(B70_Q4EXP AND B70_TP)
       add_ocloc_kernel(tp_cross_M1_K2560_G20_S${S}_X_R${R}_sum_W64 SOURCE ${TP_CL}
                        DEFINES TP_CROSS=1 M=1 K=2560 FOLD_G=20 S_LOC=${S} FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_COLS=64)
     endforeach()
+    # what the list binds: out_proj / o_proj's gemm_sm with the send (the 8- and 16-row lists' form, the gemm_sm block)
+    # and tp_sum over its one slice, card 0's first, on the 16-row landing
+    add_ocloc_kernel(tp_cross_M1_K2560_G20_S1_X_R${R}_sum_W32 SOURCE ${TP_CL}
+                     DEFINES TP_CROSS=1 M=1 K=2560 FOLD_G=20 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_COLS=32
+                             TP_MROWS=16)
   endforeach()
 endif()
 # ==== Qwen3.8-Flash-Next tensor parallel decode ==== (end) ====
@@ -1958,8 +2046,8 @@ endif()
 # ==== Qwen3.8-Flash-Next MTP under tensor parallel ==== (begin) ====
 # Additive only: new names. A card's verify list at M = 1..4 (runtime/qwen4exp/qwen4exp_capture.cc, tp + Verify) at
 # model::q4_tp_card's shapes beyond the M = 1 decode list's: the GDN step's DEFERRED build at 8 / 24 heads (one
-# layer's pending rows a parity, layer-major as gdn_step_defer_M<M>_G1), and at M = 2..4 the card's linears (gemv, every
-# row the M = 1 step's arithmetic), prep_gated_head _SIG, attn_prep and q4_qsa_attn at 12 / 1 heads, the MoE's halves
+# layer's pending rows a parity, layer-major as gdn_step_defer_M<M>_G1), and at M = 2..4 (the card's linears: the gemm_sm
+# block's rows, every row the M = 1 step's arithmetic; the gemv builds qwen4exp_tp_wire_test's) prep_gated_head _SIG, attn_prep and q4_qsa_attn at 12 / 1 heads, the MoE's halves
 # and the slices crossing. tp_argmax at M = 2..4 is Qwen3.8's (the same vocabulary halves); the MTP head
 # runs whole on card 1 with binaries.
 if(B70_Q4EXP AND B70_TP AND B70_MTP)
@@ -1981,6 +2069,8 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP)
       add_ocloc_kernel(prep_gated_head_M${MM}_GK8V24_SIG SOURCE ${PREP_CL}
                        DEFINES M=${MM} GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
       add_ocloc_kernel(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
+      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_MR SOURCE ${ATTN_CL}
+                       DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       add_ocloc_kernel(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                        DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
       foreach(R 0 1)
@@ -1989,6 +2079,9 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP)
         add_ocloc_kernel(tp_cross_M${MM}_K2560_G20_S4_X_R${R}_sum_W64 SOURCE ${TP_CL}
                          DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=20 S_LOC=4 FOLDED=0 RANK=${R} TP_SUM=1
                                  TP_WIRE_COLS=64)
+        add_ocloc_kernel(tp_cross_M${MM}_K2560_G20_S1_X_R${R}_sum_W32 SOURCE ${TP_CL}   # the list's (as at M = 1)
+                         DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=20 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1
+                                 TP_WIRE_COLS=32 TP_MROWS=16)
       endforeach()
       # the card's slots (MOE_TP_PART, _TP_L; the union read _U, q4_moe_finish_mail the per-row binary's)
       set(_tl M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 MOE_TP_PART=1)
@@ -2000,6 +2093,17 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP)
                        DEFINES ${_tl} Q4_EXPERT_TABLE=1)
       add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
                        DEFINES ${_tl} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+      # an int3 layer's verify rows: the per-row and union binaries (_X3) and the SwiGLU rows' rotation at M rows
+      add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_L_X3 SOURCE ${Q4_CL}/q4_moe.cl
+                       DEFINES ${_tl} EXP_BITS=3 EXP_ROT=1)
+      add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L_X3 SOURCE ${Q4_CL}/q4_moe.cl
+                       DEFINES ${_tl} Q4_EXPERT_TABLE=1 EXP_BITS=3 EXP_ROT=1)
+      add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_L_U_X3 SOURCE ${Q4_CL}/q4_moe_union.cl
+                       DEFINES ${_tl} EXP_BITS=3 EXP_ROT=1)
+      add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_L_U_X3 SOURCE ${Q4_CL}/q4_moe_union.cl
+                       DEFINES ${_tl} Q4_EXPERT_TABLE=1 EXP_BITS=3 EXP_ROT=1)
+      add_ocloc_kernel(q4_rot_h_M${MM}_I320_TP SOURCE ${Q4_CL}/q4_exp_rot.cl
+                       DEFINES ROT_H=1 ROT_ROWS=0 M=${MM} MOE_K=10 INTER=320 ROT_TP=1)
     endif()
   endforeach()
   add_ocloc_kernel(q4_moe_M4_E512_T10_D2560_I320_SH4_TBL_TP_L_U_CNT SOURCE ${Q4_CL}/q4_moe_union.cl
@@ -2045,6 +2149,14 @@ if(B70_Q4EXP)
   # pf_gemm_T0_B16, prefill/CMakeLists.txt): the front / head forms reading them (QKVZ_BF16, the _PB builds) - bitwise.
   add_ocloc_kernel(pf_gated_head_SIG_OB_PB SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
                    DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1)
+  # pf_gated_head_had of the two heads rotating and quantising the head's fp32 product (HAD_F32, fp32_operands.h);
+  # `_DUMP` test-only
+  add_ocloc_kernel(pf_gated_head_SIG_OB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                   DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 HAD_F32=1)
+  add_ocloc_kernel(pf_gated_head_SIG_OB_PB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                   DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 HAD_F32=1)
+  add_ocloc_kernel(pf_gated_head_SIG_OB_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                   DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 HAD_F32=1 RQ_DUMP=1)
   add_ocloc_kernel(pf_gdn_front_PL_PB SOURCE ${Q4_PF_REUSE}/pf_gdn_front.cl DEFINES FRONT_PRELOAD=1 QKVZ_BF16=1)
   # MoE-model prefill the router and a||b by pf_gemm_T0 (pf_route.cl's slabs, prefill/CMakeLists.txt) - the
   # weights re-laid as zero-padded [K][P] slabs each chunk, and the two consumers at the GEMM's row pitch P (decode's
@@ -2102,12 +2214,23 @@ if(B70_Q4EXP)
   # the up-mix on the matrix engine: q4_hc_up_act / q4_hc_up_slab_i8 / q4_hc_up_fin around the walk's pf_gemm
   foreach(MM 2048 4096 8192 16384)
     add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512 UP_ROW_I8=1)
+    # q4_hc_up_fin also storing x's fp32 rows (FIN_F32), and each row's 64-column groups quantised from them (FIN_Q64)
+    add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512_F32 SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512 UP_ROW_I8=1 FIN_F32=1)
+    add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512_F32_Q64 SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512 UP_ROW_I8=1 FIN_F32=1 FIN_Q64=1)
   endforeach()
   # the prompt pass's select at 256 lanes a row (kernels::qwen4exp::kPfSelectWg; decode keeps 1024)
   add_ocloc_kernel(q4_qsa_M2048_T512_W256_PF SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4)
   add_ocloc_kernel(q4_qsa_M2048_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+  # the target's: the chunk's rotary positions in a last argument (the plain binary above is the MTP head's). The
+  # indexer is the 4 x 128 one Qwen4-35B-A3B's shape set shares, so this name (and its _PG twin) is its binary too:
+  # IDX_LD=768 spelled out, as its block does.
+  add_ocloc_kernel(q4_qsa_M2048_T512_W256_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                           IDX_LD=768 ${MROPE_ROWS_DEFINES})
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
@@ -2138,6 +2261,9 @@ if(B70_Q4EXP)
                      DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
     add_ocloc_kernel(q4_qsa_M${MM}_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    add_ocloc_kernel(q4_qsa_M${MM}_T512_W256_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                             IDX_LD=768 ${MROPE_ROWS_DEFINES})
     add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
     add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
@@ -2155,7 +2281,12 @@ if(B70_Q4EXP)
   set(Q4_PF_FA FA_Q_HEADS=24 FA_KV_HEADS=2)
   add_ocloc_kernel(pf_attn_prep_q16_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_PF_FA})
+  add_ocloc_kernel(pf_attn_prep_q16_Q24KV2_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+                   DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_PF_FA} ${MROPE_ROWS_DEFINES})
   add_ocloc_kernel(pf_attn_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_PF_FA})
+  # pf_attn_gate_had rotating and quantising the gate's fp32 product (HAD_F32, fp32_operands.h); `_DUMP` test-only
+  add_ocloc_kernel(pf_attn_Q24KV2_F32 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_PF_FA} HAD_F32=1)
+  add_ocloc_kernel(pf_attn_Q24KV2_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_PF_FA} HAD_F32=1 RQ_DUMP=1)
   add_ocloc_kernel(pf_flash_attn_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${Q4_PF_FA} OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(q4_pf_sparse_attn_Q24KV2 SOURCE ${Q4_CL}/q4_pf_attn.cl DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES}
@@ -2194,18 +2325,31 @@ if(B70_Q4EXP)
                    DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 Q4_EXPERT_TABLE=1 OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_moe_q4gemm_K640_N2560_TBL SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                    DEFINES K=640 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=1 OPTIONS -cl-intel-256-GRF-per-thread)
-  # l0-int8's experts on the int8 DPAS (pf_moe_i8.cl): gate||up + SiLU + int8 h (640 columns a work-group), the down;
-  # direct and _TBL (through the expert tier's table row)
+  # l0-int8's experts on the int8 DPAS (pf_moe_i8.cl): gate||up + SiLU + int8 h (256 columns a work-group, two row
+  # sub-groups of 32 rows: 128 GRF), the down; direct and _TBL (through the expert tier's table row). Against 640
+  # columns of 64-row sub-groups at 256 GRF (20 threads of an Xe-core's 32): 0.710x / 0.678x at 4,096 / 8,192 rows
+  # (640 columns, two row sub-groups 0.932x / 0.853x; qwen4exp_pf_glue_test --moe-i8-against, bytes equal). The down
+  # as Qwen4-35B-A3B's (64 columns a work-group, NB 4, WGR 2): 0.937x / 0.872x / 0.802x at 2,048 / 4,096 / 8,192 rows
   foreach(TB 0 1)
     set(_t "")
     if(TB)
       set(_t _TBL)
     endif()
     add_ocloc_kernel(pf_moe_i8gu_K2560_N1280${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
-                     DEFINES PF_MOE_I8_GU=1 K=2560 N=1280 EXPERTS=512 SILU_SIG=1 WGN=20 Q4_EXPERT_TABLE=${TB}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=1280 EXPERTS=512 SILU_SIG=1 WGN=8 WGR=2 Q4_EXPERT_TABLE=${TB}
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    # the quantiser reading x's fp32 rows and the epilogue quantising h's fp32 value (QUANT_F32 H_F32,
+    # fp32_operands.h); `_DUMP` test-only
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N1280${_t}_F32 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=1280 EXPERTS=512 SILU_SIG=1 WGN=8 WGR=2 Q4_EXPERT_TABLE=${TB}
+                             QUANT_F32=1 H_F32=1
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N1280${_t}_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=1280 EXPERTS=512 SILU_SIG=1 WGN=8 WGR=2 Q4_EXPERT_TABLE=${TB}
+                             QUANT_F32=1 H_F32=1 RQ_DUMP=1
+                     OPTIONS -cl-intel-128-GRF-per-thread)
     add_ocloc_kernel(pf_moe_i8dn_K640_N2560${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
-                     DEFINES PF_MOE_I8_DN=1 K=640 N=2560 EXPERTS=512 WGN=8 Q4_EXPERT_TABLE=${TB}
+                     DEFINES PF_MOE_I8_DN=1 K=640 N=2560 EXPERTS=512 NB=4 WGN=1 WGR=2 WGM=2 Q4_EXPERT_TABLE=${TB}
                      OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
   # the walk's gate||up - the shared expert's rows read from x itself (SH_X), q4_pf_gather_routed skipping
@@ -2280,10 +2424,22 @@ if(B70_Q4EXP AND B70_TP)
                    DEFINES ${Q4_TP_GDN} FRONT_PRELOAD=1 QKVZ_BF16=1)
   add_ocloc_kernel(pf_gated_head_GK8V24_SIG_OB_PB SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
                    DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 ${Q4_TP_GDN})
+  # the card's heads rotating and quantising the head's fp32 product (HAD_F32, fp32_operands.h); `_DUMP` test-only
+  add_ocloc_kernel(pf_gated_head_GK8V24_SIG_OB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                   DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 ${Q4_TP_GDN} HAD_F32=1)
+  add_ocloc_kernel(pf_gated_head_GK8V24_SIG_OB_PB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                   DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 ${Q4_TP_GDN} HAD_F32=1)
+  add_ocloc_kernel(pf_gated_head_GK8V24_SIG_OB_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                   DEFINES GDN_GATE_SIGMOID=1 HEAD_SG=1 HEAD_OBF16=1 ${Q4_TP_GDN} HAD_F32=1 RQ_DUMP=1)
   set(Q4_TP_PF_FA FA_Q_HEADS=12 FA_KV_HEADS=1)
   add_ocloc_kernel(pf_attn_prep_q16_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_TP_PF_FA})
+  add_ocloc_kernel(pf_attn_prep_q16_Q12KV1_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+                   DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_TP_PF_FA} ${MROPE_ROWS_DEFINES})
   add_ocloc_kernel(pf_attn_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_TP_PF_FA})
+  add_ocloc_kernel(pf_attn_Q12KV1_F32 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_TP_PF_FA} HAD_F32=1)
+  add_ocloc_kernel(pf_attn_Q12KV1_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_attn.cl
+                   DEFINES ${Q4_TP_PF_FA} HAD_F32=1 RQ_DUMP=1)
   add_ocloc_kernel(pf_flash_attn_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${Q4_TP_PF_FA} OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(q4_pf_sparse_attn_Q12KV1 SOURCE ${Q4_CL}/q4_pf_attn.cl
@@ -2306,6 +2462,15 @@ if(B70_Q4EXP AND B70_TP)
     add_ocloc_kernel(pf_moe_q4gemm_K320_N2560${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                      DEFINES K=320 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=${TB} ${Q4_PF_E1_${TB}}
                      OPTIONS -cl-intel-256-GRF-per-thread)
+    # an int3 layer's (_X3, pf_moe_q4gemm.cl EXP_BITS 3): the routed items' int3 tiles over the rotated rows, the
+    # shared expert's int4; the E1 plan without its tile-strided prefetch
+    add_ocloc_kernel(pf_moe_q4gemm_K2560_N640_SILU${_t}_SHX_X3 SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
+                     DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 WGN=4 Q4_EXPERT_TABLE=${TB} SH_X=1
+                             NODB=1 PF_A=1 AK16=1 EXP_BITS=3
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    add_ocloc_kernel(pf_moe_q4gemm_K320_N2560${_t}_X3 SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
+                     DEFINES K=320 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=${TB} NODB=1 PF_A=1 AK16=1 EXP_BITS=3
+                     OPTIONS -cl-intel-256-GRF-per-thread)
     if(NOT TB)
       add_ocloc_kernel(pf_moe_q4gemm_K2560_N640_SILU_SHX_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                        DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 WGN=4 Q4_EXPERT_TABLE=0 SH_X=1
@@ -2319,20 +2484,56 @@ if(B70_Q4EXP AND B70_TP)
                        OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
   endforeach()
-  # l0-int8's experts on the int8 DPAS (pf_moe_i8.cl): gate||up + SiLU + int8 h (all the card's 640 columns a
-  # work-group), the down; direct and _TBL
+  # l0-int8's experts on the int8 DPAS (pf_moe_i8.cl): gate||up + SiLU + int8 h (128 columns a work-group, two row
+  # sub-groups of 32 rows: 128 GRF; 256 does not divide 640), the down; direct and _TBL. Against all 640 columns of
+  # 64-row sub-groups at 256 GRF: 0.847x / 0.801x at 4,096 / 8,192 rows (640 columns, two row sub-groups 0.926x /
+  # 0.845x). The down as Qwen4-35B-A3B's tp card's (NB 4, WGR 2, DN_A8): 0.892x / 0.832x / 0.776x at 2,048 / 4,096 /
+  # 8,192 rows (DN_A8 against 32-row messages 0.986x / 0.998x at 4,096 / 8,192)
   foreach(TB 0 1)
     set(_t "")
     if(TB)
       set(_t _TBL)
     endif()
     add_ocloc_kernel(pf_moe_i8gu_K2560_N640${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
-                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=20 Q4_EXPERT_TABLE=${TB}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=4 WGR=2 Q4_EXPERT_TABLE=${TB}
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    # the quantiser reading x's fp32 rows and the epilogue quantising h's fp32 value (QUANT_F32 H_F32,
+    # fp32_operands.h); `_DUMP` test-only
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N640${_t}_F32 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=4 WGR=2 Q4_EXPERT_TABLE=${TB}
+                             QUANT_F32=1 H_F32=1
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N640${_t}_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=4 WGR=2 Q4_EXPERT_TABLE=${TB}
+                             QUANT_F32=1 H_F32=1 RQ_DUMP=1
+                     OPTIONS -cl-intel-128-GRF-per-thread)
     add_ocloc_kernel(pf_moe_i8dn_K320_N2560${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
-                     DEFINES PF_MOE_I8_DN=1 K=320 N=2560 EXPERTS=512 WGN=8 Q4_EXPERT_TABLE=${TB}
+                     DEFINES PF_MOE_I8_DN=1 K=320 N=2560 EXPERTS=512 NB=4 WGN=1 WGR=2 WGM=2 DN_A8=1 Q4_EXPERT_TABLE=${TB}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    # an int3 layer's (_X3, EXP_BITS 3): the routed items' int3 tiles over the rotated rows' int8, h bf16 then
+    # pf_moe_i8_hquant after the SwiGLU rotation
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N640${_t}_X3 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=4 WGR=2 Q4_EXPERT_TABLE=${TB} EXP_BITS=3
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    # the routed items' h as fp32 rows for q4_rot_h_quant (H_F32; the shared expert's as the int4 layers')
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N640${_t}_X3_F32 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=4 WGR=2 Q4_EXPERT_TABLE=${TB} EXP_BITS=3
+                             QUANT_F32=1 H_F32=1
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    add_ocloc_kernel(pf_moe_i8gu_K2560_N640${_t}_X3_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_GU=1 K=2560 N=640 EXPERTS=512 SILU_SIG=1 WGN=4 WGR=2 Q4_EXPERT_TABLE=${TB} EXP_BITS=3
+                             QUANT_F32=1 H_F32=1 RQ_DUMP=1
+                     OPTIONS -cl-intel-128-GRF-per-thread)
+    add_ocloc_kernel(pf_moe_i8dn_K320_N2560${_t}_X3 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                     DEFINES PF_MOE_I8_DN=1 K=320 N=2560 EXPERTS=512 NB=4 WGN=1 WGR=2 WGM=2 DN_A8=1 Q4_EXPERT_TABLE=${TB}
+                             EXP_BITS=3
                      OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
+  # an int3 layer's SwiGLU rows rotated in place before the down, the block across the cut through the prompt box
+  add_ocloc_kernel(q4_rot_h_I320_TP_P SOURCE ${Q4_CL}/q4_exp_rot.cl DEFINES ROT_H=1 ROT_ROWS=1 INTER=320 ROT_TP=1)
+  # the rotation of the SwiGLU rows' fp32 values ending in their 64-column group quantiser (ROT_Q64)
+  add_ocloc_kernel(q4_rot_h_quant_I320_TP_P SOURCE ${Q4_CL}/q4_exp_rot.cl
+                   DEFINES ROT_H=1 ROT_ROWS=1 INTER=320 ROT_TP=1 ROT_Q64=1)
   add_ocloc_kernel(q4_pf_moe_combine_tp_E512_T10_D2560 SOURCE ${Q4_CL}/q4_pf_moe.cl
                    DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_COMBINE_TP=1)
   # test-only (qwen4exp_pf_glue_test): the tp combine one column a lane
@@ -2343,17 +2544,18 @@ if(B70_Q4EXP AND B70_TP)
   # the fold at M = 2048, 4096, 8192 and 16384 (its two slices sit M rows apart: the wide chunks' slots): _S2 the
   # mixers' fp32 partials, _B2 the MoE's bf16 ones
   foreach(MM 2048 4096 8192 16384)
-    foreach(src "S2 1" "B2 4")
+    foreach(src "S2 1 1" "B2 4 0")
       separate_arguments(f UNIX_COMMAND "${src}")
       list(GET f 0 tag)
       list(GET f 1 hs)
+      list(GET f 2 rne)   # _S2 rounds each card's fp32 partial first: _B2's fold (q4_hc.cl SRC_RNE)
       add_ocloc_kernel(q4_hc_combine_norm_M${MM}_${tag} SOURCE ${Q4_CL}/q4_hc.cl
-                       DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_S=2 HC_NORM=1)
+                       DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=1)
       add_ocloc_kernel(q4_hc_combine_norm_M${MM}_${tag}_NN SOURCE ${Q4_CL}/q4_hc.cl
-                       DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_S=2 HC_NORM=0)
+                       DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=0)
       if(MM EQUAL 4096)   # the kernels test's --bench-hc-norm twin
         add_ocloc_kernel(q4_hc_combine_norm_M${MM}_${tag}_W256 SOURCE ${Q4_CL}/q4_hc.cl
-                         DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_S=2 HC_NORM=1 HC_SG=0)
+                         DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=1 HC_SG=0)
       endif()
     endforeach()
   endforeach()
@@ -2499,21 +2701,28 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
   add_ocloc_kernel(prep_gated_head_M16_SIG SOURCE ${PREP_CL} DEFINES M=16 GDN_GATE_SIGMOID=1)
   add_ocloc_kernel(attn_prep_M16_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS})
   add_ocloc_kernel(attn_prep_M16_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 QKV_S=1 ${Q4_FA_HEADS})
+  add_ocloc_kernel(attn_prep_M16_Q24KV2_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_M16_T512_W1024_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${_wc} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                            QSA_IDX_LD=640)
+  add_ocloc_kernel(q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${_wc} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                           QSA_IDX_LD=640 ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_attn_M16_T32 SOURCE ${Q4_CL}/q4_qsa_attn.cl DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES})
   add_ocloc_kernel(q4_route_M16_E512_T10_N528_L256 SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=16 ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528)
   add_ocloc_kernel(q4_route_M16_E512_T10_N528_L256_HO SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=16 ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528 ROUTE_HANDOFF=1 ROUTE_HID=2560)
   set(_ud M=16 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=0)
-  # the union read with its schedule written once a layer (UNION_PLAN: _PL)
-  add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I640_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud} UNION_PLAN=1)
+  # the union read with its schedule written once a layer (UNION_PLAN: _PL), each pair's gate||up the scalar chain in
+  # the rows form's chunks (PL_ROWS, kernels::qwen4exp::wide_moe_scalar): the plain step's and the CPU route's bits
+  add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I640_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_ud} UNION_PLAN=1 PL_ROWS=1)
   add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
-                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1)
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1)
   add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
-                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 CPU_ROUTE=1)   # the host-RAM experts the CPU computes
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 CPU_ROUTE=1)   # the host-RAM experts the CPU computes
   # the finish with the next gated residual's combine and norm (HC_TAIL: q4_hc_tail.h)
   add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I640_SH4_U_PL_HCT SOURCE ${Q4_CL}/q4_moe_union.cl
                    DEFINES ${_ud} ${CTRL_DEFINES} UNION_PLAN=1 HC_TAIL=1)
@@ -2542,6 +2751,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
                      DEFINES ${_kv8w} M=16 QKV_S=2 ${Q4_FA_HEADS})
     add_ocloc_kernel(attn_prep_M16_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                      DEFINES ${_kv8w} M=16 QKV_S=1 ${Q4_FA_HEADS})
+    add_ocloc_kernel(attn_prep_M16_Q24KV2_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                     DEFINES ${_kv8w} M=16 QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     add_ocloc_kernel(q4_qsa_attn_M16_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES} KV8=1)
   endif()
@@ -2553,7 +2764,7 @@ endif()
 # launch of more than 4 rows would overwrite tail-ring slots of the open block, so the ring writes move to the commit
 # list - the indexer prep is q4_qsa.cl's QSA_PF form at the GEMV's pitch (_LD640), the PLE gather its PLE_PF form (ids
 # from wide_cur, which the engine fills), the PLE block q4_pf_ple at C = M; the GDN step is the DEFERRED build, the MoE
-# the union read with its schedule written once a layer (UNION_PLAN; its gate||up one bf16 DPAS of 8 rows a k16 step),
+# the union read with its schedule written once a layer (UNION_PLAN; its gate||up the scalar chain, PL_ROWS),
 # the linears gemm_sm's rows at 5..8 (the gemm_sm block below). The ids are Control::cur_token / out_token (8 slots:
 # CTRL_DEFINES), so argmax is Qwen3.8's argmax_stage1_M<M> and argmax_stage2 by name. The MTP head's KV pass at M
 # (q4_mtp, its fc and q||gate||k||v, attn_prep _S1) is built for the head engine's check of these lists
@@ -2666,26 +2877,27 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
     _q4e_add(prep_gated_head_M${MM}_SIG SOURCE ${PREP_CL} DEFINES M=${MM} GDN_GATE_SIGMOID=1)
     _q4e_add(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
     _q4e_add(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+    _q4e_add(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
+             DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     _q4e_add(q4_qsa_M${MM}_T512_W1024_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
              DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                      QSA_IDX_LD=640)
+    _q4e_add(q4_qsa_M${MM}_T512_W1024_MR_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
+             DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                     QSA_IDX_LD=640 ${MROPE_DECODE_DEFINES})
     _q4e_add(q4_qsa_attn_M${MM}_T32 SOURCE ${Q4_CL}/q4_qsa_attn.cl DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES})
     _q4e_add(q4_route_M${MM}_E512_T10_N528_L256 SOURCE ${Q4_CL}/q4_moe.cl
              DEFINES M=${MM} ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528)
     _q4e_add(q4_route_M${MM}_E512_T10_N528_L256_HO SOURCE ${Q4_CL}/q4_moe.cl
              DEFINES M=${MM} ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528 ROUTE_HANDOFF=1 ROUTE_HID=2560)
     set(_ud M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=0)
-    # 6 rows hold every row's tile at once (PL_HOLD; qwen4exp_moe_plan_test --time, bitwise, a MoE block: random routes
-    # 315.3 -> 312.0 us, the same experts 76.7 -> 73.0); 7 rows keep the per-step form (random 367.1 -> 371.1, the
-    # same experts 83.5 -> 80.9), as the tp card's 6 and 7 (166.1 -> 166.5 / 192.7 -> 202.1 random)
-    if(MM EQUAL 6)
-      list(APPEND _ud PL_HOLD=1)
-    endif()
-    _q4e_add(q4_moe_M${MM}_E512_T10_D2560_I640_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud} UNION_PLAN=1)
+    # the 16-row list's scalar gate||up in the rows form's chunks (PL_ROWS), as there
+    _q4e_add(q4_moe_M${MM}_E512_T10_D2560_I640_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
+             DEFINES ${_ud} UNION_PLAN=1 PL_ROWS=1)
     _q4e_add(q4_moe_M${MM}_E512_T10_D2560_I640_SH4_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
-             DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1)
+             DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1)
     _q4e_add(q4_moe_M${MM}_E512_T10_D2560_I640_SH4_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
-             DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 CPU_ROUTE=1)   # the host-RAM experts the CPU computes
+             DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 CPU_ROUTE=1)   # the host-RAM experts the CPU computes
     _q4e_add(q4_moe_M${MM}_E512_T10_D2560_I640_SH4_U_PL_HCT SOURCE ${Q4_CL}/q4_moe_union.cl
              DEFINES ${_ud} ${CTRL_DEFINES} UNION_PLAN=1 HC_TAIL=1)   # the finish with the next combine and norm
     _q4e_add(q4_ple_gather_M${MM}_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
@@ -2703,6 +2915,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
                DEFINES ${_kv8e} M=${MM} QKV_S=2 ${Q4_FA_HEADS})
       _q4e_add(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8e} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+      _q4e_add(attn_prep_M${MM}_Q24KV2_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8e} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
       _q4e_add(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     endif()
@@ -2750,10 +2964,11 @@ endif()
 #            2560 x 124160
 #   GDN      gdn_step_defer_M16_GK8V24_G1, prep_gated_head _SIG at 8 / 24 heads
 #   QSA      attn_prep and q4_qsa_attn + _reduce at 12 q / 1 kv heads (and their int8 KV builds)
-#   MoE      the union read with its schedule written once a layer (UNION_PLAN) at the half width 320 (DN_KS 1): each
-#            card's fp32 partials [16][11][2560], each card's combine of its own (MOE_TP_FIN: q4_moe_finish_part, the
-#            routed sum and the shared partial [16][2][2560]), then tp_send + tp_sum over them as one [16][5120] row
-#            block (S 1, fold groups 40, TP_MROWS 16; card 0's first) and q4_moe_finish_sum the epilogue's roundings
+#   MoE      the union read with its schedule written once a layer (UNION_PLAN, the scalar gate||up: PL_ROWS) at the
+#            half width 320 (DN_KS 1): each card's fp32 partials [16][11][2560], each card's combine of its own
+#            (MOE_TP_FIN: q4_moe_finish_part, the routed sum and the shared partial [16][2][2560]), then tp_send +
+#            tp_sum over them as one [16][5120] row block (S 1, fold groups 40, TP_MROWS 16; card 0's first) and
+#            q4_moe_finish_sum the epilogue's roundings
 #   tp.cl    tp_sum at 16 rows over the send-folded gemm_sm's one slice (S1 _W32, TP_MROWS 16); tp_argmax at 16 rows per
 #            vocabulary half, ids into Control::wide_out (CTRL_OUT 48), the winners' values into deep_out (CTRL_OUTV 128)
 if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
@@ -2766,21 +2981,34 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
   add_ocloc_kernel(prep_gated_head_M16_GK8V24_SIG SOURCE ${PREP_CL}
                    DEFINES M=16 GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
   add_ocloc_kernel(attn_prep_M16_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 FA_Q_HEADS=12 FA_KV_HEADS=1)
+  add_ocloc_kernel(attn_prep_M16_Q12KV1_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=16 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_attn_M16_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                    DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
   if(B70_KV8)
     add_ocloc_kernel(attn_prep_M16_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                      DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=16 QKV_S=2 FA_Q_HEADS=12
                              FA_KV_HEADS=1)
+    add_ocloc_kernel(attn_prep_M16_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                     DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=16 QKV_S=2 FA_Q_HEADS=12
+                             FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
     add_ocloc_kernel(q4_qsa_attn_M16_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
   endif()
   set(_ud M=16 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 UNION_PLAN=1 MOE_TP_FIN=1)
-  add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud})
+  # gate||up the scalar chain in the rows form's chunks (PL_ROWS), as one card's 16-row list
+  add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud} PL_ROWS=1)
   add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
-                   DEFINES ${_ud} Q4_EXPERT_TABLE=1)
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 PL_ROWS=1)
   add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
-                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)   # the card's host-RAM half experts on the CPU
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 PL_ROWS=1 CPU_ROUTE=1)   # the card's host-RAM half experts on the CPU
+  # an int3 layer's (_X3: the routed experts' int3 tiles over the rotated rows) and its SwiGLU rows' rotation
+  add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL_X3 SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_ud} PL_ROWS=1 EXP_BITS=3 EXP_ROT=1)
+  add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL_X3 SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 PL_ROWS=1 EXP_BITS=3 EXP_ROT=1)
+  add_ocloc_kernel(q4_rot_h_M16_I320_TP SOURCE ${Q4_CL}/q4_exp_rot.cl
+                   DEFINES ROT_H=1 ROT_ROWS=0 M=16 MOE_K=10 INTER=320 ROT_TP=1)
   # the finish's crossing and tp_sum, each with the next gated residual's combine and norm (HC_TAIL: q4_hc_tail.h)
   add_ocloc_kernel(q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL_HCT SOURCE ${Q4_CL}/q4_moe_union.cl
                    DEFINES ${_ud} ${CTRL_DEFINES} HC_TAIL=1)
@@ -2835,21 +3063,32 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
     _q4te_add(prep_gated_head_M${MM}_GK8V24_SIG SOURCE ${PREP_CL}
               DEFINES M=${MM} GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
     _q4te_add(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
+    _q4te_add(attn_prep_M${MM}_Q12KV1_MR SOURCE ${ATTN_CL}
+              DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
     _q4te_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
               DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
     if(B70_KV8)
       _q4te_add(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                 DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 FA_Q_HEADS=12
                         FA_KV_HEADS=1)
+      _q4te_add(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 FA_Q_HEADS=12
+                        FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       _q4te_add(q4_qsa_attn_M${MM}_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                 DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
     endif()
     set(_ud M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 UNION_PLAN=1 MOE_TP_FIN=1)
-    _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud})
+    _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud} PL_ROWS=1)
     _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
-              DEFINES ${_ud} Q4_EXPERT_TABLE=1)
+              DEFINES ${_ud} Q4_EXPERT_TABLE=1 PL_ROWS=1)
     _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
-              DEFINES ${_ud} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)   # the card's host-RAM half experts on the CPU
+              DEFINES ${_ud} Q4_EXPERT_TABLE=1 PL_ROWS=1 CPU_ROUTE=1)   # the card's host-RAM half experts on the CPU
+    _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_U_PL_X3 SOURCE ${Q4_CL}/q4_moe_union.cl   # an int3 layer's
+              DEFINES ${_ud} PL_ROWS=1 EXP_BITS=3 EXP_ROT=1)
+    _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_U_PL_X3 SOURCE ${Q4_CL}/q4_moe_union.cl
+              DEFINES ${_ud} Q4_EXPERT_TABLE=1 PL_ROWS=1 EXP_BITS=3 EXP_ROT=1)
+    _q4te_add(q4_rot_h_M${MM}_I320_TP SOURCE ${Q4_CL}/q4_exp_rot.cl
+              DEFINES ROT_H=1 ROT_ROWS=0 M=${MM} MOE_K=10 INTER=320 ROT_TP=1)
     _q4te_add(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_U_PL_HCT SOURCE ${Q4_CL}/q4_moe_union.cl
               DEFINES ${_ud} ${CTRL_DEFINES} HC_TAIL=1)   # the finish with the next combine and norm
     foreach(R 0 1)
@@ -2944,11 +3183,15 @@ if(B70_Q4EXP AND B70_KV8)
   foreach(MM 1 2 3 4)
     add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_KV8 SOURCE ${_kv8} DEFINES ${_kv8_prep} M=${MM} QKV_S=2 ${Q4_FA_HEADS})
     add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${_kv8} DEFINES ${_kv8_prep} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+    add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_MR_KV8 SOURCE ${_kv8}
+                     DEFINES ${_kv8_prep} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     add_ocloc_kernel(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     if(B70_TP)
       add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${_kv8}
                        DEFINES ${_kv8_prep} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1)
+      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${_kv8}
+                       DEFINES ${_kv8_prep} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       add_ocloc_kernel(q4_qsa_attn_M${MM}_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                        DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
     endif()
@@ -2966,18 +3209,24 @@ if(B70_Q4EXP AND B70_KV8)
       set(_q4 Q4_Q_HEADS=12 Q4_KV_HEADS=1)
     endif()
     add_ocloc_kernel(pf_attn_prep_kv8_${TAG} SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 ${_fa})
+    add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_MR SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 ${_fa} ${MROPE_ROWS_DEFINES})
     if(TAG STREQUAL "Q24KV2")   # the MTP head's prompt pass: the kv heads only (KV_ONLY)
       add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_KVO SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 ${_fa} KV_ONLY=1)
     endif()
     add_ocloc_kernel(pf_flash_attn_kv8_${TAG} SOURCE ${_kv8}
                      DEFINES KV8_FLASH=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
     add_ocloc_kernel(pf_attn_gate_kv8_${TAG} SOURCE ${_kv8} DEFINES KV8_GATE=1 ${_fa})
+    # pf_attn_gate_kv8_had rotating and quantising the gate's fp32 product (HAD_F32, fp32_operands.h); `_DUMP` test-only
+    add_ocloc_kernel(pf_attn_gate_kv8_${TAG}_F32 SOURCE ${_kv8} DEFINES KV8_GATE=1 ${_fa} HAD_F32=1)
+    add_ocloc_kernel(pf_attn_gate_kv8_${TAG}_F32_DUMP SOURCE ${_kv8} DEFINES KV8_GATE=1 ${_fa} HAD_F32=1 RQ_DUMP=1)
     add_ocloc_kernel(q4_pf_sparse_attn_${TAG}_KV8 SOURCE ${Q4_CL}/q4_pf_attn.cl
                      DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_q4} KV8=1 QSA_IDX4=1
                      OPTIONS -cl-intel-256-GRF-per-thread)
     # the int8 prompt pass (`--prefill-backend l0-int8`) on a chunk without dense rows: the writer's int8 q and the
     # sparse rows' int8 scores (kv8.cl KV8_I8S, q4_pf_attn.cl KV8_I8S)
     add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_I8S SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 KV8_I8S=1 ${_fa})
+    add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_MR_I8S SOURCE ${_kv8}
+                     DEFINES ${_kv8_prep} PF=1 KV8_I8S=1 ${_fa} ${MROPE_ROWS_DEFINES})
     add_ocloc_kernel(q4_pf_sparse_attn_${TAG}_KV8_I8S SOURCE ${Q4_CL}/q4_pf_attn.cl
                      DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_q4} KV8=1 KV8_I8S=1
                      OPTIONS -cl-intel-256-GRF-per-thread)
@@ -3002,7 +3251,9 @@ endif()
 #   pf_attn_prep.cl / kv8.cl   the prompt pass's writers (_KVO: the head's kv heads), pf_flash_attn (the dense rows,
 #                         its non-split r8 form), pf_flash_attn_kv8, q4_pf_sparse_attn (the sparse rows' gathered keys)
 # at every row count a list of the pool form binds: decode and verify M = 1..4, the 8-row lists 5..8 and the 16-row list
-# (B70_VERIFY_M8), the prompt pass at 2048..16384 rows. B70_Q4EXP_POOL_KERNELS lists them.
+# (B70_VERIFY_M8), the prompt pass at 2048..16384 rows. The target's attention and indexer preps also as their _MR
+# twins' paged forms (a start with a vision tower binds those; the MTP head's _S1, _KVO and indexer prompt pass have
+# none). B70_Q4EXP_POOL_KERNELS lists them.
 if(B70_Q4EXP)
   set(_q4p "")
   function(_q4p_add NAME)   # NAME's command line (SOURCE, DEFINES, OPTIONS) + KV_PAGED, as NAME_PG<page>
@@ -3031,45 +3282,71 @@ if(B70_Q4EXP)
       set(_kv8a ${_kv8d})
     endif()
     _q4p_add(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
+    _q4p_add(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
+             DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     _q4p_add(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
     if(MM LESS 5)
       _q4p_add(q4_qsa_M${MM}_T512_W1024_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1)
+      _q4p_add(q4_qsa_M${MM}_T512_W1024_MR_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+               DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1
+               ${MROPE_DECODE_DEFINES})
     else()
       _q4p_add(q4_qsa_M${MM}_T512_W1024_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
                DEFINES ${_ac} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                        QSA_IDX_LD=640)
+      _q4p_add(q4_qsa_M${MM}_T512_W1024_MR_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
+               DEFINES ${_ac} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                       QSA_IDX_LD=640 ${MROPE_DECODE_DEFINES})
     endif()
     _q4p_add(q4_qsa_attn_M${MM}_T32 SOURCE ${Q4_CL}/q4_qsa_attn.cl DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES})
     if(B70_KV8)
       _q4p_add(attn_prep_M${MM}_Q24KV2_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8a} M=${MM} QKV_S=2 ${Q4_FA_HEADS})
+      _q4p_add(attn_prep_M${MM}_Q24KV2_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8a} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
       _q4p_add(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8a} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
       _q4p_add(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     endif()
     if(MM EQUAL 16)   # the list over several requests' verifies: the K / V write, the indexer and selection of runs of
-                      # at most 4 rows (each run's Control words) and the attention one launch (RUNS)
+                      # at most 4 rows (each run's Control words) and the attention one launch (RUNS), the target's
+                      # preps also as _MR twins (each run roped at its own request's shift); the MTP head's K / V write
+                      # too (_S1, index positions)
       _q4p_add(attn_prep_M16_Q24KV2_RUNS4 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS} RUNS=4)
+      _q4p_add(attn_prep_M16_Q24KV2_MR_RUNS4 SOURCE ${ATTN_CL}
+               DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS} RUNS=4 ${MROPE_DECODE_DEFINES})
+      _q4p_add(attn_prep_M16_Q24KV2_S1_RUNS4 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 QKV_S=1 ${Q4_FA_HEADS} RUNS=4)
       _q4p_add(q4_qsa_M16_T512_W1024_I4H_RUNS4 SOURCE ${Q4_CL}/q4_qsa.cl
                DEFINES ${CTRL_DEFINES} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1 RUNS=4)
+      _q4p_add(q4_qsa_M16_T512_W1024_MR_I4H_RUNS4 SOURCE ${Q4_CL}/q4_qsa.cl
+               DEFINES ${CTRL_DEFINES} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1 RUNS=4
+                       ${MROPE_DECODE_DEFINES})
       _q4p_add(q4_qsa_attn_M16_T32_RUNS4 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=16 TGT=32 ${Q4_LIST_DEFINES} RUNS=4)
       if(B70_KV8)
         _q4p_add(attn_prep_M16_Q24KV2_KV8_RUNS4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                  DEFINES ${_kv8a} M=16 QKV_S=2 ${Q4_FA_HEADS} RUNS=4)
+        _q4p_add(attn_prep_M16_Q24KV2_MR_KV8_RUNS4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8a} M=16 QKV_S=2 ${Q4_FA_HEADS} RUNS=4 ${MROPE_DECODE_DEFINES})
+        _q4p_add(attn_prep_M16_Q24KV2_S1_KV8_RUNS4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8a} M=16 QKV_S=1 ${Q4_FA_HEADS} RUNS=4)
         _q4p_add(q4_qsa_attn_M16_T32_KV8_RUNS4 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                  DEFINES ${_ac} M=16 TGT=32 ${Q4_LIST_DEFINES} KV8=1 RUNS=4)
       endif()
     endif()
     if(B70_TP)   # a tp card's 12 q / 1 kv heads
       _q4p_add(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
+      _q4p_add(attn_prep_M${MM}_Q12KV1_MR SOURCE ${ATTN_CL}
+               DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
       if(B70_KV8)
         _q4p_add(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                  DEFINES ${_kv8d} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1)
+        _q4p_add(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8d} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
         _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                  DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
       endif()
@@ -3079,6 +3356,9 @@ if(B70_Q4EXP)
   foreach(MM 2048 4096 8192 16384)
     _q4p_add(q4_qsa_M${MM}_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
              DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    _q4p_add(q4_qsa_M${MM}_T512_W256_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+             DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                     IDX_LD=768 ${MROPE_ROWS_DEFINES})
   endforeach()
   set(_tags Q24KV2)
   if(B70_TP)
@@ -3094,6 +3374,8 @@ if(B70_Q4EXP)
     endif()
     _q4p_add(pf_attn_prep_q16_${TAG} SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
              DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fa})
+    _q4p_add(pf_attn_prep_q16_${TAG}_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+             DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fa} ${MROPE_ROWS_DEFINES})
     _q4p_add(pf_flash_attn_${TAG} SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
              DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
     _q4p_add(q4_pf_sparse_attn_${TAG} SOURCE ${Q4_CL}/q4_pf_attn.cl DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_q4}
@@ -3102,6 +3384,10 @@ if(B70_Q4EXP)
       _q4p_add(pf_attn_prep_kv8_${TAG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kv8d} PF=1 ${_fa})
       _q4p_add(pf_attn_prep_kv8_${TAG}_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8d} PF=1 KV8_I8S=1 ${_fa})
+      _q4p_add(pf_attn_prep_kv8_${TAG}_MR SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8d} PF=1 ${_fa} ${MROPE_ROWS_DEFINES})
+      _q4p_add(pf_attn_prep_kv8_${TAG}_MR_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8d} PF=1 KV8_I8S=1 ${_fa} ${MROPE_ROWS_DEFINES})
       _q4p_add(pf_flash_attn_kv8_${TAG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES KV8_FLASH=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
       _q4p_add(q4_pf_sparse_attn_${TAG}_KV8 SOURCE ${Q4_CL}/q4_pf_attn.cl
@@ -3565,6 +3851,51 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
 endif()
 # ==== tensor parallel sequence slots ==== (end) ====
 
+# ==== tensor parallel `--deterministic` (Qwen3.8) ==== (begin) ====
+# Additive only: what a card's lists bind under TpLink::deterministic beyond the blocks above (runtime::tp_decode_names'
+# det walks), so a row's bits do not depend on the list that computes it:
+#   tp_cross_M<M>_K5120_G20_S4_F_R<R>_BF16   the 1..8-row lists' crossing with the 16- and 32-row lists' wire: the folded
+#                                            row rounded to bf16 on the wire and in the fold (TP_WIRE_BF16), sent by
+#                                            tp_send after the plain linear (no fold-send tail)
+#   prep_silu_mul_M32_I8704                  the 32-row step's SiLU after gate||up at its S 8, as every other list's
+#   attn_verify_dpas_M<M>_T8_Q12KV2[_KV8]    one sequence's lists in the pool's attention form, unpaged (M = 1..7; the
+#   attn_v2_M<M>_T8_Q12KV2[_KV8]             8-row line and its reduce are the 8-row verify's), each the command line of
+#                                            its _PG2048 twin above without KV_PAGED
+if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
+  foreach(MM 1 2 3 4 5 6 7 8)
+    foreach(R 0 1)
+      b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R}_BF16 SOURCE ${TP_CL}
+                  DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_WIRE_BF16=1)
+    endforeach()
+  endforeach()
+  b70_variant(tp NAME prep_silu_mul_M32_I8704 SOURCE ${PREP_CL} DEFINES M=32 INTERMEDIATE=8704)
+  if(B70_VERIFY_DPAS)
+    foreach(MM 1 2 3 4 5 6 7)
+      if(MM EQUAL 1)
+        set(_tpl_lv KT=32 PACK_H=0 KS=4 DSPLIT=256 QSPLIT=1 PSPLIT=1)
+      elseif(MM LESS_EQUAL 4)
+        set(_tpl_lv ${VDPAS_LEVERS_PAIR} PVX=${_vdpas_pvx_${MM}})
+      else()
+        set(_tpl_lv ${VDPAS_LEVERS_SOLO} PVX=${_vdpas_pvx_${MM}})
+      endif()
+      foreach(KV8 0 1)
+        set(_kv "")
+        if(KV8)
+          set(_kv _KV8)
+        endif()
+        b70_variant(tp NAME attn_verify_dpas_M${MM}_T${POOL_ATTN_TGT}_Q12KV2${_kv} SOURCE ${VDPAS_CL}
+                    DEFINES ${CTRL_DEFINES} M=${MM} TGT=${POOL_ATTN_TGT} ${_tpl_lv} KV8=${KV8} ${TP_FA_HEADS}
+                    OPTIONS ${VDPAS_OPTIONS})
+      endforeach()
+      b70_variant(tp NAME attn_v2_M${MM}_T${POOL_ATTN_TGT}_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attn_v2.cl
+                  DEFINES ${CTRL_DEFINES} M=${MM} TGT=${POOL_ATTN_TGT} EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS})
+      b70_variant(tp NAME attn_v2_M${MM}_T${POOL_ATTN_TGT}_Q12KV2_KV8 SOURCE ${KV8_CL}
+                  DEFINES ${CTRL_DEFINES} KV8_DEC=1 M=${MM} TGT=${POOL_ATTN_TGT} ${TP_FA_HEADS})
+    endforeach()
+  endif()
+endif()
+# ==== tensor parallel `--deterministic` ==== (end) ====
+
 # ==== hidden 2048: the q4m shape set's 5..8-row, paged and int8 KV rows ==== (begin) ====
 # The generic kernels Qwen4-35B-A3B's lists bind beyond the verify rows above: the bf16 GEMVs (a||b, the router ||
 # shared gate, the head, the MTP head's q||k||v) and embed_gather at M = 5..8; the KV writers attn_prep at 16 q / 2 kv
@@ -3623,7 +3954,7 @@ set(GEMM_SM_NX_TARGETS "")
 #                     [GATE 1|2]) -
 # L 2 is the int8 form (gemm_sm_i8w_*), S 1 there; G256_FROM m: 256 GRF from M = m on (kSmallMTuning's g256_from); CSG,
 # NT, PF, XA: kSmallMTuning's cols_sg, nt, wpf, xa2d (gemm_sm.cl COLS_SG, NT, WPF, XA2D; bitwise, in the name as
-# _c<n>, _t<n>, _pf, _xa); GATE (head_gate.h) the build with the head choice's extra argument. GEMM_SM_NAME: the
+# _c<n>, _t<n>, _pf, _xa); L 3 MG past 8 rows ROWSUM (_rs); GATE (head_gate.h) the build with the head choice's extra argument. GEMM_SM_NAME: the
 # build's name, set in the caller's scope. The
 # source by its full path: tools/probe calls these helpers from its own directory scope.
 function(add_gemm_sm_variant M K N S L)
@@ -3689,6 +4020,12 @@ function(add_gemm_sm_variant M K N S L)
     list(APPEND defs XA2D=1)
     string(APPEND tag _xa)
   endif()
+  # the 2-bit form past 8 rows (magic dequant): the rows' DPAS(a, ones) sums by the binary's gemm_sm_rowsum entry, read
+  # by every column tile (ROWSUM, _rs; kernels::gemm_sm_rowsum)
+  if(L EQUAL 3 AND G_MG AND M GREATER 8)
+    list(APPEND defs ROWSUM=1)
+    string(APPEND tag _rs)
+  endif()
   # NX g: the residual norm's finish in the activation load over the fold's g sums of squares a row (NORM_X, _nx<g>);
   # XO: the normed x written too (NORM_X_OUT, _xo); SILU: gate||up's SiLU as the epilogue (SILU_OUT, _silu) -
   # kernels::gemm_sm_norm_x_variant, kept out of GEMM_SM_TARGETS in GEMM_SM_NX_TARGETS
@@ -3749,7 +4086,7 @@ endfunction()
 # 2, the scale row by a block read) or rc32h (rc32u at 128 GRF, half the A operands at a time):
 # kernels::gemm_sm_variant's name.
 function(add_gemm_sm_wide_variant M K N S L ARM)
-  cmake_parse_arguments(G "WG;MG;B2D" "" "" ${ARGN})
+  cmake_parse_arguments(G "WG;MG;B2D;TP" "" "" ${ARGN})
   set(defs M=${M} K=${K} N=${N} S=${S} LAYOUT=${L})
   set(tag "")
   if(G_WG)
@@ -3780,10 +4117,18 @@ function(add_gemm_sm_wide_variant M K N S L ARM)
     list(APPEND defs SWAP=1 PF_G=2)
     string(APPEND tag _sw_pf2)
   endif()
+  # TP: the tp card's 32-row list's out_proj / o_proj with the send to the peer's 32-row landing (GEMV_TP_SEND,
+  # TP_MROWS 32), _tp - kept out of GEMM_SM_TARGETS as gemm_sm's _tp builds
+  if(G_TP)
+    list(APPEND defs GEMV_TP_SEND=1 TP_MROWS=32)
+    string(APPEND tag _tp)
+  endif()
   set(name gemm_sm_wide_M${M}_K${K}_N${N}_S${S}_L${L}${tag})
   if(NOT TARGET kernel_${name})
     add_ocloc_kernel(${name} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/gemm_sm_wide.cl DEFINES ${defs} ${opts})
-    set(GEMM_SM_TARGETS ${GEMM_SM_TARGETS} kernel_${name} PARENT_SCOPE)
+    if(NOT G_TP)
+      set(GEMM_SM_TARGETS ${GEMM_SM_TARGETS} kernel_${name} PARENT_SCOPE)
+    endif()
   endif()
 endfunction()
 # The production rows, kernels::kSmallMTuning's order: "K N S L flags...".
@@ -3840,7 +4185,7 @@ endif()
 if(B70_MTP AND B70_VERIFY_M8 AND B70_DFLASH)
   foreach(MM 2 3 4 5 6 7 8)
     add_gemm_sm_variant(${MM} 5120 248320 1 2 WG GATE 1)
-    add_gemm_sm_variant(${MM} 5120 248320 1 3 MG GATE 2)
+    add_gemm_sm_variant(${MM} 5120 248320 1 3 MG XA GATE 2)
     add_gemm_sm_variant(${MM} 5120 512 1 2 WG GATE 2)
     add_gemm_sm_variant(${MM} 5120 512 1 2 WG)   # the table row's own build, which gemm_sm_test runs (no gate argument)
   endforeach()
@@ -3856,9 +4201,9 @@ endif()
 if(B70_Q4M AND B70_MTP AND B70_VERIFY_M8 AND B70_DFLASH)
   foreach(MM 2 3 4 5 6 7 8)
     add_gemm_sm_variant(${MM} 2048 248320 1 2 GATE 1)
-    add_gemm_sm_variant(${MM} 2048 248320 1 3 MG GATE 2)
+    add_gemm_sm_variant(${MM} 2048 248320 1 3 MG XA GATE 2)
     add_gemm_sm_variant(${MM} 2048 512 1 2 GATE 2)
-    add_gemm_sm_variant(${MM} 2048 248320 1 3 MG)   # the table rows' own builds, which gemm_sm_test runs
+    add_gemm_sm_variant(${MM} 2048 248320 1 3 MG XA)   # the table rows' own builds, which gemm_sm_test runs
     add_gemm_sm_variant(${MM} 2048 512 1 2)
   endforeach()
   i8_order_defs(248320 _hc_km)
@@ -3901,7 +4246,7 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   set(_m7 7)
   gemm_sm_rows(GEMM_SM_DFLASH _m8)
   gemm_sm_rows(GEMM_SM_DFLASH_INT4 _m8)
-  set(GEMM_SM_DFLASH_CANDIDATE "5120 248320 1 1 MG" "5120 248320 1 3 MG")   # 3: 2-bit candidates (magic)
+  set(GEMM_SM_DFLASH_CANDIDATE "5120 248320 1 1 MG" "5120 248320 1 3 MG XA")   # 3: 2-bit candidates (magic)
   gemm_sm_rows(GEMM_SM_DFLASH_CANDIDATE _m7)
   # the batched pass at four blocks - the grid split-K int4 rows at 32 by gemm_sm_wide's row chunk
   # (kSmDraft8W), the 2-bit candidate head at its 31 rows at 256 GRF (kSmDraft7W, g256_from 31).
@@ -3910,7 +4255,7 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     separate_arguments(f UNIX_COMMAND "${row}")
     add_gemm_sm_wide_variant(32 ${f} 1 rc32 MG)
   endforeach()
-  add_gemm_sm_variant(31 5120 248320 1 3 MG G256)
+  add_gemm_sm_variant(31 5120 248320 1 3 MG XA G256)
   # DSpine's 16-row block (kQwen38Spine): the grid split-K int4 rows at 16, the 2-bit candidate head at its 15 rows,
   # the code bridge's bf16 linears (read 5120 -> 1024, gate || predecessor_gate || prev 1024 -> 1536, write 512 -> 5120)
   set(_m16 16)
@@ -3919,7 +4264,10 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
                           "5120 34816 8 1 MG CSG 2 PF XA" "17408 5120 4 1 MG CSG 2 NT 2 PF XA"
                           "25600 5120 8 1 MG CSG 2 NT 2 PF XA" "5120 2048 8 1 MG XA")
   gemm_sm_rows(GEMM_SM_DSPINE_INT4 _m16)
-  set(GEMM_SM_DSPINE_CANDIDATE "5120 248320 1 3 MG")
+  # the batched pass's 16 rows (kernels::dflash::kSeqsRowsHalf) also bind the conv and selector projections
+  set(GEMM_SM_DFLASH_INT4_16 "5120 1280 16 1 MG XA" "5120 256 16 1 MG XA")
+  gemm_sm_rows(GEMM_SM_DFLASH_INT4_16 _m16)
+  set(GEMM_SM_DSPINE_CANDIDATE "5120 248320 1 3 MG XA")
   gemm_sm_rows(GEMM_SM_DSPINE_CANDIDATE _m15)
   add_gemv_bf16_variant(16 5120 1024 16 16)
   add_gemv_bf16_variant(16 1024 1536 16 16)
@@ -3947,28 +4295,50 @@ endif()
 set(GEMM_SM_Q4EXP "2560 16384 1 0 MG G256" "2560 13312 2 0 MG" "6144 2560 8 0 MG" "2560 248320 1 2 WG")
 # the qwen4_exp shape sets' rows no other model's covers (q4d's and q4m's qkv||z and out_proj / o_proj, layout 0)
 set(GEMM_SM_Q4SETS "5120 16384 1 0 MG" "6144 5120 8 0 MG" "2048 12288 1 0 MG B2D G256_FROM 16" "4096 2048 8 0 MG G256")
+# a tp card's rows (kernels::kSmWide16 / kSmWide16W32): Flash-Next's and q4m's, at every row count of the card's lists -
+# the plain step and the verify lists at 1..4 rows, the drafter's 8-row lists, the 16-row list (and q4m's 32 below) -
+# and out_proj / o_proj's build with the send (tp_wide_out_variant), so a row's bits do not depend on the list
+set(GEMM_SM_Q4EXP_TP16 "2560 8192 1 0 KO KO_TO 8 MG G256_FROM 16 B2D" "2560 6656 2 0 MG G256" "3072 2560 1 0 WG MG")
+set(GEMM_SM_Q4SETS_TP16 "2048 6144 1 0 KO MG G256 B2D" "2048 4608 2 0 KO MG B2D G256_FROM 16" "2048 2048 1 0 WG MG B2D")
+macro(gemm_sm_tp16_rows MLIST)
+  gemm_sm_rows(GEMM_SM_Q4EXP_TP16 ${MLIST})
+  gemm_sm_rows(GEMM_SM_Q4SETS_TP16 ${MLIST})
+  foreach(MM IN LISTS ${MLIST})   # out_proj / o_proj with the send
+    add_gemm_sm_variant(${MM} 3072 2560 1 0 WG MG TP)
+    add_gemm_sm_variant(${MM} 2048 2048 1 0 WG MG B2D TP)
+  endforeach()
+endmacro()
+if(B70_Q4EXP AND B70_TP)
+  set(_m1 1)   # the plain step
+  gemm_sm_tp16_rows(_m1)
+endif()
 if(B70_Q4EXP AND B70_MTP)
   set(_m234 2 3 4)
   gemm_sm_rows(GEMM_SM_Q4EXP _m234)
   gemm_sm_rows(GEMM_SM_Q4SETS _m234)
   set(_m1 1)   # and at M = 1: the one-card plain step (kernels::kSmVerify16Pool)
   gemm_sm_rows(GEMM_SM_Q4SETS _m1)
+  if(B70_TP)   # a tp card's verify lists
+    gemm_sm_tp16_rows(_m234)
+  endif()
   if(B70_VERIFY_M8)   # the 8-row verify lists and the 16-row one (kernels::kSmVerify16)
     set(_m5to16 5 6 7 8 16)
     gemm_sm_rows(GEMM_SM_Q4EXP _m5to16)
     gemm_sm_rows(GEMM_SM_Q4SETS _m5to16)
-    if(B70_TP)   # a tp card's 8-row lists and its 16-row list (kernels::kSmWide16)
-      set(GEMM_SM_Q4EXP_TP16 "2560 8192 1 0 KO KO_TO 8 MG G256_FROM 16 B2D" "2560 6656 2 0 MG G256" "3072 2560 1 0 WG MG")
-      gemm_sm_rows(GEMM_SM_Q4EXP_TP16 _m5to16)
-      foreach(MM 5 6 7 8 16)   # out_proj / o_proj with the send (tp_wide_out_variant)
-        add_gemm_sm_variant(${MM} 3072 2560 1 0 WG MG TP)
+    if(B70_Q4M)   # q4m's one-card 32-row list: qkv||z and out_proj / o_proj by gemm_sm_wide's row chunk, as its
+      # q||gate||k||v (GEMM_SM_Q4M_WIDE_32)
+      foreach(row "2048 12288 1 0 rc32 MG B2D" "4096 2048 8 0 rc32 MG")
+        separate_arguments(f UNIX_COMMAND "${row}")
+        add_gemm_sm_wide_variant(32 ${f})
       endforeach()
-      # q4m's card: its 16-row list and its drafter's 8-row lists
-      set(GEMM_SM_Q4SETS_TP16 "2048 6144 1 0 KO MG G256 B2D" "2048 4608 2 0 KO MG B2D G256_FROM 16"
-                              "2048 2048 1 0 WG MG B2D")
-      gemm_sm_rows(GEMM_SM_Q4SETS_TP16 _m5to16)
-      foreach(MM 5 6 7 8 16)   # o_proj / out_proj with the send
-        add_gemm_sm_variant(${MM} 2048 2048 1 0 WG MG B2D TP)
+    endif()
+    if(B70_TP)   # a tp card's 8-row lists and its 16-row list
+      gemm_sm_tp16_rows(_m5to16)
+      # and q4m's 32-row list (kernels::kSmWide16W32): gemm_sm_wide's row chunk, o_proj / out_proj with the send
+      foreach(row "2048 6144 1 0 rc32 MG B2D" "2048 4608 2 0 rc32 MG B2D" "2048 2048 1 0 rc32 WG MG B2D"
+                  "2048 2048 1 0 rc32 WG MG B2D TP")
+        separate_arguments(f UNIX_COMMAND "${row}")
+        add_gemm_sm_wide_variant(32 ${f})
       endforeach()
     endif()
   endif()
@@ -3976,8 +4346,15 @@ endif()
 # the int8 head's vocabulary half on a qwen4_exp tp card (Flash-Next's, q4m's) at the verify lists' 2..8 and 16 rows
 # (kernels::kSmallMTuning's kSmVerify16 rows)
 set(GEMM_SM_Q4_TP_HEAD "2560 124160 1 2 WG" "2048 124160 1 2")
+if(B70_TP)   # and at one row: the plain step (kernels::kSmVerify16Pool / kSmTpPool)
+  set(_m1 1)
+  gemm_sm_rows(GEMM_SM_Q4_TP_HEAD _m1)
+endif()
 if(B70_TP AND B70_MTP)
   gemm_sm_rows(GEMM_SM_Q4_TP_HEAD GEMM_SM_M)
+  if(B70_VERIFY_M8)   # q4m's at its 32-row list (kSmTpRows, 256 GRF from 32)
+    add_gemm_sm_variant(32 2048 124160 1 2 G256)
+  endif()
 endif()
 # a tensor-parallel card's shapes (model::tp_card_desc, the folded crossing) at its verify lists' M = 2..4 -
 # the one-card rows' knobs for the per-card cell of each shape (gemv's S / layout, magic dequant, the 2D read where
@@ -4012,7 +4389,7 @@ endif()
 set(GEMM_SM_DFLASH_TP "5120 3072 1 2 WG" "2048 5120 1 2 WG" "5120 17408 1 2 WG" "8704 5120 1 2 WG" "5120 1024 1 2 WG"
                       "5120 3072 4 1 MG PF XA" "2048 5120 4 1 MG CSG 2 PF XA" "5120 17408 8 1 MG XA" "8704 5120 4 1 MG PF XA"
                       "5120 1024 8 1 MG CSG 2 PF XA")
-set(GEMM_SM_DFLASH_TP_HEAD "5120 124160 1 1 MG" "5120 124160 1 3 MG")
+set(GEMM_SM_DFLASH_TP_HEAD "5120 124160 1 1 MG" "5120 124160 1 3 MG XA")
 if(B70_TP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   set(_m8 8)
   set(_m7 7)
@@ -4024,7 +4401,7 @@ if(B70_TP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     separate_arguments(f UNIX_COMMAND "${row}")
     add_gemm_sm_wide_variant(32 ${f} 1 rc32 MG)
   endforeach()
-  add_gemm_sm_variant(31 5120 124160 1 3 MG G256)
+  add_gemm_sm_variant(31 5120 124160 1 3 MG XA G256)
   # DSpine's halves (kSmDraft8W16 / kSmDraft7W15): the int4 half rows at its block's 16, the 2-bit candidate head's
   # half at its 15 rows
   set(GEMM_SM_DSPINE_TP_INT4 "5120 3072 4 1 MG PF XA" "2048 5120 4 1 MG CSG 2 PF XA" "5120 17408 8 1 MG XA"
@@ -4032,14 +4409,14 @@ if(B70_TP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   set(_m16 16)
   set(_m15 15)
   gemm_sm_rows(GEMM_SM_DSPINE_TP_INT4 _m16)
-  add_gemm_sm_variant(15 5120 124160 1 3 MG)
+  add_gemm_sm_variant(15 5120 124160 1 3 MG XA)
 endif()
 # Qwen3.8-Flash-Next's and Qwen4-35B-A3B's drafter under `--parallel tp`: the 2-bit candidate pass over a card's
 # vocabulary half at the 7 draft rows (hidden 2560 / 2048; the whole head's knobs)
 if(B70_TP AND B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
-  add_gemm_sm_variant(7 2560 124160 1 3 MG)
+  add_gemm_sm_variant(7 2560 124160 1 3 MG XA)
   if(B70_Q4M)
-    add_gemm_sm_variant(7 2048 124160 1 3 MG)
+    add_gemm_sm_variant(7 2048 124160 1 3 MG XA)
   endif()
 endif()
 # tests/CMakeLists.txt reads the list (gemm_sm_names_test, gemm_sm_test).
@@ -4180,6 +4557,23 @@ if(NOT TARGET kernel_prep_res_fold_M1_K2560_SP0_G20)
 endif()
 add_prep_norm_finish(1 2560 20 20)
 
+# ==== the M-RoPE builds of the Qwen3.8 attention writers ==== (begin) ====
+# Additive only: new names, each the command line of its plain binary (add_mr_twin) plus -DMROPE (kernels/mrope.h) - the
+# images of runtime::Engine's models (Qwen3.8-27B 24 / 4 heads, a tensor-parallel Qwen3.8 card 12 / 2).
+# The name is the plain one with `_MR` after its shape suffix (kernels::attn_prep_variant's `mr`): attn_prep_M<M>[_Q<q>KV<kv>]
+# _MR[_KV8][_ROWS][_PG<page>][_TREE] at every M, KV form, row build, page and draft tree those shapes have, the MTP
+# head's `_S1` writers aside (the head keeps index positions). Every list the engine captures binds these in place of
+# the plain ones; the 16 / 2 ones at M 1..8 and 16 are the Qwen4-35B-A3B set's too (the same command line, built here
+# first).
+get_property(_mr_decode DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+list(FILTER _mr_decode INCLUDE REGEX "^kernel_attn_prep_M[0-9]+(_Q16KV2|_Q12KV2)?(_KV8)?(_ROWS)?(_PG[0-9]+)?(_TREE)?$")
+foreach(_t IN LISTS _mr_decode)
+  string(REGEX REPLACE "^kernel_" "" _n "${_t}")
+  string(REGEX REPLACE "^(attn_prep_M[0-9]+(_Q16KV2|_Q12KV2)?)(.*)$" "\\1_MR\\3" _mr "${_n}")
+  add_mr_twin(${_n} ${_mr} 0)
+endforeach()
+# ==== the M-RoPE builds of the Qwen3.8 attention writers ==== (end) ====
+
 # ==== The qwen4_exp shape sets ==== (begin) ====
 # Additive only: new names; the q4_ sources' shapes are #ifndef defines whose defaults are Flash-Next's, so every
 # binary above keeps its command line and preprocessed source. A shape set (kernels::qwen4exp::Q4Shapes, the host half)
@@ -4212,6 +4606,15 @@ function(q4_set_kernel NAME)
   endif()
   set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_KERNELS ${NAME})
   add_ocloc_kernel(${NAME} ${ARGN})
+endfunction()
+# a MoE set's form making an operand from fp32 (runtime/prefill/fp32_operands.h; a dense set's walk makes none): bound
+# by a MoE set, test-only in a dense one
+function(q4_set_moe_kernel NAME)
+  if(E GREATER 0)
+    q4_set_kernel(${NAME} ${ARGN})
+  else()
+    q4_set_test_kernel(${NAME} ${ARGN})
+  endif()
 endfunction()
 # a binary only the kernels test runs (the bf16 comparison forms): declared once, bound by no list
 function(q4_set_test_kernel NAME)
@@ -4300,9 +4703,29 @@ endfunction()
 # Flash-Next's own blocks stay at 128 (5248 B spilled): at 256 its block was 1093 -> 1206 us, 576 -> 598 on the tp card.
 set(Q4_PL_GRF OPTIONS -cl-intel-256-GRF-per-thread)
 
-# add_q4_shape_set(HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED DENSE DN_S SILU) under Q4_SET: E 0 a dense set
-# (DENSE its MLP width, DN_S down's split-K: the combine folding it), PLEH 0 no PLE layer, SILU 1 the silu output gate.
-function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED DENSE DN_S SILU)
+# The up-mix _KR forms' sub-groups over the low rank's 32-k groups (kernels::qwen4exp::up_mix_kr_ksl): one a group up
+# to 16 groups, else one every two (a work-group of at most 1024: q4d's 640 has 20 groups, 10 sub-groups). Past 16
+# groups each sub-group holds two groups' weights and activations (UP_NG 2): at the 16-row list 64 activation floats a
+# lane where Flash-Next's build holds 32, and 89 KB of SLM against its 47 - unmeasured (spills at 128 GRF possible);
+# qwen4exp_kernels_test --shapes q4d --bench-hc-rows checks it bitwise and times it.
+function(q4_up_mix_kr_ksl LOW OUT)
+  math(EXPR _g "${LOW} / 32")
+  if(_g GREATER 16)
+    math(EXPR _r "${LOW} % 64")
+    if(NOT _r EQUAL 0)
+      message(FATAL_ERROR "q4_up_mix_kr_ksl: a low rank past 512 is built in whole 64-k pairs of groups (LOW ${LOW})")
+    endif()
+    math(EXPR _g "${LOW} / 64")
+  endif()
+  set(${OUT} ${_g} PARENT_SCOPE)
+endfunction()
+
+# add_q4_shape_set(HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED DENSE DN_S SILU MR) under Q4_SET: E 0 a dense set
+# (DENSE its MLP width, DN_S down's split-K: the combine folding it), PLEH 0 no PLE layer, SILU 1 the silu output gate,
+# MR 1 the target's attention and indexer preps also as M-RoPE twins (names tagged _MR, kernels::qwen4exp::mr_tag: what
+# a start with a vision tower binds; the MTP head's _S1 attention prep, kv-only writer and prompt-pass indexer have
+# none).
+function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED DENSE DN_S SILU MR)
   set(ROWS 1)
   set(WIDE "")
   if(B70_MTP)
@@ -4314,7 +4737,7 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       endif()
     endif()
   endif()
-  set(CHUNKS 2048 4096 8192)   # kernels::qwen4exp::kPfC, kPfCWide, runtime::qwen4exp::kPfCLong (tp's long scratch)
+  set(CHUNKS 2048 4096 8192 16384)   # kernels::qwen4exp::kPfC, kPfCWide, runtime::qwen4exp::kPfCLong, kPfCMax
   set(_wc CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 CTRL_DEBUG=18)   # the 16-row list's Control slots
   math(EXPR _hcn "4 * ${HIDDEN}")
   math(EXPR _dr "(${LOW} + 4 + 15) / 16 * 16")   # kernels::qwen4exp::hc_down_rows
@@ -4382,6 +4805,8 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   else()
     set(_ksl 4)
   endif()
+  q4_up_mix_kr_ksl(${LOW} _kgs)
+  math(EXPR _pld "(${_dr} + 255) / 256 * 256")   # kernels::qwen4exp::pf_hc_down_ld: the prompt pass's down pitch
   math(EXPR _rn "(${E} + 1 + 15) / 16 * 16")
   # q4_route: two experts a lane while that leaves TOP_K + 1 sub-groups for the threshold, else one (ROUTE_EPL 1: 256
   # experts top 8 - 256 lanes); the name's _L is the lanes
@@ -4469,7 +4894,6 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
         set(_ukr 16)
       endif()
       if(_ukr GREATER 0)
-        math(EXPR _kgs "${LOW} / 32")
         q4_set_kernel(q4_hc_up_mix_M${MM}_I_Q8_B_KR${_ukr}_A${_h} SOURCE ${Q4_CL}/q4_hc.cl
                       DEFINES ${_c} M=${MM} ${_hd} UP_DOWN=${_dr} UP_INJECT=1 UP_I8=1 UP_BLK=1 UP_KSL=${_kgs} UP_KR=${_ukr} UP_ACT=1)
         q4_set_kernel(q4_hc_up_mix_M${MM}_Q8_B_KR${_ukr}_A${_h} SOURCE ${Q4_CL}/q4_hc.cl
@@ -4652,6 +5076,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     q4_set_kernel(prep_gated_head_M${MM}${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=${MM} ${_sigd} ${_gh})
     # the attention prep (int4 S2 and the head's bf16 S1) and the sparse decode attention at the set's heads
     q4_set_kernel(attn_prep_M${MM}${_fs} SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${_fh})
+    if(MR)
+      q4_set_kernel(attn_prep_M${MM}${_fs}_MR SOURCE ${ATTN_CL}
+                    DEFINES ${ATTN_DEFINES} M=${MM} ${_fh} ${MROPE_DECODE_DEFINES})
+    endif()
     q4_set_kernel(attn_prep_M${MM}${_fs}_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${_fh})
     if(_a STREQUAL "")
       q4_set_bind(q4_qsa_attn_M${MM}_T32)
@@ -4684,6 +5112,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     if(B70_KV8 AND E GREATER 0)
       q4_set_kernel(attn_prep_M${MM}${_fs}_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                     DEFINES ${_c} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 ${_fh})
+      if(MR)
+        q4_set_kernel(attn_prep_M${MM}${_fs}_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                      DEFINES ${_c} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 ${_fh} ${MROPE_DECODE_DEFINES})
+      endif()
       q4_set_kernel(attn_prep_M${MM}${_fs}_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                     DEFINES ${_c} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=1 ${_fh})
       if(_a STREQUAL "")
@@ -4712,12 +5144,22 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(q4_qsa_M${MM}_T512_W1024${_qt}_PF_I4H_LD${_idx_n} SOURCE ${Q4_CL}/q4_qsa.cl
                     DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                             QSA_IDX_LD=${_idx_n} ${_qsa_defs})
+      if(MR)
+        q4_set_kernel(q4_qsa_M${MM}_T512_W1024${_qt}_MR_PF_I4H_LD${_idx_n} SOURCE ${Q4_CL}/q4_qsa.cl
+                      DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                              QSA_IDX_LD=${_idx_n} ${_qsa_defs} ${MROPE_DECODE_DEFINES})
+      endif()
       if(MM EQUAL 16)
         q4_set_bind(argmax_stage2_W16)
       endif()
     else()
       q4_set_kernel(q4_qsa_M${MM}_T512_W1024${_qt}_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                     DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1 ${_qsa_defs})
+      if(MR)
+        q4_set_kernel(q4_qsa_M${MM}_T512_W1024${_qt}_MR_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                      DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1 ${_qsa_defs}
+                              ${MROPE_DECODE_DEFINES})
+      endif()
     endif()
     # the route and the MoE block: one row q4_moe.cl (the MTP head's bf16 shared expert _SHB), more the union read
     # (q4_moe_union.cl _U), the 16-row list's with its schedule (_U_PL)
@@ -4819,6 +5261,54 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       endif()
     endif()
   endforeach()
+  # --- q4m's one-card 32-row list over five to eight requests beside the drafter (the tp card's 32-row list at one
+  # card's shapes): every request's 4 rows at slot x 4, the embedding from Control::deep_cur, the per-request launches
+  # over up to 8 runs (RUNS 8, src/kernels/runs_table.h; the attention's and the indexer's are the pool block's twins),
+  # the MoE the rows form on the 16-row list's 8-row DPAS chunks (PL_ROWS PL_DPAS; its plan's work-group 512 past 255
+  # routed pairs). Each is its 16-row list's form at 32 rows, so a row's bits do not depend on the list. The linears
+  # are the small-M block's (gemm_sm_wide's row chunk, the int8 head's gemm_sm_i8w at 256 GRF), the bf16 GEMVs the
+  # 16-row list's row groups, the PLE gather and block each request's own 4 rows' ------------------------------------
+  if(Q4_SET STREQUAL "q4m" AND B70_MTP AND B70_VERIFY_M8)
+    set(_dc CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=64 CTRL_OUT=128 CTRL_DEBUG=18)
+    q4_set_kernel(embed_gather_M32${_hs} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/embed_gather.cl
+                  DEFINES ${_dc} M=32 HIDDEN=${HIDDEN} VOCAB=248320)
+    # the combines: the embedding, out_proj / o_proj's 8 slices, the MoE's y with the norm and (the PLE prologue)
+    # without, the one over H after the PLE block
+    foreach(f "E;HC_SRC=0 HC_NORM=1" "S8;HC_SRC=1 SRC_S=8 HC_NORM=1" "Y;HC_SRC=2 HC_NORM=1" "Y_NN;HC_SRC=2 HC_NORM=0"
+              "X;HC_SRC=3 HC_NORM=1")
+      list(GET f 0 _t)
+      list(GET f 1 _fd)
+      separate_arguments(_fd UNIX_COMMAND "${_fd}")
+      q4_set_kernel(q4_hc_combine_norm_M32_${_t}${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=32 ${_hd} ${_fd})
+    endforeach()
+    # the up-mix sixteen rows a work-group and the down eight (kernels::qwen4exp::up_mix_kr, hc_down_i8_mr): the 16-row
+    # forms twice and four times
+    q4_set_kernel(q4_hc_up_mix_M32_I_Q8_B_KR16_A${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                  DEFINES ${CTRL_DEFINES} M=32 ${_hd} UP_DOWN=${_dr} UP_INJECT=1 UP_I8=1 UP_BLK=1 UP_KSL=${_kgs} UP_KR=16
+                          UP_ACT=1)
+    q4_set_kernel(q4_hc_up_mix_M32_Q8_B_KR16_A${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                  DEFINES ${CTRL_DEFINES} M=32 ${_hd} UP_DOWN=${LOW} UP_INJECT=0 UP_I8=1 UP_BLK=1 UP_KSL=${_kgs} UP_KR=16
+                          UP_ACT=1)
+    foreach(N ${_dr} ${LOW})
+      q4_set_kernel(q4_hc_down_i8_M32_N${N}_KS32_A_R8${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                    DEFINES ${CTRL_DEFINES} M=32 ${_hd} HC_DOWN_I8=${N} DN_KS=32 DN_MR=8 DN_ACT=1
+                    INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
+    endforeach()
+    # every request's DEFERRED GDN step in one launch, up to 8 runs of 4 rows (64 columns a work-group:
+    # kernels::qwen4exp::gdn_runs_cols), and the gated head at the list's rows
+    q4_set_kernel(gdn_step_defer_M4${_gs}_G1_RUNS8 SOURCE ${GDN_CL}
+                  DEFINES ${_gdn} DEFERRED=1 CTRL_PEND=30 PEND_PAR=${_pend} M=4 RUNS=8 GDN_COLS=64
+                  OPTIONS -cl-intel-256-GRF-per-thread)
+    q4_set_kernel(prep_gated_head_M32${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=32 ${_sigd} ${_gh})
+    q4_set_kernel(q4_route_M32_E${E}_T${K}_N${_rn}_L${_lanes} SOURCE ${Q4_CL}/q4_moe.cl
+                  DEFINES M=32 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
+                  INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
+    q4_set_kernel(q4_moe_M32_${_moe}_SH4_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
+                  DEFINES M=32 ${_md} SHARED_BF16=0 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1)
+    q4_set_kernel(q4_moe_M32_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
+                  DEFINES M=32 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1 PL_DPAS=1)
+    q4_set_bind(argmax_stage1_M32)
+  endif()
   q4_set_bind(argmax_stage1_M1)
   q4_set_bind(argmax_stage2)
   q4_set_bind(draft_prob_N248320_U248077)
@@ -4854,6 +5344,9 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
         q4_set_bind(${n})
       endforeach()
       if(E GREATER 0)
+        # the fin over H also storing x's fp32 rows and their 64-column groups (fp32_operands.h)
+        q4_set_bind(pf_gemm_T0_HCFIN_R_NA${HIDDEN}_F32)
+        q4_set_bind(pf_gemm_T0_HCFIN_R_NA${HIDDEN}_F32_Q64)
         q4_set_kernel(q4_hc_combine_norm_M${C}_Y${_h}_MOE_RS SOURCE ${Q4_CL}/q4_hc.cl
                       DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=2 HC_NORM=1 HC_MOE_K=${K} HC_RSTD=1)
       endif()
@@ -4891,15 +5384,27 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
         endforeach()
       endif()
       # the head pass's up-mix (the _R form) and the chunk walk's on the matrix engine
-      q4_set_kernel(q4_hc_up_mix_M${C}_I_D512_R4C64_Q8${_h} SOURCE ${Q4_CL}/q4_hc.cl
-                    DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
-      q4_set_kernel(q4_hc_up_gemm_M${C}_D512${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=512 UP_ROW_I8=1)
+      q4_set_kernel(q4_hc_up_mix_M${C}_I_D${_pld}_R4C64_Q8${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                    DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_DOWN=${_pld} UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
+      q4_set_kernel(q4_hc_up_gemm_M${C}_D${_pld}${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                    DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=${_pld} UP_ROW_I8=1)
+      # q4_hc_up_fin also storing x's fp32 rows (FIN_F32), and each row's 64-column groups quantised from them
+      # (FIN_Q64) - fp32_operands.h
+      q4_set_moe_kernel(q4_hc_up_gemm_M${C}_D${_pld}${_h}_F32 SOURCE ${Q4_CL}/q4_hc.cl
+                        DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=${_pld} UP_ROW_I8=1 FIN_F32=1)
+      q4_set_moe_kernel(q4_hc_up_gemm_M${C}_D${_pld}${_h}_F32_Q64 SOURCE ${Q4_CL}/q4_hc.cl
+                        DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=${_pld} UP_ROW_I8=1 FIN_F32=1 FIN_Q64=1)
       q4_set_kernel(q4_mtp_M${C}_SINGLE_PF${_h} SOURCE ${Q4_CL}/q4_mtp.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} MTP_NORM_SINGLE=1 MTP_PF=1)
     endif()
     q4_set_kernel(q4_qsa_M${C}_T512_W256${_qt}_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                   DEFINES ${CTRL_DEFINES} M=${C} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                           ${_qsa_defs} IDX_LD=${_idx_ld})
+    if(MR)   # with a tower: the chunk's rotary positions in a last argument (the MTP head binds the plain one)
+      q4_set_kernel(q4_qsa_M${C}_T512_W256${_qt}_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                    DEFINES ${CTRL_DEFINES} M=${C} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                            ${_qsa_defs} IDX_LD=${_idx_ld} ${MROPE_ROWS_DEFINES})
+    endif()
     if(PLEH GREATER 0)
       set(_pg PLE_GATHER=1 PLE_EOS=248044 PLE_PF=1 ${_ple_defs})
       q4_set_kernel(q4_ple_gather_M${C}_BF16_PF${_p} SOURCE ${Q4_CL}/q4_ple.cl
@@ -4924,6 +5429,16 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
                   DEFINES TRANSB=0 HC_FIN=${HIDDEN} HC_SIG=1 WG_M=128 OPTIONS -cl-intel-256-GRF-per-thread)
     q4_set_kernel(pf_gemm_T0_HCFIN_R${_h} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_gemm.cl
                   DEFINES TRANSB=0 HC_FIN=${HIDDEN} HC_SIG=1 RASTER=1 WG_M=128 OPTIONS -cl-intel-256-GRF-per-thread)
+    # the fin also storing x's fp32 rows (`_F32`), and each row's 64-column groups quantised from them (`_F32_Q64`)
+    foreach(_q "_F32;FIN_F32=1" "_F32_Q64;FIN_F32=1;FIN_Q64=1")
+      list(GET _q 0 _qt)
+      list(REMOVE_AT _q 0)
+      q4_set_moe_kernel(pf_gemm_T0_HCFIN${_h}${_qt} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_gemm.cl
+                        DEFINES TRANSB=0 HC_FIN=${HIDDEN} HC_SIG=1 WG_M=128 ${_q} OPTIONS -cl-intel-256-GRF-per-thread)
+      q4_set_moe_kernel(pf_gemm_T0_HCFIN_R${_h}${_qt} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_gemm.cl
+                        DEFINES TRANSB=0 HC_FIN=${HIDDEN} HC_SIG=1 RASTER=1 WG_M=128 ${_q}
+                        OPTIONS -cl-intel-256-GRF-per-thread)
+    endforeach()
   endif()
   q4_set_bind(pf_embed_gather${_hs})
   q4_set_bind(pf_ab_proj${_hs})
@@ -4932,6 +5447,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   q4_set_bind(pf_gdn_intra${_gs})
   q4_set_bind(pf_gdn_conv${_gs}_AB256)
   q4_set_bind(pf_attn_prep_q16${_fs})
+  if(MR)
+    q4_set_kernel(pf_attn_prep_q16${_fs}_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+                  DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fh} ${MROPE_ROWS_DEFINES})
+  endif()
   q4_set_bind(pf_attn_prep_q16${_fs}_KVO)   # the head pass: the kv heads only
   q4_set_bind(pf_flash_attn${_fs})
   q4_set_bind(pf_attn${_fs})
@@ -4947,9 +5466,20 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
             pf_gemm_i8_M128_B16)
     q4_set_bind(${n})
   endforeach()
+  # a MoE set's mixer operand from the fin's fp32 rows and gate operand from its fp32 product (fp32_operands.h)
+  if(E GREATER 0)
+    q4_set_bind(pf_quant_had_K${HIDDEN}_F32)
+    q4_set_bind(pf_attn${_fs}_F32)
+  endif()
   # and the hyper-connection up's pf_gemm_i8 with the up-mix fin in its store (HC8_FIN) at the set's hidden
   q4_set_kernel(pf_gemm_i8_HCFIN_D${HIDDEN} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_int8.cl
                 DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 HC8_FIN=${HIDDEN} OPTIONS -cl-intel-256-GRF-per-thread)
+  q4_set_moe_kernel(pf_gemm_i8_HCFIN_D${HIDDEN}_F32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_int8.cl
+                    DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 HC8_FIN=${HIDDEN} FIN_F32=1
+                    OPTIONS -cl-intel-256-GRF-per-thread)
+  q4_set_moe_kernel(pf_gemm_i8_HCFIN_D${HIDDEN}_F32_Q64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_int8.cl
+                    DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 HC8_FIN=${HIDDEN} FIN_F32=1 FIN_Q64=1
+                    OPTIONS -cl-intel-256-GRF-per-thread)
   q4_set_kernel(q4_pf_sparse_attn_Q${QH}KV${KVH} SOURCE ${Q4_CL}/q4_pf_attn.cl
                 DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_aq} OPTIONS -cl-intel-256-GRF-per-thread)
   # --kv-cache int8 (a MoE set): the prompt pass's writer (_KVO the head's kv heads, _I8S the int8 walk's int8 q), the
@@ -4966,9 +5496,20 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     q4_set_kernel(pf_attn_prep_kv8${_fs} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kp})
     q4_set_kernel(pf_attn_prep_kv8${_fs}_KVO SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kp} KV_ONLY=1)
     q4_set_kernel(pf_attn_prep_kv8${_fs}_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kp} KV8_I8S=1)
+    if(MR)
+      q4_set_kernel(pf_attn_prep_kv8${_fs}_MR SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                    DEFINES ${_kp} ${MROPE_ROWS_DEFINES})
+      q4_set_kernel(pf_attn_prep_kv8${_fs}_MR_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                    DEFINES ${_kp} KV8_I8S=1 ${MROPE_ROWS_DEFINES})
+    endif()
     q4_set_kernel(pf_flash_attn_kv8${_fs} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                   DEFINES KV8_FLASH=1 KT=64 RPW=8 HPW=${_hpw1} QREG=0 EXP2=1 ${_fh} OPTIONS -cl-intel-256-GRF-per-thread)
     q4_set_kernel(pf_attn_gate_kv8${_fs} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES KV8_GATE=1 ${_fh})
+    # the gate rotating and quantising its fp32 product (HAD_F32, fp32_operands.h); `_DUMP` test-only
+    q4_set_moe_kernel(pf_attn_gate_kv8${_fs}_F32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                      DEFINES KV8_GATE=1 ${_fh} HAD_F32=1)
+    q4_set_test_kernel(pf_attn_gate_kv8${_fs}_F32_DUMP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                       DEFINES KV8_GATE=1 ${_fh} HAD_F32=1 RQ_DUMP=1)
     q4_set_kernel(q4_pf_sparse_attn_Q${QH}KV${KVH}_KV8 SOURCE ${Q4_CL}/q4_pf_attn.cl
                   DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_aq} KV8=1 QSA_IDX4=1 OPTIONS -cl-intel-256-GRF-per-thread)
     q4_set_kernel(q4_pf_sparse_attn_Q${QH}KV${KVH}_KV8_I8S SOURCE ${Q4_CL}/q4_pf_attn.cl
@@ -4997,9 +5538,16 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   else()
     q4_set_kernel(pf_gated_head${_gs}${_sig}_OB SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
                   DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 ${_gh})
+    # rotating and quantising the head's fp32 product (HAD_F32, fp32_operands.h); `_DUMP` test-only
+    q4_set_moe_kernel(pf_gated_head${_gs}${_sig}_OB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                      DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 ${_gh} HAD_F32=1)
+    q4_set_test_kernel(pf_gated_head${_gs}${_sig}_OB_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                       DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 ${_gh} HAD_F32=1 RQ_DUMP=1)
   endif()
   q4_set_kernel(pf_gated_head${_gs}${_sig}_OB_PB SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
                 DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 ${_gh})
+  q4_set_moe_kernel(pf_gated_head${_gs}${_sig}_OB_PB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                    DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 ${_gh} HAD_F32=1)
   # qkv||z's int4 layout-0 slab (Qwen3.8's is layout 1) and its block-store form
   q4_set_kernel(pf_dequant_slab_K${HIDDEN}_N${_qkvz}_L0 SOURCE ${Q4_PF_REUSE}/pf_dequant_slab.cl
                 DEFINES K=${HIDDEN} N=${_qkvz} LAYOUT=0)
@@ -5040,8 +5588,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     endif()
     q4_set_bind(pf_moe_q4gemm_K${INTER}_N${HIDDEN})
     q4_set_bind(pf_gemm_T0_SILU)
+    # the _P route one sub-group a token (ROUTE_SG, as the Q4EXP family's _P768: no SLM, no barrier; bitwise the
+    # decode form below, which qwen4exp_pf_glue_test's --glue-against checks at every row count)
     q4_set_kernel(q4_route_M1_E${E}_T${K}_N${_rn}_L${_lanes}_P${_rp} SOURCE ${Q4_CL}/q4_moe.cl
-                  DEFINES M=1 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rp} ${_epl})
+                  DEFINES M=1 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rp} ${_epl} ROUTE_SG=1)
     q4_set_kernel(q4_pf_moe_${_moe}_L${_pf_lanes} SOURCE ${Q4_CL}/q4_pf_moe.cl
                   DEFINES PF_E=${E} PF_K=${K} PF_WG=${_pf_lanes} PF_EPL=2 PF_D=${HIDDEN} PF_INTER=${INTER} TM=32 KC=2048)
     # the expert tier's table forms of the walk's two grouped GEMMs (the spill-free plan, as Flash-Next's)
@@ -5052,10 +5602,18 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
                   DEFINES K=${INTER} N=${HIDDEN} EXPERTS=${E} Q4_EXPERT_TABLE=1 ${Q4_PF_E1}
                   OPTIONS -cl-intel-256-GRF-per-thread)
     # l0-int8's experts on the int8 DPAS (pf_moe_i8.cl): gate||up + SiLU + int8 h (up to 1024 columns a work-group),
-    # the down; direct and _TBL
+    # the down; direct and _TBL. Two row sub-groups of 32 rows (WGR 2, 128 GRF, Flash-Next's) at 256 columns:
+    # 1.009x / 0.989x / 0.966x at 2,048 / 4,096 / 8,192 rows, b70-decode's 4k / 32k prompt pass (4,096-row chunks)
+    # 11,176 / 10,385 -> 11,110 / 10,364 t/s: not taken. The down: 64 columns a work-group (NB 4), each item's rows
+    # two sub-groups of 32 (WGR 2, 256 GRF), the hardware's bf16 rounding (one mov a register against five for
+    # rne_bf16's): against 32 columns of 64-row sub-groups 0.906x / 0.841x / 0.764x at 2,048 / 4,096 / 8,192 rows (bytes
+    # equal; the rounding alone 0.859x / 0.844x at 4,096 / 8,192; NB 2 at 128 GRF 1.03x / 1.00x without the rounding;
+    # DN_A8 here 1.07x / 1.10x)
     math(EXPR _i8wgn "${_gu} / 32")
     if(_i8wgn GREATER 32)
       set(_i8wgn 20)
+    elseif(_gu EQUAL 1024)
+      set(_i8wgn 16)   # 512 columns a work-group: 0.97x of 1,024 (qwen4exp_pf_glue_test --moe-i8-against)
     endif()
     foreach(TB 0 1)
       set(_t "")
@@ -5065,8 +5623,17 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(pf_moe_i8gu_K${HIDDEN}_N${_gu}${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
                     DEFINES PF_MOE_I8_GU=1 K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=${_i8wgn}
                             Q4_EXPERT_TABLE=${TB} OPTIONS -cl-intel-256-GRF-per-thread)
+      # the quantiser reading x's fp32 rows and the epilogue quantising h's fp32 value (QUANT_F32 H_F32,
+      # fp32_operands.h); `_DUMP` test-only
+      q4_set_kernel(pf_moe_i8gu_K${HIDDEN}_N${_gu}${_t}_F32 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                    DEFINES PF_MOE_I8_GU=1 K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=${_i8wgn}
+                            Q4_EXPERT_TABLE=${TB} QUANT_F32=1 H_F32=1 OPTIONS -cl-intel-256-GRF-per-thread)
+      q4_set_test_kernel(pf_moe_i8gu_K${HIDDEN}_N${_gu}${_t}_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                         DEFINES PF_MOE_I8_GU=1 K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=${_i8wgn}
+                                 Q4_EXPERT_TABLE=${TB} QUANT_F32=1 H_F32=1 RQ_DUMP=1
+                         OPTIONS -cl-intel-256-GRF-per-thread)
       q4_set_kernel(pf_moe_i8dn_K${INTER}_N${HIDDEN}${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
-                    DEFINES PF_MOE_I8_DN=1 K=${INTER} N=${HIDDEN} EXPERTS=${E} WGN=8 Q4_EXPERT_TABLE=${TB}
+                    DEFINES PF_MOE_I8_DN=1 K=${INTER} N=${HIDDEN} EXPERTS=${E} NB=4 WGN=1 WGR=2 WGM=2 Q4_EXPERT_TABLE=${TB}
                     OPTIONS -cl-intel-256-GRF-per-thread)
     endforeach()
   endif()
@@ -5088,18 +5655,7 @@ endfunction()
 function(q4_tp_bind NAME)
   set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_TP_${Q4_SET} ${NAME})
 endfunction()
-function(q4_tp_gemv MM K N S)   # [TP]: tp_send folded in
-  gemv_ko_suffix(${MM} ${K} ${N} ${S} 0 _ko)
-  set(_n gemv_M${MM}_K${K}_N${N}_S${S}_L0${_ko})
-  if(ARGN STREQUAL "TP")
-    set(_n ${_n}_TP)
-  endif()
-  q4_tp_bind(${_n})
-  if(NOT TARGET kernel_${_n})
-    add_gemv_variant(${MM} ${K} ${N} ${S} 0 ${ARGN})
-  endif()
-endfunction()
-function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
+function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU MR)
   set(ROWS 1)
   if(B70_MTP)
     set(ROWS 1 2 3 4)
@@ -5144,20 +5700,15 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
   endif()
 
   # --- the decode (M 1) and verify (M 1..4) lists ---------------------------------------------------------------------
+  # the linears and the head's half on gemm_sm at every M, as the 8- and 16-row lists (GEMM_SM_Q4SETS_TP16's rows and
+  # GEMM_SM_Q4_TP_HEAD's: the gemm_sm block builds them), o_proj / out_proj with the send into the one-slice landing
   foreach(MM IN LISTS ROWS)
-    q4_tp_gemv(${MM} ${HIDDEN} ${_qkvz} 1)        # qkv||z: the card's heads
-    q4_tp_gemv(${MM} ${HIDDEN} ${_qkvg} 2)        # q||gate||k||v
-    q4_tp_gemv(${MM} ${_q} ${HIDDEN} 4 TP)        # o_proj (the card's K rows, S 4), tp_send folded in
-    if(NOT _z EQUAL _q)
-      q4_tp_gemv(${MM} ${_z} ${HIDDEN} 4 TP)      # out_proj
-    endif()
-    if(MM EQUAL 1)
-      q4_tp_bind(gemv_i8w_M1_K${HIDDEN}_N124160)
-      if(NOT TARGET kernel_gemv_i8w_M1_K${HIDDEN}_N124160)
-        add_gemv_i8w_variant(1 ${HIDDEN} 124160)
-      endif()
-    else()   # the head's half on gemm_sm_i8w (kernels::qwen4exp::tp_head_variant; the gemm_sm block builds it)
-      q4_tp_bind(gemm_sm_i8w_M${MM}_K${HIDDEN}_N124160${_tph})
+    q4_tp_bind(gemm_sm_M${MM}_K${HIDDEN}_N${_qkvz}_S1_L0_ko_mg_g256_b2d)   # qkv||z: the card's heads
+    q4_tp_bind(gemm_sm_M${MM}_K${HIDDEN}_N${_qkvg}_S2_L0_ko_mg_b2d)        # q||gate||k||v
+    q4_tp_bind(gemm_sm_M${MM}_K${_q}_N${HIDDEN}_S1_L0_wg_mg_b2d_tp)        # o_proj / out_proj (the card's K rows)
+    q4_tp_bind(gemm_sm_i8w_M${MM}_K${HIDDEN}_N124160${_tph})
+    if(MM EQUAL 1 AND NOT TARGET kernel_gemv_i8w_M1_K${HIDDEN}_N124160)   # the prompt pass's head half (prefill_head)
+      add_gemv_i8w_variant(1 ${HIDDEN} 124160)
     endif()
     q4_tp_bind(tp_argmax_M${MM}_N124160_U124160_B0)   # Qwen3.8's vocabulary halves
     q4_tp_bind(tp_argmax_M${MM}_N124160_U123917_B124160)
@@ -5191,41 +5742,47 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
       endif()
     endif()
     q4_tp_kernel(attn_prep_M${MM}${_ft} SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${_fa})
+    if(MR)   # add_q4_shape_set's MR: the card's attention preps' M-RoPE twins
+      q4_tp_kernel(attn_prep_M${MM}${_ft}_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=${MM} ${_fa} ${MROPE_DECODE_DEFINES})
+    endif()
     q4_tp_kernel(q4_qsa_attn_M${MM}_T32${_ft} SOURCE ${Q4_CL}/q4_qsa_attn.cl
                  DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=${_qh} Q4_KV_HEADS=${_kvh} GQA=${_gqa})
     if(B70_KV8)   # --kv-cache int8: the card's writer and attention over the int8 rows
       q4_tp_kernel(attn_prep_M${MM}${_ft}_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 ${_fa})
+      if(MR)
+        q4_tp_kernel(attn_prep_M${MM}${_ft}_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                     DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 ${_fa}
+                             ${MROPE_DECODE_DEFINES})
+      endif()
       # the attention over the int8 rows with its dots on the bf16 DPAS (kernels::qwen4exp::qsa_kv8_dpas)
       q4_tp_kernel(q4_qsa_attn_M${MM}_T32${_ft}_KV8_DP SOURCE ${Q4_CL}/q4_qsa_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=${_qh} Q4_KV_HEADS=${_kvh}
                            GQA=${_gqa} KV8=1 QSA_DPAS=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
-    # tp_sum after the send-folded gemv (the card's 4 slices summed in one card's order into one row) and the combine
-    # of that one slice
+    # tp_sum after the send-folded gemm_sm (each card's one slice, card 0's first, over the 16-row landing as the
+    # wide lists') and the combine of that one slice
     q4_tp_kernel(q4_hc_combine_norm_M${MM}_S1${_h} SOURCE ${Q4_CL}/q4_hc.cl
                  DEFINES ${CTRL_DEFINES} M=${MM} ${_hd} HC_SRC=1 SRC_S=1 HC_NORM=1)
     foreach(R 0 1)
-      q4_tp_kernel(tp_cross_M${MM}_K${HIDDEN}_G${_fold}_S4_X_R${R}_sum_W64 SOURCE ${TP_CL}
-                   DEFINES TP_CROSS=1 M=${MM} K=${HIDDEN} FOLD_G=${_fold} S_LOC=4 FOLDED=0 RANK=${R} TP_SUM=1
-                           TP_WIRE_COLS=64)
+      q4_tp_kernel(tp_cross_M${MM}_K${HIDDEN}_G${_fold}_S1_X_R${R}_sum_W32 SOURCE ${TP_CL}
+                   DEFINES TP_CROSS=1 M=${MM} K=${HIDDEN} FOLD_G=${_fold} S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1
+                           TP_WIRE_COLS=32 TP_MROWS=16)
     endforeach()
     # the MoE's halves: each slot's fp32 partial kept on the card (MOE_TP_PART, _TP_L), q4_moe_finish_mail's crossing
-    # of each card's combine (the per-row binary at every M), the union read at M >= 2; _TBL through the expert tier's
-    # table, _CPU its host-RAM half experts on the CPU
+    # of each card's combine (the per-row binary at every M), the union read at every M with the gate||up on the DPAS
+    # (U_DPAS, as one card's: each row's sums those of the 8- and 16-row lists' plan form, so a verified row is the
+    # plain step's bits; with the scalar chain the 8-row lists' rows parted from the plain steps' up to 0.09 cosine
+    # distance); _TBL through the expert tier's table, _CPU its host-RAM half experts on the CPU
     q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TP_L SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=${MM} ${_md})
     q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_TP_L SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=${MM} ${_md} Q4_EXPERT_TABLE=1)
-    if(MM EQUAL 1)
-      q4_tp_kernel(q4_moe_M1_${_moe}_SH4_TBL_TP_L_CPU SOURCE ${Q4_CL}/q4_moe.cl
-                   DEFINES M=1 ${_md} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
-    else()
-      q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TP_L_U SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES M=${MM} ${_md})
-      q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_TP_L_U SOURCE ${Q4_CL}/q4_moe_union.cl
-                   DEFINES M=${MM} ${_md} Q4_EXPERT_TABLE=1)
-      q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_TP_L_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
-                   DEFINES M=${MM} ${_md} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
-    endif()
+    q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TP_L_U SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES M=${MM} ${_md} U_DPAS=1)
+    q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_TP_L_U SOURCE ${Q4_CL}/q4_moe_union.cl
+                 DEFINES M=${MM} ${_md} Q4_EXPERT_TABLE=1 U_DPAS=1)
+    q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_TP_L_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                 DEFINES M=${MM} ${_md} Q4_EXPERT_TABLE=1 CPU_ROUTE=1 U_DPAS=1)
   endforeach()
 
   # --- the 16-row list a card (Flash-Next's tp 16-row block at the set's card) and the drafter's 8-row lists (M 5..8,
@@ -5268,11 +5825,20 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
       endif()
       q4_tp_kernel(prep_gated_head_M${MM}${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=${MM} ${_sigd} ${_gh})
       q4_tp_kernel(attn_prep_M${MM}${_ft} SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${_fa})
+      if(MR)
+        q4_tp_kernel(attn_prep_M${MM}${_ft}_MR SOURCE ${ATTN_CL}
+                     DEFINES ${ATTN_DEFINES} M=${MM} ${_fa} ${MROPE_DECODE_DEFINES})
+      endif()
       q4_tp_kernel(q4_qsa_attn_M${MM}_T32${_ft} SOURCE ${Q4_CL}/q4_qsa_attn.cl
                    DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=${_qh} Q4_KV_HEADS=${_kvh} GQA=${_gqa})
       if(B70_KV8)
         q4_tp_kernel(attn_prep_M${MM}${_ft}_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                      DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 ${_fa})
+        if(MR)
+          q4_tp_kernel(attn_prep_M${MM}${_ft}_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                       DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 ${_fa}
+                               ${MROPE_DECODE_DEFINES})
+        endif()
         q4_tp_kernel(q4_qsa_attn_M${MM}_T32${_ft}_KV8_DP SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=${_qh} Q4_KV_HEADS=${_kvh} GQA=${_gqa}
                              KV8=1 QSA_DPAS=1
@@ -5289,6 +5855,14 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
                    ${_ug})
       q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
                    DEFINES ${_ud} Q4_EXPERT_TABLE=1 CPU_ROUTE=1 ${_ug})
+      if(MM EQUAL 16)   # the 32-row list: the rows form's 8-row DPAS chunks (PL_ROWS PL_DPAS), each row the 16's bitwise
+        set(_ud32 M=32 MOE_E=${E} MOE_K=${K} HIDDEN=${HIDDEN} INTER=${_i} UP_KS=4 DN_KS=1 SHARED_BF16=0 UNION_PLAN=1
+                  MOE_TP_FIN=1 PL_ROWS=1 PL_DPAS=1)
+        q4_tp_kernel(q4_moe_M32_${_moe}_SH4_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud32})
+        q4_tp_kernel(q4_moe_M32_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud32} Q4_EXPERT_TABLE=1)
+        q4_set_test_kernel(q4_moe_M16_${_moe}_SH4_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl   # the test's 16-row arm
+                           DEFINES ${_ud} PL_ROWS=1 PL_DPAS=1 Q4_EXPERT_TABLE=1)
+      endif()
       # the finish's crossing and tp_sum, each with the next gated residual's combine and norm (HC_TAIL)
       q4_tp_kernel(q4_moe_M${MM}_${_moe}_SH4_U_PL_HCT SOURCE ${Q4_CL}/q4_moe_union.cl
                    DEFINES ${_ud} ${CTRL_DEFINES} HC_TAIL=1)
@@ -5314,6 +5888,95 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
       q4_tp_bind(gemm_sm_M${MM}_K${HIDDEN}_N${_qkvg}_S2_L0_ko_mg${_g16}_b2d)
       q4_tp_bind(gemm_sm_M${MM}_K${_q}_N${HIDDEN}_S1_L0_wg_mg_b2d_tp)   # o_proj / out_proj with the send
     endforeach()
+    # q4m's 32-row list over five to eight requests (kernels::qwen4exp::tp_wide_variants / tp_rows_variants at kTpRows):
+    # every request's 4 rows at slot x 4, the per-request launches over up to 8 runs (RUNS 8, src/kernels/runs_table.h),
+    # the linears gemm_sm_wide's row chunk (kSmWide16W32; its send on the 32-row landing, TP_MROWS 32), the rows form's
+    # MoE above, no HC tails; the replicated rows' one-card forms at 32 rows (the embedding from Control::deep_cur)
+    if(Q4_SET STREQUAL "q4m")
+      set(_dc CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=64 CTRL_OUT=128 CTRL_DEBUG=18)
+      q4_tp_bind(gemm_sm_wide_M32_K${HIDDEN}_N${_qkvz}_S1_L0_mg_b2d_rc32_pf1_g256)
+      q4_tp_bind(gemm_sm_wide_M32_K${HIDDEN}_N${_qkvg}_S2_L0_mg_b2d_rc32_pf1_g256)
+      q4_tp_bind(gemm_sm_wide_M32_K${_q}_N${HIDDEN}_S1_L0_wg_mg_b2d_rc32_pf1_g256_tp)
+      q4_tp_bind(gemm_sm_i8w_M32_K${HIDDEN}_N124160${_tph}_g256)
+      foreach(half "124160 0" "123917 124160")
+        separate_arguments(half)
+        list(GET half 0 _u)
+        list(GET half 1 _b)
+        q4_tp_kernel(tp_argmax_M32_N124160_U${_u}_B${_b} SOURCE ${TP_CL}
+                     DEFINES ${_dc} CTRL_OUTV=160 TP_ARGMAX=1 M=32 VOCAB=124160 VOCAB_USED=${_u} ID_BASE=${_b})
+      endforeach()
+      q4_tp_kernel(gdn_step_defer_M4${_gs}_G1_RUNS8 SOURCE ${GDN_CL}
+                   DEFINES ${CTRL_DEFINES} NEGA_OFF=${_conv} DTBIAS_OFF=${_dtb} ${_gh} DEFERRED=1 CTRL_PEND=30
+                           PEND_PAR=${_pend} M=4 RUNS=8 GDN_COLS=64
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+      q4_tp_kernel(prep_gated_head_M32${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=32 ${_sigd} ${_gh})
+      q4_tp_kernel(attn_prep_M32${_ft} SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=32 ${_fa})
+      if(MR)
+        q4_tp_kernel(attn_prep_M32${_ft}_MR SOURCE ${ATTN_CL}
+                     DEFINES ${ATTN_DEFINES} M=32 ${_fa} ${MROPE_DECODE_DEFINES})
+      endif()
+      q4_tp_kernel(q4_qsa_attn_M32_T32${_ft} SOURCE ${Q4_CL}/q4_qsa_attn.cl
+                   DEFINES ${_dc} M=32 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=${_qh} Q4_KV_HEADS=${_kvh} GQA=${_gqa})
+      if(B70_KV8)
+        q4_tp_kernel(attn_prep_M32${_ft}_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                     DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=32 QKV_S=2 ${_fa})
+        if(MR)
+          q4_tp_kernel(attn_prep_M32${_ft}_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                       DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=32 QKV_S=2 ${_fa}
+                               ${MROPE_DECODE_DEFINES})
+        endif()
+        q4_tp_kernel(q4_qsa_attn_M32_T32${_ft}_KV8_DP SOURCE ${Q4_CL}/q4_qsa_attn.cl
+                     DEFINES ${_dc} M=32 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=${_qh} Q4_KV_HEADS=${_kvh} GQA=${_gqa}
+                             KV8=1 QSA_DPAS=1
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+      endif()
+      foreach(R 0 1)
+        q4_tp_kernel(tp_cross_M32_K${HIDDEN}_G${_fold}_S1_X_R${R}_sum_W32 SOURCE ${TP_CL}
+                     DEFINES TP_CROSS=1 M=32 K=${HIDDEN} FOLD_G=${_fold} S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1
+                             TP_WIRE_COLS=32 TP_MROWS=32)
+      endforeach()
+      q4_tp_kernel(q4_hc_combine_norm_M32_S1${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                   DEFINES ${CTRL_DEFINES} M=32 ${_hd} HC_SRC=1 SRC_S=1 HC_NORM=1)
+      # the replicated rows
+      q4_tp_kernel(embed_gather_M32_D${HIDDEN} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/embed_gather.cl
+                   DEFINES ${_dc} M=32 HIDDEN=${HIDDEN} VOCAB=248320)
+      foreach(f "E;HC_SRC=0 HC_NORM=1" "Y;HC_SRC=2 HC_NORM=1")
+        list(GET f 0 _t)
+        list(GET f 1 _fd)
+        separate_arguments(_fd UNIX_COMMAND "${_fd}")
+        q4_tp_kernel(q4_hc_combine_norm_M32_${_t}${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=32 ${_hd} ${_fd})
+      endforeach()
+      if(PLEH GREATER 0)   # the PLE prologue's combine without the norm, the next one's over H
+        q4_tp_kernel(q4_hc_combine_norm_M32_Y_NN${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=32 ${_hd} HC_SRC=2 HC_NORM=0)
+        q4_tp_kernel(q4_hc_combine_norm_M32_X${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=32 ${_hd} HC_SRC=3 HC_NORM=1)
+      endif()
+      math(EXPR _dr "(${LOW} + 4 + 15) / 16 * 16")   # kernels::qwen4exp::hc_down_rows
+      q4_up_mix_kr_ksl(${LOW} _kgs)
+      q4_tp_kernel(q4_hc_up_mix_M32_I_Q8_B_KR16_A${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                   DEFINES ${CTRL_DEFINES} M=32 ${_hd} UP_DOWN=${_dr} UP_INJECT=1 UP_I8=1 UP_BLK=1 UP_KSL=${_kgs} UP_KR=16
+                           UP_ACT=1)
+      q4_tp_kernel(q4_hc_up_mix_M32_Q8_B_KR16_A${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                   DEFINES ${CTRL_DEFINES} M=32 ${_hd} UP_DOWN=${LOW} UP_INJECT=0 UP_I8=1 UP_BLK=1 UP_KSL=${_kgs} UP_KR=16
+                           UP_ACT=1)
+      foreach(N ${_dr} ${LOW})
+        q4_tp_kernel(q4_hc_down_i8_M32_N${N}_KS32_A_R8${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=32 ${_hd} HC_DOWN_I8=${N} DN_KS=32 DN_MR=8 DN_ACT=1
+                     INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
+      endforeach()
+      math(EXPR _rn "(${E} + 1 + 15) / 16 * 16")   # q4_route's lanes as add_q4_shape_set's
+      math(EXPR _lanes "${E} / 2")
+      math(EXPR _route_ng "${_lanes} / 16")
+      set(_epl "")
+      if(NOT _route_ng GREATER K)
+        set(_lanes ${E})
+        set(_epl ROUTE_EPL=1)
+      endif()
+      q4_tp_kernel(q4_route_M32_E${E}_T${K}_N${_rn}_L${_lanes} SOURCE ${Q4_CL}/q4_moe.cl
+                   DEFINES M=32 ROUTE_E=${E} ROUTE_K=${K} ROUTE_WG=${_lanes} ROUTE_LN=${_rn} ${_epl}
+                   INTERNAL_OPTIONS -cl-intel-no-prera-scheduling)
+    endif()
   endif()
 
   # --- the prompt pass's card walk (runtime/qwen4exp/qwen4exp_prefill.cc, tp) ------------------------------------------
@@ -5345,6 +6008,13 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
                DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 ${_gh})
   q4_tp_kernel(pf_gated_head${_gs}${_sig}_OB_PB SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
                DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 ${_gh})
+  # the card's heads rotating and quantising the head's fp32 product (HAD_F32, fp32_operands.h); `_DUMP` test-only
+  q4_tp_kernel(pf_gated_head${_gs}${_sig}_OB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+               DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 ${_gh} HAD_F32=1)
+  q4_tp_kernel(pf_gated_head${_gs}${_sig}_OB_PB_F32 SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+               DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1 ${_gh} HAD_F32=1)
+  q4_set_test_kernel(pf_gated_head${_gs}${_sig}_OB_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
+                     DEFINES ${_sigd} HEAD_SG=1 HEAD_OBF16=1 ${_gh} HAD_F32=1 RQ_DUMP=1)
   # the attention at the card's heads: the writer, the dense rows' flash (HPW the GQA group), the gate, the sparse rows
   math(EXPR _hpw "${_gqa} % 6")   # kernels::qwen4exp::pf_flash_hpw
   if(_hpw EQUAL 0)
@@ -5354,7 +6024,13 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
   endif()
   q4_tp_kernel(pf_attn_prep_q16${_ft} SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
                DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fa})
+  if(MR)
+    q4_tp_kernel(pf_attn_prep_q16${_ft}_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+                 DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fa} ${MROPE_ROWS_DEFINES})
+  endif()
   q4_tp_kernel(pf_attn${_ft} SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${_fa})
+  q4_tp_kernel(pf_attn${_ft}_F32 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${_fa} HAD_F32=1)
+  q4_set_test_kernel(pf_attn${_ft}_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${_fa} HAD_F32=1 RQ_DUMP=1)
   q4_tp_kernel(pf_flash_attn${_ft} SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                DEFINES KT=64 RPW=8 HPW=${_hpw} QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
   q4_tp_kernel(q4_pf_sparse_attn${_ft} SOURCE ${Q4_CL}/q4_pf_attn.cl
@@ -5364,9 +6040,19 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
     set(_kp ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 PF=1 ${_fa})
     q4_tp_kernel(pf_attn_prep_kv8${_ft} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kp})
     q4_tp_kernel(pf_attn_prep_kv8${_ft}_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kp} KV8_I8S=1)
+    if(MR)
+      q4_tp_kernel(pf_attn_prep_kv8${_ft}_MR SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                   DEFINES ${_kp} ${MROPE_ROWS_DEFINES})
+      q4_tp_kernel(pf_attn_prep_kv8${_ft}_MR_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                   DEFINES ${_kp} KV8_I8S=1 ${MROPE_ROWS_DEFINES})
+    endif()
     q4_tp_kernel(pf_flash_attn_kv8${_ft} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                  DEFINES KV8_FLASH=1 KT=64 RPW=8 HPW=${_hpw} QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
     q4_tp_kernel(pf_attn_gate_kv8${_ft} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES KV8_GATE=1 ${_fa})
+    q4_tp_kernel(pf_attn_gate_kv8${_ft}_F32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES KV8_GATE=1 ${_fa} HAD_F32=1)
+    q4_set_test_kernel(pf_attn_gate_kv8${_ft}_F32_DUMP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                       DEFINES KV8_GATE=1 ${_fa} HAD_F32=1 RQ_DUMP=1)
     foreach(_i8 "" _I8S _I8SQ)
       set(_i8d QSA_IDX4=1)
       if(_i8 STREQUAL "_I8S")
@@ -5410,13 +6096,26 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
                    OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
     # l0-int8's experts on the int8 DPAS (pf_moe_i8.cl): gate||up + SiLU + int8 h (all the card's columns a
-    # work-group), the down
+    # work-group), the down. Qwen4-35B-A3B's tp card with two row sub-groups (WGR 2) at 256 columns: 1.007x / 0.984x
+    # / 0.967x at 2,048 / 4,096 / 8,192 rows, its chunks at most 4,096 rows: not taken (as one card's). The down as
+    # one card's with each 8-row block's A a message straight into the DPAS operands (DN_A8, no fragment copies):
+    # 0.894x / 0.826x / 0.789x at 2,048 / 4,096 / 8,192 rows (DN_A8 against 32-row messages 0.958x / 0.946x at 4,096 /
+    # 8,192)
     math(EXPR _i8wgn "${_gu} / 32")
     q4_tp_kernel(pf_moe_i8gu_K${HIDDEN}_N${_gu}${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
                  DEFINES PF_MOE_I8_GU=1 K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=${_i8wgn} Q4_EXPERT_TABLE=${TB}
                  OPTIONS -cl-intel-256-GRF-per-thread)
+    # the quantiser reading x's fp32 rows and the epilogue quantising h's fp32 value (QUANT_F32 H_F32,
+    # fp32_operands.h); `_DUMP` test-only
+    q4_tp_kernel(pf_moe_i8gu_K${HIDDEN}_N${_gu}${_t}_F32 SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                 DEFINES PF_MOE_I8_GU=1 K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=${_i8wgn}
+                         Q4_EXPERT_TABLE=${TB} QUANT_F32=1 H_F32=1 OPTIONS -cl-intel-256-GRF-per-thread)
+    q4_set_test_kernel(pf_moe_i8gu_K${HIDDEN}_N${_gu}${_t}_F32_DUMP SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
+                       DEFINES PF_MOE_I8_GU=1 K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=${_i8wgn}
+                               Q4_EXPERT_TABLE=${TB} QUANT_F32=1 H_F32=1 RQ_DUMP=1
+                       OPTIONS -cl-intel-256-GRF-per-thread)
     q4_tp_kernel(pf_moe_i8dn_K${_i}_N${HIDDEN}${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_i8.cl
-                 DEFINES PF_MOE_I8_DN=1 K=${_i} N=${HIDDEN} EXPERTS=${E} WGN=8 Q4_EXPERT_TABLE=${TB}
+                 DEFINES PF_MOE_I8_DN=1 K=${_i} N=${HIDDEN} EXPERTS=${E} NB=4 WGN=1 WGR=2 WGM=2 DN_A8=1 Q4_EXPERT_TABLE=${TB}
                  OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
   math(EXPR _pf_lanes "${E} / 2")
@@ -5427,19 +6126,20 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
   # width, and the head's row (_B2 at M 1)
   q4_tp_kernel(q4_hc_combine_norm_M1_B2${_h} SOURCE ${Q4_CL}/q4_hc.cl
                DEFINES ${CTRL_DEFINES} M=1 ${_hd} HC_SRC=4 SRC_S=2 HC_NORM=1)
-  foreach(C 2048 4096 8192)
-    foreach(src "S2 1" "B2 4")
+  foreach(C 2048 4096 8192 16384)
+    foreach(src "S2 1 1" "B2 4 0")
       separate_arguments(f UNIX_COMMAND "${src}")
       list(GET f 0 tag)
       list(GET f 1 hs)
+      list(GET f 2 rne)   # _S2 rounds each card's fp32 partial first: _B2's fold (q4_hc.cl SRC_RNE)
       q4_tp_kernel(q4_hc_combine_norm_M${C}_${tag}${_h} SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=1)
+                   DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=1)
       q4_tp_kernel(q4_hc_combine_norm_M${C}_${tag}_NN${_h} SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=0)
+                   DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=0)
       math(EXPR _lt "${LOW} % 256")
       if(_lt EQUAL 0)   # the rows' rstd for the norm folded into the GEMMs' loads (kernels::qwen4exp::pf_hc_norm_load)
         q4_tp_kernel(q4_hc_combine_norm_M${C}_${tag}${_h}_RS SOURCE ${Q4_CL}/q4_hc.cl
-                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=1 HC_RSTD=1)
+                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=1 HC_RSTD=1)
         foreach(n pf_gemm_T0_R_M128_T2 pf_gemm_T0_R_M64_T2 pf_gemm_T0_R_M128_T2_NA${HIDDEN} pf_gemm_T0_HCFIN_R_NA${HIDDEN})
           q4_tp_bind(${n})
         endforeach()
@@ -5448,7 +6148,7 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
       endif()
       if(C EQUAL 4096)   # the kernels test's --bench-hc-norm twin
         q4_set_test_kernel(q4_hc_combine_norm_M${C}_${tag}${_h}_W256 SOURCE ${Q4_CL}/q4_hc.cl
-                           DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=1 HC_SG=0)
+                           DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_RNE=${rne} SRC_S=2 HC_NORM=1 HC_SG=0)
       endif()
     endforeach()
   endforeach()
@@ -5460,19 +6160,20 @@ endfunction()
 if(B70_Q4EXP)
   if("q4d" IN_LIST B70_Q4_SHAPES)
     set(Q4_SET q4d)
-    add_q4_shape_set(5120 320 24 4 16 48 16 256 0 0 0 0 0 17408 4 1)
+    add_q4_shape_set(5120 640 24 4 16 48 16 256 0 0 0 0 0 17408 4 1 0)
   endif()
   if("q4m" IN_LIST B70_Q4_SHAPES)
     set(Q4_SET q4m)
-    add_q4_shape_set(2048 256 16 2 16 32 4 128 256 8 512 16 128 0 0 0)
+    add_q4_shape_set(2048 256 16 2 16 32 4 128 256 8 512 16 128 0 0 0 1)
     if(B70_TP)
-      add_q4_shape_set_tp(2048 256 16 2 16 32 256 8 512 16 0)
+      add_q4_shape_set_tp(2048 256 16 2 16 32 256 8 512 16 0 1)
     endif()
   endif()
 endif()
 # ==== The qwen4_exp shape sets ==== (end) ====
 
 add_subdirectory(prefill)
+add_subdirectory(vision)
 
 # ==== The qwen4_exp shape sets on the KV page pool (`--max-num-seqs` 2..4) ==== (begin) ====
 # Additive only: each paged twin is its contiguous binary's command line (as add_ocloc_kernel recorded it) plus
@@ -5498,37 +6199,43 @@ function(add_paged_twin NAME PROP)
                    INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
 endfunction()
 # The list over several requests' verifies at a list's rows: NAME's paged twin over every run in one launch, its
-# command line + RUNS=4 (the segment table: attn.cl / kv8.cl's attn_prep, q4_qsa.cl's and q4_qsa_attn.cl's RUNS), as
-# NAME_RUNS4_PG<page>. With FROM (q4_qsa's 4-row decode form): FROM's command line at NAME's rows. A twin another block
-# builds (a shared name) is that block's.
-function(add_runs_twin NAME PROP)
-  set(_n ${NAME}_RUNS4_PG${KV_PAGE})
+# command line + RUNS=<N> (N 4, or 8 for a tp card's 32-row list; the segment table: attn.cl / kv8.cl's attn_prep,
+# q4_qsa.cl's and q4_qsa_attn.cl's RUNS, src/kernels/runs_table.h), as NAME_RUNS<N>_PG<page>. With FROM (q4_qsa's
+# 4-row decode form): FROM's command line at NAME's rows. A twin another block builds (a shared name) is that block's.
+function(add_runs_twin NAME PROP N)
+  set(_n ${NAME}_RUNS${N}_PG${KV_PAGE})
   set_property(GLOBAL APPEND PROPERTY ${PROP} kernel_${_n})
   if(TARGET kernel_${_n})
     return()
   endif()
   set(_from ${NAME})
-  if(ARGC GREATER 2)
-    set(_from ${ARGV2})
+  if(ARGC GREATER 3)
+    set(_from ${ARGV3})
   endif()
   get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${_from})
   if(NOT _a)
     message(FATAL_ERROR "add_runs_twin(${_from}): no add_ocloc_kernel line builds it")
   endif()
   cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_a})
-  if(ARGC GREATER 2)
+  if(ARGC GREATER 3)
     string(REGEX MATCH "_M([0-9]+)_" _m ${NAME})
     list(FILTER P_DEFINES EXCLUDE REGEX "^M=")
     list(APPEND P_DEFINES M=${CMAKE_MATCH_1})
   endif()
-  add_ocloc_kernel(${_n} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} KV_PAGED=${KV_PAGE} RUNS=4 OPTIONS ${P_OPTIONS}
+  add_ocloc_kernel(${_n} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} KV_PAGED=${KV_PAGE} RUNS=${N} OPTIONS ${P_OPTIONS}
                    INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
 endfunction()
 # (QH KVH: the set's heads; IDX: its indexer tag (kernels::qwen4exp::qsa_tag); TPQ TPKV: its card's heads, or 0; KV8:
-# the int8 KV forms too; RUNS: a MoE set's lists over several requests; then the indexer's width, the 16-row list's pitch)
-function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
+# the int8 KV forms too; MR: the twins of the target's _MR binaries instead (the set's call with MR 0 makes the plain
+# ones' and the shared ones'); RUNS: a MoE set's lists over several requests; then the indexer's width, the 16-row
+# list's pitch)
+function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 MR RUNS)
   if(NOT B70_KV8)
     set(KV8 0)
+  endif()
+  set(_mr "")   # add_q4_shape_set's MR: the target's M-RoPE binaries carry the _MR tag
+  if(MR)
+    set(_mr _MR)
   endif()
   set(_p B70_Q4EXP_POOL_KERNELS_${SET})
   set(_a "")
@@ -5552,7 +6259,7 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
     endif()
   endif()
   foreach(MM IN LISTS _rows)
-    foreach(n attn_prep_M${MM}${_f} attn_prep_M${MM}${_f}_S1 q4_qsa_attn_M${MM}_T32${_a})
+    foreach(n attn_prep_M${MM}${_f}${_mr} attn_prep_M${MM}${_f}_S1 q4_qsa_attn_M${MM}_T32${_a})
       add_paged_twin(${n} ${_p})
     endforeach()
     if(KV8)   # the int8 forms; a set with a heads tag binds the attention's DPAS one (kernels::qwen4exp::qsa_kv8_dpas)
@@ -5560,26 +6267,26 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
       if(NOT _a STREQUAL "")
         set(_qa ${_qa}_DP)
       endif()
-      foreach(n attn_prep_M${MM}${_f}_KV8 attn_prep_M${MM}${_f}_S1_KV8 ${_qa})
+      foreach(n attn_prep_M${MM}${_f}${_mr}_KV8 attn_prep_M${MM}${_f}_S1_KV8 ${_qa})
         add_paged_twin(${n} ${_p})
       endforeach()
     endif()
     if(MM GREATER 4)
-      add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}_PF_I4H_LD${ARGN} ${_p})
+      add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}${_mr}_PF_I4H_LD${ARGN} ${_p})
     else()
-      add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}_I4H ${_p})
+      add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}${_mr}_I4H ${_p})
     endif()
     # the card's 5..8-row forms where its 8-row lists are built (q4m tp beside its drafter, several requests)
     set(_tp8 "")
     if(MM GREATER 4 AND MM LESS 9)
-      get_property(_tp8 GLOBAL PROPERTY B70_OCLOC_ARGS_attn_prep_M${MM}_Q${TPQ}KV${TPKV})
+      get_property(_tp8 GLOBAL PROPERTY B70_OCLOC_ARGS_attn_prep_M${MM}_Q${TPQ}KV${TPKV}${_mr})
     endif()
     if(TPQ GREATER 0 AND B70_TP AND (MM LESS 5 OR MM EQUAL 16 OR _tp8))
-      foreach(n attn_prep_M${MM}_Q${TPQ}KV${TPKV} q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV})
+      foreach(n attn_prep_M${MM}_Q${TPQ}KV${TPKV}${_mr} q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV})
         add_paged_twin(${n} ${_p})
       endforeach()
       if(KV8)
-        add_paged_twin(attn_prep_M${MM}_Q${TPQ}KV${TPKV}_KV8 ${_p})
+        add_paged_twin(attn_prep_M${MM}_Q${TPQ}KV${TPKV}${_mr}_KV8 ${_p})
         add_paged_twin(q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV}_KV8_DP ${_p})
       endif()
     endif()
@@ -5587,31 +6294,62 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
     # K / V write, the indexer and selection (runs of at most 4 rows) and the attention one launch over every run
     # (RUNS), one card and its tp card
     if(RUNS AND (MM EQUAL 16 OR (MM EQUAL 8 AND _v8)))
-      set(_r attn_prep_M${MM}${_f} q4_qsa_attn_M${MM}_T32${_a})
+      set(_r attn_prep_M${MM}${_f}${_mr} q4_qsa_attn_M${MM}_T32${_a})
       if(KV8)
-        list(APPEND _r attn_prep_M${MM}${_f}_KV8 q4_qsa_attn_M${MM}_T32${_a}_KV8_DP)
+        list(APPEND _r attn_prep_M${MM}${_f}${_mr}_KV8 q4_qsa_attn_M${MM}_T32${_a}_KV8_DP)
+      endif()
+      if(MM EQUAL 16)   # the MTP head's K / V write over the 16-row list's runs (its q||gate||k||v bf16: _S1)
+        list(APPEND _r attn_prep_M16${_f}_S1)
+        if(KV8)
+          list(APPEND _r attn_prep_M16${_f}_S1_KV8)
+        endif()
       endif()
       if(TPQ GREATER 0 AND B70_TP AND (MM EQUAL 16 OR _tp8))
-        list(APPEND _r attn_prep_M${MM}_Q${TPQ}KV${TPKV} q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV})
+        list(APPEND _r attn_prep_M${MM}_Q${TPQ}KV${TPKV}${_mr} q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV})
         if(KV8)
-          list(APPEND _r attn_prep_M${MM}_Q${TPQ}KV${TPKV}_KV8 q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV}_KV8_DP)
+          list(APPEND _r attn_prep_M${MM}_Q${TPQ}KV${TPKV}${_mr}_KV8 q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV}_KV8_DP)
         endif()
       endif()
       foreach(n IN LISTS _r)
-        add_runs_twin(${n} ${_p})
+        add_runs_twin(${n} ${_p} 4)
       endforeach()
-      add_runs_twin(q4_qsa_M${MM}_T512_W1024${IDX}_I4H ${_p} q4_qsa_M4_T512_W1024${IDX}_I4H)
+      add_runs_twin(q4_qsa_M${MM}_T512_W1024${IDX}${_mr}_I4H ${_p} 4 q4_qsa_M4_T512_W1024${IDX}${_mr}_I4H)
     endif()
   endforeach()
-  foreach(C 2048 4096 8192)   # the set's walk widths
-    add_paged_twin(q4_qsa_M${C}_T512_W256${IDX}_PF_I4H ${_p})
+  # q4m's tp card's 32-row list over five to eight requests: the same three over up to 8 runs
+  get_property(_tp32 GLOBAL PROPERTY B70_OCLOC_ARGS_attn_prep_M32_Q${TPQ}KV${TPKV}${_mr})
+  if(RUNS AND _tp32)
+    set(_r attn_prep_M32_Q${TPQ}KV${TPKV}${_mr} q4_qsa_attn_M32_T32_Q${TPQ}KV${TPKV})
+    if(KV8)
+      list(APPEND _r attn_prep_M32_Q${TPQ}KV${TPKV}${_mr}_KV8 q4_qsa_attn_M32_T32_Q${TPQ}KV${TPKV}_KV8_DP)
+    endif()
+    foreach(n IN LISTS _r)
+      add_runs_twin(${n} ${_p} 8)
+    endforeach()
+    add_runs_twin(q4_qsa_M32_T512_W1024${IDX}${_mr}_I4H ${_p} 8 q4_qsa_M4_T512_W1024${IDX}${_mr}_I4H)
+  endif()
+  # q4m's one-card 32-row list over five to eight requests beside the drafter: the same three at one card's heads,
+  # each its 16-row list's command line at 32 rows over up to 8 runs (the indexer's twin is the tp card's: one name)
+  if(RUNS AND SET STREQUAL "q4m" AND B70_MTP AND B70_VERIFY_M8)
+    set(_r attn_prep_M16${_f}${_mr} q4_qsa_attn_M16_T32${_a})
+    if(KV8)
+      list(APPEND _r attn_prep_M16${_f}${_mr}_KV8 q4_qsa_attn_M16_T32${_a}_KV8_DP)
+    endif()
+    foreach(n IN LISTS _r)
+      string(REPLACE "_M16" "_M32" _n32 ${n})
+      add_runs_twin(${_n32} ${_p} 8 ${n})
+    endforeach()
+    add_runs_twin(q4_qsa_M32_T512_W1024${IDX}${_mr}_I4H ${_p} 8 q4_qsa_M4_T512_W1024${IDX}${_mr}_I4H)
+  endif()
+  foreach(C 2048 4096 8192 16384)   # the set's walk widths
+    add_paged_twin(q4_qsa_M${C}_T512_W256${IDX}${_mr}_PF_I4H ${_p})
   endforeach()
-  set(_pf pf_attn_prep_q16${_f} pf_flash_attn${_f} q4_pf_sparse_attn_Q${QH}KV${KVH})
+  set(_pf pf_attn_prep_q16${_f}${_mr} pf_flash_attn${_f} q4_pf_sparse_attn_Q${QH}KV${KVH})
   if(B70_MTP)
     list(APPEND _pf pf_attn_prep_q16${_f}_KVO)
   endif()
   if(TPQ GREATER 0 AND B70_TP)
-    list(APPEND _pf pf_attn_prep_q16_Q${TPQ}KV${TPKV} pf_flash_attn_Q${TPQ}KV${TPKV} q4_pf_sparse_attn_Q${TPQ}KV${TPKV})
+    list(APPEND _pf pf_attn_prep_q16_Q${TPQ}KV${TPKV}${_mr} pf_flash_attn_Q${TPQ}KV${TPKV} q4_pf_sparse_attn_Q${TPQ}KV${TPKV})
   endif()
   foreach(n IN LISTS _pf)
     add_paged_twin(${n} ${_p})
@@ -5622,7 +6360,7 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
       list(APPEND _t _Q${TPQ}KV${TPKV})
     endif()
     foreach(t IN LISTS _t)
-      foreach(n pf_attn_prep_kv8${t} pf_attn_prep_kv8${t}_I8S pf_flash_attn_kv8${t})
+      foreach(n pf_attn_prep_kv8${t}${_mr} pf_attn_prep_kv8${t}${_mr}_I8S pf_flash_attn_kv8${t})
         add_paged_twin(${n} ${_p})
       endforeach()
     endforeach()
@@ -5640,10 +6378,11 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 RUNS)
 endfunction()
 if(B70_Q4EXP)
   if("q4d" IN_LIST B70_Q4_SHAPES)
-    add_q4_shape_set_pool(q4d 24 4 _H16D256 0 0 0 0 4352)
+    add_q4_shape_set_pool(q4d 24 4 _H16D256 0 0 0 0 0 4352)
   endif()
   if("q4m" IN_LIST B70_Q4_SHAPES)
-    add_q4_shape_set_pool(q4m 16 2 "" 8 1 1 1 640)
+    add_q4_shape_set_pool(q4m 16 2 "" 8 1 1 0 1 640)
+    add_q4_shape_set_pool(q4m 16 2 "" 8 1 1 1 1 640)   # the M-RoPE twins' (a start with a vision tower binds them)
   endif()
 endif()
 # ==== The qwen4_exp shape sets on the KV page pool ==== (end) ====
@@ -5697,6 +6436,13 @@ foreach(window "W1024_R4096;1024;4096;1" "F;0;0;0")
               SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
               DEFINES KT=64 RPW=8 HPW=1 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=${w} RING=${ring} INK_PREFILL=1
               OPTIONS -cl-intel-256-GRF-per-thread)
+  # the gated output as fp32 rows for o_proj's quantiser (OUT_F32, `_F32`: the int8 prompt pass's operands from fp32);
+  # the `_F32` forms below likewise, bound by no table
+  add_ocloc_kernel(kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_${tag}_F32
+                   SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                   DEFINES KT=64 RPW=8 HPW=1 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=${w} RING=${ring} INK_PREFILL=1
+                           OUT_F32=1
+                   OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 b70_variant(inkling2_prefill ROLE prefill_prep NAME ink_prep_Q24KV8_D128_REL16_PREFILL
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_prep.cl
@@ -5716,6 +6462,11 @@ b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
             DEFINES KT=64 RPW=8 HPW=1 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
             OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_F32
+                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=8 HPW=1 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         OUT_F32=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 # the PAIR form of the prompt flash, the one the prompt pass binds (two sub-groups on
 # 16 rows of a head, each K / V tile feeding both row blocks; a kv head's three q heads a work-group), bitwise the 8-row
 # form above (inkling2_pf_attn_test, inkling2_kv8_test). Card 0, profiled: 64k full 10.11 -> 9.54 s bf16, 13.46 ->
@@ -5733,11 +6484,21 @@ foreach(window "W1024_R4096;1024;4096;0;0" "F;0;0;1;1")
               DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=${exp2} EAGER=0 WINDOW=${w} RING=${ring}
                            INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1 PV_ONE=1 HEAVY_FIRST=${heavy}
                    OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_${tag}_PAIR_F32
+                   SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                   DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=${exp2} EAGER=0 WINDOW=${w} RING=${ring}
+                           INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1 PV_ONE=1 HEAVY_FIRST=${heavy} OUT_F32=1
+                   OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
             DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
                          PAIR=1 KV8_SHARE=1 PV_ONE=1 HEAVY_FIRST=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_PAIR_F32
+                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         PAIR=1 KV8_SHARE=1 PV_ONE=1 HEAVY_FIRST=1 OUT_F32=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # the int8 prompt pass, `--prefill-backend l0-int8`: the same form with int8 scores (KV8_I8S).
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_I8S_PAIR
@@ -5745,18 +6506,11 @@ b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8
             DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
                          PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1 HEAVY_FIRST=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-# the split-K form of the three full-visit PAIR builds above, for a short chunk deep in the cache
-# (runtime::inkling2::attention_spans), with its merge kernel.
-foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1" "F_KV8_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1" "F_KV8_I8S_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;KV8_I8S=1;PV_ONE=1")
-  string(REPLACE "|" ";" v "${v}")
-  list(GET v 0 tag)
-  list(REMOVE_AT v 0)
-  b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_${tag}_SPLIT
-              SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
-                           SPLIT=1
-                   OPTIONS -cl-intel-256-GRF-per-thread)
-endforeach()
+add_ocloc_kernel(kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_I8S_PAIR_F32
+                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1 HEAVY_FIRST=1 OUT_F32=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 # the bf16 and int8-cache split forms as the verify lists' full-visit attention at depth, P as one bf16 operand as
 # in the prompt forms.
 foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1" "F_KV8_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1")
@@ -5795,13 +6549,10 @@ foreach(v "W1024_R4096|WINDOW=1024;RING=4096;PAIR_K2D=1;PAIR_V2D=1" "F|WINDOW=0;
                 OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
 endforeach()
-# Several requests: the full visits' bound prompt forms (and their split forms) reading a request's pages.
+# Several requests: the full visits' bound prompt forms reading a request's pages.
 foreach(v "F_PAIR|EXP2=1;PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1;HEAVY_FIRST=1"
           "F_KV8_PAIR|EXP2=1;KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1;HEAVY_FIRST=1"
-          "F_KV8_I8S_PAIR|EXP2=1;KV8=1;PAIR=1;KV8_SHARE=1;KV8_I8S=1;PV_ONE=1;HEAVY_FIRST=1"
-          "F_PAIR_SPLIT|EXP2=0;PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1;SPLIT=1"
-          "F_KV8_PAIR_SPLIT|EXP2=0;KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1;SPLIT=1"
-          "F_KV8_I8S_PAIR_SPLIT|EXP2=0;KV8=1;PAIR=1;KV8_SHARE=1;KV8_I8S=1;PV_ONE=1;SPLIT=1")
+          "F_KV8_I8S_PAIR|EXP2=1;KV8=1;PAIR=1;KV8_SHARE=1;KV8_I8S=1;PV_ONE=1;HEAVY_FIRST=1")
   string(REPLACE "|" ";" v "${v}")
   list(GET v 0 tag)
   list(REMOVE_AT v 0)
@@ -5810,12 +6561,20 @@ foreach(v "F_PAIR|EXP2=1;PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1;HEAVY_FIRST=1"
               DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
                       KV_PAGED=2048
               OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_${tag}_PAGED_F32
+                   SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                   DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
+                           KV_PAGED=2048 OUT_F32=1
+                   OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 # the int8 prompt pass's linears - the activation quantiser and the load-time weight rotation at the two Ks
 # (hidden 2304, q_n 3072); the GEMM is pf_int8.cl's pf_gemm_i8.
 foreach(kk 2304 3072)
   b70_variant(inkling2_prefill NAME ink_int8_K${kk}
               SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_int8.cl DEFINES K=${kk})
+  # the quantisers reading fp32 rows (QUANT_F32: the int8 prompt pass's operands from fp32); bound by no table
+  add_ocloc_kernel(ink_int8_K${kk}_F32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_int8.cl
+                   DEFINES K=${kk} QUANT_F32=1)
 endforeach()
 # Two cards' int8 prompt pass: the NVFP4 gate||up on its rotated s4 copy (ink_int8.cl's ink_s4_weight at load) and
 # the rows rotated and quantised a row (ink_quant_rot; pf_moe_w4a8.cl INK_S4, its gather in the same binary) - `pp`'s
@@ -5835,11 +6594,13 @@ endforeach()
 # inkling2_pf_moe_test --bench-i8, card 0, random top-8 routes, against ink_quant_rot + pf_moe_gather_i8g + pf_moe_w4a8
 # INK_S4 + ink_prefill_swiglu: 512 / 1,024 / 2,048 / 4,096 / 8,192 rows 0.878x 0.806x 0.847x 0.977x 1.030x (12 sub-groups
 # and the exact exp and divide 0.970x 0.937x 0.972x 1.119x 1.185x; 18 1.08x-1.49x; two 64-row sub-groups along m
-# 1.11x-1.53x). `tp`'s chunks are at most 4,096 rows.
+# 1.11x-1.53x). `tp`'s chunks are at most 4,096 rows. Each 32 columns two sub-groups of 32 rows (WGR 2, 128 GRF: 18
+# threads a work-group, three an Xe-core's 64): the fused pair 0.537 / 0.901 / 1.748 / 3.394 ms -> 0.523 / 0.814 /
+# 1.555 / 3.028 at 1,024 / 2,048 / 4,096 / 8,192 rows (0.428 -> 0.431 at 512), h bytes equal.
 b70_variant(inkling2_prefill ROLE tp_prefill_expert_i8 NAME pf_moe_i8gu_K2304_N1152_INK_S4
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_moe_i8.cl
-            DEFINES PF_MOE_I8_GU=1 K=2304 N=1152 EXPERTS=128 INK_S4=1 WGN=9
-            OPTIONS -cl-intel-256-GRF-per-thread)
+            DEFINES PF_MOE_I8_GU=1 K=2304 N=1152 EXPERTS=128 INK_S4=1 WGN=9 WGR=2
+            OPTIONS -cl-intel-128-GRF-per-thread)
 b70_variant(inkling2_prefill NAME pf_ink_slab
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_dequant_slab.cl DEFINES INK_PREFILL=1)
 b70_variant(inkling2_prefill NAME pf_gemm_T0_CS
@@ -5948,10 +6709,10 @@ foreach(M RANGE 1 8)
   endif()
   # the greedy head - the 2-bit candidate pass and the rescore at 512 columns with the full head's kernel.
   # The candidate pass on magic dequant (MG; probe_df2_linears, us: 1 row 297 -> 248, 7 rows 308 -> 269).
-  add_gemm_sm_variant(${M} 2304 200064 1 3 MG)
-  b70_variant(inkling2 NAME gemm_sm_M${M}_K2304_N200064_S1_L3_mg)
+  add_gemm_sm_variant(${M} 2304 200064 1 3 MG XA)
+  b70_variant(inkling2 NAME gemm_sm_M${M}_K2304_N200064_S1_L3_mg_xa)
   if(NOT M EQUAL 1)   # the table's row is kSmVerify8: built at M 2..8, not at the one-row pass
-    list(APPEND INKLING_SMALL_M kernel_gemm_sm_M${M}_K2304_N200064_S1_L3_mg)
+    list(APPEND INKLING_SMALL_M kernel_gemm_sm_M${M}_K2304_N200064_S1_L3_mg_xa)
   endif()
   add_gemm_sm_variant(${M} 2304 512 1 2)   # (one row too: kSmVerify8Pool)
   b70_variant(inkling2 NAME gemm_sm_i8w_M${M}_K2304_N512)
@@ -6098,6 +6859,39 @@ foreach(M RANGE 9 16)
                         INK_MOE_FINISH_RSPLIT=1 ${INK_BROW_DEFINES})
   endforeach()
 endforeach()
+# A row step's forms that keep a row's one-request bits (2..16 rows of several requests):
+#   kol_attn_..._ROWS            the decode attention over the row table (kol_attn.cl BATCH_ROWS: a work-group a run of
+#                                one request's rows, its blocks, waves and sums the one-request build's, the 32 partials
+#                                merged by kol_attn_reduce) - the window visits on the requests' rings (ATTN_SPLIT 1),
+#                                the full ones through the page table, bf16 and int8 cache (ATTN_SPLIT 2: one barrier a
+#                                wave, a pair's weights by its owner sub-group and read as one block, 256 registers).
+#                                probe_ink_attn_depth card 1, 4 x 4 rows at 16k: full 4.52 -> 3.87 ms, window 2.50 on
+#                                ATTN_SPLIT 1 against 2.68 on 2
+#   gemm_sm_i8w_..._INKPOST_ROWS o_proj with the output convolution and partial sum in its epilogue at every row (a
+#                                row's earlier rows of its run from the same work-group's sums, then its request's
+#                                history): the one-row build's values
+foreach(M RANGE 2 16)
+  foreach(v "W1024_R4096|1|0|WINDOW=1024;RING=4096;ATTN_SPLIT=1" "F|0|0|WINDOW=0;RING=0;KV_PAGED=2048;ATTN_SPLIT=2"
+            "F_KV8|0|1|WINDOW=0;RING=0;KV_PAGED=2048;KV8=1;ATTN_SPLIT=2")
+    string(REPLACE "|" ";" v "${v}")
+    list(GET v 0 tag)
+    list(GET v 1 local)
+    list(GET v 2 kv_bit)
+    list(SUBLIST v 3 -1 visit)
+    set(grf)
+    if(NOT local)
+      set(grf OPTIONS -cl-intel-256-GRF-per-thread)
+    endif()
+    b70_variant(inkling2 ROLE attn_rows ${M} ${local} ${kv_bit} NAME kol_attn_M${M}_T32_Q24KV8_REL16E1024_SINK_GATE_${tag}_ROWS
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
+                DEFINES ${CTRL_DEFINES} M=${M} TGT=32 Q_HEADS=24 KV_HEADS=8 ${visit}
+                        REL_BIAS=1024 REL_DIM=16 SINK_TOK=1 SINK_PITCH=64 GATE=1 ${INK_BROW_DEFINES}
+                ${grf})
+  endforeach()
+  b70_variant(inkling2 ROLE attn_post_rows ${M} NAME gemm_sm_i8w_M${M}_K3072_N2304_wg_INKPOST_ROWS
+              SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/gemm_sm.cl
+              DEFINES M=${M} K=3072 N=2304 S=1 LAYOUT=2 SPLITK=1 INK_ATTN_POST=1 ${INK_BROW_DEFINES})
+endforeach()
 
 b70_variant(inkling2 ROLE route NAME kol_route_E128_T8_N128_L128_RENORM
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_moe.cl
@@ -6145,6 +6939,17 @@ b70_variant(inkling2 ROLE controller_glue NAME ink_glue_H2304_CTRL
 b70_variant(inkling2_prefill ROLE prefill_glue NAME ink_glue_H2304_PREFILL_BF16
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_glue.cl
             DEFINES H=2304 ${CTRL_DEFINES} INK_CONTROLLER_FUSION=1 INK_PREFILL=1)
+# the prompt glue whose norms also rotate and quantise their rows from the fp32 value (INK_QUANT, `_Q`: one scale a
+# row; INK_G64, `_Q64`: one a 64-k group, the NVFP4 experts' rows) - the int8 prompt pass's operands from fp32. Bound
+# by no table; `_DUMP` test-only.
+foreach(_q "_Q;INK_QUANT=1" "_Q64;INK_QUANT=1;INK_G64=1")
+  list(GET _q 0 _qt)
+  list(REMOVE_AT _q 0)
+  add_ocloc_kernel(ink_glue_H2304_PREFILL_BF16${_qt} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_glue.cl
+                   DEFINES H=2304 ${CTRL_DEFINES} INK_CONTROLLER_FUSION=1 INK_PREFILL=1 ${_q})
+  add_ocloc_kernel(ink_glue_H2304_PREFILL_BF16${_qt}_DUMP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_glue.cl
+                   DEFINES H=2304 ${CTRL_DEFINES} INK_CONTROLLER_FUSION=1 INK_PREFILL=1 ${_q} RQ_DUMP=1)
+endforeach()
 b70_variant(inkling2_prefill ROLE draft_context_prefill NAME df_prep_H2304_INK_CONTEXT_PREFILL
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/dflash/df_prep.cl
             DEFINES ${CTRL_DEFINES} ${INKLING_DCTL} M=8 H=2304 WG=256 EPS=1e-06f INTER=9216 NH=24
@@ -6200,9 +7005,12 @@ b70_variant(inkling2 NAME df_inkling_markov_H2304_R256_SEQS
 # union finish stops at the card's part of the sum (INK_MOE_TP_SUM).
 foreach(M RANGE 1 8)
   if(M EQUAL 1)
-    b70_variant(inkling2 ROLE tp_qkv 1 NAME gemv_i8w_M1_K2304_N1536_QKV512_FULL SOURCE ${GEMV_I8W_CL}
-                DEFINES M=1 K=2304 N=1536 QKV_NKV=512 INK_ATTN_PROJECTIONS=1 INK_REL_N=192
-                OPTIONS -cl-intel-256-GRF-per-thread)   # 256 registers: probe_ink_forms 24.96 -> 22.80 us, bitwise
+    # the verify rows' gemm_sm_i8w at one row too: a row's chain is the same whatever M, so a row step of several
+    # requests (and a lone request's verify rows) keeps each row's one-row bits
+    b70_variant(inkling2 ROLE tp_qkv 1 NAME gemm_sm_i8w_M1_K2304_N1536_QKV512_FULL
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/gemm_sm.cl
+                DEFINES M=1 K=2304 N=1536 S=1 LAYOUT=2 QKV_NKV=512 INK_ATTN_PROJECTIONS=1 INK_REL_N=192 I8_AHEAD=1
+                OPTIONS -cl-intel-256-GRF-per-thread)
     b70_variant(inkling2 ROLE tp_o_proj 1 NAME gemm_sm_i8w_M1_K1536_N2304_wg
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/gemm_sm.cl
                 DEFINES M=1 K=1536 N=2304 S=1 LAYOUT=2 SPLITK=1
@@ -6324,6 +7132,39 @@ foreach(M RANGE 9 16)
                         TP_MAIL=1)
   endforeach()
 endforeach()
+# tp's row steps' forms that keep a row's one-request bits (2..16 rows of several requests): the card's heads' decode
+# attention over the row table (kol_attn.cl BATCH_ROWS, as one card's above), and the all-reduce's crossing on the fp32
+# wire at every row count (the one-row crossing's two fp32 parts and sum a row; 9..16 rows on the 16-row landing).
+foreach(M RANGE 2 16)
+  foreach(v "W1024_R4096|1|0|WINDOW=1024;RING=4096;ATTN_SPLIT=1" "F|0|0|WINDOW=0;RING=0;KV_PAGED=2048;ATTN_SPLIT=2"
+            "F_KV8|0|1|WINDOW=0;RING=0;KV_PAGED=2048;KV8=1;ATTN_SPLIT=2")
+    string(REPLACE "|" ";" v "${v}")
+    list(GET v 0 tag)
+    list(GET v 1 local)
+    list(GET v 2 kv_bit)
+    list(SUBLIST v 3 -1 visit)
+    set(grf)
+    if(NOT local)
+      set(grf OPTIONS -cl-intel-256-GRF-per-thread)
+    endif()
+    b70_variant(inkling2 ROLE tp_attn_rows ${M} ${local} ${kv_bit} NAME kol_attn_M${M}_T32_Q12KV4_REL16E1024_SINK_GATE_${tag}_ROWS
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
+                DEFINES ${CTRL_DEFINES} M=${M} TGT=32 Q_HEADS=12 KV_HEADS=4 ${visit}
+                        REL_BIAS=1024 REL_DIM=16 SINK_TOK=1 SINK_PITCH=64 GATE=1 ${INK_BROW_DEFINES}
+                ${grf})
+  endforeach()
+  set(wide "")
+  set(wide_def "")
+  if(M GREATER 8)
+    set(wide _W16)
+    set(wide_def TP_MROWS=16)
+  endif()
+  foreach(R 0 1)
+    b70_variant(inkling2 ROLE tp_cross_f32 ${M} ${R} 9 NAME tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum${wide}
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl
+                DEFINES TP_CROSS=1 M=${M} K=2304 FOLD_G=9 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_MAIL=1 ${wide_def})
+  endforeach()
+endforeach()
 b70_variant(inkling2 ROLE tp_prep NAME ink_prep_Q12KV4_D128_REL16_FUSED
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_prep.cl
             DEFINES ${CTRL_DEFINES} INK_FUSED_PREP=1 INK_TP=1)
@@ -6353,6 +7194,16 @@ b70_variant(inkling2 NAME ink_glue_H2304_TP_ROWS SOURCE ${CMAKE_CURRENT_SOURCE_D
 b70_variant(inkling2_prefill ROLE tp_prefill_glue NAME ink_glue_H2304_PREFILL_BF16_TP
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_glue.cl
             DEFINES H=2304 ${CTRL_DEFINES} INK_CONTROLLER_FUSION=1 INK_PREFILL=1 INK_TP=1)
+# the card's glue quantising its norms' rows from the fp32 value (INK_QUANT / INK_G64, as one card's); bound by no
+# table, `_DUMP` test-only
+foreach(_q "_Q;INK_QUANT=1" "_Q64;INK_QUANT=1;INK_G64=1")
+  list(GET _q 0 _qt)
+  list(REMOVE_AT _q 0)
+  add_ocloc_kernel(ink_glue_H2304_PREFILL_BF16_TP${_qt} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_glue.cl
+                   DEFINES H=2304 ${CTRL_DEFINES} INK_CONTROLLER_FUSION=1 INK_PREFILL=1 INK_TP=1 ${_q})
+  add_ocloc_kernel(ink_glue_H2304_PREFILL_BF16_TP${_qt}_DUMP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_glue.cl
+                   DEFINES H=2304 ${CTRL_DEFINES} INK_CONTROLLER_FUSION=1 INK_PREFILL=1 INK_TP=1 ${_q} RQ_DUMP=1)
+endforeach()
 b70_variant(inkling2_prefill ROLE tp_prefill_prep NAME ink_prep_Q12KV4_D128_REL16_PREFILL
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_prep.cl DEFINES INK_FUSED_PREP=1 INK_PREFILL=1 INK_TP=1)
 b70_variant(inkling2_prefill NAME ink_prep_Q12KV4_D128_REL16_PREFILL_KV8
@@ -6379,17 +7230,33 @@ foreach(window "W1024_R4096;1024;4096;0;0" "F;0;0;1;1")   # tp_prefill_attn(loca
               DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=${exp2} EAGER=0 WINDOW=${w} RING=${ring}
                       INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1 PV_ONE=1 HEAVY_FIRST=${heavy}
               OPTIONS -cl-intel-256-GRF-per-thread)
+  # the card's gated output as fp32 rows for o_proj's quantiser (OUT_F32, `_F32`; bound by no table), below likewise
+  add_ocloc_kernel(kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_${tag}_PAIR_F32
+                   SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                   DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=${exp2} EAGER=0 WINDOW=${w} RING=${ring}
+                           INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1 PV_ONE=1 HEAVY_FIRST=${heavy} OUT_F32=1
+                   OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_F_KV8_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
             DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
                     PAIR=1 KV8_SHARE=1 PV_ONE=1 HEAVY_FIRST=1
             OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_F_KV8_PAIR_F32
+                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         PAIR=1 KV8_SHARE=1 PV_ONE=1 HEAVY_FIRST=1 OUT_F32=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_F_KV8_I8S_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
             DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
                     PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1 HEAVY_FIRST=1
             OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_F_KV8_I8S_PAIR_F32
+                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1 HEAVY_FIRST=1 OUT_F32=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 # several requests under tp: the full visits' prompt flash forms over a request's pages
 foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1;HEAVY_FIRST=1"
           "F_KV8_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1;HEAVY_FIRST=1"
@@ -6402,6 +7269,11 @@ foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1;HEAVY_FIRST=1"
               DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
                       KV_PAGED=2048
               OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_${tag}_PAGED_F32
+                   SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                   DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
+                           KV_PAGED=2048 OUT_F32=1
+                   OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 foreach(fmt NVFP4 MXFP8)
   if(fmt STREQUAL "NVFP4")
@@ -6425,6 +7297,8 @@ b70_variant(inkling2_prefill ROLE tp_prefill_moe NAME kol_pf_moe_E128_T8_D2304_I
             DEFINES PF_E=128 PF_K=8 PF_WG=128 PF_EPL=1 PF_D=2304 PF_INTER=576 TM=32 KC=2048 INK_PREFILL=1
                     SWIGLU_WG=48 INK_MOE_TP_SUM=1)
 b70_variant(inkling2_prefill NAME ink_int8_K1536 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_int8.cl DEFINES K=1536)
+add_ocloc_kernel(ink_int8_K1536_F32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_int8.cl
+                 DEFINES K=1536 QUANT_F32=1)
 # The drafter's layers under tp: a card's 12 q / 4 kv heads and 4,608 of the MLP's columns (q 1,536, k / v 512, o_proj
 # K 1,536, gate / up 4,608, down K 4,608; kernels::inkling2::bf16_tiling), the context k / v at 512 at every committed
 # width, the prep and the attention at 12 q / 4 kv heads; the prompt pass's context store at 4 kv heads.
@@ -6548,8 +7422,8 @@ if(DFLASH_BUILT)
     add_gemm_sm_wide_variant(32 ${_k} ${_n} ${_s} 1 rc32 MG)
     list(APPEND INKLING_SMALL_M kernel_gemm_sm_wide_M32_K${_k}_N${_n}_S${_s}_L1_mg_rc32_pf1_g256)
   endforeach()
-  add_gemm_sm_variant(31 2304 200064 1 3 MG G256)
-  list(APPEND INKLING_SMALL_M kernel_gemm_sm_M31_K2304_N200064_S1_L3_mg_g256)
+  add_gemm_sm_variant(31 2304 200064 1 3 MG XA G256)
+  list(APPEND INKLING_SMALL_M kernel_gemm_sm_M31_K2304_N200064_S1_L3_mg_g256_xa_rs)
 endif()
 # L3: the 2-bit head's 64 candidates a row (df_candidate_R7_N200064_U200058_K64) rescored on the int8 head's tiles
 i8_order_defs(200064 _ink_rr_km)
@@ -6558,10 +7432,10 @@ b70_variant(dflash ROLE rerank 2304 200058 64 0 NAME df_rerank_R7_K2304_U200058_
 # tp: one card's form on a card's 100032 of the head's rows (card 1's 100026 live) - the 2-bit pass over the half,
 # its 64 candidates a row, their exact rescore on the half's int8 tiles (ids the half's) - the lists merged on both
 if(DFLASH_BUILT)
-  add_gemm_sm_variant(7 2304 100032 1 3 MG)
-  list(APPEND INKLING_SMALL_M kernel_gemm_sm_M7_K2304_N100032_S1_L3_mg)
-  add_gemm_sm_variant(31 2304 100032 1 3 MG G256)   # the batched draft's 31 rows (256 GRF from 31, the whole head's)
-  list(APPEND INKLING_SMALL_M kernel_gemm_sm_M31_K2304_N100032_S1_L3_mg_g256)
+  add_gemm_sm_variant(7 2304 100032 1 3 MG XA)
+  list(APPEND INKLING_SMALL_M kernel_gemm_sm_M7_K2304_N100032_S1_L3_mg_xa)
+  add_gemm_sm_variant(31 2304 100032 1 3 MG XA G256)   # the batched draft's 31 rows (256 GRF from 31, the whole head's)
+  list(APPEND INKLING_SMALL_M kernel_gemm_sm_M31_K2304_N100032_S1_L3_mg_g256_xa_rs)
 endif()
 foreach(U 100032 100026)
   b70_variant(dflash ROLE candidate 100032 ${U} 64 NAME df_candidate_R7_N100032_U${U}_K64 BUILD_IF DFLASH_BUILT SOURCE ${DF_DIR}/df_candidate.cl DEFINES R=7 N=100032 USED=${U})
@@ -6650,6 +7524,70 @@ b70_variant(dflash ROLE attn_seqs_part 8 16 2 NAME df_attn_M8_Q16KV2_D128_R2048_
 b70_variant(dflash ROLE attn_seqs_reduce 8 16 2 NAME df_attn_M8_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS
                  BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_rows.cl
                  DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df} WGA=128 CAUSAL=1 HPW=1 RPW=4 SEQS=4)
+# the same at 16 rows (kernels::dflash::kSeqsRowsHalf) for the packed int4 drafter: up to four blocks in two 8-row DPAS
+# row blocks, a block's DPAS rows the 8-row block that holds its row0, the selector walk over the 16-row table
+set(_q4m_df16 M=16 NH=16 NKV=2 HD=128 RING=2048 WIN=2048 PB=64)
+b70_variant(dflash ROLE prep_seqs 16 0 16 2048 NAME df_prep_M16_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=16 H=2048 WG=256 EPS=1e-06f VOCAB=248320 GROUP=16 CTAPS=2
+                         INTER=6144 NH=16 NKV=2 HD=128 RING=2048 SEQS=4)
+b70_variant(dflash ROLE attn_seqs_part 16 16 2 NAME df_attn_M16_Q16KV2_D128_R2048_W2048_P64_dpas_g256_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df16} KS=1 SEQS=4 OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(dflash ROLE attn_seqs_reduce 16 16 2 NAME df_attn_M16_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df16} WGA=128 CAUSAL=1 HPW=1 RPW=4 SEQS=4)
+b70_variant(dflash ROLE select_seqs 16 0 NAME df_select_M16_K16_Q16_RK256_V248320_SEQS BUILD_IF DFLASH_Q4M_BUILT
+                 SOURCE ${DF_DIR}/df_select.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} MAXR=8 ROWS=16 TOPK=16 QS=16 V2=1 RANK=256 VROWS=248320 SEQS=4)
+# the same at four blocks of up to 8 rows (M 32, kernels::dflash::kSeqsRows) for the packed int4 drafter: a block's DPAS
+# rows the 8-row block that holds its row0, the selector walk over the 32-row table (MAXR the readback's 8)
+set(_q4m_df32 M=32 NH=16 NKV=2 HD=128 RING=2048 WIN=2048 PB=64)
+b70_variant(dflash ROLE prep_seqs 32 0 16 2048 NAME df_prep_M32_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=32 H=2048 WG=256 EPS=1e-06f VOCAB=248320 GROUP=16 CTAPS=2
+                         INTER=6144 NH=16 NKV=2 HD=128 RING=2048 SEQS=4)
+b70_variant(dflash ROLE attn_seqs_part 32 16 2 NAME df_attn_M32_Q16KV2_D128_R2048_W2048_P64_dpas_g256_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df32} KS=1 SEQS=4 OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(dflash ROLE attn_seqs_reduce 32 16 2 NAME df_attn_M32_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df32} WGA=128 CAUSAL=1 HPW=1 RPW=4 SEQS=4)
+b70_variant(dflash ROLE select_seqs 32 0 NAME df_select_M32_K16_Q16_RK256_V248320_SEQS BUILD_IF DFLASH_Q4M_BUILT
+                 SOURCE ${DF_DIR}/df_select.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} MAXR=8 ROWS=32 TOPK=16 QS=16 V2=1 RANK=256 VROWS=248320 SEQS=4)
+# and eight blocks in those 32 rows (a tp card's up to eight requests in one pass, kernels::dflash::kSeqsWide): the DPAS
+# part over eight rings and the selector walk over eight Controls (SEQS 8; the prep and the reduce read only the table)
+b70_variant(dflash ROLE attn_seqs_part 32 16 2 8 NAME df_attn_M32_Q16KV2_D128_R2048_W2048_P64_dpas_g256_SEQS8
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df32} KS=1 SEQS=8 OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(dflash ROLE select_seqs 32 0 8 NAME df_select_M32_K16_Q16_RK256_V248320_SEQS8 BUILD_IF DFLASH_Q4M_BUILT
+                 SOURCE ${DF_DIR}/df_select.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} MAXR=8 ROWS=32 TOPK=16 QS=16 V2=1 RANK=256 VROWS=248320 SEQS=8)
+# the rows projection over eight requests' rings (df_ctx_store at SEQS 8; a committed row's bits are the four-ring
+# build's): at the 8-row list and the 32-row one, whose table then holds eight blocks
+foreach(_m 8 32)
+  b70_variant(dflash ROLE prep_seqs8 ${_m} 0 16 2048 NAME df_prep_M${_m}_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS8
+                   BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_prep.cl
+                   DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=${_m} H=2048 WG=256 EPS=1e-06f VOCAB=248320 GROUP=16 CTAPS=2
+                           INTER=6144 NH=16 NKV=2 HD=128 RING=2048 SEQS=8)
+endforeach()
+# the same at eight blocks (M 64, kernels::dflash::kSeqsRowsWide): a tp card's eight requests in one pass of the int4
+# drafter, the DPAS part over eight rings and the selector walk over eight Controls (SEQS 8)
+set(_q4m_df64 M=64 NH=16 NKV=2 HD=128 RING=2048 WIN=2048 PB=64)
+b70_variant(dflash ROLE prep_seqs 64 0 16 2048 NAME df_prep_M64_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_prep.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} M=64 H=2048 WG=256 EPS=1e-06f VOCAB=248320 GROUP=16 CTAPS=2
+                         INTER=6144 NH=16 NKV=2 HD=128 RING=2048 SEQS=4)
+b70_variant(dflash ROLE attn_seqs_part 64 16 2 NAME df_attn_M64_Q16KV2_D128_R2048_W2048_P64_dpas_g256_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_dpas.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df64} KS=1 SEQS=8 OPTIONS -cl-intel-256-GRF-per-thread)
+b70_variant(dflash ROLE attn_seqs_reduce 64 16 2 NAME df_attn_M64_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS
+                 BUILD_IF DFLASH_Q4M_BUILT SOURCE ${DF_DIR}/df_attn_rows.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} ${_q4m_df64} WGA=128 CAUSAL=1 HPW=1 RPW=4 SEQS=8)
+b70_variant(dflash ROLE select_seqs 64 0 NAME df_select_M64_K16_Q16_RK256_V248320_SEQS BUILD_IF DFLASH_Q4M_BUILT
+                 SOURCE ${DF_DIR}/df_select.cl
+                 DEFINES ${CTRL_DEFINES} ${DCTL_DEFINES} MAXR=8 ROWS=64 TOPK=16 QS=16 V2=1 RANK=256 VROWS=248320 SEQS=8)
 i8_order_defs(248320 _q4m_rr_km)
 b70_variant(dflash ROLE rerank 2048 248077 64 0 NAME df_rerank_R7_K2048_U248077_C64_Q4 BUILD_IF DFLASH_Q4M_BUILT
                  SOURCE ${DF_DIR}/df_rerank.cl DEFINES K=2048 USED=248077 C=64 N=248320 ${_q4m_rr_km})
@@ -6677,7 +7615,30 @@ if(DFLASH_Q4M_BUILT)
     list(POP_FRONT _kn _k _n)
     add_gemm_sm_variant(8 ${_k} ${_n} 1 1 WG MG ${_kn})
     list(APPEND _q4m_small_m kernel_${GEMM_SM_NAME})
+    if(NOT _k EQUAL 10240)   # the draft list's rows also at the 16-row batched pass (kSmDraft8W64; fc is the projection's)
+      add_gemm_sm_variant(16 ${_k} ${_n} 1 1 WG MG ${_kn})
+      list(APPEND _q4m_small_m kernel_${GEMM_SM_NAME})
+    endif()
   endforeach()
+  # the batched pass of four requests' blocks (kSmDraft8W): the draft list's int4 rows at 32 by gemm_sm_wide's row
+  # chunk, the 2-bit candidate head at its 31 rows at 256 GRF (kSmVerify8D31, g256_from 31)
+  foreach(kn "2048;2560" "2048;2048" "2048;12288" "6144;2048" "2048;256" "2048;512")
+    list(GET kn 0 _k)
+    list(GET kn 1 _n)
+    add_gemm_sm_wide_variant(32 ${_k} ${_n} 1 1 rc32 WG MG)
+    list(APPEND _q4m_small_m kernel_gemm_sm_wide_M32_K${_k}_N${_n}_S1_L1_wg_mg_rc32_pf1_g256)
+    add_gemm_sm_wide_variant(64 ${_k} ${_n} 1 1 rc32 WG MG)   # eight blocks (kSmDraft8W64)
+    list(APPEND _q4m_small_m kernel_gemm_sm_wide_M64_K${_k}_N${_n}_S1_L1_wg_mg_rc32_pf1_g256)
+  endforeach()
+  # the rows projection's fc at 32 rows (kSmDraft8W: several requests' committed rows in one list)
+  add_gemm_sm_wide_variant(32 10240 2048 1 1 rc32 WG MG)
+  list(APPEND _q4m_small_m kernel_gemm_sm_wide_M32_K10240_N2048_S1_L1_wg_mg_rc32_pf1_g256)
+  add_gemm_sm_variant(15 2048 248320 1 3 MG XA)   # the 16-row pass's 15 (kSmVerify8D63)
+  list(APPEND _q4m_small_m kernel_${GEMM_SM_NAME})
+  add_gemm_sm_variant(31 2048 248320 1 3 MG XA G256)
+  list(APPEND _q4m_small_m kernel_${GEMM_SM_NAME})
+  add_gemm_sm_variant(63 2048 248320 1 3 MG XA G256)   # the 63 rows of eight blocks (kSmVerify8D63)
+  list(APPEND _q4m_small_m kernel_${GEMM_SM_NAME})
   set_property(GLOBAL APPEND PROPERTY B70_GEMM_SM_KERNELS ${_q4m_small_m})   # gemm_sm_names_test's list
 endif()
 # ==== Qwen4-35B-A3B's DFlash 2 drafter ==== (end) ====
@@ -6686,7 +7647,7 @@ endif()
 # (kSmallMTuning's rows: one slice, so the plain df_prep / df_select read them) and the target head's 2-bit candidate
 # pass at the 7 draft rows; df_candidate is Qwen3.8's (the same head rows), df_rerank at K 2560 is in its block above.
 if(DFLASH_Q4_BUILT)
-  set(_fn_small_m kernel_gemm_sm_M7_K2560_N248320_S1_L3_mg)
+  set(_fn_small_m kernel_gemm_sm_M7_K2560_N248320_S1_L3_mg_xa)
   # (each with its kSmallMTuning row's knobs)
   foreach(kn "2560 6144" "4096 2560 PF XA" "2560 15360 XA" "7680 2560" "2560 640 XA" "2560 256 XA" "12800 2560"
              "2560 2048")
@@ -6695,7 +7656,7 @@ if(DFLASH_Q4_BUILT)
     add_gemm_sm_variant(8 ${_k} ${_n} 1 1 WG MG ${_kn})
     list(APPEND _fn_small_m kernel_${GEMM_SM_NAME})
   endforeach()
-  add_gemm_sm_variant(7 2560 248320 1 3 MG)
+  add_gemm_sm_variant(7 2560 248320 1 3 MG XA)
   set_property(GLOBAL APPEND PROPERTY B70_GEMM_SM_KERNELS ${_fn_small_m})   # gemm_sm_names_test's list
 endif()
 b70_write_variant_table(dflash kernels::dflash kVariants B70_DFLASH_KERNELS)
@@ -6803,6 +7764,27 @@ foreach(HS 1 4)
               SOURCE ${LFM3_PF}/pf_norm_fused.cl
               DEFINES K=2048 S_PREV=1 FOLD_G=16 KOL_NORM=1 KOL_EPS=1e-5f SANDWICH=1 HAD_SG=${HS} PART_BF16=1)
 endforeach()
+# d1-Omni-2B's audio encoder (an LFM2: hidden 768, 8 / 4 heads x 96, a causal window of 32, a 3-tap short convolution;
+# a clip is at most LFM3_AUDIO_ROWS rows) and its downsampler, the shapes the shared sources did not have:
+# lfm3/lfm3_audio_conv.cl (new: the 3x3 stride-2 convolutions, 256 channels - conv_in with SiLU, the depthwise ones
+# without), lfm3_conv.cl at 768 channels and 3 taps, kol_prep.cl's attention prep and kol_pf_attn.cl's window walk in
+# their LFM2 forms (head 96, no gate, RoPE with torch's three bf16 roundings).
+set(LFM3_AUDIO_ROWS 7680)
+b70_variant(lfm3 ROLE audio_conv 0 NAME lfm3_audio_conv_in_C256 BUILD_IF B70_LFM3
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_audio_conv.cl DEFINES CH=256 IN_CH=1 SILU=1)
+b70_variant(lfm3 ROLE audio_conv 1 NAME lfm3_audio_conv_dw_C256 BUILD_IF B70_LFM3
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_audio_conv.cl DEFINES CH=256 IN_CH=256)
+b70_variant(lfm3 ROLE audio_short_conv NAME lfm3_short_conv_D768_T3 BUILD_IF B70_LFM3
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/lfm3/lfm3_conv.cl DEFINES HIDDEN=768 TAPS=3 CVT=1)
+b70_variant(lfm3 ROLE audio_attn_prep NAME lfm3_audio_attn_prep_M${LFM3_AUDIO_ROWS}_N1536_Q8KV4 BUILD_IF B70_LFM3
+            SOURCE ${KOL_CL}/kol_prep.cl
+            DEFINES ${CTRL_DEFINES} M=${LFM3_AUDIO_ROWS} QKV_N=1536 QKV_LD=1536 QKV_S=1 Q_HEADS=8 KV_HEADS=4 HD=96
+                    SLIDING=0 RING=0 LFM3=1 LFM2=1 KOL_EPS=1e-5f)
+b70_variant(lfm3 ROLE audio_flash NAME lfm3_audio_flash_attn_Q8KV4_W32_QL BUILD_IF B70_LFM3
+            SOURCE ${KOL_CL}/kol_pf_attn.cl
+            DEFINES KT=32 RPW=16 HPW=2 Q_HEADS=8 KV_HEADS=4 HD=96 EXP2=0 EAGER=0 RING=0 LFM3=1 LFM2=1 WINDOW=32 QLANE=1
+                    PV_ONE=0 CVT=1
+            OPTIONS -cl-intel-256-GRF-per-thread)
 b70_write_variant_table(lfm3 kernels::lfm3 kVariants B70_LFM3_KERNELS)
 # ==== LFM3 text model (d1-Omni-2B) one-pass prompt ==== (end) ====
 
@@ -6927,3 +7909,29 @@ foreach(name pf_gemm_T0 pf_gemm_T0_SILU pf_gemm_small_A2_B2_S4_SILU pf_gemm_smal
 endforeach()
 b70_write_variant_table(qwen3_prefill kernels::qwen3 kPrefillVariants B70_QWEN3_PREFILL_KERNELS)
 # ==== Qwen3-8B decode and prefill =================================== (end) ====
+
+# ==== Extra kernel forms ====
+# A folder kernels-extra/ at the tree's root (not part of this repository; a build without it skips this) adds forms
+# through its CMakeLists.txt: add_extra_form(<variant> SOURCE <file>) builds <variant>'s own command line (its defines
+# and options) from another source as extra_<variant>. kernels::path() loads extra_<variant>.bin where it is built in
+# place of <variant>.bin: the same entries and arguments, every output byte the same (its own tests hold that), faster.
+function(add_extra_form NAME)
+  cmake_parse_arguments(X "" "SOURCE" "" ${ARGN})
+  get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME})
+  if(NOT _a OR NOT X_SOURCE)
+    message(FATAL_ERROR "add_extra_form(${NAME}): needs a variant an add_ocloc_kernel line builds, and SOURCE")
+  endif()
+  cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_a})
+  add_ocloc_kernel(extra_${NAME} SOURCE ${X_SOURCE} DEFINES ${P_DEFINES} DEPENDS ${P_DEPENDS} OPTIONS ${P_OPTIONS}
+                   INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
+  add_dependencies(kernel_${NAME} kernel_extra_${NAME})   # whatever builds the variant builds its extra form
+  # <kernel dir>/extra_forms.txt: one line a variant with an extra form, "<variant> <its source, from the tree root>",
+  # so a check can tell when a change to a source is only ever run through its extra form (B70_EXTRA_KERNELS=0 runs it)
+  get_filename_component(_s "${P_SOURCE}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  file(RELATIVE_PATH _s "${CMAKE_SOURCE_DIR}" "${_s}")
+  file(APPEND "${B70_KERNEL_DIR}/extra_forms.txt" "${NAME} ${_s}\n")
+endfunction()
+file(REMOVE "${B70_KERNEL_DIR}/extra_forms.txt")
+if(EXISTS "${CMAKE_SOURCE_DIR}/kernels-extra/CMakeLists.txt")
+  add_subdirectory("${CMAKE_SOURCE_DIR}/kernels-extra" "${CMAKE_BINARY_DIR}/kernels-extra")
+endif()

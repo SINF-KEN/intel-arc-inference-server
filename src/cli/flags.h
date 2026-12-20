@@ -6,7 +6,12 @@
 //   bool          a switch (no value)
 //   std::string   the value as given (a value with a syntax of its own - auto|N, a mode - the caller reads after)
 //   uint32_t      a non-negative integer: --n expects a non-negative integer, got 'x' / --n is out of range: 1e10
-//   Arg<T>        a std::string or uint32_t, and whether the flag was given
+//   an enum       one of its spellings (common/enum_reflect.h); --help lists them as the value ("a|b|c") when the Help
+//                 annotation names none, and the default by its spelling. Anything else is refused: with the
+//                 enumerators' `about`, --f x: use a (what a does), b (...) or c (...); without, --f expects a, b or c,
+//                 got 'x'. An enum with a `refuse_value(E, flag, value)` found by name lookup gets its say first (a
+//                 removed spelling's own refusal)
+//   Arg<T>        a std::string, uint32_t or enum, and whether the flag was given
 // A member annotated Hidden is parsed but left out of --help (an old flag name kept for scripts; the caller maps it).
 // The parser's own refusals: --x needs a value; unknown option '--y' and unexpected extra argument 'z' (after `usage`);
 // no positional argument: a snapshot directory or HF repo id is required (after `usage`).
@@ -17,6 +22,8 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+
+#include "common/enum_reflect.h"
 
 namespace cli::flags {
 
@@ -38,6 +45,7 @@ struct Hidden {};
 
 template <class T>
 struct Arg {
+  using value_type = T;
   T value{};
   bool given = false;
 };
@@ -66,12 +74,25 @@ inline std::string flag_name(std::string_view member) {
   return f;
 }
 
+// An enum-typed flag's value: its enumerator, or the refusal (the top of this file).
+template <class E>
+E parse_enum(const std::string& flag, const std::string& v) {
+  if (const std::optional<E> e = common::enum_parse<E>(v)) return *e;
+  if constexpr (requires { refuse_value(E{}, flag, v); }) refuse_value(E{}, flag, v);
+  if constexpr (*common::enum_annotation(common::enumerators<E>()[0]).about)
+    throw std::runtime_error(flag + " " + v + ": use " + common::enum_choices<E>());
+  else
+    throw std::runtime_error(flag + " expects " + common::enum_spellings<E>(", ", " or ") + ", got '" + v + "'");
+}
+
 template <class M>
 void take(M& m, const std::string& flag, const std::string& v) {
   if constexpr (std::is_same_v<M, std::string>) {
     m = v;
   } else if constexpr (std::is_same_v<M, uint32_t>) {
     m = parse_u32(flag, v);
+  } else if constexpr (std::is_enum_v<M>) {
+    m = parse_enum<M>(flag, v);
   } else {
     take(m.value, flag, v);
     m.given = true;
@@ -84,7 +105,16 @@ std::string shown(const M& m) {
   if constexpr (std::is_same_v<M, std::string>) return m;
   else if constexpr (std::is_same_v<M, uint32_t>) return m ? std::to_string(m) : "";
   else if constexpr (std::is_same_v<M, bool>) return "";
+  else if constexpr (std::is_enum_v<M>) return common::enum_name(m);
   else return shown(m.value);
+}
+
+// --help's value name: the annotation's, else an enum's spellings.
+template <class M>
+std::string value_name(const char* named) {
+  if constexpr (std::is_enum_v<M>) return *named ? named : common::enum_spellings<M>("|", "|");
+  else if constexpr (requires(M a) { a.given; }) return value_name<typename M::value_type>(named);
+  else return named;
 }
 
 // The flag lines: "  --flag VALUE" padded to `column`, the text (continuation lines at `column`), "(default X)".
@@ -97,7 +127,9 @@ std::string help(size_t column) {
       constexpr std::optional<Help> h = annotation<Help>(m);
       static_assert(h.has_value(), "flags: every member has a Help annotation");
       if constexpr (constexpr std::optional<Section> s = annotation<Section>(m); s.has_value()) out += s->title;
-      std::string left = "  " + flag_name(std::meta::identifier_of(m)) + (*h->value ? " " + std::string(h->value) : "");
+      using M = typename[:std::meta::type_of(m):];
+      const std::string value = value_name<M>(h->value);
+      std::string left = "  " + flag_name(std::meta::identifier_of(m)) + (value.empty() ? "" : " " + value);
       left += std::string(left.size() + 2 > column ? 2 : column - left.size(), ' ');
       const std::string def = *h->shown ? std::string(h->shown) : shown(d.[:m:]);
       const std::string text = std::string(h->text) + (def.empty() ? "" : " (default " + def + ")");

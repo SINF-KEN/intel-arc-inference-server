@@ -449,6 +449,40 @@ json random_args(std::mt19937& rng) {
   return a;
 }
 
+// A request that names no tools (null, []): the hermes call stays in the content, no call; whole and byte by byte, a cut
+// call kept as text too. With tools the same text is a call.
+void case_request_without_tools() {
+  const server::ChatFormat f = server::ChatFormat::kolibri();
+  const auto run = [&f](const json& tools, const std::string& text, size_t piece) {
+    auto parser = server::make_output_parser(f, "<|im_start|>assistant\n", json::object(), tools);
+    std::vector<Delta> all;
+    for (size_t at = 0; at < text.size(); at += piece) {
+      const std::vector<Delta> d = parser->push(text.substr(at, piece));
+      all.insert(all.end(), d.begin(), d.end());
+    }
+    const std::vector<Delta> d = parser->finish();
+    all.insert(all.end(), d.begin(), d.end());
+    return collect(all);
+  };
+  const std::string body = "I'll read.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"filePath\": \"/w/x.cc\"}}\n</tool_call>";
+  const std::string text = "<think>\nplan\n</think>\n\n" + body;
+  for (size_t piece : {text.size(), size_t(1)}) {
+    for (const json& none : {json(nullptr), json::array()}) {
+      const ParsedOutput p = run(none, text, piece);
+      CHECK_EQ(p.reasoning, std::string("plan"));
+      CHECK_EQ(p.content, body);
+      CHECK(p.tool_calls.empty());
+      CHECK_EQ(run(none, body.substr(0, 30), piece).content, body.substr(0, 30));
+    }
+    const ParsedOutput with = run(kTools, text, piece);
+    CHECK_EQ(with.reasoning, std::string("plan"));
+    CHECK_EQ(with.content, std::string("I'll read."));
+    CHECK_EQ(with.tool_calls.size(), 1U);
+    CHECK_EQ(with.tool_calls.at(0).name, std::string("read"));
+  }
+  std::printf("no tools: the call markup is content, no call (whole and byte by byte); with tools a call\n");
+}
+
 void case_fuzz() {
   std::mt19937 rng(20251006);
   size_t calls = 0, cut = 0;
@@ -506,6 +540,7 @@ int main(int argc, char** argv) {
   case_german();
   case_parse_json_call();
   case_format();
+  case_request_without_tools();
   case_fuzz();
   std::printf("toolcall_kolibri_test OK: %zu parses, each whole = byte stream = random pieces\n", g_parses);
   return 0;

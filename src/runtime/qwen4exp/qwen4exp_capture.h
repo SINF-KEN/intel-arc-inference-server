@@ -175,6 +175,10 @@ struct Q4TpBinding {
   ze_event_handle_t draft_ready = nullptr; // the head's card signals, the other card waits (draft steps)
   const void* peer_x = nullptr;            // the head card's x (the other card's draft step reads it over peer access)
   void* draft_ctl = nullptr;               // the other card's draft Control (its half's winner)
+  // an int3 layer's SwiGLU rotation (q4_exp_rot.cl ROT_TP): the block across the cut crosses through these mailboxes,
+  // u32 [rows][10][64] - the card puts into the peer's and takes (and zeroes) its own (null: no int3 layer)
+  void* rot_box = nullptr;
+  void* peer_rot_box = nullptr;
 };
 
 CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loader::Q4DevicePart& part,
@@ -187,10 +191,5 @@ CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loade
 // back through `imm`; a lent copy points into VRAM) inside the layer's host mirror. 0 without the table form.
 uint32_t step_misses(l0::CmdList& imm, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& d,
                      const std::vector<uint32_t>& routes);
-// Of the last verify's route rows (u32 [layers][M][32], read_verify_routes()), part P's layers' distinct routed experts
-// and those of them read from host memory, summed over the layers.
-std::pair<uint32_t, uint32_t> verify_misses(l0::CmdList& imm, const loader::Q4DevicePart& part,
-                                            const model::Qwen4ExpDesc& d, const std::vector<uint32_t>& routes,
-                                            uint32_t M);
 
 }  // namespace runtime::qwen4exp

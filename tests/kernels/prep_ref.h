@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mdspan>
 #include <vector>
 
 #include "common/bf16.h"
@@ -73,17 +74,19 @@ inline float silu_f32(float x) { return x / (1.0f + std::exp(-x)); }
 //   x_out   = rne(f32(r_b) · rstd · norm_w[k])
 inline void res_norm(const float* partials, uint16_t* resid, const float* norm_w, uint16_t* x_out,
                      uint32_t M, uint32_t K, uint32_t S_PREV) {
+  const std::mdspan part(partials, S_PREV, M, K);
+  const std::mdspan res(resid, M, K), x(x_out, M, K);
   std::vector<float> row(K);
   std::vector<float> red(kWgRes);
   for (uint32_t m = 0; m < M; ++m) {
-    uint16_t* rp = resid + size_t(m) * K;
+    uint16_t* rp = &res[m, 0];
     for (uint32_t k = 0; k < K; ++k) {
       uint16_t r_b;
       if (S_PREV == 0) {
         r_b = rp[k];
       } else {
         float acc = 0.f;
-        for (uint32_t s = 0; s < S_PREV; ++s) acc += partials[(size_t(s) * M + m) * K + k];
+        for (uint32_t s = 0; s < S_PREV; ++s) acc += part[s, m, k];
         r_b = rne(f32(rp[k]) + f32(rne(acc)));
       }
       rp[k] = r_b;
@@ -100,7 +103,7 @@ inline void res_norm(const float* partials, uint16_t* resid, const float* norm_w
     const float mean = red[0] / float(K);
     const float rstd = 1.0f / std::sqrt(mean + 1e-6f);
     for (uint32_t k = 0; k < K; ++k)
-      x_out[size_t(m) * K + k] = rne(row[k] * rstd * norm_w[k]);
+      x[m, k] = rne(row[k] * rstd * norm_w[k]);
   }
 }
 
@@ -133,8 +136,11 @@ inline void res_fold(const float* partials, uint16_t* resid, float* sumsq, uint3
                      uint32_t S_PREV, uint32_t G) {
   const uint32_t chunk = (K + G - 1) / G;
   std::vector<float> red(kWgRes);   // == WG_FOLD; see the note above
+  const std::mdspan part(partials, S_PREV, M, K);
+  const std::mdspan res(resid, M, K);
+  const std::mdspan sq(sumsq, G, M);
   for (uint32_t m = 0; m < M; ++m) {
-    uint16_t* rp = resid + size_t(m) * K;
+    uint16_t* rp = &res[m, 0];
     for (uint32_t g = 0; g < G; ++g) {
       const uint32_t k0 = g * chunk, k1 = k0 + chunk > K ? K : k0 + chunk;
       for (uint32_t i = 0; i < kWgRes; ++i) {
@@ -145,7 +151,7 @@ inline void res_fold(const float* partials, uint16_t* resid, float* sumsq, uint3
             r_b = rp[k];
           } else {
             float acc = 0.f;
-            for (uint32_t s = 0; s < S_PREV; ++s) acc += partials[(size_t(s) * M + m) * K + k];
+            for (uint32_t s = 0; s < S_PREV; ++s) acc += part[s, m, k];
             r_b = rne(f32(rp[k]) + f32(rne(acc)));
           }
           rp[k] = r_b;
@@ -156,20 +162,23 @@ inline void res_fold(const float* partials, uint16_t* resid, float* sumsq, uint3
       }
       for (uint32_t stride = kWgRes / 2; stride > 0; stride >>= 1)
         for (uint32_t i = 0; i < stride; ++i) red[i] += red[i + stride];
-      sumsq[size_t(g) * M + m] = red[0];
+      sq[g, m] = red[0];
     }
   }
 }
 
 inline void norm_finish(const float* sumsq, const uint16_t* resid, const float* norm_w,
                         uint16_t* x_out, uint32_t M, uint32_t K, uint32_t G) {
+  const std::mdspan sq(sumsq, G, M);
+  const std::mdspan res(resid, M, K);
+  const std::mdspan x(x_out, M, K);
   for (uint32_t m = 0; m < M; ++m) {
     float total = 0.f;
-    for (uint32_t g = 0; g < G; ++g) total += sumsq[size_t(g) * M + m];
+    for (uint32_t g = 0; g < G; ++g) total += sq[g, m];
     const float mean = total / float(K);
     const float rstd = 1.0f / std::sqrt(mean + 1e-6f);
     for (uint32_t k = 0; k < K; ++k)
-      x_out[size_t(m) * K + k] = rne(f32(resid[size_t(m) * K + k]) * rstd * norm_w[k]);
+      x[m, k] = rne(f32(res[m, k]) * rstd * norm_w[k]);
   }
 }
 
@@ -181,19 +190,19 @@ inline void norm_finish(const float* sumsq, const uint16_t* resid, const float* 
 // `N` is the MLP intermediate: Qwen3.8's kSiluN by default;
 // gate||up is 2N wide.
 inline void silu_mul(const float* partials, uint16_t* x_out, uint32_t M, uint32_t N = kSiluN) {
-  const size_t FN = size_t(2) * N;
+  const std::mdspan part(partials, kSiluS, M, size_t(2) * N);
+  const std::mdspan x(x_out, M, N);
   for (uint32_t m = 0; m < M; ++m)
     for (uint32_t k = 0; k < N; ++k) {
       const size_t gflat = size_t(k / 16) * 32 + (k % 16), uflat = gflat + 16;
       float ga = 0.f, ua = 0.f;
       for (uint32_t s = 0; s < kSiluS; ++s) {
-        const size_t base = (size_t(s) * M + m) * FN;
-        ga += partials[base + gflat];
-        ua += partials[base + uflat];
+        ga += part[s, m, gflat];
+        ua += part[s, m, uflat];
       }
       const uint16_t g_b = rne(ga), u_b = rne(ua);
       const uint16_t s_b = rne(silu_f32(f32(g_b)));
-      x_out[size_t(m) * N + k] = rne(f32(s_b) * f32(u_b));
+      x[m, k] = rne(f32(s_b) * f32(u_b));
     }
 }
 
@@ -208,15 +217,17 @@ inline void silu_mul(const float* partials, uint16_t* x_out, uint32_t M, uint32_
 // `t_b` is exactly reproducible, only the final product carries `exp`'s slack.
 inline void gated_head(const float* qkvz, const float* gdn_o, const uint16_t* gated_w,
                        uint16_t* x_out, uint32_t M) {
+  const std::mdspan in(qkvz, kGatedS, M, kQkvzN), o(gdn_o, M, kGatedHeads, kHeadDim);
+  const std::mdspan x(x_out, M, kGatedOutN);
   std::vector<uint16_t> o_b(kHeadDim), z_b(kHeadDim);
   std::vector<float> red(kHeadDim);
   for (uint32_t m = 0; m < M; ++m)
     for (uint32_t h = 0; h < kGatedHeads; ++h) {
       for (uint32_t i = 0; i < kHeadDim; ++i) {
-        o_b[i] = rne(gdn_o[(size_t(m) * kGatedHeads + h) * kHeadDim + i]);
+        o_b[i] = rne(o[m, h, i]);
         float za = 0.f;
         for (uint32_t s = 0; s < kGatedS; ++s)
-          za += qkvz[(size_t(s) * M + m) * kQkvzN + kZOff + h * kHeadDim + i];
+          za += in[s, m, kZOff + h * kHeadDim + i];
         z_b[i] = rne(za);
         const float o_f = f32(o_b[i]);
         red[i] = o_f * o_f;   // one term per lane: a plain fp32 multiply, no fma
@@ -228,8 +239,7 @@ inline void gated_head(const float* qkvz, const float* gdn_o, const uint16_t* ga
       for (uint32_t i = 0; i < kHeadDim; ++i) {
         const uint16_t n_b = rne(f32(o_b[i]) * rstd);
         const uint16_t t_b = rne(f32(gated_w[i]) * f32(n_b));
-        x_out[size_t(m) * kGatedOutN + h * kHeadDim + i] =
-            rne(f32(t_b) * silu_f32(f32(z_b[i])));
+        x[m, h * kHeadDim + i] = rne(f32(t_b) * silu_f32(f32(z_b[i])));
       }
     }
 }

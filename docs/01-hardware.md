@@ -41,6 +41,11 @@ The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This en
 on a B65. Two visible cards must be the same model and have peer access in both directions. To use a single
 card in a mixed system, select it with `ZE_AFFINITY_MASK`.
 
+Other Xe2 cards may load but are untested. The kernels are compiled for `bmg-g31` (CMake's `B70_OCLOC_DEVICE`); a card
+of another die refuses them at the first module load, with the build target in the message, until the kernels are built
+for its ocloc device. Grid sizes and kernel variants keep the 32-core tuning on every card; memory plans use the memory
+the device reports.
+
 ## Arc B580
 
 The Intel Arc B580 (`0xE20B`, Battlemage G21) is recognized as an untested card. Because the default CMake
@@ -235,8 +240,8 @@ The likeliest cause is a hardware monitoring tool left open during that measurem
 | | version |
 |---|---|
 | kernel | Linux 7.4.0-rc2 (mainline) |
-| IGC (Intel Graphics Compiler, which turns OpenCL C into GPU code) | 2.42.6 |
-| compute runtime (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`) | 26.40.40196.15 |
+| IGC (Intel Graphics Compiler, which turns OpenCL C into GPU code) | 2.43.10 |
+| compute runtime (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`) | 26.44.40734.11 |
 | Level Zero loader | 1.34 |
 | GuC firmware (`xe/bmg_guc_70.bin`) | 70.83.0 for two cards ([guc-firmware.md](guc-firmware.md)) |
 

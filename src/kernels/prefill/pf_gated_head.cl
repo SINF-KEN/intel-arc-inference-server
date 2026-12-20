@@ -134,11 +134,30 @@ __kernel void pf_gated_head(__global const float* restrict qkvz_partials,
 #define QKVZ_T float
 #define QKVZ_F(v) v
 #endif
+// HAD_F32 1: pf_gated_head_had's rotation starts from the fp32 product f32(t_b) x act(z), without its bf16 rounding
+// (o_b, z_b, n_b and t_b rounded as ever; prefill/pf_rotq.h, tests/kernels/rotq_ref.h's dense_row of that product) -
+// gated_head_sg_words returns the product, and pf_gated_head_sg (bf16 words) is not in the binary.
+// RQ_DUMP (test builds, with HAD_F32): a last argument `dump`, fp32 [M][GATED_OUT_N], that product.
+#ifndef HAD_F32
+#define HAD_F32 0
+#endif
+#if defined(RQ_DUMP) && !HAD_F32
+#error "pf_gated_head: RQ_DUMP dumps the fp32 form's values (HAD_F32)"
+#endif
+#if HAD_F32
+#define HEAD_W_T float
+#define HEAD_W(v) (v)
+#define HEAD_WF(w) (w)
+#else
+#define HEAD_W_T ushort
+#define HEAD_W(v) rne_bf16(v)
+#define HEAD_WF(w) bf16f(w)
+#endif
 // Lane l's eight output words of position m, head h: channels l + 16 u in w[u].
 __attribute__((always_inline)) inline void gated_head_sg_words(__global const QKVZ_T* restrict qkvz_partials,
                                                                __global const float* restrict gdn_o,
                                                                __global const ushort* restrict gated_w, uint m,
-                                                               uint h, uint l, __private ushort* w) {
+                                                               uint h, uint l, __private HEAD_W_T* w) {
   // sub-group block reads: lane l's value u is element l + 16 u of the head's 128
   const size_t ob = ((size_t)m * GATED_HEADS + h) * HEAD_DIM;
   const size_t zb = (size_t)m * QKVZ_N + Z_OFF + h * HEAD_DIM;
@@ -188,9 +207,10 @@ __attribute__((always_inline)) inline void gated_head_sg_words(__global const QK
   for (uint u = 0; u < 8; ++u) {
     const ushort n_b = rne_bf16(of[u] * rstd);
     const ushort t_b = rne_bf16(bf16f(gw[u]) * bf16f(n_b));
-    w[u] = rne_bf16(bf16f(t_b) * GATED_ACT(zf[u]));
+    w[u] = HEAD_W(bf16f(t_b) * GATED_ACT(zf[u]));
   }
 }
+#if !HAD_F32
 __attribute__((reqd_work_group_size(16 * HEAD_SG_N, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void pf_gated_head_sg(__global const QKVZ_T* restrict qkvz_partials,
@@ -205,6 +225,7 @@ __kernel void pf_gated_head_sg(__global const QKVZ_T* restrict qkvz_partials,
 #pragma unroll
   for (uint u = 0; u < 8; ++u) x_out[(size_t)m * GATED_OUT_N + h * HEAD_DIM + l + 16 * u] = w[u];
 }
+#endif  // !HAD_F32
 
 // pf_gated_head_had: the int8 prompt pass's head - each position's words go straight into pf_had.h's rotation and
 // quantisation (pf_int8.cl's pf_quant_had over the row pf_gated_head_sg writes, the same int8 words and scale), not
@@ -219,7 +240,11 @@ __kernel void pf_gated_head_had(__global const QKVZ_T* restrict qkvz_partials,
                                 __global const float* restrict gdn_o,
                                 __global const ushort* restrict gated_w,
                                 __global const float* restrict sgn, __global char* restrict xq,
-                                __global float* restrict xs) {
+                                __global float* restrict xs
+#ifdef RQ_DUMP
+                                , __global float* restrict dump
+#endif
+                                ) {
   const uint m = get_group_id(1);
   const uint b = get_sub_group_id();
   const uint l = get_sub_group_local_id();
@@ -227,13 +252,17 @@ __kernel void pf_gated_head_had(__global const QKVZ_T* restrict qkvz_partials,
   float v[64];
 #pragma unroll
   for (uint i = 0; i < 8u; ++i) {
-    ushort w[8];
+    HEAD_W_T w[8];
     gated_head_sg_words(qkvz_partials, gdn_o, gated_w, m, 8u * b + i, l, w);
+#ifdef RQ_DUMP
+    intel_sub_group_block_write8((__global uint*)(dump + (size_t)m * GATED_OUT_N + b * 1024u + i * 128u),
+                                 as_uint8((float8)(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7])));
+#endif
     const float8 sg = as_float8(intel_sub_group_block_read8((__global const uint*)(sgn + b * 1024u + i * 128u)));
-    v[8u * i + 0u] = bf16f(w[0]) * sg.s0; v[8u * i + 1u] = bf16f(w[1]) * sg.s1;
-    v[8u * i + 2u] = bf16f(w[2]) * sg.s2; v[8u * i + 3u] = bf16f(w[3]) * sg.s3;
-    v[8u * i + 4u] = bf16f(w[4]) * sg.s4; v[8u * i + 5u] = bf16f(w[5]) * sg.s5;
-    v[8u * i + 6u] = bf16f(w[6]) * sg.s6; v[8u * i + 7u] = bf16f(w[7]) * sg.s7;
+    v[8u * i + 0u] = HEAD_WF(w[0]) * sg.s0; v[8u * i + 1u] = HEAD_WF(w[1]) * sg.s1;
+    v[8u * i + 2u] = HEAD_WF(w[2]) * sg.s2; v[8u * i + 3u] = HEAD_WF(w[3]) * sg.s3;
+    v[8u * i + 4u] = HEAD_WF(w[4]) * sg.s4; v[8u * i + 5u] = HEAD_WF(w[5]) * sg.s5;
+    v[8u * i + 6u] = HEAD_WF(w[6]) * sg.s6; v[8u * i + 7u] = HEAD_WF(w[7]) * sg.s7;
   }
   pf_had_quant(v, red, xq + (size_t)m * GATED_OUT_N, xs + m);
 }

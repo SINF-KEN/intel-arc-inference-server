@@ -47,8 +47,8 @@ class Pool {
  public:
   explicit Pool(unsigned threads, std::vector<int> cpus = {});   // cpus: thread i runs on cpus[i] (none: the scheduler's)
   ~Pool();
-  Pool(const Pool&) = delete;
-  Pool& operator=(const Pool&) = delete;
+  Pool(const Pool&) = delete("runs its own threads; pass it by reference");
+  Pool& operator=(const Pool&) = delete("runs its own threads; pass it by reference");
   unsigned threads() const { return n_; }
   void run(void (*fn)(void*, unsigned, unsigned), void* ctx);
 

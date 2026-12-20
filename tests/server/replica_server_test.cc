@@ -3,8 +3,8 @@
 // depend on its state AND its KV cache) - against today's serial server on one such card. Every response under
 // the replica server must be the serial server's for the same request (content, ids, finish reason), alone and
 // with two clients at once, streamed or not, the prefix cache on (with --prefix-split-last) and off; a client that
-// disconnects frees its card; a full queue is a 503; --log-requests writes one record per request with t_start the
-// arrival. Host only.
+// disconnects frees its card; a full queue is a 503; a stop mid-request returns at once; --log-requests writes one
+// record per request with t_start the arrival. Host only.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -49,7 +49,7 @@ struct Card : StateMockEngine {
     ++steps;
     return StateMockEngine::step(s);
   }
-  // The sampler re-arms per request, as EngineAdapter's does (seed_rng after prefill / ingest).
+  // The sampler re-arms per request, as EngineAdapter's does (seed_key after prefill / ingest).
   void prefill(const std::vector<uint32_t>& ids) override {
     if (prefill_us_per_id != 0)
       std::this_thread::sleep_for(std::chrono::microseconds(int64_t(prefill_us_per_id.load()) * int64_t(ids.size())));
@@ -351,7 +351,8 @@ void test_hang_up(bool replica) {
     f.hang_up(stream ? long_b : long_a, 50, stream, 300);
     std::this_thread::sleep_for(std::chrono::milliseconds(1700));   // the serial server's one prefill call ends
     CHECK_EQ(f.steps(), steps0);   // not a step for the dead request
-    // Under the scheduler the prefill stops at the chunk in flight; the serial server's one call runs to its end.
+    // Under the scheduler the prefill stops at the chunk in flight; the serial server's one call is given the whole
+    // prompt (the mock sleeps before its first id; the pass then stops at its first snapshot point: test_stop).
     if (replica) CHECK(f.prefill_ids() - ids0 < long_ids);
     else CHECK_EQ(f.prefill_ids() - ids0, uint64_t(long_ids));
   }
@@ -365,11 +366,55 @@ void test_hang_up(bool replica) {
               "next replies are a fresh server's\n", replica ? "replica" : "serial");
 }
 
+// Server::stop() mid-request (b70-serve's Ctrl-C / SIGTERM) while the client stays connected: the request stops at its
+// next decode step or prompt chunk and stop() returns at once, on the serial server and under the scheduler. Before,
+// stop() waited for the request's last id: 3 s here.
+void test_stop(bool replica, bool in_prompt) {
+  std::atomic<uint64_t> serial_ids{0};   // the serial prompt pass's ids written
+  // the serial prompt pass stops at a snapshot point: the prefix cache on
+  Fixture f(replica, !replica && in_prompt ? size_t(1) << 20 : 0, false);
+  const json conv = json::array({msg("user", in_prompt ? words("p", 900) : "write forever")});
+  const auto progress = [&]() -> uint64_t {
+    if (!in_prompt) return f.steps();
+    return replica ? f.prefill_ids() : serial_ids.load();
+  };
+  if (!in_prompt) {
+    f.c0.step_us = f.c1.step_us = 3000;   // 1000 steps to the end of the context
+  } else if (replica) {
+    f.c0.prefill_us_per_id = f.c1.prefill_us_per_id = 3000;   // a chunk of 8 ids at a time, 2.7 s for the prompt
+  } else {
+    f.c0.on_prefill_id = [&](uint32_t) {   // one call, 2.7 s, its snapshot points every 4 ids
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+      ++serial_ids;
+    };
+  }
+  std::thread client([&] {
+    httplib::Client c("127.0.0.1", f.server->bound_port());
+    c.set_read_timeout(60, 0);
+    (void)c.Post("/v1/chat/completions", f.body(conv, in_prompt ? 10 : 100000, json::object()).dump(),
+                 "application/json");
+  });
+  while (progress() < 40) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const auto t0 = Clock::now();
+  f.server->stop();
+  const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+  const uint64_t done = progress();
+  client.join();
+  CHECK(s < 0.5);
+  CHECK(done < (in_prompt ? 600u : 300u));
+  std::printf("stop (%s, %s): returned in %.0f ms, the request stopped after %llu %s\n", replica ? "replica" : "serial",
+              in_prompt ? "in the prompt" : "in decode", s * 1e3, static_cast<unsigned long long>(done),
+              in_prompt ? "prompt ids" : "steps");
+}
+
 // Two cards as two pairs (the four-card layout's router): requests sent together use both, every reply is the serial
 // server's, and the queue is a pair's depth each - with one waiting a pair, the fifth request at once is a 503.
 void test_pairs() {
   {
     Fixture rep(true, size_t(1) << 20, false, "", 4, /*pairs=*/2);
+    // Steps that take time, so the two requests overlap on a slow runner instead of the first ending before the second
+    // arrives and both landing on one pair.
+    rep.c0.step_us = rep.c1.step_us = 2000;
     Fixture serial(false, 0, false);
     const json ja = json::array({msg("user", words("alpha", 30))}), jb = json::array({msg("user", words("beta", 30))});
     // MockTok numbers a word at its first sight: both fixtures see the prompts in one order before the two threads race.
@@ -480,6 +525,8 @@ int main() {
   test_disconnect_and_busy();
   test_hang_up(false);
   test_hang_up(true);
+  for (const bool replica : {false, true})
+    for (const bool in_prompt : {false, true}) test_stop(replica, in_prompt);
   test_pairs();
   test_request_log();
   test_text_rules_throw();

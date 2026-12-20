@@ -717,6 +717,13 @@ if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   b70_target_kernel_dir(probe_kv_paged_attn)
   add_dependencies(probe_kv_paged_attn ${BS_KERNELS})
 endif()
+# --- probe_df_attn_pack: the batched draft's attention with blocks packed into 8-row DPAS blocks, each bitwise alone ---
+if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
+  add_executable(probe_df_attn_pack probe_df_attn_pack.cc)
+  target_include_directories(probe_df_attn_pack PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(probe_df_attn_pack PRIVATE b70_l0 b70_dflash_plan)
+  b70_target_kernel_dir(probe_df_attn_pack)
+endif()
 # --- probe_df_attn_seqs: the drafter's attention as blocks of several slots over their own rings ---
 if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   add_executable(probe_df_attn_seqs probe_df_attn_seqs.cc)
@@ -1944,24 +1951,18 @@ foreach(name IN LISTS B70_INKLING_KERNELS)
 endforeach()
 add_dependencies(probe_ink_attn_depth ${PIAD_TARGETS})
 foreach(name IN LISTS B70_INKLING_PREFILL_KERNELS)
-  if(name MATCHES "^kol_pf_flash_attn_.*_F(_KV8|_KV8_I8S)?_PAIR(_SPLIT)?$")
+  if(name MATCHES "^kol_pf_flash_attn_.*_F(_KV8|_KV8_I8S)?_PAIR$")
     add_dependencies(probe_ink_attn_depth kernel_${name})
   endif()
 endforeach()
-# a row step's attention (rows<R>x<N>): kol_attn's row form at 4 / 8 / 16 rows (one fma chain a head and row, the row
-# steps' form before the DPAS one) beside the DPAS row forms.
-foreach(MM 4 8 16)
-  foreach(_v "F|WINDOW=0;RING=0;KV_PAGED=2048" "F_KV8|WINDOW=0;RING=0;KV_PAGED=2048;KV8=1" "W1024_R4096|WINDOW=1024;RING=4096")
-    string(REPLACE "|" ";" _v "${_v}")
-    list(GET _v 0 _tag)
-    list(SUBLIST _v 1 -1 _defs)
-    set(_n kol_attn_M${MM}_T32_Q24KV8_REL16E1024_SINK_GATE_${_tag}_ROWS)
-    add_ocloc_kernel(${_n} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/kolibri/kol_attn.cl
-                     DEFINES CTRL_POS=0 CTRL_NACT=1 M=${MM} TGT=32 Q_HEADS=24 KV_HEADS=8 REL_BIAS=1024 REL_DIM=16
-                             SINK_TOK=1 SINK_PITCH=64 GATE=1 ATTN_SPLIT=1 ${_defs} BATCH_ROWS=1 BROW_WORDS=8 BROW_POS=0
-                             BROW_KVB=1 BROW_SLOT=4 BROW_ACC=6)
-    add_dependencies(probe_ink_attn_depth kernel_${_n})
-  endforeach()
+# a row step's attention (rows<R>x<N>): kol_attn's row form at 2 / 4 / 8 / 16 rows (one fma chain a head and row: a
+# row's one-request bits) beside the DPAS row forms and a request's own paged builds at 2 / 3 / 4 / 8 rows, one card's
+# heads and a tp card's half.
+foreach(name IN LISTS B70_INKLING_KERNELS)
+  if(name MATCHES "^kol_attn_M(2|3|4|8|16)_T32_Q(24KV8|12KV4)_.*_ROWS$" OR
+     name MATCHES "^kol_attn_M(2|3|4|8)_T32_Q(24KV8|12KV4)_.*_PAGED$")
+    add_dependencies(probe_ink_attn_depth kernel_${name})
+  endif()
 endforeach()
 foreach(name IN LISTS B70_INKLING_KERNELS)
   if(name MATCHES "^kol_pf_flash_attn_Q24KV8_.*_PAIR_ROWS$")
@@ -1999,11 +2000,7 @@ foreach(_card "3072;N3072_QKV1024;Q24KV8;I1152" "1536;N1536_QKV512;Q12KV4;I576")
   list(GET _card 2 _heads)
   list(GET _card 3 _inter)
   foreach(MM 1 8 16)
-    if(MM EQUAL 1 AND NOT _qn EQUAL 3072)   # a tp card's one row: gemv_i8w; one card's the verify rows' gemm_sm
-      list(APPEND _pif_names gemv_i8w_M1_K2304_${_qkv}_FULL)
-    else()
-      list(APPEND _pif_names gemm_sm_i8w_M${MM}_K2304_${_qkv}_FULL)
-    endif()
+    list(APPEND _pif_names gemm_sm_i8w_M${MM}_K2304_${_qkv}_FULL)   # gemm_sm at every row count, both card forms
     if(MM EQUAL 1 AND _qn EQUAL 3072)
       list(APPEND _pif_names gemm_sm_i8w_M1_K3072_N2304_wg_INKPOST)
     else()
@@ -2109,6 +2106,32 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
       add_dependencies(probe_df2_linears kernel_${_name})
     endforeach()
   endforeach()
+  # every 2-bit candidate head (kernels::kSmallMTuning's layout-3 rows) at its built draft rows, the production GRF mode
+  # (256 from 31 rows): the rows by 2D block reads (XA2D, bitwise) and the rows' DPAS(a, ones) sums read from a table
+  # instead of run a column tile (ROWSUM; timing arm here: the probe's table is the weights' bytes). gemm_sm_test holds
+  # every such row bitwise to its rs0_xa0 build (the head's form before both).
+  # pdf2_gemm_sm_l3_M<M>_K<K>_N<N>_rs<0|1>_xa<0|1>
+  foreach(row "2048;248320;7 31" "2048;124160;7" "2304;200064;7 31" "2304;100032;7 31" "2560;248320;7"
+              "2560;124160;7" "5120;248320;7 15 31" "5120;124160;7 15 31")
+    list(GET row 0 _k)
+    list(GET row 1 _n)
+    list(GET row 2 _ms)
+    separate_arguments(_ms UNIX_COMMAND "${_ms}")
+    foreach(_m ${_ms})
+      set(_opt "")
+      if(_m GREATER_EQUAL 31)
+        set(_opt OPTIONS -cl-intel-256-GRF-per-thread)
+      endif()
+      foreach(_r 0 1)
+        foreach(_x 0 1)
+          set(_name pdf2_gemm_sm_l3_M${_m}_K${_k}_N${_n}_rs${_r}_xa${_x})
+          add_ocloc_kernel(${_name} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/gemm_sm.cl
+                           DEFINES M=${_m} K=${_k} N=${_n} S=1 LAYOUT=3 DEQ=1 ROWSUM=${_r} XA2D=${_x} ${_opt})
+          add_dependencies(probe_df2_linears kernel_${_name})
+        endforeach()
+      endforeach()
+    endforeach()
+  endforeach()
   foreach(_m 1 7)   # the 2-bit candidate head (layout 3) at the plain step's row and the draft's 7, with the magic dequant
     foreach(_l 0 1)
       set(_name pdf2_gemm_sm_M${_m}_K2304_N200064_L3_mg${_l})
@@ -2142,6 +2165,18 @@ if(B70_Q4EXP)
   target_compile_options(qwen4_dflash_rounds PRIVATE -freflection)
   b70_target_kernel_dir(qwen4_dflash_rounds)
   add_dependencies(qwen4_dflash_rounds b70-decode)
+endif()
+
+# --- qwen4_kv_rows ---
+# Qwen4-35B-A3B's logits rows on a forced continuation after a prompt (bf16 or int8 KV cache), loaded as b70-serve
+# does on one card: the engine's side of the f32 judge of a KV cache form at depth.
+if(B70_Q4EXP)
+  add_executable(qwen4_kv_rows qwen4_kv_rows.cc)
+  target_include_directories(qwen4_kv_rows PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(qwen4_kv_rows PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_l0 b70_server)
+  target_compile_options(qwen4_kv_rows PRIVATE -freflection)
+  b70_target_kernel_dir(qwen4_kv_rows)
+  add_dependencies(qwen4_kv_rows b70-decode)
 endif()
 
 # The PLE table's reads from the drive (--n-gram-location ssd's reader), no GPU: rows/s and a batch's time at a depth.
@@ -2218,3 +2253,17 @@ endforeach()
 # a logged request's generated ids through the loop guard (host only)
 add_executable(loop_guard_replay loop_guard_replay.cc)
 target_link_libraries(loop_guard_replay PRIVATE b70_server b70_tokenizer)
+
+# --- probe_queues: can two compute queues run at once on one card? -----------------
+# `probe_queues.cl` is a PROBE kernel: no runtime path binds `pq_busy`, no production file
+# is touched. probe_queues prints the card's command-queue group table, then times one busy
+# launch alone / two launches in one list / two lists on two queues of one compute group /
+# two immediate lists / one list per compute group, at 4, 16 and 1024 work-groups, plus the
+# host submit cost and one cross-queue signal-wait pair.
+add_ocloc_kernel(pq_busy SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/probe_queues.cl)
+
+add_executable(probe_queues probe_queues.cc)
+target_include_directories(probe_queues PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(probe_queues PRIVATE b70_l0)
+b70_target_kernel_dir(probe_queues)
+add_dependencies(probe_queues kernel_pq_busy)

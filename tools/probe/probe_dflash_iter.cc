@@ -265,7 +265,7 @@ void engine_taps(runtime::Engine& e, df::DFlashDrafter& d, const Json& sources, 
     std::vector<uint32_t> generated;
     uint32_t iterations = 0;
     bool ended = false;
-    std::mt19937_64 rng(seed + si);
+    const uint64_t key = seed + si;
     while (gen_t > 0.0f && generated.size() < limit && !ended) {   // plain sampled steps
       const uint32_t token = e.control()->cur_token[0];
       generated.push_back(token);
@@ -273,7 +273,8 @@ void engine_taps(runtime::Engine& e, df::DFlashDrafter& d, const Json& sources, 
       if (std::find(eos.begin(), eos.end(), token) != eos.end()) { ended = true; break; }
       e.verify(0);
       e.read_top_logits_into(top_ids.data(), top_logits.data(), 1);
-      e.commit(0, server::draw(server::TopRows{top_ids.data(), top_logits.data(), top, top}, 0, vocab, sampling, rng));
+      e.commit(0, server::draw(server::TopRows{top_ids.data(), top_logits.data(), top, top}, 0, vocab, sampling,
+                               server::Noise{key, e.pos()}));
     }
     while (gen_t <= 0.0f && generated.size() < limit && !ended) {
       const uint32_t anchor = e.control()->cur_token[0];

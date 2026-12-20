@@ -11,6 +11,7 @@
 
 #include "kernels/kernels.h"
 #include "model/qwen35.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 
 namespace runtime {
 namespace {
@@ -229,6 +230,10 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   if (slots() > 1 && mtp_)
     for (uint32_t M = 2; M <= std::min(slots(), kMaxDraftRows); ++M)
       draft_rows_steps_.push_back(build_draft_rows(ctx, model_, buffers_, *mtp_, draft_bind_, M));
+  if (!top_variant_.empty()) {   // the candidate kernels built and launched once here (TopLogits::warm)
+    top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(model::Qwen35::kVocab));
+    top_->warm(imm_, buffers_.logits.ptr(), buffers_.attn_part.ptr(), buffers_.attn_part.size());
+  }
   for (uint32_t q = slots(); q-- > 0;) {
     select(q);
     reset();
@@ -371,6 +376,7 @@ void Engine::zero_slot() {
   const uint32_t written = s.control->pos + kKvAhead;
   const size_t state = persist_.gdn_state.size();
   imm_.fill(s.control, 0u, sizeof(Control));
+  s.control->rope_shift = s.media ? s.media->shift : 0;   // the request's images outlive a reset
   imm_.fill(s.state0, 0u, state);
   imm_.fill(s.ring, 0u, persist_.conv_ring.size());
   if (mtp_) {
@@ -544,6 +550,7 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
     const uint32_t live = s.control->gdn_live;
     x.src = gdn_index(r.slot, live);
     x.pend = defer ? s.control->gdn_pend : 0;
+    x.shift = s.media ? s.media->shift : 0;   // the rows rope at pos + the request's shift (the _MR row builds)
     for (uint32_t j = 0; j <= r.k; ++j)   // verify()'s; unused by the deferred build
       x.dst.push_back(defer ? x.src : gdn_index(r.slot, (live + j) % s.states));
     rr.push_back(x);
@@ -618,7 +625,7 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
 }
 
 void Engine::draft_rows(const std::vector<Run>& runs,
-                        const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick) {
+                        std::optional<std::function_ref<uint32_t(size_t, uint32_t, uint32_t)>> pick) {
   require_mtp("draft_rows");
   const uint32_t M = static_cast<uint32_t>(runs.size());
   if (M < 2 || M - 2 >= draft_rows_steps_.size())
@@ -661,7 +668,7 @@ void Engine::draft_rows(const std::vector<Run>& runs,
       Seq& s = seqs_[runs[m].slot];
       uint32_t d = hc->out_token[m];
       if (pick) {
-        d = pick(m, i, d);
+        d = (*pick)(m, i, d);
         if (d >= Qwen35::kVocab)
           throw std::runtime_error("runtime::Engine::draft_rows: picked id " + std::to_string(d) +
                                    " is outside the vocabulary");
@@ -843,6 +850,7 @@ void Engine::reset() {
   // the KV at the positions written since the last zero only.
   note_kv(control_->pos + kKvAhead);
   persist_.zero(imm_, kv_end_);
+  control_->rope_shift = seq().media ? seq().media->shift : 0;   // the request's images outlive a reset
   if (mtp_) mtp_->zero(imm_, kv_end_);
   kv_end_ = 0;
   // the drafter's slots (as MtpBuffers::zero does the head's) and a cold drafter.
@@ -866,7 +874,19 @@ void Engine::replay() {
   fence_.wait();
 }
 
+void Engine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m && !model_.mrope)
+    throw std::logic_error("runtime::Engine::set_media: the engine was built without a vision tower "
+                           "(loader::LoadedModel::mrope): its attention writers take no image positions");
+  if (m) qwen4exp::check_media(*m, model_.desc->hidden);
+  seq().media = std::move(m);
+  control_->rope_shift = seq().media ? seq().media->shift : 0;
+}
+
 void Engine::ingest(const std::vector<uint32_t>& ids) {
+  // a step ropes its token at pos + shift and takes the table's row: a request's image tokens go through prefill()
+  if (!qwen4exp::media_decodable(media(), pos(), pos() + uint32_t(ids.size()), model_.desc->hidden))
+    throw std::logic_error("runtime::Engine::ingest: this request's image tokens go through prefill()");
   control_->n_active = 1;
   for (uint32_t id : ids) {
     control_->cur_token[0] = id;
@@ -878,7 +898,7 @@ void Engine::ingest(const std::vector<uint32_t>& ids) {
 }
 
 std::vector<uint32_t> Engine::generate(uint32_t n,
-                                       const std::function<void(uint32_t)>& on_token) {
+                                       std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   control_->n_active = 1;
@@ -894,7 +914,7 @@ std::vector<uint32_t> Engine::generate(uint32_t n,
       replay();
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;
@@ -958,7 +978,9 @@ void Engine::flush_projection() const {
     s.pending = nullptr;
   }
   if (!rows_commits_.empty()) {   // every committed run of the row steps, one replay
-    queue_.execute(drafter_->rows_projection(rows_commits_), &fence_);
+    std::vector<ze_command_list_handle_t> h;
+    for (l0::CmdList* l : drafter_->rows_projection(rows_commits_)) h.push_back(l->handle());
+    queue_.execute(uint32_t(h.size()), h.data(), &fence_);
     fence_.wait();
     rows_commits_.clear();
   }
@@ -1002,12 +1024,20 @@ void Engine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i
   read_top_logits_at(mtp_->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, ids, logits);
 }
 
+bool Engine::read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n) {
+  constexpr size_t V = model::Qwen35::kVocab;
+  if (top_variant_.empty() || n == 0 || TopLogits::scratch_bytes(V, n) > buffers_.attn_part.size()) return false;
+  if ((r0 + n) * V * 4 > buffers_.logits.size())
+    throw std::out_of_range("read_rows_top_logits_into: rows " + std::to_string(r0) + " + " + std::to_string(n));
+  read_top_logits_at(rows_logits_device() + size_t(r0) * V, n, ids, logits);
+  return true;
+}
+
 void Engine::read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits) {
   if (top_variant_.empty()) throw std::logic_error("read_top_logits_at: no candidate binary at this vocabulary");
   constexpr size_t V = model::Qwen35::kVocab;
   if (rows == 0 || TopLogits::scratch_bytes(V, rows) > buffers_.attn_part.size())
     throw std::out_of_range("read_top_logits_at: " + std::to_string(rows) + " rows");
-  if (!top_) top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(V));
   top_->read(imm_, device, rows, buffers_.attn_part.ptr(), 0, ids, logits, kTopLogits);
 }
 
@@ -1020,8 +1050,8 @@ const CapturedStep& Engine::draft_step(uint32_t i) const {
   return seq().draft_steps.at(i);
 }
 
-void Engine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
-                   const std::function<bool(uint32_t, float)>& more) {
+void Engine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t)>> pick,
+                   std::optional<std::function_ref<bool(uint32_t, float)>> more) {
   require_mtp("draft");
   Seq& s = seq();
   if (more && s.draft_prob_steps.empty())
@@ -1044,7 +1074,7 @@ void Engine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     fence_.wait();
     uint32_t d = hctl_->out_token[0];
     if (pick) {
-      d = pick(i);
+      d = (*pick)(i);
       if (d >= Qwen35::kVocab)
         throw std::runtime_error("runtime::Engine::draft: picked id " + std::to_string(d) +
                                  " is outside the vocabulary");
@@ -1055,7 +1085,7 @@ void Engine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     if (more) {
       float norm;
       std::memcpy(&norm, &hctl_->draft_stat[1], 4);
-      if (!more(i, 1.0f / norm)) break;
+      if (!(*more)(i, 1.0f / norm)) break;
     }
   }
 }

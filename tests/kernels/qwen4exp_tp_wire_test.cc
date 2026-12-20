@@ -15,6 +15,8 @@
 // Arguments: the M values to run (1 always built; 2..4 with B70_MTP). Needs a B70, no checkpoint; exit 77 without one.
 // `--wide <ref dir> [q4m|flash-next]` (two cards): the wide lists' send-folded out_proj + tp_sum _W32 against another
 // build's kernels - wide() below.
+// `--wide-tail [q4m|flash-next]` (two cards): tp_sum with the next combine and norm (_W32_HCT) bitwise tp_sum _W32 +
+// q4_hc_combine_norm _S1 - wide_tail() below.
 // `--stress <seconds>` (two cards): the fused crossing between the cards as the tp verify lists run it - a list a card
 // of 64 send-folded gemv + wired tp_sum pairs, M cycling through the built 1..4 (a send work-group stamps M rows),
 // replayed on both cards beside 32 MiB copies on each, until `seconds` pass. Each failed list is printed with its
@@ -46,6 +48,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
+#include "runtime/control.h"
 #include "runtime/tp_protocol.h"
 
 namespace {
@@ -610,11 +613,176 @@ int wide(const std::string& ref, const std::string& set) {
   }
   return rc || failures ? 1 : 0;
 }
+
+// tp_sum with the next gated residual's combine and norm in its launch (tp.cl HC_TAIL, _W32_HCT) against the two
+// launches it replaces, tp_sum _W32 + q4_hc_combine_norm _S1, at 5..8 and 16 rows where built: on each card the
+// send-folded out_proj into the peer's landing, then each path on its own landing, counters, H and xn from the same
+// partials, H, inject weights and norm (n_active M). H and xn bitwise between the paths on both cards, no wait failed.
+int wide_tail(const std::string& set) {
+  if (l0::Context::gpu_count() < 2) {
+    std::printf("SKIP: two GPUs needed\n");
+    return 77;
+  }
+  l0::Context d0(0u);
+  l0::Context d1(d0, 1u);
+  const qk::Q4Shapes& sh = set == "flash-next" ? qk::kFlashNext : qk::kQwen4Moe;
+  const uint32_t K = sh.z_n() / 2, N = sh.hidden, HCN = sh.hc_n();
+  const tp::Layout lw{N, 1, N / 32, 16};
+  const auto bf16_f32 = [](const std::vector<uint16_t>& b) {
+    std::vector<float> f(b.size());
+    for (size_t i = 0; i < b.size(); ++i) f[i] = common::bf16_to_f32(b[i]);
+    return f;
+  };
+  struct Card {
+    explicit Card(l0::Context& c) : ctx(c) {}
+    l0::Context& ctx;
+    l0::Queue q{ctx};
+    l0::Fence f{q};
+    l0::CmdList imm = l0::CmdList::immediate(ctx);
+    std::unique_ptr<l0::Mem> w, sc, x, inj, nw, out[2], land[2], sctr[2], fctr[2], state[2], H[2], xn[2], ctrl[2];
+    std::vector<std::unique_ptr<l0::Module>> mods;
+    std::vector<std::unique_ptr<l0::Kernel>> ks;
+    std::unique_ptr<l0::CmdList> list[2];
+    l0::Mem& dev(std::unique_ptr<l0::Mem>& m, size_t bytes, l0::MemKind kind = l0::MemKind::Device) {
+      m = std::make_unique<l0::Mem>(ctx, kind, bytes, 4096);
+      if (kind == l0::MemKind::Shared) std::memset(m->ptr(), 0, bytes);
+      else imm.fill(m->ptr(), 0u, bytes);
+      return *m;
+    }
+    void up(std::unique_ptr<l0::Mem>& m, const void* data, size_t bytes) {
+      m = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, bytes);
+      imm.copy(m->ptr(), data, bytes);
+    }
+    l0::Kernel& kernel(const std::string& variant, const char* entry, uint32_t wg) {
+      mods.push_back(std::make_unique<l0::Module>(ctx, kernels::path(variant)));
+      ks.push_back(std::make_unique<l0::Kernel>(*mods.back(), entry));
+      ks.back()->group_size(wg);
+      return *ks.back();
+    }
+  };
+  std::unique_ptr<Card> c[2] = {std::make_unique<Card>(d0), std::make_unique<Card>(d1)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    Card& me = *c[r];
+    const common::Int4Gptq g = common::Int4Gptq::random(K, N, 700 + r);
+    const std::vector<uint16_t> x = random_bf16(16 * K, 710 + r);
+    const std::vector<float> inj = bf16_f32(random_bf16(16 * 4, 720 + r, 0.25f, 2.f)),
+                             nw = bf16_f32(random_bf16(HCN, 730 + r, 0.5f, 1.5f));
+    me.up(me.w, g.qweight.data(), g.qweight.size() * 4);
+    me.up(me.sc, g.scales.data(), g.scales.size() * 2);
+    me.up(me.x, x.data(), x.size() * 2);
+    me.up(me.inj, inj.data(), inj.size() * 4);
+    me.up(me.nw, nw.data(), nw.size() * 4);
+  }
+  const kernels::SmallMTuning& t = *kernels::small_m_tuning(K, N, qk::kTpOutS, 0);
+  int rc = 0;
+  for (uint32_t M : {5u, 6u, 7u, 8u, 16u}) {
+    const std::string cv = qk::hc_combine_norm_variant(M, qk::HcSrc::Slices, 1, true, sh);
+    bool built = std::ifstream(kernels::path(qk::tp_wide_out_variant(K, M, sh))).good() &&
+                 std::ifstream(kernels::path(cv)).good();
+    for (uint32_t r = 0; r < 2; ++r)
+      built = built && std::ifstream(kernels::path(qk::tp_wide_sum_tail_variant(r, M, sh))).good() &&
+              std::ifstream(kernels::path(qk::tp_wide_sum_variant(r, M, sh))).good();
+    if (!built) {
+      std::printf("%s M %u: the tail not built, skipped\n", sh.name, M);
+      continue;
+    }
+    for (uint32_t r = 0; r < 2; ++r) {
+      Card& me = *c[r];
+      const std::vector<uint16_t> H0 = random_bf16(size_t(M) * HCN, 740 + 2 * M + r, -2.f, 2.f);
+      for (uint32_t a = 0; a < 2; ++a) {   // a 0: tp_sum + the combine, 1: the tail
+        me.dev(me.out[a], size_t(16) * N * 4);
+        me.dev(me.land[a], lw.total_bytes());
+        me.dev(me.sctr[a], lw.counter_bytes());
+        me.dev(me.fctr[a], lw.counter_bytes());
+        me.dev(me.state[a], tp::kStateWords * 4, l0::MemKind::Shared);
+        me.dev(me.xn[a], size_t(M) * HCN * 2);
+        me.dev(me.ctrl[a], sizeof(runtime::Control), l0::MemKind::Shared).as<runtime::Control>()->n_active = M;
+        me.up(me.H[a], H0.data(), H0.size() * 2);
+      }
+    }
+    for (uint32_t r = 0; r < 2; ++r)
+      for (uint32_t a = 0; a < 2; ++a) {
+        Card& me = *c[r];
+        l0::Kernel& g = me.kernel(qk::tp_wide_out_variant(K, M, sh), kernels::gemm_sm_entry(t),
+                                  kernels::gemm_sm_wg_size(t));
+        g.arg_ptr(0, me.w->ptr());
+        g.arg_ptr(1, me.sc->ptr());
+        g.arg_ptr(2, me.x->ptr());
+        g.arg_ptr(3, me.out[a]->ptr());
+        g.arg_ptr(4, c[1 - r]->land[a]->ptr());
+        g.arg_ptr(5, me.sctr[a]->ptr());
+        me.list[a] = std::make_unique<l0::CmdList>(l0::CmdList::regular(me.ctx));
+        me.list[a]->launch(g, N / kernels::gemm_sm_cols(t), kernels::gemm_sm_grid_y(t));
+        l0::Kernel& s = a ? me.kernel(qk::tp_wide_sum_tail_variant(r, M, sh), "tp_sum", qk::kHcTailWg)
+                          : me.kernel(qk::tp_wide_sum_variant(r, M, sh), "tp_sum", qk::kTpWg);
+        uint32_t i = 0;
+        s.arg_ptr(i++, me.out[a]->ptr());
+        s.arg_ptr(i++, me.land[a]->ptr());
+        if (!a) s.arg_ptr(i++, me.out[a]->ptr());
+        s.arg_ptr(i++, me.fctr[a]->ptr());
+        s.arg_ptr(i++, me.state[a]->ptr());
+        s.arg<uint32_t>(i++, kSpin);
+        if (a) {
+          s.arg_ptr(i++, me.ctrl[a]->ptr());
+          s.arg_ptr(i++, me.H[a]->ptr());
+          s.arg_ptr(i++, me.inj->ptr());
+          s.arg_ptr(i++, me.nw->ptr());
+          s.arg_ptr(i++, me.xn[a]->ptr());
+          me.list[a]->launch(s, 1, M);
+        } else {
+          me.list[a]->launch(s, qk::tp_fold_g(sh), M);
+          l0::Kernel& k = me.kernel(cv, "q4_hc_combine_norm", qk::kHcWg);
+          k.arg_ptr(0, me.ctrl[a]->ptr());
+          k.arg_ptr(1, me.H[a]->ptr());
+          k.arg_ptr(2, me.out[a]->ptr());
+          k.arg_ptr(3, me.inj->ptr());
+          k.arg_ptr(4, me.nw->ptr());
+          k.arg_ptr(5, me.xn[a]->ptr());
+          me.list[a]->launch(k, sh.hc, M);
+        }
+        me.list[a]->close();
+      }
+    for (uint32_t a = 0; a < 2; ++a) {
+      for (auto& me : c) me->q.execute(*me->list[a], &me->f);
+      for (auto& me : c)
+        if (!me->f.wait_for(uint64_t(60) * 1000000000ull)) {
+          std::printf("FAIL: a card's list did not finish within 60 s\n");
+          std::exit(1);
+        }
+    }
+    for (uint32_t r = 0; r < 2; ++r) {
+      Card& me = *c[r];
+      bool clear = true;
+      std::vector<uint16_t> h[2], x[2];
+      for (uint32_t a = 0; a < 2; ++a) {
+        h[a].resize(size_t(M) * HCN);
+        x[a].resize(size_t(M) * HCN);
+        me.imm.copy(h[a].data(), me.H[a]->ptr(), h[a].size() * 2);
+        me.imm.copy(x[a].data(), me.xn[a]->ptr(), x[a].size() * 2);
+        const uint32_t* st = me.state[a]->as<uint32_t>();
+        clear = clear && std::all_of(st, st + tp::kStateWords, [](uint32_t v) { return v == 0; });
+      }
+      const std::string at = sh.name + std::string(" M ") + std::to_string(M) + " card " + std::to_string(r);
+      report(at + ": " + qk::tp_wide_sum_tail_variant(r, M, sh) + " H bitwise tp_sum + " + cv, h[0] == h[1]);
+      report(at + ": " + qk::tp_wide_sum_tail_variant(r, M, sh) + " xn bitwise tp_sum + " + cv, x[0] == x[1]);
+      report(at + ": no wait failed", clear);
+      if (h[0] != h[1] || x[0] != x[1] || !clear) rc = 1;
+    }
+    for (auto& me : c) {
+      me->list[0].reset();
+      me->list[1].reset();
+      me->ks.clear();
+      me->mods.clear();
+    }
+  }
+  return rc || failures ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 2 && std::string(argv[1]) == "--stress") return stress(std::atof(argv[2]));
   if (argc > 2 && std::string(argv[1]) == "--wide") return wide(argv[2], argc > 3 ? argv[3] : "q4m");
+  if (argc > 1 && std::string(argv[1]) == "--wide-tail") return wide_tail(argc > 2 ? argv[2] : "q4m");
   if (l0::Context::gpu_count() < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;

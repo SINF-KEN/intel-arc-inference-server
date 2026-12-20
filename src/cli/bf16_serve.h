@@ -18,12 +18,12 @@ struct Bf16Adapter : server::EngineIface {
 
   void reset() override {
     engine_.reset();
-    first_ = true;
+    key_set_ = false;
     pending_.reset();
   }
   void prefill(const std::vector<uint32_t>& ids) override {
     engine_.forward(ids, hook_);
-    first_ = true;
+    key_set_ = false;
     pending_.reset();
   }
   void set_block_hook(BlockHook hook) override { hook_ = std::move(hook); }
@@ -34,7 +34,7 @@ struct Bf16Adapter : server::EngineIface {
   void save_state(void* dst) override { engine_.save_state(dst); }
   void load_state(const void* src, uint32_t pos) override {
     engine_.load_state(src, pos);
-    first_ = true;
+    key_set_ = false;
     pending_.reset();
   }
   void save_head(void* dst) override { engine_.save_head(dst); }
@@ -50,8 +50,7 @@ struct Bf16Adapter : server::EngineIface {
   uint32_t pos() override { return engine_.pos(); }
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
     if (!pending_) {
-      if (sampling.has_seed && first_) rng_.seed(sampling.seed);
-      first_ = false;
+      seed_key(sampling);
       pending_ = sample(sampling, {});
     }
     return pending_;
@@ -143,6 +142,7 @@ struct Bf16Adapter : server::EngineIface {
     ids.insert(ids.end(), drafts.begin(), drafts.end());
 
     const bool greedy = sampling.greedy && !sampling.penalised();
+    const uint32_t base_pos = engine_.pos();
     std::vector<uint32_t> argmax;
     std::vector<float> all_logits;
     engine_.verify_pass(ids, !greedy, argmax, all_logits);
@@ -158,8 +158,9 @@ struct Bf16Adapter : server::EngineIface {
         return ids;
       }
     } else {
-      ar = server::accept_point_mass(all_logits.data(), drafts.data(), k, used_, model::Qwen35::kVocab,
-                                     sampling, rng_, std::span<const uint32_t>(ids));
+      seed_key(sampling);
+      ar = server::accept_sampled(all_logits.data(), drafts.data(), k, used_, model::Qwen35::kVocab,
+                                  sampling, noise(base_pos), std::span<const uint32_t>(ids));
     }
 
     engine_.commit_verified(ids, ar.accepted);
@@ -171,11 +172,21 @@ struct Bf16Adapter : server::EngineIface {
     return ids;
   }
 
+  void seed_key(const server::Sampling& s) {
+    if (!key_set_) {
+      key_ = server::noise_key(s);
+      key_set_ = true;
+    }
+  }
+  server::Noise noise(uint32_t pos) const { return {key_, pos}; }
+
   uint32_t sample(const server::Sampling& s, std::span<const uint32_t> tail) {
     if (s.greedy && !s.penalised() && engine_.pending() < used_) return engine_.pending();
+    seed_key(s);
     logits_.resize(model::Qwen35::kVocab);
     engine_.read_logits(logits_.data());
-    return server::draw(server::filter_probs(logits_.data(), used_, s, tail), rng_);
+    const uint32_t row_pos = engine_.pos() ? engine_.pos() - 1 : 0u;
+    return server::draw(server::filter_probs(logits_.data(), used_, s, tail), noise(row_pos));
   }
 
   runtime::prefill::Bf16Engine& engine_;
@@ -183,9 +194,9 @@ struct Bf16Adapter : server::EngineIface {
   uint32_t spec_k_;
   BlockHook hook_;
   std::optional<uint32_t> pending_;
-  bool first_ = true;
+  bool key_set_ = false;
+  uint64_t key_ = 0;
   std::vector<float> logits_;
-  std::mt19937_64 rng_{std::random_device{}()};
 };
 
 }  // namespace cli

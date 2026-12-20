@@ -231,7 +231,9 @@ void run_phase(void* p, unsigned, unsigned) {
 }  // namespace
 
 void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t inter) {
-  for (uint32_t e = 0; e < count; ++e) contract_assert(jobs[e].n >= 1 && jobs[e].n <= kMaxRows);
+  // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
+  contract_assert(std::all_of(jobs, jobs + count,
+                              [](const Q4Job& j) { return j.n >= 1 && j.n <= kMaxRows; }));
   if (isa == Isa::Avx512 && !cpu_has_avx512()) throw std::runtime_error("q4_experts: this CPU has no AVX-512");
   if (count == 0) return;
   thread_local std::vector<uint16_t> h;

@@ -38,9 +38,6 @@ PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, const Tp
   s.conv = 2 * m * (tp.kv_n() + D::hidden) * f32;
   s.full_taps = 2 * m * 64 * f32;
   s.attention = m * tp.q_n() * bf16;
-  for (uint32_t n = 1; n <= std::min<uint32_t>(rows, kPrefillAttentionRows); ++n)   // partials
-    s.split_parts = std::max(s.split_parts,
-                             size_t(attention_spans(n, UINT32_MAX)) * n * (tp.q_n() / D::head_dim) * (D::head_dim + 2) * f32);
   // the widest K a prompt linear reads: the controllers' 2 x hidden, or the DFlash 2 drafter's fc over four taps
   const size_t widest = (draft && dflash ? 4 : 2) * size_t(D::hidden);
   s.linear_slab = widest * size_t(kPrefillSlab) * bf16;

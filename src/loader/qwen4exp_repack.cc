@@ -122,8 +122,10 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
       else
         agree(st, lp + "mlp.shared_expert." + m, f.shared, "shared expert", s0.c_str());
   }
-  // The main model's routed experts: int4 g64 only.
-  for (uint32_t l = 0; l < d.layers; ++l) {
+  // The main model's routed experts: int4 g64, or int3 g64 a whole layer at a time - the bits from the qweight's
+  // rows (K / 8 int4, K x 3 / 32 int3), every expert and matrix of a layer the same.
+  f.routed_bits.assign(d.dense() ? 0 : d.layers, 4);
+  for (uint32_t l = 0; l < d.layers && !d.dense(); ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (ts.contains(lp + "mlp.experts.gate_up_proj"))
       throw std::runtime_error("load_qwen4exp: '" + lp + "mlp.experts.gate_up_proj' is the bf16 original's fused "
@@ -139,13 +141,27 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
         const auto qw = ts.find(b + ".qweight");
         const auto sc = ts.find(b + ".scales");
         if (qw == ts.end() || sc == ts.end() || qw->second.shape.size() != 2 || sc->second.shape.empty()) continue;
-        const uint64_t K = qw->second.shape[0] * 8, rows = sc->second.shape[0];
-        if (rows == 0 || K % rows != 0 || K / rows != 64)
+        const uint64_t want_k = std::strcmp(m, "down_proj") == 0 ? d.moe_inter : d.hidden;
+        const uint64_t qrows = qw->second.shape[0];
+        const uint8_t bits = qrows * 8 == want_k ? 4 : qrows * 32 == want_k * 3 ? 3 : 0;
+        if (bits == 0)
+          throw std::runtime_error("load_qwen4exp: '" + b + ".qweight' has " + std::to_string(qrows) + " rows for K = " +
+                                   std::to_string(want_k) + " - neither int4 (" + std::to_string(want_k / 8) +
+                                   ") nor int3 (" + std::to_string(want_k * 3 / 32) + ")");
+        if (e == 0 && std::strcmp(m, "gate_proj") == 0)
+          f.routed_bits[l] = bits;
+        else if (bits != f.routed_bits[l])
+          throw std::runtime_error("load_qwen4exp: '" + b + ".qweight' is int" + std::to_string(bits) + " where " + lp +
+                                   "mlp.experts.0.gate_proj is int" + std::to_string(f.routed_bits[l]) +
+                                   " - a layer's routed experts share one form");
+        const uint64_t rows = sc->second.shape[0];
+        if (rows == 0 || want_k % rows != 0 || want_k / rows != 64)
           throw std::runtime_error("load_qwen4exp: '" + b + ".scales' has " + std::to_string(rows) + " rows for K = " +
-                                   std::to_string(K) + " - the routed experts are int4 g64 (" + std::to_string(K / 64) +
-                                   " rows)");
+                                   std::to_string(want_k) + " - the routed experts are g64 (" +
+                                   std::to_string(want_k / 64) + " rows)");
       }
   }
+  if (!f.any_int3()) f.routed_bits.clear();
   // The MTP head's experts (Bf16 when the checkpoint has no head).
   const std::string m0 = "mtp.layers.0.mlp.experts.0.gate_proj";
   f.mtp_experts = ts.contains(m0 + ".qweight") ? Q4Form::Int4 : Q4Form::Bf16;
@@ -413,7 +429,7 @@ void Q4Checkpoint::hc(const std::string& base, bool inject, std::vector<uint8_t>
   L.src_bf16_bytes += size_t(HC) * 2;
 }
 
-void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L) {
+void Q4Checkpoint::moe(const Qwen4ExpDesc& d, uint32_t layer, const std::string& lp, bool mtp, Q4HostLayer& L) {
   const uint32_t H = d.hidden, I = d.moe_inter, SI = d.shared_inter, E = d.experts, RN = d.router_n();
   // The router: rows 0..E-1 mlp.gate, row E shared_expert_gate, zero rows to router_n; bf16 tiles.
   {
@@ -453,10 +469,44 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     }
   }
   // The routed experts: layout-1 blocks, block e at e x block (gate||up interleave16). The MTP head's bf16
-  // experts are RTN-quantised to int4 g64 first (rule).
-  const size_t gu_words = q4_gate_up_block_bytes(d) / 4, dn_words = q4_down_block_bytes(d) / 4;
+  // experts are RTN-quantised to int4 g64 first (rule). An int3 layer: its 104-u32 tiles from GPTQ's 3-bit stream,
+  // the codes and scales copied, the stored (rotated) basis kept.
+  const size_t gu_words = q4_gate_up_block_bytes(d, layer) / 4, dn_words = q4_down_block_bytes(d, layer) / 4;
   L.gate_up.assign(gu_words * E, 0);
   L.down.assign(dn_words * E, 0);
+  if (!mtp && d.forms.int3(layer)) {
+    struct Src3 {
+      const uint32_t* qweight;
+      const uint16_t* scales;
+      uint32_t N;
+    };
+    const auto int3 = [&](const std::string& p, uint32_t K, uint32_t N) {
+      const TensorInfo q = take(p + ".qweight", uint64_t(K) * 3 / 32 * N, "I32");
+      const TensorInfo sc = take(p + ".scales", uint64_t(K / 64) * N, "F16");
+      if (q.shape.size() != 2 || q.shape[0] != K * 3 / 32 || q.shape[1] != N)
+        throw std::runtime_error("load_qwen4exp: '" + p + ".qweight' is not int3 [" + std::to_string(K * 3 / 32) + "][" +
+                                 std::to_string(N) + "]");
+      check_align(set_.data(q), 4, p + ".qweight");
+      check_align(set_.data(sc), 2, p + ".scales");
+      L.src_int4_bytes += size_t(K * 3 / 32) * N * 4 + size_t(K / 64) * N * 2;
+      return Src3{reinterpret_cast<const uint32_t*>(set_.data(q)), reinterpret_cast<const uint16_t*>(set_.data(sc)), N};
+    };
+    std::vector<std::array<Src3, 3>> src;
+    src.reserve(E);
+    for (uint32_t e = 0; e < E; ++e) {
+      const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+      src.push_back({int3(ep + "gate_proj", H, I), int3(ep + "up_proj", H, I), int3(ep + "down_proj", I, H)});
+    }
+    common::parallel_for(E, 0, [&](size_t e) {
+      const auto& [g, u, dn] = src[e];
+      common::repack_int3_layout1_cols(H, 2 * I,
+                                       common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
+                                       L.gate_up.data() + e * gu_words);
+      common::repack_int3_layout1_cols(I, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}),
+                                       L.down.data() + e * dn_words);
+    });
+    return;
+  }
   const bool rtn = mtp && d.forms.mtp_experts == Q4Form::Bf16;
   std::vector<uint32_t> qg, qu, qd;
   std::vector<uint16_t> sg, su, sd;
@@ -502,8 +552,8 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
   }
 }
 
-void Q4Checkpoint::ffn(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L) {
-  if (!d.dense()) return moe(d, lp, mtp, L);
+void Q4Checkpoint::ffn(const Qwen4ExpDesc& d, uint32_t layer, const std::string& lp, bool mtp, Q4HostLayer& L) {
+  if (!d.dense()) return moe(d, layer, lp, mtp, L);
   dense(d, lp, Q4LinearId::MlpGateUp, L.mlp_gate_up, L);
   dense(d, lp, Q4LinearId::MlpDown, L.mlp_down, L);
 }
@@ -555,7 +605,7 @@ void Q4Checkpoint::repack_layer(uint32_t layer, Q4HostLayer& out) {
     }
     out.src_bf16_bytes += (size_t(d_.conv_rows()) * d_.conv_taps + 2 * d_.gdn_v_heads + d_.gdn_head) * 2;
   }
-  ffn(d_, lp, false, out);
+  ffn(d_, layer, lp, false, out);
   if (layer == d_.ple_layer) {
     const std::string pp = lp + "ple.";
     const Q4PleOffsets o = q4_ple_offsets(d_);
@@ -585,7 +635,7 @@ void Q4Checkpoint::repack_mtp(Q4HostLayer& out) {
   hc(lp + "attn_hyper_connection", true, out.hc_attn, out);
   hc(lp + "mlp_hyper_connection", true, out.hc_mlp, out);
   qsa(m, lp, out);
-  ffn(m, lp, true, out);
+  ffn(m, kQ4MtpLayer, lp, true, out);
 }
 
 const uint16_t* Q4Checkpoint::embed() {
@@ -685,6 +735,66 @@ size_t Q4Checkpoint::unconsumed(std::string* names) const {
   return n;
 }
 
-QuantConfig check_qwen4exp_checkpoint_config(const common::json::Value& config) { return QuantConfig::parse(config); }
+QuantConfig check_qwen4exp_checkpoint_config(const common::json::Value& config) {
+  using common::json::Value;
+  const Value* qcv = config.find("quantization_config");
+  const Value* ec = qcv && qcv->is_object() ? qcv->find("extra_config") : nullptr;
+  if (!ec || !ec->is_object()) {
+    if (qcv && qcv->is_object() && qcv->find("expert_rotation"))
+      throw std::runtime_error("quantization_config.expert_rotation without an int3 experts rule in extra_config - the "
+                               "rotation belongs to the int3 routed experts only");
+    return QuantConfig::parse(config);
+  }
+  // The int3 rule: taken out of extra_config before parse (which implements 4 and 16), checked here.
+  Value::Object rules = ec->obj();
+  size_t int3 = 0;
+  for (auto it = rules.begin(); it != rules.end();) {
+    const Value* b = it->second.is_object() ? it->second.find("bits") : nullptr;
+    if (!b || !b->is_number() || b->num() != 3) {
+      ++it;
+      continue;
+    }
+    const std::string& key = it->first;
+    const Value* gs = it->second.find("group_size");
+    const Value* sy = it->second.find("sym");
+    if (!ends_with(key, "layers.*.mlp.experts.*"))
+      throw std::runtime_error("quantization_config.extra_config['" + key + "'] has bits=3 - this engine reads int3 for "
+                               "the routed experts only ('<prefix>layers.*.mlp.experts.*')");
+    if (!gs || !gs->is_number() || gs->num() != 64 || !sy || !sy->is_bool() || !sy->boolean())
+      throw std::runtime_error("quantization_config.extra_config['" + key + "'] is int3 but not g64 sym - this engine "
+                               "reads the int3 experts at group_size 64, symmetric");
+    ++int3;
+    it = rules.erase(it);
+  }
+  const Value* rot = qcv->find("expert_rotation");
+  uint32_t block = 0;
+  if (rot) {
+    const auto field = [&](const char* k) -> std::string {
+      const Value* v = rot->is_object() ? rot->find(k) : nullptr;
+      if (!v) return "";
+      return v->is_string() ? v->str() : v->is_number() ? std::to_string(int64_t(v->num())) : "?";
+    };
+    if (field("type") != "hadamard" || field("block") != "128" || field("dims") != "input" ||
+        field("norm") != "orthonormal")
+      throw std::runtime_error("quantization_config.expert_rotation is type '" + field("type") + "' block '" +
+                               field("block") + "' dims '" + field("dims") + "' norm '" + field("norm") +
+                               "' - this engine rotates by an orthonormal Hadamard-128 on the input only");
+    block = 128;
+  }
+  if (int3 != 0 && block == 0)
+    throw std::runtime_error("quantization_config.extra_config has int3 routed experts but no expert_rotation - this "
+                             "engine reads int3 experts only with their Hadamard-128 input rotation");
+  if (int3 == 0 && block != 0)
+    throw std::runtime_error("quantization_config.expert_rotation without an int3 experts rule in extra_config - the "
+                             "rotation belongs to the int3 routed experts only");
+  Value::Object q = qcv->obj();
+  q["extra_config"] = Value::make_obj(std::move(rules));
+  Value::Object c = config.obj();
+  c["quantization_config"] = Value::make_obj(std::move(q));
+  QuantConfig out = QuantConfig::parse(Value::make_obj(std::move(c)));
+  out.extra_int3 = int3;
+  out.expert_rot_block = block;
+  return out;
+}
 
 }  // namespace loader

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""The golden slot set of d1-Omni-2B: requests in d1's own format and their reference outputs (d1_ref.py).
+"""The golden slot set of d1-Omni-2B or d1-2B (the snapshot's, d1_ref.model_of): requests in d1's own format and
+their reference outputs (d1_ref.py).
 
     python -m tools.oracle.d1_golden make SNAPSHOT OUT [--seed 52]
     python -m tools.oracle.d1_golden run SNAPSHOT OUT --dtype bf16|fp32 [--device cpu|xpu] [--threads N] [--only P]
@@ -30,7 +31,7 @@ import time
 import torch
 
 from tools.oracle import device as oracle_device
-from tools.oracle.d1_ref import DTYPES, d1_package, load_request, reader, write_run
+from tools.oracle.d1_ref import DTYPES, d1_package, load_request, model_of, reader, write_run
 from tools.quantize.d1 import calib
 
 LENGTHS = (200, 1024, 4096, 16384)
@@ -136,7 +137,7 @@ def main():
             q.add_argument("--only", default="", help="the requests whose name starts with this (a queue line a set)")
     args = p.parse_args()
     torch.set_num_threads(args.threads)
-    package = d1_package()
+    package = d1_package(model_of(args.snapshot))
     if args.command == "make":
         make(reader(package)(args.snapshot, torch.bfloat16), args.out, args.seed)
         return

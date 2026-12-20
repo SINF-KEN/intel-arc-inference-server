@@ -28,6 +28,8 @@
 //     dropped;
 //   - a block cut by the end of generation: reasoning or content keeps its text; a call (in its NAME or its JSON) is
 //     dropped - neither a call nor content - so a truncated call is never executed.
+// With set_parse_calls(false) (a request without tools) a call block is content: its NAME and JSON, without the
+// marker, and a cut one keeps its text.
 // Holds back only what may still be a marker. Pure host code: no engine, no tokenizer.
 
 #include <cstdint>

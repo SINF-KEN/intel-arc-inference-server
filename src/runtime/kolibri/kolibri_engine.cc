@@ -49,6 +49,11 @@ KolibriEngine::KolibriEngine(l0::Context& ctx, loader::KolLoadedModel model, uin
   st_ = std::make_unique<Stage>(ctx, d, max_len);
   if (tap.on) tap_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, tap_bytes(d));
   st_->step.emplace(build(ctx, model_.part, d, st_->buffers, tap_.get(), tap_at_));
+  if (std::filesystem::exists(kernels::path(kernels::kolibri::candidate_variant()))) {
+    // the candidate kernels built and launched once here (TopLogits::warm)
+    top_ = std::make_unique<TopLogits>(ctx, kernels::kolibri::candidate_variant(), d.vocab, kTopLogits);
+    top_->warm(st_->imm, st_->buffers.logits.ptr(), st_->buffers.attn_part.ptr(), st_->buffers.attn_part.size());
+  }
   reset();
 }
 
@@ -103,7 +108,7 @@ void KolibriEngine::ingest(const std::vector<uint32_t>& ids) {
   }
 }
 
-std::vector<uint32_t> KolibriEngine::generate(uint32_t n, const std::function<void(uint32_t)>& on_token) {
+std::vector<uint32_t> KolibriEngine::generate(uint32_t n, std::optional<std::function_ref<void(uint32_t)>> on_token) {
   std::vector<uint32_t> out;
   out.reserve(n);
   st_->ctl->n_active = 1;
@@ -120,7 +125,7 @@ std::vector<uint32_t> KolibriEngine::generate(uint32_t n, const std::function<vo
     }
     fence_ms += ms_since(f0);
     out.push_back(id);
-    if (on_token) on_token(id);
+    if (on_token) (*on_token)(id);
   }
   last_gen_ms_ = ms_since(t0);
   last_fence_ms_ = fence_ms;
@@ -387,7 +392,6 @@ void KolibriEngine::read_top_logits_into(uint32_t* ids, float* logits, uint32_t 
   // the decode scratch's attention partials as the kernels' scratch: every list writes them before it reads them
   if (TopLogits::scratch_bytes(model_.desc.vocab, rows, kTopLogits) > s.buffers.attn_part.size())
     throw std::out_of_range("runtime::kolibri::KolibriEngine::read_top_logits_into: " + std::to_string(rows) + " rows");
-  if (!top_) top_ = std::make_unique<TopLogits>(s.ctx, kernels::kolibri::candidate_variant(), model_.desc.vocab, kTopLogits);
   top_->read(s.imm, at, rows, s.buffers.attn_part.ptr(), 0, ids, logits, kTopLogits);
 }
 

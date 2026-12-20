@@ -109,6 +109,15 @@ add_dependencies(pf_int8_test kernel_pf_quant_had_K3072 kernel_pf_quant_had_K870
                  kernel_pf_quant_had_K5120 kernel_pf_quant_had_K6144
                  kernel_pf_quant_had_K17408 kernel_pf_requant_rot_L0 kernel_pf_requant_rot_L1
                  kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU kernel_pf_gemm_i8_RES kernel_pf_gemm_T0_SILU)
+# the fp32 SwiGLU rows and down's quantiser over them (SILU_F32, QUANT_F32)
+add_dependencies(pf_int8_test kernel_pf_gemm_i8_SILU_F32 kernel_pf_gemm_i8_M128_SILU_F32 kernel_pf_gemm_i8_M128_SILU
+                 kernel_pf_quant_had_K17408_F32 kernel_pf_quant_had_K8704_F32)
+foreach(_k pf_quant_had_K2048_F32 pf_quant_had_K2560_F32)
+  if(TARGET kernel_${_k})
+    add_dependencies(pf_int8_test kernel_${_k})
+  endif()
+endforeach()
+target_include_directories(pf_int8_test PRIVATE ${CMAKE_SOURCE_DIR}/tests/kernels)
 add_test(NAME pf_int8_test COMMAND pf_int8_test)
 
 # pf_flash_attn against an fp64 reference.
@@ -159,6 +168,19 @@ add_executable(prefix_disk_test server/prefix_disk_test.cc)
 target_include_directories(prefix_disk_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_disk_test PRIVATE b70_server)
 add_test(NAME prefix_disk_test COMMAND prefix_disk_test)
+# host: an encoded prompt's images expanded (server/images.h) - the ids, the M-RoPE positions and delta against
+# transformers' get_rope_index (tests/server/qwen4_mrope_cases.json), the prefix cache's keys, the feature rows.
+add_executable(images_test server/images_test.cc)
+target_include_directories(images_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_test PRIVATE b70_server)
+add_test(NAME images_test COMMAND images_test ${CMAKE_SOURCE_DIR})
+# host: chat requests with images over HTTP on the mock engines and a fake vision side - the serial server and the
+# scheduler, the prefix cache on and off (restores past an unchanged image only), /tokenize, the refusals.
+add_executable(images_server_test server/images_server_test.cc)
+target_include_directories(images_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_server_test PRIVATE b70_server)
+add_test(NAME images_server_test COMMAND images_server_test)
+
 add_executable(prefix_server_test server/prefix_server_test.cc)
 target_include_directories(prefix_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_server_test PRIVATE b70_server)
@@ -290,10 +312,63 @@ target_include_directories(replica_lookup_server_test PRIVATE ${CMAKE_SOURCE_DIR
 target_link_libraries(replica_lookup_server_test PRIVATE b70_server)
 add_test(NAME replica_lookup_server_test COMMAND replica_lookup_server_test)
 
+# b70-serve --metrics: the Prometheus text (vLLM's names, buckets, label escaping) and what a request through the
+# serial server and the scheduler records; no route without the flag. Host only.
+add_executable(metrics_test server/metrics_test.cc)
+target_include_directories(metrics_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(metrics_test PRIVATE b70_server)
+add_test(NAME metrics_test COMMAND metrics_test)
+
+# b70-serve --metrics --otlp-traces-endpoint: a collector stub in the test receives each request's spans (the
+# traceparent header's parent kept, the queue / prompt / decode spans and their attributes); no exporter thread without
+# the endpoint, the endpoint refused without --metrics, the drop counter while the stub stalls. Host only.
+add_executable(trace_test server/trace_test.cc)
+target_include_directories(trace_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(trace_test PRIVATE b70_server)
+add_test(NAME trace_test COMMAND trace_test)
+
 add_executable(protocol_test server/protocol_test.cc)
 target_include_directories(protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(protocol_test PRIVATE b70_server)
 add_test(NAME protocol_test COMMAND protocol_test)
+
+# GET /ready, --max-queued-requests' 429 and --request-timeout's finish_reason, serial and under the scheduler.
+add_executable(ready_limits_server_test server/ready_limits_server_test.cc)
+target_include_directories(ready_limits_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(ready_limits_server_test PRIVATE b70_server)
+add_test(NAME ready_limits_server_test COMMAND ready_limits_server_test)
+
+# --api-key: 401 on every API route for a wrong key (each API's error shape), served with the key or none; health, ready
+# and metrics open; the LoadingListener and d1's routes; the flag over B70_API_KEY.
+add_executable(api_key_server_test server/api_key_server_test.cc)
+target_include_directories(api_key_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(api_key_server_test PRIVATE b70_server)
+add_test(NAME api_key_server_test COMMAND api_key_server_test)
+
+add_executable(thinking_sign_test server/thinking_sign_test.cc)
+target_include_directories(thinking_sign_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(thinking_sign_test PRIVATE b70_server)
+add_test(NAME thinking_sign_test COMMAND thinking_sign_test)
+
+# The Messages API: the golden client requests of tests/golden/messages, the translation's rules and the routes over
+# the mock engine.
+add_executable(anthropic_test server/anthropic_test.cc)
+target_include_directories(anthropic_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(anthropic_test PRIVATE b70_server)
+add_test(NAME anthropic_test COMMAND anthropic_test ${CMAKE_SOURCE_DIR}/tests/golden/messages)
+
+# Structured output: JSON Schema to grammar, the mask, the output grammar, the constrained sampler and the 400s.
+add_executable(structured_output_test server/structured_output_test.cc)
+target_include_directories(structured_output_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(structured_output_test PRIVATE b70_server)
+add_test(NAME structured_output_test COMMAND structured_output_test)
+
+# tool_choice without a grammar: each format's forced call where the answer starts, the banned ids, both APIs' forms,
+# and the server's serial loop and scheduler over the mock engines.
+add_executable(tool_choice_test server/tool_choice_test.cc)
+target_include_directories(tool_choice_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(tool_choice_test PRIVATE b70_server)
+add_test(NAME tool_choice_test COMMAND tool_choice_test)
 
 # P3 is raw Level Zero/OpenCL C only: it requires a B70 and its kernels.
 add_executable(dequant_test prefill/dequant_test.cc)
@@ -352,6 +427,12 @@ add_dependencies(pf_norm_fused_test kernel_pf_res_fold_K5120_SP0_G20 kernel_pf_r
                  kernel_pf_norm_finish_K5120_G20_W20 kernel_pf_res_norm_K5120_SP0_G20 kernel_pf_res_norm_K5120_SP1_G20
                  kernel_pf_quant_had_K5120 kernel_pf_res_norm_quant_K5120_SP0_G20 kernel_pf_res_norm_quant_K5120_SP1_G20
                  kernel_pf_norm_finish_quant_K5120_G20)
+# the fp32 forms (NORM_F32), their _DUMP binaries the byte checks read
+add_dependencies(pf_norm_fused_test kernel_pf_res_norm_quant_K5120_SP0_G20_F32 kernel_pf_res_norm_quant_K5120_SP1_G20_F32
+                 kernel_pf_res_norm_quant_K5120_SP0_G20_F32_X kernel_pf_res_norm_quant_K5120_SP1_G20_F32_X
+                 kernel_pf_res_norm_quant_K5120_SP0_G20_F32_X_DUMP kernel_pf_res_norm_quant_K5120_SP1_G20_F32_X_DUMP
+                 kernel_pf_norm_finish_quant_K5120_G20_F32 kernel_pf_norm_finish_quant_K5120_G20_F32_X
+                 kernel_pf_norm_finish_quant_K5120_G20_F32_X_DUMP)
 add_test(NAME pf_norm_fused_qwen_test COMMAND pf_norm_fused_test 5120)
 set_tests_properties(pf_norm_fused_qwen_test PROPERTIES LABELS "prefill")
 if(B70_MTP)   # the MTP head's prompt-pass forms (_Z, pf_mtp_front) against the launches they replace
@@ -377,6 +458,59 @@ b70_target_kernel_dir(pf_attn_test)
 add_dependencies(pf_attn_test kernel_pf_gated_head kernel_pf_attn_prep
   kernel_prep_gated_head_M1 kernel_attn_prep_M1)
 add_test(NAME pf_attn_test COMMAND pf_attn_test)
+
+# The prompt pass's K / V writers deep in the cache (chunks from 65,280 to 131,072): each named build, one sub-group a
+# (head, row), against its work-group form - its own command line plus PREP_SG=0, built here as `<name>_SG0` - and both
+# against the host chain, bitwise; a name no line builds (its option off) is left out. One test a head shape.
+add_executable(pf_attn_prep_sg_test prefill/pf_attn_prep_sg_test.cc)
+target_include_directories(pf_attn_prep_sg_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+                           ${CMAKE_SOURCE_DIR}/tests/kernels ${CMAKE_SOURCE_DIR}/tests/prefill)
+target_link_libraries(pf_attn_prep_sg_test PRIVATE b70_l0)
+b70_target_kernel_dir(pf_attn_prep_sg_test)
+function(b70_prep_sg_test TEST Q KV)
+  set(_v)
+  foreach(n IN LISTS ARGN)
+    get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${n})
+    if(NOT _a)
+      continue()
+    endif()
+    if(NOT TARGET kernel_${n}_SG0)
+      cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${_a})
+      add_ocloc_kernel(${n}_SG0 SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} PREP_SG=0 OPTIONS ${P_OPTIONS}
+                       INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
+    endif()
+    add_dependencies(pf_attn_prep_sg_test kernel_${n} kernel_${n}_SG0)
+    list(APPEND _v ${n})
+  endforeach()
+  if(_v)
+    add_test(NAME ${TEST} COMMAND pf_attn_prep_sg_test ${Q} ${KV} ${_v})
+    set_tests_properties(${TEST} PROPERTIES LABELS prefill TIMEOUT 1800)
+  endif()
+endfunction()
+set(_pg _PG${KV_PAGE})
+# Qwen3.8-27B (and Qwen4-27B's 24 / 4) one card, Qwen3.8's tp card. In every list the _MR builds are the three Qwen
+# models' target writers (their M-RoPE rows); the plain ones the MTP head's and the other models'.
+b70_prep_sg_test(pf_attn_prep_sg_qwen_test 24 4 pf_attn_prep pf_attn_prep_q16 pf_attn_prep_q16_KVO pf_attn_prep_q16${_pg}
+                 pf_attn_prep_kv8 pf_attn_prep_kv8_I8S pf_attn_prep_kv8${_pg} pf_attn_prep_kv8_I8S${_pg}
+                 pf_attn_prep_q16_MR pf_attn_prep_q16_MR${_pg} pf_attn_prep_kv8_MR pf_attn_prep_kv8_I8S_MR
+                 pf_attn_prep_kv8_MR${_pg} pf_attn_prep_kv8_I8S_MR${_pg})
+b70_prep_sg_test(pf_attn_prep_sg_q12kv2_test 12 2 pf_attn_prep_q16_Q12KV2 pf_attn_prep_kv8_Q12KV2
+                 pf_attn_prep_kv8_own_Q12KV2 pf_attn_prep_q16_Q12KV2_MR pf_attn_prep_kv8_Q12KV2_MR
+                 pf_attn_prep_kv8_own_Q12KV2_MR)
+# Qwen4-35B-A3B one card (every writer it binds) and its tp card
+b70_prep_sg_test(pf_attn_prep_sg_q16kv2_test 16 2 pf_attn_prep_q16_Q16KV2 pf_attn_prep_q16_Q16KV2_KVO
+                 pf_attn_prep_q16_Q16KV2${_pg} pf_attn_prep_q16_Q16KV2_KVO${_pg} pf_attn_prep_kv8_Q16KV2
+                 pf_attn_prep_kv8_Q16KV2_I8S pf_attn_prep_kv8_Q16KV2_KVO pf_attn_prep_kv8_Q16KV2${_pg}
+                 pf_attn_prep_kv8_Q16KV2_I8S${_pg} pf_attn_prep_kv8_Q16KV2_KVO${_pg} pf_attn_prep_q16_Q16KV2_MR
+                 pf_attn_prep_q16_Q16KV2_MR${_pg} pf_attn_prep_kv8_Q16KV2_MR pf_attn_prep_kv8_Q16KV2_MR_I8S
+                 pf_attn_prep_kv8_Q16KV2_MR${_pg} pf_attn_prep_kv8_Q16KV2_MR_I8S${_pg})
+b70_prep_sg_test(pf_attn_prep_sg_q8kv1_test 8 1 pf_attn_prep_q16_Q8KV1 pf_attn_prep_kv8_Q8KV1 pf_attn_prep_q16_Q8KV1_MR
+                 pf_attn_prep_kv8_Q8KV1_MR)
+# Qwen3.8-Flash-Next two cards and its tp card
+b70_prep_sg_test(pf_attn_prep_sg_q24kv2_test 24 2 pf_attn_prep_q16_Q24KV2 pf_attn_prep_kv8_Q24KV2
+                 pf_attn_prep_q16_Q24KV2_MR pf_attn_prep_kv8_Q24KV2_MR)
+b70_prep_sg_test(pf_attn_prep_sg_q12kv1_test 12 1 pf_attn_prep_q16_Q12KV1 pf_attn_prep_kv8_Q12KV1
+                 pf_attn_prep_q16_Q12KV1_MR pf_attn_prep_kv8_Q12KV1_MR)
 
 # gdn_chunk's kernels. These drive the prefill execution
 # context. No checkpoint - one synthetic GDN layer.
@@ -893,6 +1027,13 @@ if(B70_TP AND B70_MTP)
   add_test(NAME draft_prob_test COMMAND draft_prob_test)
 endif()
 
+# common::parallel_for: every index once, a thread the system cannot start done without (pthread_create stood in
+# for), a ThreadBudget shared by several calls never exceeded. No device.
+add_executable(parallel_for_test common/parallel_for_test.cc)
+target_include_directories(parallel_for_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(parallel_for_test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME parallel_for_test COMMAND parallel_for_test)
+
 add_executable(json_test common/json_test.cc)
 target_include_directories(json_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME json_test COMMAND json_test)
@@ -913,6 +1054,17 @@ add_test(NAME kv8_sim_test COMMAND kv8_sim_test ${CMAKE_CURRENT_SOURCE_DIR}/load
 add_executable(copy_chunks_test common/copy_chunks_test.cc)
 target_include_directories(copy_chunks_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME copy_chunks_test COMMAND copy_chunks_test)
+
+# GCC 16.2 drops a contract_assert that is a loop's whole body: the std::all_of form the tree uses dies on a bad
+# element, and the lone form's behaviour is pinned per compiler (tests/common/contract_loop_test.cc). No device.
+# TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form.
+add_executable(contract_loop_test common/contract_loop_test.cc)
+target_include_directories(contract_loop_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME contract_loop_test COMMAND contract_loop_test)
+# ... and the tree kept free of the pattern: no loop in src/, tests/ or tools/ whose body is one contract_assert.
+# TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and drop the lint with the folds.
+add_test(NAME contract_loop_lint COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/common/contract_loop_lint.py
+  ${CMAKE_SOURCE_DIR})
 
 add_executable(safetensors_test loader/safetensors_test.cc)
 target_include_directories(safetensors_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -977,7 +1129,7 @@ add_test(NAME qwen35_test COMMAND qwen35_test)
 add_executable(model_desc_test model/model_desc_test.cc)
 target_include_directories(model_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(model_desc_test PRIVATE b70_model)
-target_compile_definitions(model_desc_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")   # the Qwen3.8 config
+set_target_properties(model_desc_test PROPERTIES CXX_COMPILER_LAUNCHER "")   # #embeds the Qwen3.8 config: ccache 4.12 does not hash an #embed file
 add_test(NAME model_desc_test COMMAND model_desc_test)
 
 # the kernel variant names built from a descriptor - main's names at
@@ -1038,6 +1190,10 @@ add_executable(kv_pool_test runtime/kv_pool_test.cc)
 target_include_directories(kv_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(kv_pool_test PRIVATE b70_plan)
 add_test(NAME kv_pool_test COMMAND kv_pool_test)
+# the KV page pool's growth into the expert cache (runtime/kv_elastic.h) over a mock of the driver's virtual memory.
+add_executable(kv_elastic_test runtime/kv_elastic_test.cc)
+target_include_directories(kv_elastic_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME kv_elastic_test COMMAND kv_elastic_test)
 
 # The five checkpoint-labelled tests below (loader::load, argv[1] or [3])
 # default with no argument to the HF repo id
@@ -1244,7 +1400,21 @@ set(B70_PREFILL_KERNELS
   kernel_pf_gemm_i8_RES
   # the int8 GEMM's 128-row work-groups (kernels::pf_gemm_i8_wg_m)
   kernel_pf_gemm_i8_M128 kernel_pf_gemm_i8_M128_B16 kernel_pf_gemm_i8_M128_RES kernel_pf_gemm_i8_M128_SILU
+  # the operands rotated and quantised from fp32 in their producers (runtime/prefill/fp32_operands.h)
+  kernel_pf_res_norm_quant_K5120_SP0_G20_F32 kernel_pf_res_norm_quant_K5120_SP1_G20_F32
+  kernel_pf_res_norm_quant_K5120_SP0_G20_F32_X kernel_pf_res_norm_quant_K5120_SP1_G20_F32_X
+  kernel_pf_gated_head_OB_F32 kernel_pf_gated_head_PB_F32 kernel_pf_attn_F32
   ${B70_DECODE_LIST_KERNELS})
+if(B70_KV8)
+  list(APPEND B70_PREFILL_KERNELS kernel_pf_attn_gate_kv8_F32)
+endif()
+if(B70_TP)   # a tp card's
+  list(APPEND B70_PREFILL_KERNELS kernel_pf_norm_finish_quant_K5120_G20_F32 kernel_pf_norm_finish_quant_K5120_G20_F32_X
+       kernel_pf_gated_head_GK8V24_OB_F32 kernel_pf_attn_Q12KV2_F32)
+  if(B70_KV8)
+    list(APPEND B70_PREFILL_KERNELS kernel_pf_attn_gate_kv8_Q12KV2_F32)
+  endif()
+endif()
 
 # The three gates. `tests/golden` is on the include path for
 # golden_common.h -- the decode gate's machinery, extracted verbatim, so the
@@ -1313,6 +1483,11 @@ b70_target_kernel_dir(prefill_scratch_test)
 add_dependencies(prefill_scratch_test ${B70_PREFILL_KERNELS})
 list(TRANSFORM B70_PREFILL_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _prefill_bins)
 add_test(NAME prefill_scratch_test COMMAND prefill_scratch_test ${_prefill_bins})
+# down's fp32-operand forms (B70_FP32_OPERANDS; the fused ones are in B70_PREFILL_KERNELS above)
+set(_fp32_operand_bins pf_gemm_i8_SILU_F32 pf_gemm_i8_M128_SILU_F32 pf_quant_had_K17408_F32 pf_quant_had_K8704_F32)
+list(TRANSFORM _fp32_operand_bins PREPEND kernel_ OUTPUT_VARIABLE _fp32_operand_targets)
+add_dependencies(prefill_scratch_test ${_fp32_operand_targets})
+add_test(NAME prefill_scratch_fp32_operands_test COMMAND prefill_scratch_test ${_fp32_operand_bins})
 # state and KV snapshots restore bitwise; the block hook.
 add_executable(snapshot_test runtime/snapshot_test.cc)
 target_include_directories(snapshot_test PRIVATE ${CMAKE_SOURCE_DIR}/src
@@ -1663,6 +1838,8 @@ b70_cli_reject(cli_reject_prefill_length_zero ${B70_NO_MODEL} --bench --prefill-
   EXPECT "--prefill-length 0 would prefill nothing")
 b70_cli_reject(cli_reject_prefill_chunk_without_length ${B70_NO_MODEL} --bench --prefill-chunk 1024
   EXPECT "--prefill-chunk belongs to --prefill-length")
+b70_cli_reject(cli_reject_prefill_chunk_word ${B70_NO_MODEL} --bench --prefill-length 64 --prefill-chunk wide
+  EXPECT "--prefill-chunk expects auto, 4k, 8k, 16k or a number of rows, got 'wide'")
 # `--prefill` is the ids-mode equivalent of `--prefill-length`; it must not be accepted as
 # an unknown flag or leak as far as l0::Context.
 b70_cli_reject(cli_reject_prefill_without_ids ${B70_NO_MODEL} --bench --prefill
@@ -1697,6 +1874,11 @@ if(B70_TOKENIZER_ENABLED)
   target_include_directories(parity_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(parity_test PRIVATE b70_tokenizer)
   add_test(NAME parity_test COMMAND parity_test ${CMAKE_SOURCE_DIR}/tests/tokenizer)
+  add_executable(grammar_mask_test server/grammar_mask_test.cc)
+  target_include_directories(grammar_mask_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(grammar_mask_test PRIVATE b70_server b70_tokenizer b70_loader)
+  add_test(NAME grammar_mask_test COMMAND grammar_mask_test)
+  set_tests_properties(grammar_mask_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(template_test tokenizer/template_test.cc)
   target_include_directories(template_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(template_test PRIVATE b70_tokenizer b70_server)
@@ -1965,7 +2147,7 @@ endif()
 
 # max_len auto: the memory plan against the card - every planned component
 # and every buffer equal to what the engine allocated, at max_len 16384 and at `auto`
-# (the largest the plan fits with the default 1.5 GB reserve, reached as the CLIs reach
+# (the largest the plan fits with the default 1 GB reserve, reached as the CLIs reach
 # it). At `auto` the engine fills the card to the reserve, so this is also where a
 # too-small reserve shows up as an allocation failure. Depends on the whole kernel set,
 # like the CLIs: the MTP variant captures the draft and verify lists.
@@ -1984,6 +2166,13 @@ if(B70_MTP)
 endif()
 set_tests_properties(${_b70_plan_box_tests} PROPERTIES LABELS checkpoint
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 1800)
+
+# The prompt pass's split rule on the host (runtime/prefill/attn.h): the span count, the span taken at Qwen3.8's heads
+# and a tp card's by depth and width, the int8 forms, and where the passes cut at the grid. Host only.
+add_executable(flash_split_rule_test prefill/flash_split_rule_test.cc)
+target_include_directories(flash_split_rule_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(flash_split_rule_test PRIVATE b70_prefill_host b70_model)
+add_test(NAME flash_split_rule_test COMMAND flash_split_rule_test)
 
 # --- the int8 KV cache (`--kv-cache int8`, src/kernels/kv8.cl) ----------------
 # Written blind on the Mac. `kv8` labels all of them: `ctest -L kv8`.
@@ -2038,6 +2227,44 @@ if(B70_KV8)
     kernel_pf_flash_attn_kv8_raw kernel_pf_flash_attn_kv8_raw_split kernel_pf_flash_attn_kv8_split)
   add_test(NAME flash_split_test COMMAND flash_split_test)
   set_tests_properties(flash_split_test PROPERTIES LABELS kv8 TIMEOUT 1800)
+  # The span-fold builds: a row's pf_o words bitwise the same in a 2048-row chunk's walk and in a short chunk's split
+  # (bf16 and int8 cache, bf16 and int8 scores, one card's and a tp card's heads, contiguous and paged).
+  set(_fold pf_flash_attn_pair pf_flash_attn_split pf_flash_merge pf_flash_attn_kv8_raw_pair pf_flash_attn_kv8_split
+      pf_flash_attn_kv8_raw_split pf_flash_attn_kv8_raw_pair_I8S pf_flash_attn_kv8_split_I8S
+      pf_flash_attn_kv8_raw_split_I8S)
+  set(_fold_today pf_flash_attn_pair pf_flash_attn_kv8_raw_pair pf_flash_attn_kv8_raw_pair_I8S)
+  if(B70_MTP AND B70_VERIFY_M8)
+    foreach(n pf_flash_attn pf_flash_attn_split pf_flash_attn_kv8_raw pf_flash_attn_kv8_split
+            pf_flash_attn_kv8_raw_split pf_flash_attn_kv8_raw_pair_I8S pf_flash_attn_kv8_split_I8S
+            pf_flash_attn_kv8_raw_split_I8S)
+      list(APPEND _fold ${n}_PG${KV_PAGE})
+    endforeach()
+    list(APPEND _fold_today pf_flash_attn_PG${KV_PAGE} pf_flash_attn_kv8_raw_PG${KV_PAGE}
+         pf_flash_attn_kv8_raw_pair_I8S_PG${KV_PAGE})
+  endif()
+  if(B70_TP)
+    foreach(n pf_flash_attn pf_flash_attn_split pf_flash_merge pf_flash_attn_kv8_raw pf_flash_attn_kv8_split
+            pf_flash_attn_kv8_raw_split pf_flash_attn_kv8_raw_pair_I8S pf_flash_attn_kv8_split_I8S
+            pf_flash_attn_kv8_raw_split_I8S)
+      list(APPEND _fold ${n}_Q12KV2)
+      if(B70_MTP AND B70_VERIFY_M8 AND NOT n STREQUAL "pf_flash_merge")
+        list(APPEND _fold ${n}_Q12KV2_PG${KV_PAGE})
+      endif()
+    endforeach()
+    list(APPEND _fold_today pf_flash_attn_Q12KV2 pf_flash_attn_kv8_raw_Q12KV2 pf_flash_attn_kv8_raw_pair_I8S_Q12KV2)
+    if(B70_MTP AND B70_VERIFY_M8)
+      list(APPEND _fold_today pf_flash_attn_Q12KV2_PG${KV_PAGE} pf_flash_attn_kv8_raw_Q12KV2_PG${KV_PAGE}
+           pf_flash_attn_kv8_raw_pair_I8S_Q12KV2_PG${KV_PAGE})
+    endif()
+  endif()
+  foreach(n ${_fold})
+    add_dependencies(flash_split_test kernel_${n}_FOLD)
+  endforeach()
+  foreach(n ${_fold_today})
+    add_dependencies(flash_split_test kernel_${n})
+  endforeach()
+  add_test(NAME flash_fold_test COMMAND flash_split_test --fold)
+  set_tests_properties(flash_fold_test PROPERTIES LABELS kv8 SKIP_RETURN_CODE 77 TIMEOUT 3600)
   add_test(NAME kv8_flash_bitwise_test COMMAND kv8_flash_bitwise_test)
   set_tests_properties(kv8_flash_bitwise_test PROPERTIES LABELS kv8 TIMEOUT 1800)
   add_test(NAME kv8_flash_raw_bitwise_test COMMAND kv8_flash_bitwise_test
@@ -2284,6 +2511,10 @@ fi
   b70_serve_reject(cli_reject_serve_flag_needs_value ${B70_NO_MODEL} --port EXPECT "--port needs a value")
   b70_serve_reject(cli_reject_serve_flag_u32 ${B70_NO_MODEL} --port x EXPECT "--port expects a non-negative integer, got 'x'")
   b70_serve_reject(cli_reject_serve_flag_port ${B70_NO_MODEL} --port 65536 EXPECT "--port is out of range")
+  b70_serve_reject(cli_reject_serve_otlp_without_metrics ${B70_NO_MODEL} --otlp-traces-endpoint http://127.0.0.1:4318
+    EXPECT "--otlp-traces-endpoint exports request traces, which run only with --metrics")
+  b70_serve_reject(cli_reject_serve_otlp_d1 ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_lfm3 --metrics
+    --otlp-traces-endpoint http://127.0.0.1:4318 EXPECT "--otlp-traces-endpoint: d1-Omni-2B and d1-2B serve their own routes")
   b70_serve_reject(cli_reject_serve_flag_seqs_zero ${B70_NO_MODEL} --max-num-seqs 0
     EXPECT "--max-num-seqs 0 would serve no request")
   b70_serve_reject(cli_reject_serve_flag_layers_zero ${B70_NO_MODEL} --layers 0 EXPECT "--layers 0 would load no layer")
@@ -2299,6 +2530,11 @@ fi
     --prefix-cache-disk-gb 0 EXPECT "--prefix-cache-disk-gb 0 would store nothing")
   b70_serve_reject(cli_reject_serve_flag_disk_gb_alone ${B70_NO_MODEL} --prefix-cache-disk-gb x
     EXPECT "--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk")
+  # the d1 models' one-pass route reads no images (tests/model/d1: its model_type stub)
+  b70_serve_reject(cli_reject_serve_d1_vision ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --vision on
+    EXPECT "--vision: d1-Omni-2B and d1-2B answer on text ids and read no images")
+  b70_serve_reject(cli_reject_serve_d1_request_timeout ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --request-timeout 30
+    EXPECT "--request-timeout: d1-Omni-2B and d1-2B answer each request in one pass")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
@@ -2316,9 +2552,9 @@ shift
 out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2; exit 1; }
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
-    --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
+    --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
     --layers --kv-cache
-    --prefill-backend)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -2366,8 +2602,8 @@ b70_cli_reject(cli_reject_pipeline_replica_decode ${B70_NO_MODEL} --ids ${B70_OK
 add_executable(tp_plan_test runtime/tp_plan_test.cc)
 target_include_directories(tp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(tp_plan_test PRIVATE b70_plan b70_dflash_plan b70_dflash_loader b70_model)
-add_test(NAME tp_plan_test COMMAND tp_plan_test ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json
-  ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json)
+set_target_properties(tp_plan_test PROPERTIES CXX_COMPILER_LAUNCHER "")   # #embeds the drafter configs: ccache 4.12 does not hash an #embed file
+add_test(NAME tp_plan_test COMMAND tp_plan_test)
 
 add_executable(tp_desc_test model/tp_desc_test.cc)
 target_include_directories(tp_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -2471,6 +2707,20 @@ if(B70_KV8 AND COMMAND b70_kv8_twin)
   b70_kv8_twin(tp_decode)
 endif()
 
+# Qwen3.8-27B's images in runtime::Engine, one card / tp: M-RoPE positions and injected rows through the prompt pass
+# (cut inside, before and after the image) and the decode lists. SKIP 77 without a card (or two for tp).
+# Run: ctest -R qwen_media, or the binary with `<checkpoint> one tp [--mtp]`.
+add_executable(qwen_media_test runtime/qwen_media_test.cc)
+target_include_directories(qwen_media_test PRIVATE ${CMAKE_SOURCE_DIR}/src
+  ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
+target_link_libraries(qwen_media_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+add_dependencies(qwen_media_test ${B70_DECODE_LIST_KERNELS} ${B70_PREFILL_KERNELS} ${TP_TARGETS})
+add_test(NAME qwen_media_test COMMAND qwen_media_test ${B70_TEST_SNAPSHOT})
+set_tests_properties(qwen_media_test PROPERTIES LABELS "checkpoint;vision" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  SKIP_RETURN_CODE 77 TIMEOUT 3600)
+add_test(NAME qwen_media_mtp_test COMMAND qwen_media_test ${B70_TEST_SNAPSHOT} one tp --mtp)
+set_tests_properties(qwen_media_mtp_test PROPERTIES LABELS "checkpoint;vision;mtp" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # tensor-parallel prefill on both cards (both cards visible) - tp_prefill_test against one card's Engine::prefill
 # on card 0: T1 (Controls, the following decode steps' residual taps) bitwise between the cards, T2 judged by the
 # golden tie rule (ids), chunk invariance (1024 vs 2048) and replay bitwise; bf16 and (the _kv8 twin) int8 KV.
@@ -2877,7 +3127,7 @@ endif()
 add_executable(qwen4exp_test model/qwen4exp_test.cc)
 target_include_directories(qwen4exp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_test PRIVATE b70_qwen4exp_model)
-target_compile_definitions(qwen4exp_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")   # the Qwen4 shape configs
+set_target_properties(qwen4exp_test PROPERTIES CXX_COMPILER_LAUNCHER "")   # #embeds the Qwen4 shape configs: ccache 4.12 does not hash an #embed file
 add_test(NAME qwen4exp_test COMMAND qwen4exp_test)
 set_tests_properties(qwen4exp_test PROPERTIES LABELS qwen4exp)
 # the loader's host half on synthetic real-width checkpoints (written by the test).
@@ -2897,7 +3147,9 @@ set_tests_properties(qwen4exp_ple_test PROPERTIES LABELS qwen4exp)
 # the memory plan - N per card, the split by bytes, the full model refused. Host only.
 add_executable(qwen4exp_plan_test runtime/qwen4exp_plan_test.cc)
 target_include_directories(qwen4exp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan)
+# b70_qwen4exp_runtime: cli::qwen4exp::settle, b70-serve's planner (sections 17 and 18)
+target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower b70_qwen4exp_runtime
+                      b70_third_party_json)   # cli/qwen4exp_serve.h: this family's request limits
 add_test(NAME qwen4exp_plan_test COMMAND qwen4exp_plan_test)
 set_tests_properties(qwen4exp_plan_test PROPERTIES LABELS qwen4exp)
 # the loader on the card - the synthetic checkpoint (with the MTP head) and our export at 18 layers
@@ -2924,8 +3176,7 @@ add_executable(qwen4exp_load_checkpoint_test loader/qwen4exp_load_checkpoint_tes
 target_include_directories(qwen4exp_load_checkpoint_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_load_checkpoint_test PRIVATE b70_qwen4exp_loader b70_l0)
 add_test(NAME qwen4exp_load_synth_ours_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt 0 mtp)
-add_test(NAME qwen4exp_load_layers_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SNAPSHOT} 18)
-set_tests_properties(qwen4exp_load_synth_ours_test qwen4exp_load_layers_test
+set_tests_properties(qwen4exp_load_synth_ours_test
   PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # ==== Qwen3.8-Flash-Next descriptor and loader ==== (end) ====
 
@@ -2971,7 +3222,19 @@ if(B70_Q4EXP)
   target_include_directories(qwen4exp_variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(qwen4exp_variant_names_test PRIVATE b70_qwen4exp_model)
   b70_target_kernel_dir(qwen4exp_variant_names_test)
-  target_compile_definitions(qwen4exp_variant_names_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")   # the configs
+  set_target_properties(qwen4exp_variant_names_test PROPERTIES CXX_COMPILER_LAUNCHER "")   # #embeds the shape configs: ccache 4.12 does not hash an #embed file
+  # Flash-Next's M-RoPE twins (src/kernels/CMakeLists.txt: every `_MR` binary at its heads, the one card's 24 / 2 and a
+  # tp card's 12 / 1, and the q4_qsa twins the q4m set shares; the pool block's paged ones are in
+  # qwen4exp_pool_names_test)
+  get_property(_q4_kernel_targets DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
+  set(_q4_mr "")
+  foreach(_t IN LISTS _q4_kernel_targets)
+    if(_t MATCHES "^kernel_(attn_prep_M[0-9]+_Q(24KV2|12KV1)|pf_attn_prep_(q16|kv8)_Q(24KV2|12KV1)|\
+q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
+       AND NOT _t MATCHES "_PG[0-9]+$")
+      list(APPEND _q4_mr ${_t})
+    endif()
+  endforeach()
   # The shape sets' binaries (src/kernels/CMakeLists.txt's B70_Q4_SET_<set>: missing_<name> where no target builds
   # one) and the small-M block's (the sets' gemm_sm rows).
   set(_q4_set_args "")
@@ -3004,7 +3267,7 @@ if(B70_Q4EXP)
     endforeach()
   endforeach()
   add_test(NAME qwen4exp_variant_names_test COMMAND qwen4exp_variant_names_test ${B70_Q4EXP_DECODE_KERNELS}
-    ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
+    --mr ${_q4_mr} ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
   set_tests_properties(qwen4exp_variant_names_test PROPERTIES LABELS qwen4exp)
   # Host: the paged binaries the pool-form lists bind (kernels::qwen4exp::pool_variants) are exactly the pool block's.
   add_executable(qwen4exp_pool_names_test kernels/qwen4exp_pool_names_test.cc)
@@ -3047,6 +3310,8 @@ if(B70_Q4EXP)
   if(_moe_ks)
     add_dependencies(qwen4exp_kernels_test ${_moe_ks})
   endif()
+  add_dependencies(qwen4exp_kernels_test kernel_q4_moe_M1_E512_T10_D2560_I640_SH4_X3 kernel_q4_rot_x_D2560
+                   kernel_q4_rot_h_M1_I640)
   add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_hc_up_mix_M1_I_Q8_B
     kernel_q4_hc_down_i8_M1_N336_KS32 kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
@@ -3084,10 +3349,20 @@ if(B70_Q4EXP)
   endforeach()
   if("q4d" IN_LIST B70_Q4_SHAPES)
     add_dependencies(qwen4exp_kernels_test kernel_q4_qsa_M1_T512_W1024_H16D256 kernel_q4_qsa_M2048_T512_W256_H16D256_PF
-      kernel_q4_hc_up_mix_M1_I_B_D5120 kernel_q4_hc_up_mix_M1_B_D5120)
+      kernel_q4_hc_up_mix_M1_I_B_D5120L640 kernel_q4_hc_up_mix_M1_B_D5120L640)
   endif()
   if("q4m" IN_LIST B70_Q4_SHAPES)
     add_dependencies(qwen4exp_kernels_test kernel_q4_hc_up_mix_M1_I_B_D2048L256 kernel_q4_hc_up_mix_M1_B_D2048L256)
+    # q4m's indexer scores and selection past 64k positions (--long-pos): the one-row step, the 4-, 8- and 16-row
+    # verify lists and the prompt pass's 2048- and 4096-row builds (one the build leaves out is reported missing)
+    foreach(_k q4_qsa_M1_T512_W1024_I4H q4_qsa_M4_T512_W1024_I4H q4_qsa_M8_T512_W1024_PF_I4H_LD640
+               q4_qsa_M16_T512_W1024_PF_I4H_LD640 q4_qsa_M2048_T512_W256_PF_I4H q4_qsa_M4096_T512_W256_PF_I4H)
+      if(TARGET kernel_${_k})
+        add_dependencies(qwen4exp_kernels_test kernel_${_k})
+      endif()
+    endforeach()
+    add_test(NAME qwen4exp_qsa_long_pos_test COMMAND qwen4exp_kernels_test --long-pos)
+    set_tests_properties(qwen4exp_qsa_long_pos_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 900)
   endif()
   get_property(_qsa_dp GLOBAL PROPERTY B70_QSA_DP_KERNELS)   # --bench-qsa-dpas's arms
   if(_qsa_dp)
@@ -3144,12 +3419,13 @@ if(B70_Q4EXP)
     target_include_directories(qwen4exp_tp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
       ${CMAKE_SOURCE_DIR}/tests/runtime)
     target_link_libraries(qwen4exp_tp_test PRIVATE b70_qwen4exp_prefill b70_l0)   # forcepf: prefills
-    add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_DECODE_KERNELS} kernel_gemv_M1_K2560_N8192_S1_L0_KS4
-      kernel_gemv_M1_K2560_N6656_S2_L0 kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160
+    add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_DECODE_KERNELS} kernel_gemm_sm_M1_K2560_N8192_S1_L0_ko_mg_b2d
+      kernel_gemm_sm_M1_K2560_N6656_S2_L0_mg_g256 kernel_gemm_sm_M1_K3072_N2560_S1_L0_wg_mg_tp
+      kernel_gemm_sm_i8w_M1_K2560_N124160_wg kernel_gemv_i8w_M1_K2560_N124160
       kernel_prep_gated_head_M1_GK8V24_SIG kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1
       kernel_q4_qsa_attn_M1_T32_Q12KV1 kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L
       kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
-      kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
+      kernel_tp_cross_M1_K2560_G20_S1_X_R0_sum_W32 kernel_tp_cross_M1_K2560_G20_S1_X_R1_sum_W32
       kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
     foreach(mode one tp)   # one card writes the reference rows tp reads (a fixture: ctest -R qwen4exp_tp_tp runs one first)
       add_test(NAME qwen4exp_tp_${mode}_test COMMAND qwen4exp_tp_test ${B70_Q4EXP_SNAPSHOT}
@@ -3175,6 +3451,13 @@ endif()
 # dispatch and the refusals read.
 set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
 b70_cli_reject(cli_reject_qwen4exp_mtp ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --spec mtp EXPECT "its MTP head is served by b70-serve")
+# Qwen3.8-Flash-Next runs on two cards only: one card, and the flags that run only there, refused before any device
+b70_cli_reject(cli_reject_flash_next_one ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --parallel 1
+  EXPECT "--parallel 1 puts the model on one card - Qwen3.8-Flash-Next runs on two cards: use --parallel tp")
+b70_cli_reject(cli_reject_flash_next_dump_taps ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --dump-taps out.taps.safetensors
+  EXPECT "--dump-taps runs on one card - Qwen3.8-Flash-Next runs on two cards")
+b70_cli_reject(cli_reject_flash_next_layers_auto ${_q4_cfg} --ids ${B70_OK_IDS} --n 4 --layers auto
+  EXPECT "--layers auto plans one card - Qwen3.8-Flash-Next runs on two cards: use --parallel tp --layers N")
 # (cli_reject_qwen4exp_serve was removed: b70-serve serves this family now - its refusals are block's)
 # ==== Qwen3.8-Flash-Next decode ==== (end) ====
 
@@ -3253,7 +3536,18 @@ if(B70_Q4EXP)
       kernel_q4_hc_combine_norm_M8192_Y_D2048L256_RS kernel_q4_hc_combine_norm_M8192_Y_D2048L256_MOE_RS
       kernel_q4_hc_up_gemm_M8192_D512_D2048L256)   # --bench-hc-seq at 8192 rows
   endif()
+  # --fp32-fin: the hyper-connection fin's fp32-operand forms against the plain ones
+  foreach(_k pf_gemm_i8_HCFIN_D2048 pf_gemm_i8_HCFIN_D2560 pf_gemm_T0_HCFIN_R pf_gemm_T0_HCFIN_R_D2048L256
+             pf_gemm_T0_HCFIN_R_NA2048 pf_gemm_T0_HCFIN_R_NA2560 q4_hc_up_gemm_M2048_D512 q4_hc_up_gemm_M2048_D512_D2048L256)
+    foreach(_s "" _F32 _F32_Q64)
+      if(TARGET kernel_${_k}${_s})
+        add_dependencies(qwen4exp_pf_kernels_test kernel_${_k}${_s})
+      endif()
+    endforeach()
+  endforeach()
   add_test(NAME qwen4exp_pf_kernels_test COMMAND qwen4exp_pf_kernels_test)
+  add_test(NAME qwen4exp_pf_fp32_fin_test COMMAND qwen4exp_pf_kernels_test --fp32-fin)
+  set_tests_properties(qwen4exp_pf_fp32_fin_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
   set_tests_properties(qwen4exp_pf_kernels_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
   # the int8 KV cache's writers (bitwise kv8.h) and readers (against an fp64 twin on the same
   # codes) at 24 / 2 heads - tests/kernels/qwen4exp_kv8_test.cc (GPU only).
@@ -3267,7 +3561,24 @@ if(B70_Q4EXP)
       kernel_q4_qsa_attn_M1_T32_KV8 kernel_pf_flash_attn_kv8_Q24KV2 kernel_q4_pf_sparse_attn_Q24KV2_KV8
       kernel_pf_attn_gate_kv8_Q24KV2 kernel_q4_qsa_attn_M1_T32_Q16KV2_KV8_DP kernel_q4_qsa_attn_M8_T32_Q16KV2_KV8_DP
       kernel_q4_qsa_attn_M8_T32_Q8KV1_KV8_DP)
-    add_test(NAME qwen4exp_kv8_test COMMAND qwen4exp_kv8_test)
+    # section 4: every M-RoPE KV writer (`_MR`) the build makes at the rows the test runs - decode (M 1..8, 16, 32; bf16,
+    # int8, paged) and the prompt pass (bf16, int8, int8 q, own rows, paged) - and its plain twin, named to the test
+    # (--mr): one of them not built, or not covered by a run, fails it
+    get_property(_kv8_kernel_targets DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
+    set(_kv8_mr "")
+    foreach(_t IN LISTS _kv8_kernel_targets)
+      if(_t MATCHES "^kernel_attn_prep_M([1-8]|16|32)(_Q[0-9]+KV[0-9]+)?_MR(_KV8)?(_PG[0-9]+)?$" OR
+         _t MATCHES "^kernel_pf_attn_prep_(q16|kv8)(_I8S|_own)?(_Q[0-9]+KV[0-9]+)?_MR(_I8S)?(_PG[0-9]+)?$")
+        string(REPLACE "_MR" "" _plain ${_t})
+        add_dependencies(qwen4exp_kv8_test ${_t})
+        if(TARGET ${_plain})
+          add_dependencies(qwen4exp_kv8_test ${_plain})
+        endif()
+        string(REGEX REPLACE "^kernel_" "" _n ${_t})
+        list(APPEND _kv8_mr ${_n})
+      endif()
+    endforeach()
+    add_test(NAME qwen4exp_kv8_test COMMAND qwen4exp_kv8_test --mr ${_kv8_mr})
     set_tests_properties(qwen4exp_kv8_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
     # the sparse rows' int8 scores on q quantised in the kernel (q4_pf_attn.cl KV8_I8S_QIN) bitwise the writer's q8
     # form, its paged twin, cosine against the bf16 scores; --bench the three at one 4k launch - every head form built
@@ -3367,11 +3678,12 @@ set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
 # the tensor-parallel prefill against one card at --layers 18 on our export, every expert resident: one card (`one`
 # mode) writes its prefill's rows, tp reads them (ctest -R qwen4exp_tp_prefill_, in this order).
 if(B70_Q4EXP AND B70_TP)
-  set(B70_Q4EXP_TP_KERNELS kernel_gemv_M1_K2560_N8192_S1_L0_KS4 kernel_gemv_M1_K2560_N6656_S2_L0
-    kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160 kernel_prep_gated_head_M1_GK8V24_SIG
+  set(B70_Q4EXP_TP_KERNELS kernel_gemm_sm_M1_K2560_N8192_S1_L0_ko_mg_b2d kernel_gemm_sm_M1_K2560_N6656_S2_L0_mg_g256
+    kernel_gemm_sm_M1_K3072_N2560_S1_L0_wg_mg_tp kernel_gemm_sm_i8w_M1_K2560_N124160_wg kernel_gemv_i8w_M1_K2560_N124160
+    kernel_prep_gated_head_M1_GK8V24_SIG
     kernel_gdn_step_M1_GK8V24 kernel_attn_prep_M1_Q12KV1 kernel_q4_qsa_attn_M1_T32_Q12KV1
     kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L
-    kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
+    kernel_tp_cross_M1_K2560_G20_S1_X_R0_sum_W32 kernel_tp_cross_M1_K2560_G20_S1_X_R1_sum_W32
     kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
   set(B70_Q4EXP_TP_PREFILL_KERNELS kernel_pf_dequant_slab_K2560_N8192_L0 kernel_pf_int4_slab_K2560_N6656
     kernel_pf_int4_slab_K3072_N2560 kernel_pf_gdn_front_GK8V24_PL kernel_pf_gdn_conv_GK8V24_AB256
@@ -3418,6 +3730,12 @@ if(B70_Q4EXP AND B70_TP)
   endforeach()
   set_tests_properties(qwen4exp_tp_prefill_one_test PROPERTIES FIXTURES_SETUP qwen4exp_tp_pf_rows)
   set_tests_properties(qwen4exp_tp_prefill_tp_test PROPERTIES FIXTURES_REQUIRED qwen4exp_tp_pf_rows)
+  # the prefix cache's walk on tp, 18 layers: restores at the last block end and at the grid point bitwise the hooked
+  # prefill, 4,500 and 6,000 ids
+  add_test(NAME qwen4exp_tp_prefill_tphook_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_SNAPSHOT}
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tphook x 18 4500,6000)
+  set_tests_properties(qwen4exp_tp_prefill_tphook_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
   # the same on Qwen4-35B-A3B's export, the whole model (40 layers): one card's l0 rows, then tp on l0 and on l0-int8 against
   # them - the tp card's own prompt-pass binaries (the q4m set's half width), which no other test loads. SKIP 77 while
   # B70_QWEN4_MOE_SNAPSHOT (declared with the drafter's tests below) is empty.
@@ -3478,6 +3796,14 @@ if(B70_Q4EXP AND B70_TP)
   # --moe-i8: the int8 pass's experts on the int8 DPAS (pf_moe_i8.cl) against the bf16 pass's
   add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_i8gu_K2560_N1280_TBL kernel_pf_moe_i8dn_K640_N2560_TBL
                    kernel_pf_moe_i8gu_K2560_N640_TBL kernel_pf_moe_i8dn_K320_N2560_TBL)
+  # --moe-i8-x3: an int3 layer's int8 experts (pf_moe_i8.cl EXP_BITS 3) against the int4 forms, bitwise
+  add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_i8gu_K2560_N640 kernel_pf_moe_i8dn_K320_N2560
+                   kernel_pf_moe_i8gu_K2560_N640_X3 kernel_pf_moe_i8dn_K320_N2560_X3
+                   kernel_pf_moe_i8gu_K2560_N640_TBL_X3 kernel_pf_moe_i8dn_K320_N2560_TBL_X3)
+  # --x3-against q4gemm: the l0 pass's _X3 expert GEMMs (with their extra forms where kernels-extra/ builds them)
+  add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_X3
+                   kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL_SHX_X3 kernel_pf_moe_q4gemm_K320_N2560_X3
+                   kernel_pf_moe_q4gemm_K320_N2560_TBL_X3)
   if("q4m" IN_LIST B70_Q4_SHAPES)
     add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_i8gu_K2048_N1024_TBL kernel_pf_moe_i8dn_K512_N2048_TBL
                      kernel_pf_moe_i8gu_K2048_N512_TBL kernel_pf_moe_i8dn_K256_N2048_TBL
@@ -3505,7 +3831,56 @@ if(B70_Q4EXP AND B70_TP)
     add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_q4gemm_${_tag}_CVT0 kernel_pf_moe_q4gemm_${_tag})
   endforeach()
   add_test(NAME qwen4exp_pf_glue_test COMMAND qwen4exp_pf_glue_test)
+  # Qwen3.8's head and gates in the fp32-operand forms (--had-f32): its bf16 binaries and their _F32 / _F32_DUMP twins
+  add_dependencies(qwen4exp_pf_glue_test kernel_pf_gated_head_OB kernel_pf_gated_head_PB kernel_pf_gated_head_GK8V24_OB
+                   kernel_pf_attn kernel_pf_attn_Q12KV2 kernel_pf_attn_gate_kv8 kernel_pf_attn_gate_kv8_Q12KV2
+                   kernel_pf_quant_had_K6144 kernel_pf_quant_had_K3072
+                   kernel_pf_gated_head_OB_F32 kernel_pf_gated_head_PB_F32 kernel_pf_gated_head_GK8V24_OB_F32
+                   kernel_pf_gated_head_OB_F32_DUMP kernel_pf_gated_head_PB_F32_DUMP
+                   kernel_pf_gated_head_GK8V24_OB_F32_DUMP kernel_pf_attn_F32 kernel_pf_attn_F32_DUMP
+                   kernel_pf_attn_Q12KV2_F32 kernel_pf_attn_Q12KV2_F32_DUMP kernel_pf_attn_gate_kv8_F32
+                   kernel_pf_attn_gate_kv8_F32_DUMP kernel_pf_attn_gate_kv8_Q12KV2_F32
+                   kernel_pf_attn_gate_kv8_Q12KV2_F32_DUMP)
+  add_test(NAME qwen4exp_pf_glue_had_f32_test COMMAND qwen4exp_pf_glue_test --had-f32)
+  set_tests_properties(qwen4exp_pf_glue_had_f32_test PROPERTIES LABELS "prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
   set_tests_properties(qwen4exp_pf_glue_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+  # the experts', the GDN head's and the attention gate's operands from fp32 (--fp32-ops) at the Qwen4 sets' shapes
+  foreach(_k pf_moe_i8gu_K2048_N1024 pf_moe_i8gu_K2048_N512 pf_moe_i8gu_K2560_N1280 pf_moe_i8gu_K2560_N640
+             pf_moe_i8gu_K2560_N640_X3)
+    foreach(_t "" _TBL)
+      string(REPLACE "_X3" "${_t}_X3" _v "${_k}")
+      if(NOT _k MATCHES "_X3$")
+        set(_v "${_k}${_t}")
+      endif()
+      foreach(_s "" _F32 _F32_DUMP)
+        if(TARGET kernel_${_v}${_s})
+          add_dependencies(qwen4exp_pf_glue_test kernel_${_v}${_s})
+        endif()
+      endforeach()
+    endforeach()
+  endforeach()
+  foreach(_k q4_rot_x_quant_D2048 q4_rot_x_quant_D2560
+             pf_gated_head_GK16V32_SIG_OB pf_gated_head_SIG_OB pf_gated_head_GK8V16_SIG_OB pf_gated_head_GK8V24_SIG_OB
+             pf_attn_Q16KV2 pf_attn_Q8KV1 pf_attn pf_attn_Q12KV1 pf_attn_gate_kv8_Q16KV2 pf_attn_gate_kv8_Q8KV1
+             pf_attn_gate_kv8 pf_attn_gate_kv8_Q12KV1)
+    foreach(_s "" _PB _F32 _F32_DUMP _PB_F32)
+      if(TARGET kernel_${_k}${_s})
+        add_dependencies(qwen4exp_pf_glue_test kernel_${_k}${_s})
+      endif()
+    endforeach()
+  endforeach()
+  add_test(NAME qwen4exp_pf_glue_fp32_ops_test COMMAND qwen4exp_pf_glue_test --fp32-ops)
+  set_tests_properties(qwen4exp_pf_glue_fp32_ops_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77
+                       TIMEOUT 1800)
+  add_test(NAME qwen4exp_pf_glue_moe_i8_x3_test COMMAND qwen4exp_pf_glue_test --moe-i8-x3)
+  set_tests_properties(qwen4exp_pf_glue_moe_i8_x3_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77
+                       TIMEOUT 1800)
+  # the extra forms of the _X3 experts against the public binaries, bitwise (SKIP where kernels-extra/ has none)
+  foreach(_f i8 q4gemm)
+    add_test(NAME qwen4exp_pf_glue_x3_${_f}_against_test COMMAND qwen4exp_pf_glue_test --x3-against ${_f})
+    set_tests_properties(qwen4exp_pf_glue_x3_${_f}_against_test PROPERTIES LABELS "qwen4exp;prefill"
+                         SKIP_RETURN_CODE 77 TIMEOUT 1800)
+  endforeach()
   # the GDN walk (gdn_chunk_q4: front _PL, scan _OB, head _SIG_OB) against the plain forms it
   # replaced, no checkpoint - state, ring and y bitwise at one card's 16 / 48 heads and a tp card's 8 / 24, and the
   # walk on bf16 partials (_PB) against the old on fp32; `--time`
@@ -3583,6 +3958,12 @@ if(B70_Q4EXP AND B70_TP)
         add_dependencies(qwen4exp_tp_mail_test kernel_${_k})
       endif()
     endforeach()
+  endforeach()
+  # the int3 rotation across the cut against the one-card rotation
+  foreach(_k q4_rot_h_M1_I640 q4_rot_h_M1_I320_TP q4_rot_h_M4_I320_TP q4_rot_h_M16_I320_TP q4_rot_h_I320_TP_P)
+    if(TARGET kernel_${_k})
+      add_dependencies(qwen4exp_tp_mail_test kernel_${_k})
+    endif()
   endforeach()
   add_test(NAME qwen4exp_tp_mail_test COMMAND qwen4exp_tp_mail_test)
   set_tests_properties(qwen4exp_tp_mail_test PROPERTIES LABELS "qwen4exp;tp" SKIP_RETURN_CODE 77 TIMEOUT 600)
@@ -3672,15 +4053,13 @@ if(B70_Q4EXP)
   set(_q4snap_ids ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   add_test(NAME qwen4exp_snapshot_gpu_synth_test COMMAND qwen4exp_snapshot_gpu_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
     ${_q4snap_ids})
-  add_test(NAME qwen4exp_snapshot_gpu_layers_test COMMAND qwen4exp_snapshot_gpu_test ${B70_Q4EXP_SNAPSHOT}
-    ${_q4snap_ids} layers:18 int8)
   # the same with the MTP head (its tail, R, K / V and keys ride the snapshots; continuations at K = 2)
   add_test(NAME qwen4exp_snapshot_gpu_synth_mtp_test COMMAND qwen4exp_snapshot_gpu_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
     ${_q4snap_ids} mtp)
   # the int8 KV cache - a prefix cache hit bitwise cold, one card with the head
   add_test(NAME qwen4exp_snapshot_gpu_synth_kv8_test COMMAND qwen4exp_snapshot_gpu_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
     ${_q4snap_ids} mtp kv8)
-  set_tests_properties(qwen4exp_snapshot_gpu_synth_test qwen4exp_snapshot_gpu_layers_test
+  set_tests_properties(qwen4exp_snapshot_gpu_synth_test
     qwen4exp_snapshot_gpu_synth_mtp_test qwen4exp_snapshot_gpu_synth_kv8_test
     PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
@@ -3913,6 +4292,30 @@ if(B70_Q4EXP AND B70_MTP)
         SKIP_RETURN_CODE 77 TIMEOUT 3600)
     endforeach()
   endforeach()
+  # the same verifies on the q4m set's synthetic with its MTP head (the head's KV pass once over every request's rows):
+  # each request bitwise itself alone
+  if("q4m" IN_LIST B70_Q4_SHAPES)
+    foreach(_p B70_Q4_SET_q4m B70_Q4EXP_POOL_KERNELS_q4m)
+      get_property(_n GLOBAL PROPERTY ${_p})
+      list(REMOVE_DUPLICATES _n)
+      foreach(_k IN LISTS _n)
+        string(REGEX REPLACE "^kernel_" "" _k ${_k})
+        if(TARGET kernel_${_k})
+          add_dependencies(qwen4exp_pool_test kernel_${_k})
+        endif()
+      endforeach()
+    endforeach()
+    foreach(kv bf16 kv8)
+      set(_kv_arg "")
+      if(kv STREQUAL "kv8")
+        set(_kv_arg kv8)
+      endif()
+      add_test(NAME qwen4exp_pool_q4m_one_${kv}_rows_test COMMAND qwen4exp_pool_test ${B70_Q4EXP_SHAPES_DIR}/q4m/ckpt
+        ${_q4m_ids} one ${_kv_arg} rows)
+      set_tests_properties(qwen4exp_pool_q4m_one_${kv}_rows_test PROPERTIES LABELS "checkpoint;qwen4exp"
+        SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
+  endif()
   # the expert tier on the ours synthetic (tests/runtime/qwen4exp_tier_test.cc): O0 / O1 - the
   # direct form against the table at all / none / random:0.5:7 / adversarial, prefill, decode and verify at M = 2..4,
   # one card (tp's arms in the tp block below); O3 - the load check refuses a corrupted mirror, arena or
@@ -3937,7 +4340,18 @@ if(B70_Q4EXP AND B70_MTP)
         list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I640_${F} kernel_q4_moe_M${MM}_E512_T10_D2560_I640_${F}_U)
       endforeach()
       foreach(F TP_L TBL_TP_L)
-        list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F} kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_U)
+        list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F} kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_U
+             kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_X3 kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_U_X3)
+      endforeach()
+    endforeach()
+    # the int3 planned lists (_U_PL_X3) against the int4 ones, 16 and 8 rows (built with the 8-row lists)
+    set(_q4u_pl "")
+    if(B70_MTP AND B70_VERIFY_M8)
+      set(_q4u_pl 8 16)
+    endif()
+    foreach(MM ${_q4u_pl})
+      foreach(F SH4 SH4_TBL)
+        list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I320_${F}_U_PL kernel_q4_moe_M${MM}_E512_T10_D2560_I320_${F}_U_PL_X3)
       endforeach()
     endforeach()
     add_executable(qwen4exp_moe_union_test kernels/qwen4exp_moe_union_test.cc)
@@ -3980,6 +4394,10 @@ if(B70_Q4EXP AND B70_MTP)
       endforeach()
       add_dependencies(qwen4exp_moe_plan_test kernel_q4_moe_M16_${_w}_I${_i}_SH4_U_PLR
                        kernel_q4_moe_M16_${_w}_I${_i}_SH4_TBL_U_PLR)
+      if(_set STREQUAL "q4m")   # the tp card's 32-row list
+        add_dependencies(qwen4exp_moe_plan_test kernel_q4_moe_M32_${_w}_I${_ti}_SH4_U_PLR
+                         kernel_q4_moe_M32_${_w}_I${_ti}_SH4_TBL_U_PLR kernel_q4_moe_M16_${_w}_I${_ti}_SH4_TBL_U_PLR)
+      endif()
       add_test(NAME qwen4exp_moe_plan_${_set}_test COMMAND qwen4exp_moe_plan_test --set ${_set})
       set_tests_properties(qwen4exp_moe_plan_${_set}_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endforeach()
@@ -4079,6 +4497,27 @@ if(B70_Q4EXP AND B70_MTP)
       tp2 cpu)
     set_tests_properties(qwen4exp_tier_synth_tp_test qwen4exp_tier_synth_tp_cpu_test PROPERTIES
       LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    # the same flow on the int3 synthetic (make_synth.py --int3 0,1,3: those layers' routed experts int3 over rotated
+    # inputs, layer 2's int4; its PLE file beside it): all / none / random:0.5:7 bitwise tp's all-resident run; no
+    # one-card run and no `cpu` (an int3 export runs under tp only, without the CPU route)
+    set(_q4tp_x3 kernel_q4_rot_x_D2560 kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TP_L_X3
+      kernel_q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_L_X3 kernel_q4_rot_h_M1_I320_TP)
+    foreach(MM 2 3 4)
+      foreach(F TP_L TBL_TP_L)
+        list(APPEND _q4tp_x3 kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_X3
+             kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_U_X3)
+      endforeach()
+      list(APPEND _q4tp_x3 kernel_q4_rot_h_M${MM}_I320_TP)
+    endforeach()
+    if(DEFINED _q4tpw)
+      list(APPEND _q4tp_x3 kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL_X3
+           kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL_X3 kernel_q4_rot_h_M16_I320_TP)
+    endif()
+    add_dependencies(qwen4exp_tier_test ${_q4tp_x3})
+    add_test(NAME qwen4exp_tier_synth_tp_int3_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/ours-int3/ckpt
+      ${_q4m_ids} tp2)
+    set_tests_properties(qwen4exp_tier_synth_tp_int3_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
+      TIMEOUT 3600)
   endif()
 endif()
 # b70-serve serves this family (src/cli/qwen4exp_serve.h; cli_reject_qwen4exp_serve is gone). The
@@ -4096,16 +4535,80 @@ if(TARGET b70-serve)
     EXPECT "Serve a snapshot that ships")
   b70_serve_reject(cli_reject_serve_layers_other ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_no_architecture --layers 4
     EXPECT "belongs to Qwen3.8-Flash-Next")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_replica ${_q4_cfg} --max-num-seqs 9 --parallel replica
-    EXPECT "--parallel replica runs at most 8 Qwen3.8-Flash-Next requests (4 a card)")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 9 --parallel tp
-    EXPECT "runs at most 8 requests at once on two cards")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${_q4_cfg} --max-num-seqs 5 --parallel 1
-    EXPECT "runs at most 4 requests at once on one card")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_replica ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --max-num-seqs 17
+    --parallel replica EXPECT "--parallel replica runs at most 16 Qwen4-35B-A3B requests (8 a card)")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 17 --parallel tp
+    EXPECT "runs at most 16 requests at once on two cards")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --max-num-seqs 9
+    --parallel 1
+    EXPECT "runs at most 8 requests at once on one card")
+  # Qwen3.8-Flash-Next runs on two cards only: one card and replica (the model on each card), and --layers auto (a
+  # one-card plan), refused before any device
+  b70_serve_reject(cli_reject_serve_flash_next_one ${_q4_cfg} --parallel 1
+    EXPECT "--parallel 1 puts the model on one card - Qwen3.8-Flash-Next runs on two cards: use --parallel tp")
+  b70_serve_reject(cli_reject_serve_flash_next_replica ${_q4_cfg} --parallel replica
+    EXPECT "--parallel replica puts the model on one card - Qwen3.8-Flash-Next runs on two cards: use --parallel tp")
+  b70_serve_reject(cli_reject_serve_flash_next_layers_auto ${_q4_cfg} --layers auto
+    EXPECT "--layers auto plans one card - Qwen3.8-Flash-Next runs on two cards")
+  # --vision: a named checkpoint that resolves (tests/model/qwen4-moe: Qwen4-35B-A3B's model_type stub)
+  b70_serve_reject(cli_reject_serve_qwen4_moe_vision_missing ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
+  # Flash-Next takes the same flags: a named checkpoint that does not resolve, and one without a tower (the stub)
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_missing ${_q4_cfg} --layers 4 --parallel tp
+    --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_no_tower ${_q4_cfg} --layers 4 --parallel tp --vision ${_q4_cfg}
+    EXPECT "holds no vision tower (model.visual.*)")
+  # off by default: --vision on asks for the served checkpoint's own tower, and --vision-max-pixels needs a tower on
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_on_no_tower ${_q4_cfg} --layers 4 --parallel tp --vision on
+    EXPECT "holds no vision tower (model.visual.*)")
+  b70_serve_reject(cli_reject_serve_vision_max_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off")
+  # --vision-min-pixels: the tower off, a value that is no size, above the largest image, and Inkling 2 Mini's processor
+  # that never rescales (tests/model/inkling2: its model_type stub)
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-min-pixels 524288
+    EXPECT "--vision-min-pixels sets the vision tower's smallest image, and the tower is off: add --vision on")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_zero ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-min-pixels 0 EXPECT "--vision-min-pixels 0 is no image size")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_above_max ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-min-pixels 4194305
+    EXPECT "--vision-min-pixels 4194305 is above --vision-max-pixels 4194304, the largest image")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_above_given_max ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe
+    --spec off --parallel 1 --vision on --vision-max-pixels 1000000 --vision-min-pixels 2000000
+    EXPECT "--vision-min-pixels 2000000 is above --vision-max-pixels 1000000")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision-min-pixels 524288 EXPECT "--vision-min-pixels: Inkling 2 Mini's image processor cuts 40 x 40 pixel tiles")
+  # Inkling 2 Mini's own: --vision on with no tower in the checkpoint (the stub), --vision-max-pixels with the tower off
+  b70_serve_reject(cli_reject_serve_vision_no_tower_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2 --vision on
+    EXPECT "holds no vision tower (model.visual.backbone.*)")
+  # Inkling 2 Mini's replica-tp: each pair's pool holds two requests or more (one a pair was a contract abort)
+  b70_serve_reject(cli_reject_serve_inkling_replica_tp_two ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --parallel replica-tp --max-num-seqs 2 EXPECT "--parallel replica-tp serves each pair's requests on its KV page pool")
+  b70_serve_reject(cli_reject_serve_vision_max_pixels_off_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off: add --vision on")
   set_tests_properties(
+    cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero cli_reject_serve_vision_min_pixels_above_max
+    cli_reject_serve_vision_min_pixels_above_given_max cli_reject_serve_vision_min_pixels_inkling
+    cli_reject_serve_vision_no_tower_inkling cli_reject_serve_vision_max_pixels_off_inkling
+    PROPERTIES LABELS qwen4exp)
+  set_tests_properties(
+    cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
+    cli_reject_serve_qwen4exp_vision_on_no_tower cli_reject_serve_vision_max_pixels_off
+    cli_reject_serve_qwen4_moe_vision_missing
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one
-    cli_reject_serve_qwen4exp_tokenizer
+    cli_reject_serve_qwen4exp_tokenizer cli_reject_serve_flash_next_one cli_reject_serve_flash_next_replica
+    cli_reject_serve_flash_next_layers_auto
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
+  # --vision P beside a text-only export (tests/model/qwen38-text: no text_config, no image_token_id), refused before
+  # the load: no config names the image token (the tower's stub, qwen38-tower, names none either), and the served
+  # model's own M-RoPE sections - not the tower checkpoint's - are the ones checked
+  b70_serve_reject(cli_reject_serve_vision_text_image_token ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-text
+    --vision ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-tower EXPECT "config.json gives image_token_id, the token")
+  b70_serve_reject(cli_reject_serve_vision_text_mrope ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-text-mrope
+    --vision ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-tower
+    EXPECT "rope_parameters.mrope_section is not [11, 11, 10], the M-RoPE sections the kernels are built for")
+  set_tests_properties(cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope
+    PROPERTIES LABELS vision)
 endif()
 # ==== Qwen3.8-Flash-Next served ==== (end) ====
 
@@ -4158,14 +4661,19 @@ add_test(NAME dflash_load_packed_test COMMAND dflash_load_checkpoint_test ${B70_
   ${B70_DFLASH_PACKED_SNAPSHOT})
 set_tests_properties(dflash_load_packed_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # The int4 DSpine drafter (an export of tencent/Qwen3.8-27B-DSpine-b16 with its serial tables, B70_DSPINE_PACKED_SNAPSHOT)
-set(B70_DSPINE_PACKED_SNAPSHOT "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound" CACHE STRING
+set(_dspine_hf "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound")
+set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_hf}" CACHE STRING
   "The AutoRound int4 DSpine drafter the packed checkpoint tests load")
-# the local export under B70_DATA stands in while the HF id is not in the cache
-set(_dspine_local "$ENV{B70_DATA}/quant/Qwen3.8-27B-DSpine-b16-W4A16-g64-2026-12-11")
-if(B70_DSPINE_PACKED_SNAPSHOT STREQUAL "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound" AND DEFINED ENV{B70_DATA}
-   AND EXISTS "${_dspine_local}/config.json")
-  set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_local}" CACHE STRING
+# a cached local path that is gone (an earlier configure stored the local export below, since removed) goes back to the
+# HF id, so the tests do not skip on a stale path
+if(IS_ABSOLUTE "${B70_DSPINE_PACKED_SNAPSHOT}" AND NOT EXISTS "${B70_DSPINE_PACKED_SNAPSHOT}/config.json")
+  set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_hf}" CACHE STRING
     "The AutoRound int4 DSpine drafter the packed checkpoint tests load" FORCE)
+endif()
+# the local export under B70_DATA stands in while it exists, this configure only (the cache keeps the HF id)
+set(_dspine_local "$ENV{B70_DATA}/quant/Qwen3.8-27B-DSpine-b16-W4A16-g64-2026-12-11")
+if(B70_DSPINE_PACKED_SNAPSHOT STREQUAL _dspine_hf AND DEFINED ENV{B70_DATA} AND EXISTS "${_dspine_local}/config.json")
+  set(B70_DSPINE_PACKED_SNAPSHOT "${_dspine_local}")
 endif()
 # the host twin (tests/kernels/dflash_ref.h) against tools/oracle/dflash_ref.py's own outputs
 # (tests/loader/dflash_ref_fixture.safetensors, tools/oracle/dflash_fixture.py). Host only.
@@ -4202,7 +4710,7 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   list(APPEND _v19b_reused kernel_gemm_sm_M8_K5120_N256_S16_L1_mg_xa kernel_gemv_M8_K5120_N256_S16_L1)
   list(APPEND _v19b_reused kernel_gemm_sm_i8w_M7_K5120_N248320_wg)
   list(APPEND _v19b_reused kernel_gemm_sm_M7_K5120_N248320_S1_L1_mg kernel_gemv_M7_K5120_N248320_S1_L1
-       kernel_gemm_sm_M7_K5120_N248320_S1_L3_mg)   # the 2-bit candidate head
+       kernel_gemm_sm_M7_K5120_N248320_S1_L3_mg_xa)   # the 2-bit candidate head
   foreach(t ${DFLASH_TARGETS} ${_v19b_reused})
     if(NOT TARGET ${t})
       message(FATAL_ERROR "${t} is not built (src/kernels/CMakeLists.txt)")
@@ -4228,8 +4736,15 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   target_link_libraries(dflash_head_kernels_test PRIVATE b70_l0)
   b70_target_kernel_dir(dflash_head_kernels_test)
   add_dependencies(dflash_head_kernels_test kernel_df_candidate_R7_N248320_U248077_K64
+                   kernel_df_candidate_R7_N248320_U248077_K80
                    kernel_df_rerank_R7_K5120_U248077_C64_Q4 kernel_df_attn_M16_Q32KV8_D128_R8192_W8192_P64_H1_B4_C
                    kernel_df_attn_M16_Q32KV8_D128_R8192_W8192_P64_H4_B4_C)
+  # its candidate readback check on a tp card's half and on Kolibri-1's head
+  foreach(_k df_candidate_R7_N124160_U123917_K64 df_candidate_R7_N128000_U127998_K128)
+    if(TARGET kernel_${_k})
+      add_dependencies(dflash_head_kernels_test kernel_${_k})
+    endif()
+  endforeach()
   # the rerank in today's n-major order, test-only twins - its output must be the production build's
   foreach(CC 64 80)
     add_ocloc_kernel(df_rerank_R7_K5120_U248077_C${CC}_Q4_NM SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_rerank.cl
@@ -4254,11 +4769,16 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
 endif()
 # the drafter's buffers through the planner (sizes, DrafterPlan, the memory line, max_len auto), the RoPE
 # table against the twin, the launch formulas. Host only.
+add_executable(dflash_rows_test runtime/dflash_rows_test.cc)
+target_include_directories(dflash_rows_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(dflash_rows_test PRIVATE b70_dflash_plan)
+add_test(NAME dflash_rows_test COMMAND dflash_rows_test)
+set_tests_properties(dflash_rows_test PROPERTIES LABELS dflash)
 add_executable(dflash_plan_test runtime/dflash_plan_test.cc)
 target_include_directories(dflash_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dflash_plan_test PRIVATE b70_dflash_plan b70_dflash_loader)
-add_test(NAME dflash_plan_test COMMAND dflash_plan_test ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json
-  ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json)
+set_target_properties(dflash_plan_test PROPERTIES CXX_COMPILER_LAUNCHER "")   # #embeds the drafter configs: ccache 4.12 does not hash an #embed file
+add_test(NAME dflash_plan_test COMMAND dflash_plan_test)
 set_tests_properties(dflash_plan_test PROPERTIES LABELS dflash)
 # on the card: the draft and projection lists end to end - the real drafter (B70_DFLASH_SNAPSHOT, both formats)
 # beside a synthetic target (random embedding, random int8 / bf16 heads at Qwen3.8's shapes) against the host twin:
@@ -4371,7 +4891,39 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     add_test(NAME verify_rows_bitwise_${_vr}_test COMMAND verify_rows_bitwise_test ${B70_TEST_SNAPSHOT} ${_vr_snap})
     set_tests_properties(verify_rows_bitwise_${_vr}_test PROPERTIES LABELS "checkpoint;dflash" SKIP_RETURN_CODE 77
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+    # after two images (the _MR builds, every list at the media's rope shift); DSpine's also on the int8 KV cache and
+    # the int8 prompt pass
+    add_test(NAME verify_rows_bitwise_${_vr}_images_test COMMAND verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
+      ${_vr_snap} --prompts images)
+    set_tests_properties(verify_rows_bitwise_${_vr}_images_test PROPERTIES LABELS "checkpoint;dflash;vision"
+      SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
   endforeach()
+  add_test(NAME verify_rows_bitwise_dspine_images_int8_test COMMAND verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
+    ${B70_DSPINE_PACKED_SNAPSHOT} --prompts images kv8 l0-int8)
+  set_tests_properties(verify_rows_bitwise_dspine_images_int8_test PROPERTIES LABELS "checkpoint;dflash;vision"
+    SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  # tp --deterministic: a verified row is bitwise the plain step's (a pair without a proposer) at every list width -
+  # one sequence's 1..8 and 16 (DSpine's block; tp serves DSpine to one sequence only), a slot's own lists and the row
+  # lists across slots at 2..8, 16 and 32 - with the DFlash 2 drafter, DSpine and the MTP head (its 32-row lists over
+  # eight requests)
+  if(B70_TP)
+    add_executable(tp_verify_rows_bitwise_test runtime/tp_verify_rows_bitwise_test.cc)
+    target_include_directories(tp_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+      ${CMAKE_SOURCE_DIR}/tests/golden)
+    target_link_libraries(tp_verify_rows_bitwise_test PRIVATE b70_server b70_dflash_runtime b70_prefill_host
+      b70_runtime b70_loader b70_l0 b70_model)
+    b70_target_kernel_dir(tp_verify_rows_bitwise_test)
+    add_dependencies(tp_verify_rows_bitwise_test ${TP_TARGETS} ${B70_PREFILL_KERNELS} ${DFLASH_TARGETS})
+    add_test(NAME tp_verify_rows_bitwise_dflash2_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
+      ${B70_DFLASH_PACKED_SNAPSHOT} --deterministic --seqs 4)
+    add_test(NAME tp_verify_rows_bitwise_dspine_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT}
+      ${B70_DSPINE_PACKED_SNAPSHOT} --deterministic)
+    add_test(NAME tp_verify_rows_bitwise_mtp_test COMMAND tp_verify_rows_bitwise_test ${B70_TEST_SNAPSHOT} mtp
+      --deterministic --seqs 8)
+    set_tests_properties(tp_verify_rows_bitwise_dflash2_test tp_verify_rows_bitwise_dspine_test
+      tp_verify_rows_bitwise_mtp_test PROPERTIES LABELS "checkpoint;tp;dflash" SKIP_RETURN_CODE 77
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  endif()
   # the drafter beside sequence slots - a session per slot, bitwise the one-slot engine, isolated.
   add_executable(dflash_pool_test runtime/dflash_pool_test.cc)
   target_include_directories(dflash_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -4649,6 +5201,49 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
     RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   set_tests_properties(qwen4_moe_dflash_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash" SKIP_RETURN_CODE 77
     TIMEOUT 1800)
+  # Qwen4-35B-A3B's images in the engine (runtime::PromptMedia): M-RoPE positions in every prep and rows injected over
+  # the image pad ids, one card / tp; a text prompt with identity media is bitwise the plain run's. SKIP 77 without the
+  # export, a card (or two for tp). Run: ctest -R qwen4exp_media, or the binary with `one tp --layers N`.
+  add_executable(qwen4exp_media_test runtime/qwen4exp_media_test.cc)
+  b70_target_kernel_dir(qwen4exp_media_test)
+  target_include_directories(qwen4exp_media_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(qwen4exp_media_test PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_l0)
+  target_compile_options(qwen4exp_media_test PRIVATE -freflection)
+  add_test(NAME qwen4exp_media_test COMMAND qwen4exp_media_test "${B70_QWEN4_MOE_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
+  set_tests_properties(qwen4exp_media_test PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # Qwen3.8-Flash-Next's: its export (B70_Q4EXP_SNAPSHOT), the whole model on tp (a load of about 80 s), and 18 layers
+  # on tp with the int8 KV cache and the int8 prompt pass (the _KV8 and _I8S twins).
+  add_test(NAME qwen4exp_media_flash_next_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp)
+  add_test(NAME qwen4exp_media_flash_next_layers_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp kv8 l0-int8 --layers 18)
+  set_tests_properties(qwen4exp_media_flash_next_test qwen4exp_media_flash_next_layers_test
+    PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # Host: a request's images as the qwen4exp walks read them (runtime/qwen4exp/qwen4exp_media.h): each token's (t, h, w),
+  # every chunk start's lead rows and staged rows, where a decode list may run, set_media's refusals.
+  add_executable(qwen4exp_media_host_test runtime/qwen4exp_media_host_test.cc)
+  target_include_directories(qwen4exp_media_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  add_test(NAME qwen4exp_media_host_test COMMAND qwen4exp_media_host_test)
+  set_tests_properties(qwen4exp_media_host_test PROPERTIES LABELS "qwen4exp;vision")
+  # Qwen4-35B-A3B's image requests from the image file on (processor, tower, expand_images, the engine) against
+  # tools/oracle/qwen4exp_ref.py image's runs ($B70_DATA/oracle-out/qwen4/image): the positions exactly, each step's
+  # logits within four times the bf16 reference's distance from fp32, the greedy ids, a cut inside the image. SKIP 77
+  # without the export, a card or the reference set.
+  add_executable(qwen4exp_image_oracle_test runtime/qwen4exp_image_oracle_test.cc)
+  b70_target_kernel_dir(qwen4exp_image_oracle_test)
+  target_include_directories(qwen4exp_image_oracle_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(qwen4exp_image_oracle_test PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_vision_tower
+    b70_vision b70_server b70_l0)
+  target_compile_options(qwen4exp_image_oracle_test PRIVATE -freflection)
+  add_dependencies(qwen4exp_image_oracle_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+    kernel_pf_gemm_small_A4_B2_S4)
+  add_test(NAME qwen4exp_image_oracle_test COMMAND qwen4exp_image_oracle_test "${B70_QWEN4_MOE_SNAPSHOT}"
+    ${B70_ORACLE}/qwen4/image)
+  add_test(NAME qwen4exp_image_oracle_int8_test COMMAND qwen4exp_image_oracle_test "${B70_QWEN4_MOE_SNAPSHOT}"
+    ${B70_ORACLE}/qwen4/image kv8 l0-int8)
+  set_tests_properties(qwen4exp_image_oracle_test qwen4exp_image_oracle_int8_test
+    PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # the same on two cards (tp), and two requests a drafter session each (one card, tp: each bitwise itself
   # alone in ids and drafts, tests/runtime/qwen4exp_dflash_seqs_test.cc)
   if(B70_TP)
@@ -4674,6 +5269,13 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
       set_tests_properties(qwen4_moe_dflash_seqs_kv8_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endforeach()
+    # tp at eight requests: two row groups, a step over both on the 32-row list with requests idle in it
+    if(B70_TP)
+      add_test(NAME qwen4_moe_dflash_seqs8_tp_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp seqs:8)
+      set_tests_properties(qwen4_moe_dflash_seqs8_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endif()
   endif()
   # the same with our int4 export of the drafter (one card, tp; two requests too)
   set(_q4_packed_drafter urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound)
@@ -4693,8 +5295,34 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
         SKIP_RETURN_CODE 77 TIMEOUT 1800)
     endif()
   endforeach()
-  # a verified row is bitwise the plain step's at every list width the drafter reaches (verify(0), 2..8 rows), so
-  # greedy speculative text is plain greedy text: one card (the tp run prints the same check)
+  # served: every request's ids the same alone, again, after a prefix cache hit and 2 / 4 / 8 at once, greedy and at
+  # a fixed seed, with the default drafter and with --spec off, and the drafter's against spec off
+  # (tools/serve/determinism.py): one card, and tp and replica on two cards
+  if(TARGET b70-serve)
+    set(_q4_det_modes one)
+    if(B70_TP)
+      list(APPEND _q4_det_modes tp replica)
+    endif()
+    foreach(mode IN LISTS _q4_det_modes)
+      set(_q4_det_parallel ${mode})
+      if(mode STREQUAL "one")
+        set(_q4_det_parallel 1)
+      endif()
+      add_test(NAME qwen4_moe_served_determinism_${mode}_test COMMAND python3
+        ${CMAKE_SOURCE_DIR}/tools/serve/determinism.py $<TARGET_FILE:b70-serve> "${B70_QWEN4_MOE_SNAPSHOT}"
+        --out ${CMAKE_BINARY_DIR}/served_determinism_${mode} --parallel ${_q4_det_parallel})
+      set_tests_properties(qwen4_moe_served_determinism_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp"
+        SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
+    # served stop: one request with the vision tower on, then SIGTERM, exits 0 (tools/serve/stop_exit.py); the tower's
+    # device memory freed after its card context segfaulted the exit
+    add_test(NAME qwen4_moe_served_stop_vision_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/serve/stop_exit.py
+      $<TARGET_FILE:b70-serve> "${B70_QWEN4_MOE_SNAPSHOT}" -- --parallel 1 --vision on)
+    set_tests_properties(qwen4_moe_served_stop_vision_test PROPERTIES LABELS "checkpoint;qwen4exp"
+      SKIP_RETURN_CODE 77 TIMEOUT 1200)
+  endif()
+  # a verified row is bitwise the plain step's at every list width the drafter reaches (verify(0), 2..8 rows, and the
+  # 16-row list where it is built), so greedy speculative text is plain greedy text: one card and tp
   add_executable(qwen4exp_verify_rows_bitwise_test runtime/qwen4exp_verify_rows_bitwise_test.cc)
   b70_target_kernel_dir(qwen4exp_verify_rows_bitwise_test)
   target_include_directories(qwen4exp_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -4704,8 +5332,40 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
   target_compile_options(qwen4exp_verify_rows_bitwise_test PRIVATE -freflection)
   add_test(NAME qwen4exp_verify_rows_bitwise_test COMMAND qwen4exp_verify_rows_bitwise_test
     "${B70_QWEN4_MOE_SNAPSHOT}" ${_q4_packed_drafter})
-  set_tests_properties(qwen4exp_verify_rows_bitwise_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
-    SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  add_test(NAME qwen4exp_verify_rows_bitwise_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
+    "${B70_QWEN4_MOE_SNAPSHOT}" ${_q4_packed_drafter} tp)
+  set_tests_properties(qwen4exp_verify_rows_bitwise_test qwen4exp_verify_rows_bitwise_tp_test PROPERTIES
+    LABELS "checkpoint;qwen4exp;dflash" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  # after two images (the _MR builds, every list at the media's rope shift, the snapshot restored with the media set):
+  # one card, on the int8 KV cache and the int8 prompt pass, and on tp
+  add_test(NAME qwen4exp_verify_rows_bitwise_images_test COMMAND qwen4exp_verify_rows_bitwise_test
+    "${B70_QWEN4_MOE_SNAPSHOT}" ${_q4_packed_drafter} --prompts images)
+  add_test(NAME qwen4exp_verify_rows_bitwise_images_int8_test COMMAND qwen4exp_verify_rows_bitwise_test
+    "${B70_QWEN4_MOE_SNAPSHOT}" ${_q4_packed_drafter} kv8 l0-int8 --prompts images)
+  add_test(NAME qwen4exp_verify_rows_bitwise_images_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
+    "${B70_QWEN4_MOE_SNAPSHOT}" ${_q4_packed_drafter} tp --prompts images)
+  set_tests_properties(qwen4exp_verify_rows_bitwise_images_test
+    qwen4exp_verify_rows_bitwise_images_int8_test qwen4exp_verify_rows_bitwise_images_tp_test
+    PROPERTIES LABELS "checkpoint;qwen4exp;dflash;vision" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    TIMEOUT 3600)
+  # Qwen3.8-Flash-Next's (our export, our drafter export) on tp: text, and after two images; and with its MTP head
+  # (the default spec: the head's 2..4-row lists and the 16-row list)
+  if(B70_TP)
+    set(_fn_cache "")
+    if(DEFINED ENV{B70_DATA})
+      set(_fn_cache --weights-cache "$ENV{B70_DATA}/cache/weights")
+    endif()
+    add_test(NAME qwen4exp_verify_rows_bitwise_flash_next_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
+      ${B70_Q4EXP_SNAPSHOT} urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound tp ${_fn_cache})
+    add_test(NAME qwen4exp_verify_rows_bitwise_images_flash_next_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
+      ${B70_Q4EXP_SNAPSHOT} urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound tp --prompts images ${_fn_cache})
+    add_test(NAME qwen4exp_verify_rows_bitwise_flash_next_mtp_tp_test COMMAND qwen4exp_verify_rows_bitwise_test
+      ${B70_Q4EXP_SNAPSHOT} mtp tp ${_fn_cache})
+    set_tests_properties(qwen4exp_verify_rows_bitwise_flash_next_tp_test
+      qwen4exp_verify_rows_bitwise_flash_next_mtp_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+    set_tests_properties(qwen4exp_verify_rows_bitwise_images_flash_next_tp_test PROPERTIES
+      LABELS "checkpoint;qwen4exp;dflash;vision" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
+  endif()
 endif()
 # ==== Qwen4-35B-A3B's DFlash 2 drafter ==== (end) ====
 
@@ -4816,6 +5476,13 @@ message(STATUS "Inkling model snapshots: Inkling-2-Mini=${B70_INKLING_SNAPSHOT} 
 if(B70_INKLING_SNAPSHOT)
   add_test(NAME expert_fp_release_test COMMAND expert_fp_test "${B70_INKLING_SNAPSHOT}")
 endif()
+# served stop with Inkling's own tower on: one request, SIGTERM, exit 0 (tools/serve/stop_exit.py)
+if(TARGET b70-serve)
+  add_test(NAME inkling_served_stop_vision_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/serve/stop_exit.py
+    $<TARGET_FILE:b70-serve> "${B70_INKLING_SNAPSHOT}" -- --parallel 1 --vision on)
+  set_tests_properties(inkling_served_stop_vision_test PROPERTIES LABELS "checkpoint;inkling2"
+    SKIP_RETURN_CODE 77 TIMEOUT 1200)
+endif()
 
 add_executable(expert_fp_gpu_test kernels/expert_fp_gpu_test.cc)
 target_include_directories(expert_fp_gpu_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
@@ -4853,6 +5520,29 @@ b70_target_kernel_dir(inkling2_int8_linear_test)
 add_dependencies(inkling2_int8_linear_test kernel_ink_int8_K2304 kernel_ink_int8_K3072 kernel_pf_gemm_i8)
 add_test(NAME inkling2_int8_linear_test COMMAND inkling2_int8_linear_test)
 
+# the int8 prompt pass's operands from fp32 (ink_mix, ink_ctrl, ink_wo): the `_F32` quantisers, the glue's `_Q` /
+# `_Q64` builds and the flash's `_F32` forms against tests/kernels/rotq_ref.h and the bf16 forms.
+add_executable(inkling2_fp32_ops_test kernels/inkling2_fp32_ops_test.cc)
+target_include_directories(inkling2_fp32_ops_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+                           ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(inkling2_fp32_ops_test PRIVATE b70_l0)
+b70_target_kernel_dir(inkling2_fp32_ops_test)
+foreach(_k ink_int8_K1536 ink_int8_K2304 ink_int8_K3072)
+  add_dependencies(inkling2_fp32_ops_test kernel_${_k} kernel_${_k}_F32)
+endforeach()
+foreach(_g ink_glue_H2304_PREFILL_BF16 ink_glue_H2304_PREFILL_BF16_TP)
+  foreach(_s "" _Q _Q_DUMP _Q64 _Q64_DUMP)
+    add_dependencies(inkling2_fp32_ops_test kernel_${_g}${_s})
+  endforeach()
+endforeach()
+foreach(_h Q24KV8 Q12KV4)
+  foreach(_f W1024_R4096_PAIR F_PAIR F_KV8_I8S_PAIR)
+    add_dependencies(inkling2_fp32_ops_test kernel_kol_pf_flash_attn_${_h}_REL16_SINK_GATE_${_f}
+                     kernel_kol_pf_flash_attn_${_h}_REL16_SINK_GATE_${_f}_F32)
+  endforeach()
+endforeach()
+add_test(NAME inkling2_fp32_ops_test COMMAND inkling2_fp32_ops_test)
+
 add_executable(inkling2_pf_attn_test kernels/inkling2_pf_attn_test.cc)
 target_include_directories(inkling2_pf_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(inkling2_pf_attn_test PRIVATE b70_l0)
@@ -4884,7 +5574,7 @@ target_include_directories(inkling2_pool_kernels_test PRIVATE ${CMAKE_SOURCE_DIR
 target_link_libraries(inkling2_pool_kernels_test PRIVATE b70_l0)
 b70_target_kernel_dir(inkling2_pool_kernels_test)
 foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
-  if(name MATCHES "_PAGED$|_ROWS$|^kol_attn_M[1-8]_T32_Q(24KV8|12KV4)|^kol_moe_M[1-8]_E128|^ink_prep_Q(24KV8|12KV4)_D128_REL16_(FUSED|PREFILL)|^ink_glue_H2304(_TP)?$|^kol_pf_flash_attn_Q(24KV8|12KV4)_REL16_SINK_GATE_F_")
+  if(name MATCHES "_PAGED$|_ROWS$|_INKPOST$|^kol_attn_M[1-8]_T32_Q(24KV8|12KV4)|^kol_moe_M[1-8]_E128|^ink_prep_Q(24KV8|12KV4)_D128_REL16_(FUSED|PREFILL)|^ink_glue_H2304(_TP)?$|^kol_pf_flash_attn_Q(24KV8|12KV4)_REL16_SINK_GATE_F_")
     add_dependencies(inkling2_pool_kernels_test kernel_${name})
   endif()
 endforeach()
@@ -4926,7 +5616,7 @@ endif()
 # replica, tp) and drafter at --max-len auto and 1,048,576; the refusals of N and of what does not fit.
 add_executable(inkling2_pool_plan_test runtime/inkling2_pool_plan_test.cc)
 target_include_directories(inkling2_pool_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(inkling2_pool_plan_test PRIVATE b70_inkling2_plan b70_runtime)
+target_link_libraries(inkling2_pool_plan_test PRIVATE b70_inkling2_plan b70_runtime b70_vision b70_vision_tower)
 if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
   add_test(NAME inkling2_pool_plan_test COMMAND inkling2_pool_plan_test "${B70_INKLING_SNAPSHOT}" "${B70_INKLING_DFLASH2}")
   set_tests_properties(inkling2_pool_plan_test PROPERTIES LABELS inkling)
@@ -5023,7 +5713,7 @@ foreach(name IN LISTS B70_DFLASH_KERNELS)
   list(APPEND INKLING_DFLASH_DEPS kernel_${name})
 endforeach()
 foreach(t IN LISTS _ink_gemm_sm)
-  if(t MATCHES "_K(2304|9216|6912|4096)_N(2304|6144|13824|576|256|2048)_S[0-9]+_L1_mg(_c[0-9]+)?(_t[0-9]+)?(_pf)?(_xa)?(_rc32_pf1_g256)?$|_M31_K2304_N200064_S1_L3_mg_g256$")
+  if(t MATCHES "_K(2304|9216|6912|4096)_N(2304|6144|13824|576|256|2048)_S[0-9]+_L1_mg(_c[0-9]+)?(_t[0-9]+)?(_pf)?(_xa)?(_rc32_pf1_g256)?$|_M31_K2304_N200064_S1_L3_mg_g256_xa_rs$")
     list(APPEND INKLING_DFLASH_DEPS ${t})
   endif()
 endforeach()
@@ -5130,6 +5820,28 @@ if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
   set_tests_properties(inkling2_dflash_accept_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77)
 endif()
 
+# card (two for tp; skipped, 77, without): Inkling's images - a request's embedding rows over the image tokens of the
+# prompt pass, on one card and tp: identity rows, cuts through the image, the rows used, the drafter, nothing held
+# over.
+add_executable(inkling2_media_test runtime/inkling2_media_test.cc)
+target_include_directories(inkling2_media_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_media_test PRIVATE b70_inkling2_runtime)
+foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
+  add_dependencies(inkling2_media_test kernel_${name})
+endforeach()
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_media_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}")
+  add_test(NAME inkling2_media_kv8_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}" kv8)
+  add_test(NAME inkling2_media_int8_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}" int8)
+  set_tests_properties(inkling2_media_test inkling2_media_kv8_test inkling2_media_int8_test
+                       PROPERTIES LABELS "inkling;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  if(B70_INKLING_DFLASH2)   # the DFlash 2 drafter in DSpark's place
+    add_test(NAME inkling2_dflash_media_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}"
+             "dflash=${B70_INKLING_DFLASH2}")
+    set_tests_properties(inkling2_dflash_media_test PROPERTIES LABELS "inkling;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endif()
+endif()
+
 # card 0: several requests on one card's KV page pool (the engine's pool form; the drafter off) - a request alone is
 # today's engine, a row step of two requests bitwise each run alone, two requests decoding together against each
 # alone, request 0 isolated from request 1, a prompt into a request's pages from mid-page, snapshots across the engines;
@@ -5220,8 +5932,8 @@ endif()
 # Several requests under tp (two cards; skipped, 77, with one): a request alone is today's tp engine, the cards' page
 # tables equal after every pool operation, four requests' row steps with both cards' ids equal.
 add_executable(inkling2_tp_pool_test runtime/inkling2_tp_pool_test.cc)
-target_include_directories(inkling2_tp_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(inkling2_tp_pool_test PRIVATE b70_inkling2_runtime)
+target_include_directories(inkling2_tp_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_tp_pool_test PRIVATE b70_inkling2_runtime b70_runtime b70_server)
 foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
   add_dependencies(inkling2_tp_pool_test kernel_${name})
 endforeach()
@@ -5359,7 +6071,9 @@ endforeach()
 if(B70_INKLING_SNAPSHOT)
   add_test(NAME inkling2_snapshot_test COMMAND inkling2_snapshot_test "${B70_INKLING_SNAPSHOT}")
   add_test(NAME inkling2_snapshot_kv8_test COMMAND inkling2_snapshot_test "${B70_INKLING_SNAPSHOT}" kv8)
-  set_tests_properties(inkling2_snapshot_test inkling2_snapshot_kv8_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77
+  add_test(NAME inkling2_snapshot_int8_test COMMAND inkling2_snapshot_test "${B70_INKLING_SNAPSHOT}" int8)
+  set_tests_properties(inkling2_snapshot_test inkling2_snapshot_kv8_test inkling2_snapshot_int8_test PROPERTIES
+                       LABELS inkling SKIP_RETURN_CODE 77
                        TIMEOUT 3600)
   if(B70_INKLING_DFLASH2)   # the DFlash 2 drafter's rings in the snapshots, one card, both caches
     add_test(NAME inkling2_dflash_snapshot_test COMMAND inkling2_snapshot_test "${B70_INKLING_SNAPSHOT}"
@@ -5404,6 +6118,115 @@ set_tests_properties(cpu_expert_q4_test PROPERTIES LABELS cpu TIMEOUT 600)
 # its table on canned responses. Host only.
 add_test(NAME served_bench_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/bench/test_served_bench.py)
 add_test(NAME readme_cells_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/docs/test_readme_cells.py)
+# host: image decoding and preprocessing for the vision tower (src/vision) against transformers' Qwen2VLImageProcessor,
+# from the fixtures tools/oracle/qwen4_image_fixtures.py wrote: smart_resize sweep, every fixture bit-exact (JPEG decode
+# within a few levels), digest, data URLs, refusals, truncated and garbled inputs.
+add_executable(image_test vision/image_test.cc)
+target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(image_test PRIVATE b70_vision)
+add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
+# host: the hostile image files tools/oracle/hostile_image_corpus.py wrote (tests/vision/hostile): each decodes or is
+# refused as cases.json says (a deflate bomb, lying headers, huge dimensions, CMYK, 16-bit, palette, animated GIF and
+# WebP), none crashes; every decode path's peak resident memory is within what the server charges for it.
+add_executable(hostile_image_test vision/hostile_image_test.cc)
+target_include_directories(hostile_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(hostile_image_test PRIVATE b70_vision)
+add_test(NAME hostile_image_test COMMAND hostile_image_test ${CMAKE_SOURCE_DIR}/tests/vision/hostile
+         ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(hostile_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
+# the same files on a server without libwebp7: a libwebp.so.7 that holds none of its symbols first on the library path
+# (b70-serve opens libwebp at run time) - every WebP refused with a 400 naming libwebp7, every other file as before.
+# (Built by the compiler alone: every CMake target links the contract handler's object, which is not position
+# independent.)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/webp_stub/libwebp.so.7
+                   COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/webp_stub
+                   COMMAND ${CMAKE_CXX_COMPILER} -shared -fPIC -o ${CMAKE_CURRENT_BINARY_DIR}/webp_stub/libwebp.so.7
+                           ${CMAKE_CURRENT_SOURCE_DIR}/vision/webp_stub.cc
+                   DEPENDS vision/webp_stub.cc)
+add_custom_target(webp_stub DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/webp_stub/libwebp.so.7)
+add_dependencies(hostile_image_test webp_stub)
+add_test(NAME hostile_image_test_no_webp COMMAND hostile_image_test ${CMAKE_SOURCE_DIR}/tests/vision/hostile
+         ${CMAKE_SOURCE_DIR}/tests/vision/fixtures no-webp)
+set_tests_properties(hostile_image_test_no_webp PROPERTIES
+                     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/webp_stub")
+
+# host: cli::VisionSide's image size limits (--vision-min-pixels, --vision-max-pixels)
+add_executable(vision_side_test cli/vision_side_test.cc)
+target_include_directories(vision_side_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_side_test PRIVATE b70_vision b70_vision_tower b70_server b70_l0)
+add_test(NAME vision_side_test COMMAND vision_side_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+# host: Inkling 2 Mini's image preprocessing (src/vision/inkling_image.h) against transformers' Inkling2ImageProcessor, from
+# the fixtures tools/oracle/inkling2_image_fixtures.py wrote (its inputs are image_test's, plus Inkling's own pictures).
+add_executable(inkling_image_test vision/inkling_image_test.cc)
+target_include_directories(inkling_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_image_test PRIVATE b70_vision)
+add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
+         ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+set_tests_properties(inkling_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
+
+# ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
+# The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/qwen4-vision (tools/oracle/qwen4_vision_ref.py writes them) and the export's snapshot. SKIP 77
+# without a card, the snapshot (B70_QWEN4_MOE_SNAPSHOT) or the cases.
+set(B70_QWEN4_MOE_SNAPSHOT "" CACHE STRING "Our Qwen4-35B-A3B W4A16 g64 export (its PLE file beside it)")
+add_executable(qwen4_vision_test runtime/qwen4_vision_test.cc)
+target_include_directories(qwen4_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(qwen4_vision_test)
+add_dependencies(qwen4_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+  kernel_pf_gemm_small_A4_B2_S4)
+add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision)
+set_tests_properties(qwen4_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# vis_flash_attn against vis_attn on seeded random q, k, v at several frame sizes, and the device time of both; the same
+# for Inkling's head size (vis_flash_attn_hd64 against vis_attn_hd64). No model data: it needs a card (SKIP 77 without).
+add_executable(vis_flash_attn_test runtime/vis_flash_attn_test.cc)
+target_include_directories(vis_flash_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vis_flash_attn_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(vis_flash_attn_test)
+add_dependencies(vis_flash_attn_test kernel_vis_attn kernel_vis_flash_attn kernel_vis_attn_hd64
+  kernel_vis_flash_attn_hd64)
+add_test(NAME vis_flash_attn_test COMMAND vis_flash_attn_test)
+set_tests_properties(vis_flash_attn_test PROPERTIES LABELS vision SKIP_RETURN_CODE 77 TIMEOUT 600)
+# the sizes and the description, host only
+add_executable(qwen4_vision_plan_test runtime/qwen4_vision_plan_test.cc)
+target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
+add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
+set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
+# the tower's VRAM in Qwen3.8's plans - one card, its slots, replica, tp, replica-tp - through b70-serve's planners,
+# host only
+add_executable(qwen_vision_plan_test runtime/qwen_vision_plan_test.cc)
+target_include_directories(qwen_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision b70_vision_tower b70_server b70_l0
+  b70_dflash_plan b70_dflash_loader b70_model)
+add_test(NAME qwen_vision_plan_test COMMAND qwen_vision_plan_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38_dspine/config.json)
+set_tests_properties(qwen_vision_plan_test PROPERTIES LABELS vision)
+# ==== Qwen4-35B-A3B's vision tower ==== (end) ====
+
+# ==== Inkling 2 Mini's vision tower (label vision) ==== (begin) ====
+# The tower on the card against transformers' Inkling2VisionModel on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/inkling2-vision (tools/oracle/inkling2_vision_ref.py writes them) and the Inkling 2 Mini
+# snapshot.
+# SKIP 77 without a card, the snapshot (B70_INKLING_SNAPSHOT) or the cases.
+add_executable(inkling_vision_test runtime/inkling_vision_test.cc)
+target_include_directories(inkling_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(inkling_vision_test)
+add_dependencies(inkling_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+  kernel_pf_gemm_small_A4_B2_S4)
+add_test(NAME inkling_vision_test COMMAND inkling_vision_test "${B70_INKLING_SNAPSHOT}" ${B70_ORACLE}/inkling2-vision)
+set_tests_properties(inkling_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# the sizes and the description, host only
+add_executable(inkling_vision_plan_test runtime/inkling_vision_plan_test.cc)
+target_include_directories(inkling_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_vision_plan_test PRIVATE b70_vision_tower b70_vision b70_l0)
+add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
+set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
+# ==== Inkling 2 Mini's vision tower ==== (end) ====
 
 # Qwen3-8B descriptor, memory plan, and kernel variant names (host only).
 add_executable(qwen3_test model/qwen3_test.cc)
@@ -5416,7 +6239,7 @@ set_tests_properties(qwen3_test PROPERTIES LABELS qwen3)
 # (no device binary exists there). They carry the `host` label, and the `host_tests` target builds what they run:
 #   cmake -S . -B build -DB70_DEVICE_KERNELS=OFF && cmake --build build --target host_tests && ctest --test-dir build -L host
 set(B70_HOST_TESTS
-  ab_int4_test adaptive_k_test attn_verify_ref_test batch_rows_test cli_accept_flags_bench cli_accept_flags_ids
+  ab_int4_test adaptive_k_test api_key_server_test attn_verify_ref_test batch_rows_test cli_accept_flags_bench cli_accept_flags_ids
   cli_accept_flags_profile cli_accept_ids_and_bench cli_accept_prefill_length_list cli_accept_serve_flags_draft
   cli_decode_help cli_readme_flags cli_reject_decode_kolibri cli_reject_depth_with_ids cli_reject_depth_zero_bench
   cli_reject_depth_zero_profile cli_reject_dflash_bench cli_reject_dflash_no_draft_model cli_reject_dflash_spec_max
@@ -5427,25 +6250,28 @@ set(B70_HOST_TESTS
   cli_reject_missing_ids_file cli_reject_missing_snapshot cli_reject_mtp_value cli_reject_mtp_with_bench
   cli_reject_n_with_bench cli_reject_no_model cli_reject_oov_id cli_reject_pipeline_replica_decode
   cli_reject_pipeline_split_removed cli_reject_pipeline_value cli_reject_prefill_backend_value
-  cli_reject_prefill_backend_with_ids cli_reject_prefill_chunk_without_length cli_reject_prefill_length_and_depth
+  cli_reject_prefill_backend_with_ids cli_reject_prefill_chunk_word cli_reject_prefill_chunk_without_length cli_reject_prefill_length_and_depth
   cli_reject_prefill_length_without_bench cli_reject_prefill_length_zero cli_reject_prefill_without_ids
-  cli_reject_profile_and_bench cli_reject_profile_and_ids cli_reject_qwen4exp_mtp cli_reject_repeats_with_bench
+  cli_reject_profile_and_bench cli_reject_profile_and_ids cli_reject_qwen4exp_mtp cli_reject_flash_next_one
+  cli_reject_flash_next_dump_taps cli_reject_flash_next_layers_auto cli_reject_repeats_with_bench
   cli_reject_repeats_zero cli_reject_serve_dflash_model_alone cli_reject_serve_dflash_no_draft_model
   cli_reject_serve_dflash_no_draft_model_hint cli_reject_serve_dflash_spec_max cli_reject_serve_dropped_architecture
   cli_reject_serve_dropped_name cli_reject_serve_flag_cache_gb cli_reject_serve_flag_disk_gb
   cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero cli_reject_serve_flag_disk_missing
   cli_reject_serve_flag_disk_without_ram cli_reject_serve_flag_extra
   cli_reject_serve_flag_layers_zero cli_reject_serve_flag_needs_value cli_reject_serve_flag_no_model
-  cli_reject_serve_flag_port cli_reject_serve_flag_seqs_zero cli_reject_serve_flag_u32 cli_reject_serve_flag_unknown
+  cli_reject_serve_flag_port cli_reject_serve_otlp_without_metrics cli_reject_serve_otlp_d1 cli_reject_serve_flag_seqs_zero cli_reject_serve_flag_u32 cli_reject_serve_flag_unknown
   cli_reject_serve_kolibri cli_reject_serve_layers_other cli_reject_serve_missing_snapshot
   cli_reject_serve_pipeline_split_removed cli_reject_serve_pp_removed cli_reject_serve_pp_value
   cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one cli_reject_serve_qwen4exp_seqs_replica
-  cli_reject_serve_qwen4exp_tokenizer cli_reject_serve_replica_no_architecture cli_reject_serve_replica_no_model
+  cli_reject_serve_qwen4exp_tokenizer cli_reject_serve_flash_next_one cli_reject_serve_flash_next_replica
+  cli_reject_serve_flash_next_layers_auto cli_reject_serve_replica_no_architecture cli_reject_serve_replica_no_model
   cli_reject_serve_spec_value cli_reject_tg_with_ids cli_reject_tp_profile
-  cli_reject_tp_spec cli_reject_turbo_unknown cli_reject_unknown_flag cli_serve_help copy_chunks_test
+  cli_reject_tp_spec cli_reject_turbo_unknown cli_reject_unknown_flag cli_serve_help
+  contract_loop_lint contract_loop_test copy_chunks_test
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test
   dflash_engine_accept_oracle_test dflash_engine_host_test dflash_head_test dflash_loader_test
-  dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_scheduler_test
+  dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_rows_test dflash_scheduler_test
   dflash_tp_split_test drafter_origin_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
   engine_adapter_test expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
   gemm_sm_ref_test gemv_kind_test gpu_state_test gpu_state_unannotated_test gpu_state_unplanned_test greedy_tie_test
@@ -5453,22 +6279,82 @@ set(B70_HOST_TESTS
   json_test
   kernel_dir_test kolibri1_repack_test kolibri1_rope_test kolibri1_test kolibri_pf_ref_test
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
-  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
-  lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test minja_ext_test model_desc_test
+  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_elastic_test kv_pool_test lm_head_int8_test
+  lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen3_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test qwen4exp_test
-  qwen4exp_variant_names_test readme_cells_test reconfigure_server_test replica_engine_test replica_lookup_server_test
+  qwen4exp_variant_names_test readme_cells_test ready_limits_server_test reconfigure_server_test replica_engine_test
+  replica_lookup_server_test
   replica_server_test safetensors_test sampling_test scheduler_test served_bench_test session_lookup_test
   session_record_test session_store_build_test session_store_test spec_accept_test spec_judge_test step_k_test
+  structured_output_test
   tap_mean_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
-  toolcall_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
+  toolcall_test trace_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
   vram_bars_test
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
-  qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test)
+  qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
+  hostile_image_test hostile_image_test_no_webp parallel_for_test
+  image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
+  qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_d1_request_timeout
+  cli_reject_serve_qwen4_moe_vision_missing
+  cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
+  cli_reject_serve_qwen4exp_vision_on_no_tower
+  cli_reject_serve_vision_max_pixels_off cli_reject_serve_vision_max_pixels_off_inkling
+  cli_reject_serve_vision_min_pixels_above_given_max
+  cli_reject_serve_vision_min_pixels_above_max cli_reject_serve_vision_min_pixels_inkling
+  cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero
+  cli_reject_serve_vision_no_tower_inkling)
+# The int8 prompt pass's operands from fp32 (runtime/prefill/fp32_operands.h): Qwen3.8's one-card and tp plans in
+# both forms and the CPU reference of the rotation and quantisation; the plan tests again as *_fp32_operands twins
+# (B70_TEST_FP32_OPERANDS=1, tests/fp32_operands_env.h) - every model, mode, KV form and context they cover planned
+# with the fp32 forms' terms.
+add_executable(fp32_operands_plan_test runtime/fp32_operands_plan_test.cc)
+target_include_directories(fp32_operands_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(fp32_operands_plan_test PRIVATE b70_plan b70_model)
+add_test(NAME fp32_operands_plan_test COMMAND fp32_operands_plan_test)
+add_test(NAME tp_plan_test_fp32_operands COMMAND tp_plan_test)
+add_test(NAME qwen4exp_plan_test_fp32_operands COMMAND qwen4exp_plan_test)
+set_tests_properties(tp_plan_test_fp32_operands qwen4exp_plan_test_fp32_operands
+                     PROPERTIES ENVIRONMENT B70_TEST_FP32_OPERANDS=1)
+set_tests_properties(qwen4exp_plan_test_fp32_operands PROPERTIES LABELS qwen4exp)
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_tp_plan_test_fp32_operands COMMAND inkling2_tp_plan_test "${B70_INKLING_SNAPSHOT}")
+  set_tests_properties(inkling2_tp_plan_test_fp32_operands PROPERTIES ENVIRONMENT B70_TEST_FP32_OPERANDS=1)
+endif()
+if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
+  add_test(NAME inkling2_pool_plan_test_fp32_operands
+           COMMAND inkling2_pool_plan_test "${B70_INKLING_SNAPSHOT}" "${B70_INKLING_DFLASH2}")
+  add_test(NAME inkling2_plan_test_fp32_operands
+           COMMAND inkling2_plan_test "${B70_INKLING_SNAPSHOT}" ${B70_INKLING_DFLASH2})
+  set_tests_properties(inkling2_pool_plan_test_fp32_operands inkling2_plan_test_fp32_operands
+                       PROPERTIES ENVIRONMENT B70_TEST_FP32_OPERANDS=1 LABELS inkling)
+endif()
+# ... and with every operand from bf16 rows (B70_FP32_OPS=none): the default plans each model's and mode's own set
+add_test(NAME qwen4exp_plan_test_fp32_ops_none COMMAND qwen4exp_plan_test)
+add_test(NAME tp_plan_test_fp32_ops_none COMMAND tp_plan_test)
+add_test(NAME memory_plan_test_fp32_ops_none COMMAND memory_plan_test)
+set_tests_properties(tp_plan_test_fp32_ops_none memory_plan_test_fp32_ops_none PROPERTIES ENVIRONMENT B70_FP32_OPS=none)
+set_tests_properties(qwen4exp_plan_test_fp32_ops_none PROPERTIES ENVIRONMENT B70_FP32_OPS=none LABELS qwen4exp)
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_tp_plan_test_fp32_ops_none COMMAND inkling2_tp_plan_test "${B70_INKLING_SNAPSHOT}")
+  set_tests_properties(inkling2_tp_plan_test_fp32_ops_none PROPERTIES ENVIRONMENT B70_FP32_OPS=none)
+endif()
+if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
+  add_test(NAME inkling2_pool_plan_test_fp32_ops_none
+           COMMAND inkling2_pool_plan_test "${B70_INKLING_SNAPSHOT}" "${B70_INKLING_DFLASH2}")
+  add_test(NAME inkling2_plan_test_fp32_ops_none
+           COMMAND inkling2_plan_test "${B70_INKLING_SNAPSHOT}" ${B70_INKLING_DFLASH2})
+  set_tests_properties(inkling2_pool_plan_test_fp32_ops_none inkling2_plan_test_fp32_ops_none
+                       PROPERTIES ENVIRONMENT B70_FP32_OPS=none LABELS inkling)
+endif()
+list(APPEND B70_HOST_TESTS fp32_operands_plan_test tp_plan_test_fp32_operands qwen4exp_plan_test_fp32_operands
+     qwen4exp_plan_test_fp32_ops_none tp_plan_test_fp32_ops_none memory_plan_test_fp32_ops_none)
+list(APPEND B70_HOST_TESTS cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope)
+list(APPEND B70_HOST_TESTS flash_split_rule_test)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
   get_test_property(${t} LABELS labels)
@@ -5509,7 +6395,7 @@ if(B70_LFM3)
   target_include_directories(lfm3_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(lfm3_kernels_test PRIVATE b70_prefill_host b70_lfm3_model b70_l0)
   b70_target_kernel_dir(lfm3_kernels_test)
-  add_dependencies(lfm3_kernels_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS})
+  add_dependencies(lfm3_kernels_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS} kernel_vis_epi_bias_silu)
   add_test(NAME lfm3_kernels_test COMMAND lfm3_kernels_test)
   set_tests_properties(lfm3_kernels_test PROPERTIES LABELS "lfm3;prefill" TIMEOUT 1800)
 endif()
@@ -5521,4 +6407,60 @@ if(B70_LFM3)
   add_test(NAME lfm3_plan_test COMMAND lfm3_plan_test)
   set_tests_properties(lfm3_plan_test PROPERTIES LABELS "lfm3;host")
   add_dependencies(host_tests lfm3_plan_test)   # defined after B70_HOST_TESTS: host_tests is made above
+  # host only: the decision routes' prompts, packing and answers against d1's own host code, per model (the fixture
+  # from tools/oracle/d1_decide_fixture.py; the snapshot's tokenizer and calibration files, skipped when absent)
+  add_executable(d1_decide_test runtime/d1_decide_test.cc)
+  target_include_directories(d1_decide_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(d1_decide_test PRIVATE b70_lfm3_runtime)
+  b70_hf_snapshot(B70_D1_2B_SNAPSHOT models--LiquidAI--d1-2B 8d1a2371d74692795ed438fef5c425f2978c80f0 "" PATH
+    "d1-2B's snapshot (d1_decide_test)")
+  b70_hf_snapshot(B70_D1_OMNI_SNAPSHOT models--LiquidAI--d1-Omni-2B a0b7ef8eb06a45718a171cf08ac774a5d34432b8 "" PATH
+    "d1-Omni-2B's snapshot (d1_decide_test)")
+  foreach(_d1 "d1-2B;${B70_D1_2B_SNAPSHOT}" "d1-Omni-2B;${B70_D1_OMNI_SNAPSHOT}")
+    list(GET _d1 0 _name)
+    list(GET _d1 1 _snapshot)
+    add_test(NAME d1_decide_test_${_name}
+             COMMAND d1_decide_test ${CMAKE_CURRENT_SOURCE_DIR}/runtime/d1_decide_${_name}.json ${_snapshot})
+    set_tests_properties(d1_decide_test_${_name} PROPERTIES LABELS "lfm3;host" SKIP_RETURN_CODE 77)
+  endforeach()
+  add_dependencies(host_tests d1_decide_test)
 endif()
+# host: the shapes the vision towers' kernels and the M-RoPE builds bake in (16 heads, the 2 x 2 merge walk,
+# MROPE_H_END / MROPE_W_END), read from src/kernels against kernels::vision's mirror of them, and the checkpoint
+# configs vision_desc refuses for them.
+add_executable(vision_kernel_shapes_test vision/kernel_shapes_test.cc)
+target_include_directories(vision_kernel_shapes_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_kernel_shapes_test PRIVATE b70_vision_tower b70_l0)
+add_test(NAME vision_kernel_shapes_test COMMAND vision_kernel_shapes_test ${CMAKE_SOURCE_DIR}/src/kernels)
+set_tests_properties(vision_kernel_shapes_test PROPERTIES LABELS "vision;host")
+add_dependencies(host_tests vision_kernel_shapes_test)   # defined after B70_HOST_TESTS: host_tests is made above
+
+# ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next (label vision) ==== (begin) ====
+# qwen4_vision_test on the two other checkpoints that ship the tower (merger widths 5,120 and 2,560, read from their
+# config.json) against transformers' own vision model of each (Qwen3_5VisionModel, Qwen4ExpVisionModel), the cases
+# tools/oracle/qwen4_vision_ref.py writes under $B70_DATA/oracle-out/<qwen38|flash-next>-vision. SKIP 77 without the
+# snapshot, the cases or a card.
+add_test(NAME qwen38_vision_test COMMAND qwen4_vision_test "${B70_TEST_SNAPSHOT}" ${B70_ORACLE}/qwen38-vision)
+add_test(NAME flash_next_vision_test COMMAND qwen4_vision_test "${B70_Q4EXP_SNAPSHOT}" ${B70_ORACLE}/flash-next-vision)
+set_tests_properties(qwen38_vision_test flash_next_vision_test PROPERTIES LABELS "vision;checkpoint"
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next ==== (end) ====
+
+# ==== --limit-mm-per-prompt (vLLM's flag) ==== (begin) ====
+if(TARGET b70-serve AND COMMAND b70_serve_reject)
+  # the tower off, a kind of input the server does not read (at 0 it is taken: the value after it is then what is
+  # refused), and a value that is no number of images
+  b70_serve_reject(cli_reject_serve_limit_mm_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
+    --limit-mm-per-prompt "{\"image\": 4}"
+    EXPECT "--limit-mm-per-prompt caps a request's images, and the vision tower is off: add --vision on")
+  b70_serve_reject(cli_reject_serve_limit_mm_video ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
+    --vision on --limit-mm-per-prompt "{\"image\": 4, \"video\": 1}"
+    EXPECT "--limit-mm-per-prompt: this server reads images only, not video")
+  b70_serve_reject(cli_reject_serve_limit_mm_video_zero ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --limit-mm-per-prompt "{\"video\": 0, \"image\": -1}"
+    EXPECT "--limit-mm-per-prompt: \"image\" expects a whole number of images, got -1")
+  b70_serve_reject(cli_reject_serve_limit_mm_count ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
+    --vision on --limit-mm-per-prompt "{\"image\": -1}"
+    EXPECT "--limit-mm-per-prompt: \"image\" expects a whole number of images, got -1")
+endif()
+# ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====

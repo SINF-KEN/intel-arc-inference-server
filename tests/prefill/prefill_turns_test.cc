@@ -5,9 +5,10 @@
 // A session: tests/golden/prompts/long32k.ids to `depth` keys (the engine's own chunks), then three turns of
 // 16, 64 and 128 ids (the prompt's next ids) as three Engine::prefill calls - each a chunk of its own size, the
 // short chunks deep in the cache that the split-K flash attention takes (runtime/prefill/attn.h
-// flash_split_span) - then 32 greedy ids. Run twice per depth on one engine: the split OFF (today's one-pass
-// launch) and the engine's rule (Auto), the test seam set_flash_split_for_test. The split changes the softmax's
-// association, so the two runs are judged, not compared bitwise:
+// flash_split_span) - then 32 greedy ids. Run twice per depth on one engine: the split OFF (the one-pass walk) and
+// the engine's rule (Auto), the test seam set_flash_split_for_test. At Qwen3.8's heads both are the span-fold builds,
+// which fold a row's keys in the same fixed spans, so the two runs must give the same ids and logits bit for bit
+// (checked first: a difference FAILs without a judge). Both runs are also judged:
 //   B70_DUMP_FORCED=<dir>   dumps each run's context (tests/golden/forced_judge.h: prompt = the session's ids,
 //                           forced = its 32 ids; keys turns_qwen3.8_<kv>_d<depth>_<off|split>_<hash>) for
 //                           tools/oracle/qwen_forced.py forced-qwen (QWEN_KEYS_RE=^turns_)
@@ -17,11 +18,12 @@
 //                           or every split rejection is within kNearMissUlp (10) bf16 ulp and its cosine distances
 //                           are within kCosSlack (2) x the OFF run's (forced_judge.h's near-miss numbers).
 // Without a judge dir the runs are printed (ids, the first difference, the logits cosine split vs OFF) and the
-// test SKIPs (77) - it never passes unjudged. The rule must split every turn at these depths (checked).
+// test SKIPs (77) - it never passes unjudged. The rule must split at least one turn at each depth (checked).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -57,14 +59,15 @@ Run session(runtime::Engine& e, l0::Context& ctx, const std::vector<uint32_t>& b
   runtime::prefill::set_flash_split_for_test(m);
   r.prompt.assign(base.begin(), base.begin() + depth);
   e.prefill(r.prompt);
-  uint32_t at = depth;
+  uint32_t at = depth, splits = 0;
   for (uint32_t t : kTurns) {
-    if (m == FlashSplit::Auto) CHECK(runtime::prefill::flash_split_span(*e.model().desc, at, t) != 0);
+    splits += runtime::prefill::flash_split_span(*e.model().desc, at, t) != 0;
     const std::vector<uint32_t> turn(base.begin() + at, base.begin() + at + t);
     e.prefill(turn, t);
     r.prompt.insert(r.prompt.end(), turn.begin(), turn.end());
     at += t;
   }
+  if (m == FlashSplit::Auto) CHECK(splits > 0);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   auto read = [&](const l0::Mem& m) {
     std::vector<float> v(Qwen35::kVocab);
@@ -141,6 +144,14 @@ int main(int argc, char** argv) {
                   for (uint32_t j = 0; j <= std::min(first, kGen - 1); ++j) w = std::min(w, cos_of(split.logits[j], off.logits[j]));
                   return w;
                 }());
+    bool same = off.ids == split.ids && off.logits.size() == split.logits.size();
+    for (size_t j = 0; same && j < off.logits.size(); ++j)
+      same = std::memcmp(off.logits[j].data(), split.logits[j].data(), size_t(V) * sizeof(float)) == 0;
+    std::printf("  depth %u: split vs off ids and logits %s\n", depth, same ? "bitwise" : "DIFFER ** FAIL **");
+    if (!same) {
+      std::puts("prefill_turns_test: FAIL");
+      return 1;
+    }
     Judged res[2];
     const Run* runs[2] = {&off, &split};
     const char* names[2] = {"off", "split"};

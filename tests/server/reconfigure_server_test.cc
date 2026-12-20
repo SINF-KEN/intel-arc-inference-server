@@ -11,10 +11,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -167,6 +170,68 @@ void switch_spec() {
   s.stop();
   std::printf("spec: mtp -> off -> mtp (auto) through the adapter, K 3 -> 2, every reply the same bytes; restart "
               "flags, unknown keys and another proposer refused with their reasons\n");
+}
+
+// system_fingerprint: every reply carries it, two servers of the same setup give the same string, a switched proposer
+// another one, and switched back the started one again (the change names --spec auto as mtp); a server without a setup
+// gives none.
+void fingerprint() {
+  const auto of = [](server::Server& s) {
+    const auto r = post(s, "/v1/completions", json{{"model", "mock-model"}, {"prompt", "one"}, {"max_tokens", 2}}.dump());
+    CHECK(r);
+    CHECK_EQ(r->status, 200);
+    const json j = json::parse(r->body);
+    return j.contains("system_fingerprint") ? j.at("system_fingerprint").get<std::string>() : std::string();
+  };
+  const auto serve = [](MockTok& tok, MockTemplate& tmpl, MockEngine& engine, bool setup) {
+    engine.script = tok.encode("w1 w2 w3 w4");
+    engine.mtp = 3;
+    server::Options o = base();
+    o.mtp_auto = true;
+    o.mtp_adaptive.max_k = 3;
+    o.parallel_desc = "1 card";
+    if (setup) o.fingerprint_setup = {{"export", "0123"}, {"spec", "auto"}, {"spec-max", ""}, {"kv-cache", ""}};
+    cli::InPlace in;
+    in.spec = "mtp";
+    in.spec_auto = true;
+    in.spec_max = 3;
+    in.set_proposer = [&engine](uint32_t k, bool on) { engine.mtp = on ? k : 0; };
+    o.reconfigure = cli::reconfigure<Flags>(in, o);
+    return std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, o);
+  };
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine e1, e2, e3;
+  auto a = serve(tok, tmpl, e1, true), b = serve(tok, tmpl, e2, true), none = serve(tok, tmpl, e3, false);
+  CHECK(a->start() && b->start() && none->start());
+  const std::string started = of(*a);
+  CHECK(started.starts_with("b70-"));
+  CHECK(of(*a) == started);
+  CHECK(of(*b) == started);
+  CHECK(of(*none).empty());
+  CHECK(post(*a, "/v1/control/reconfigure", R"({"spec": "off"})"));
+  const std::string off = of(*a);
+  CHECK(!off.empty() && off != started);
+  CHECK(post(*a, "/v1/control/reconfigure", R"({"spec": "auto"})"));
+  CHECK(of(*a) == started);
+  a->stop();
+  b->stop();
+  none->stop();
+  // the export's digest: config.json and the weights index; another index another digest, no config.json none
+  const auto dir = std::filesystem::temp_directory_path() / ("fingerprint_test_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "config.json") << R"({"model_type": "qwen4_moe"})";
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map": {"a": "model-1.safetensors"}})";
+  const std::string d1 = server::export_digest(dir.string());
+  CHECK_EQ(d1.size(), size_t(64));
+  CHECK(server::export_digest(dir.string()) == d1);
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map": {"a": "model-2.safetensors"}})";
+  CHECK(server::export_digest(dir.string()) != d1);
+  std::filesystem::remove(dir / "config.json");
+  CHECK(server::export_digest(dir.string()).empty());
+  std::filesystem::remove_all(dir);
+  std::printf("system_fingerprint: %s on both servers of one setup, another with the proposer off, the started one "
+              "back on; none without a setup\n", started.c_str());
 }
 
 // Inkling 2 Mini's in-place switch as b70-serve sets it (serve_inkling): its drafter is the started proposer
@@ -375,8 +440,9 @@ void several_requests() {
               "reset; restart keys and bad values refused\n");
 }
 
-// A server of one request: the prompt-chunk width and --spec-fixed-k are several requests' (refused, and
-// --prefill-chunk at startup); the prefix cache's size switches within what it started with.
+// A server of one request: switching the prompt-chunk width in place and --spec-fixed-k are several requests' (refused);
+// --prefill-chunk at startup is the engine's plan, which the server accepts; the prefix cache's size switches within what
+// it started with.
 void one_request_own_keys() {
   MockTok tok;
   MockTemplate tmpl;
@@ -399,15 +465,9 @@ void one_request_own_keys() {
   s.stop();
   server::Options chunked = base();
   chunked.prefill_chunk = 256;
-  bool threw = false;
-  try {
-    server::Server c({tok, tmpl, engine}, chunked);
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  CHECK(threw);
-  std::printf("one request: prefill-chunk and spec-fixed-k refused (and --prefill-chunk at startup), a prefix cache "
-              "larger than the started one refused\n");
+  server::Server c({tok, tmpl, engine}, chunked);   // the width was planned into the engine: no refusal here
+  std::printf("one request: prefill-chunk and spec-fixed-k refused in place, --prefill-chunk accepted at startup, a "
+              "prefix cache larger than the started one refused\n");
 }
 
 // The disk tier's cap switches in place (the cache is rebuilt over the same directory, as for prefix-cache-gb); a
@@ -533,6 +593,7 @@ int main() {
   nothing_in_place();
   switch_spec();
   switch_spec_inkling();
+  fingerprint();
   reset_to_load();
   several_requests();
   one_request_own_keys();

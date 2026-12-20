@@ -21,6 +21,12 @@ $B70_DATA/oracle-out/flash-next/orig-small). The synthetic checkpoints here are 
                         reference's int8 reader dequantises it; check.py --ple ACCEPTS it
   test_hash_tensors     the I64 tensors equal the formula (qwen4exp_facts) for the reduced base and for
                         20,000,000 (facts-sheet values), and transformers 5.24's own builders
+  test_pack_int3        make_synth's int3 experts: the rotation is its own inverse and the FWHT's (strides 1 .. 64,
+                        low a + b, high a - b, x 1/sqrt(128)); pack3's codes read back by the engine's stream rule
+                        (common/repack.h int3_code) and by expert_forms.deq_gptq's equal (code - 4) x scale;
+                        qzeros the int3 zero stream; an all-zero group; the error within the RTN step
+  test_synth_int3       make_synth --int3 1,3: config.json carries the experts' bits-3 rule and expert_rotation,
+                        layers 1 and 3's routed experts int3 and 0 and 2's int4; check.py ACCEPTS
 """
 import json
 import os
@@ -136,6 +142,68 @@ def test_pack_g64():
         others = [(word >> (4 * j)) & 0xF for j in range(8) if j != 6]
         assert others == [8] * 7, hex(word)
         print(f"  g{grp}: dequant.py's (q - 8) x scale bitwise, qzeros 0x77777777, an all-zero group, nibble order")
+
+
+def int3_code(qw: np.ndarray, n: int, k: int) -> int:
+    """common/repack.h int3_code: element k of column n of a [K*3/32][N] stream, crossing words."""
+    b = 3 * k
+    w, o = b // 32, b % 32
+    v = int(qw[w, n]) >> o
+    if o > 29:
+        v |= int(qw[w + 1, n]) << (32 - o)
+    return v & 7
+
+
+def test_pack_int3():
+    g = torch.Generator().manual_seed(5)
+    N, K = 64, 256
+    w = (torch.randn(N, K, generator=g) / 16).to(torch.bfloat16)
+    wr = MS.rotate3(w)
+    back = MS.rotate3(wr)
+    assert (back - w.float()).abs().max() < 1e-5
+    x = w.float()[0].reshape(2, 128).clone()   # the FWHT of one row's blocks: the engine's order
+    for st in (1, 2, 4, 8, 16, 32, 64):
+        v = x.reshape(2, 128 // (2 * st), 2, st)
+        a, b = v[:, :, 0].clone(), v[:, :, 1].clone()
+        v[:, :, 0], v[:, :, 1] = a + b, a - b
+    assert (x.reshape(-1) * 128 ** -0.5 - wr[0]).abs().max() < 1e-5
+    wr[7, 64:128] = 0                                                       # an all-zero group: scale 0, code 4
+    qw, sc, qz = MS.pack3(wr)
+    assert qw.dtype == torch.int32 and tuple(qw.shape) == (K * 3 // 32, N)
+    assert sc.dtype == torch.float16 and tuple(sc.shape) == (K // 64, N)
+    zw = [0xDB6DB6DB, 0xB6DB6DB6, 0x6DB6DB6D]
+    z = qz.numpy().view(np.uint32)
+    assert z.shape == (K // 64, N * 3 // 32) and all(int(z[r, i]) == zw[i % 3] for r in range(z.shape[0])
+                                                     for i in range(z.shape[1]))
+    u = qw.numpy().view(np.uint32)
+    codes = np.array([[int3_code(u, n, k) for k in range(K)] for n in range(N)])
+    deq = (torch.from_numpy(codes).float() - 4) * sc.float().t().repeat_interleave(64, dim=1)
+    snap = type("S", (), {"get": staticmethod(lambda nm: {"e.qweight": qw, "e.scales": sc}[nm])})()
+    ref = MS.ge().forms.deq_gptq(snap, "e", 3)
+    assert torch.equal(ref.float(), deq), (ref.float() - deq).abs().max()
+    assert float(sc[1, 7]) == 0.0 and bool((codes[7, 64:128] == 4).all())
+    step = sc.float().t().repeat_interleave(64, dim=1)
+    assert bool(((deq - wr).abs() <= step / 2 + step * (wr.abs() > 3.5 * step)).all())   # RTN, the top code clipped
+    print("  the rotation (own inverse, the FWHT's order), the stream codes = deq_gptq's, the int3 zero stream, "
+          "an all-zero group, RTN error")
+
+
+def test_synth_int3():
+    need_orig()
+    d = os.path.join(tempfile.mkdtemp(prefix="q4synth-int3-"), "ckpt")
+    MS.make(d, "ours", ORIG, layers=4, ple_base=1000, mtp=True, int3="1,3", **SMALL)
+    MS.check_names(d, True)
+    errs = CK.check(d, sample=8)
+    assert not errs, errs[:5]
+    with open(os.path.join(d, "config.json")) as f:
+        qc = json.load(f)["quantization_config"]
+    assert qc["extra_config"][MS.P + "layers.*.mlp.experts.*"]["bits"] == 3
+    assert qc["expert_rotation"] == {"type": "hadamard", "block": 128, "dims": "input", "norm": "orthonormal"}
+    tm = PI.tensor_map(d)
+    for L in range(4):
+        rows = tm[f"{MS.P}layers.{L}.mlp.experts.0.gate_proj.qweight"][1]["shape"][0]
+        assert rows == (2560 * 3 // 32 if L in (1, 3) else 2560 // 8), (L, rows)
+    print("  int3 experts on layers 1 and 3, int4 on 0 and 2; the rule and rotation; check.py ACCEPTED")
 
 
 def test_gate_up_order():

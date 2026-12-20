@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
@@ -49,25 +50,31 @@ class TpEngine {
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
            bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
-      pre(prefill_rows <= kPrefillRows)
+      pre(prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   // Several requests on the cards' KV page pools (tp_pool_that_fits): pool.seqs requests, each up to pool.cap.
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool,
            bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
-      pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && prefill_rows <= kPrefillRows)
+      pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   ~TpEngine();
   void reset();
+  // The selected request's images (Engine::set_media's contract), on both cards: each embeds every prompt row.
+  void set_media(const std::shared_ptr<const PromptMedia>& m) {
+    for (auto& e : cards_) e->set_media(m);
+  }
   uint32_t append(uint32_t token);
   uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk)
       pre(pending() == 0 && !ids.empty() && ids.size() <= max_len() - position())
       pre(chunk > 0 && chunk <= prefill_rows_);
   // Several requests' prompt rows in one call of two chunks in flight (Engine::prefill_runs' contract on both cards):
   // the runs fill the first chunk (at most chunk_rows(prefill_rows()) rows; the run that does not fit splits on the
-  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids.
+  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids. `pass_cap` (a call the
+  // stall budget cut, BatchEngineIface::set_pass_cap): the first chunk holds at most that many rows, one run's chunks
+  // too.
   using PrefillRunIn = Engine::PrefillRunIn;
-  void prefill_runs(std::span<const PrefillRunIn> runs);
+  void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   uint32_t prefill_head(uint32_t slot);
   void read_prefill_logits(std::span<float> out) pre(prefill_logits_ && out.size() == model::Inkling2Desc::vocab_used);
   std::span<const uint32_t> verify(std::span<const uint32_t> tokens);
@@ -139,9 +146,12 @@ class TpEngine {
   // Tests: the next submission leaves card `card`'s list out, so the other card's first all-reduce waits for a part
   // that never comes (a failed crossing).
   void drop_next(uint32_t card) pre(card < 2) { drop_ = int(card); }
-  // The prompt pass's chunk: two chunks in flight need several a prompt, so 2,048 rows, and 4,096 from 8k on, where
-  // the wider chunk's own speed wins (measured at 16k: 5,896 -> 6,384 t/s). prefill() takes at most this.
-  static uint32_t chunk_rows(size_t prompt) { return prompt >= 2 * size_t(kPrefillRows) ? kPrefillRows : 2048; }
+  // The prompt pass's chunk: two chunks in flight need several a prompt, so 2,048 rows, and 4,096 (or the wider
+  // chunk the scratch holds) from 8k on, where the wider chunk's own speed wins (measured at 16k: 5,896 -> 6,384
+  // t/s). prefill() takes at most this.
+  uint32_t chunk_rows(size_t prompt) const {
+    return prompt >= 2 * size_t(kPrefillRows) ? std::max(kPrefillRows, prefill_rows_) : 2048;
+  }
   Engine& card(uint32_t i) pre(i < 2) { return *cards_[i]; }
   MemoryComponents memory(uint32_t i) const pre(i < 2);
 

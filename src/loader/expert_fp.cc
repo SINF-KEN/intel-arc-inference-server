@@ -3,6 +3,7 @@
 
 #include <bit>
 #include <limits>
+#include <stdckdint.h>
 #include <stdexcept>
 #include "loader/snapshot.h"
 
@@ -42,14 +43,15 @@ ExpertFpMatrix ExpertFpCheckpoint::load_matrix(const std::string& name, unsigned
   };
   const auto& codes = tensor(name, nv ? "U8" : "F8_E4M3");
   const auto& scales = tensor(name + "_scale", nv ? "F8_E4M3" : "U8");
+  unsigned K = 0;
+  uint64_t elems = 0;
   if (codes.shape.size() != 3 || codes.shape[0] <= expert || !codes.shape[1] || !codes.shape[2] ||
-      codes.shape[1] > std::numeric_limits<unsigned>::max() ||
-      codes.shape[2] > std::numeric_limits<unsigned>::max() / (nv ? 2 : 1) ||
-      codes.shape[0] > tensors_.bytes(codes) / codes.shape[1] / codes.shape[2] ||
-      codes.shape[0] * codes.shape[1] * codes.shape[2] != tensors_.bytes(codes))
+      codes.shape[1] > std::numeric_limits<unsigned>::max() || ckd_mul(&K, codes.shape[2], nv ? 2u : 1u) ||
+      ckd_mul(&elems, codes.shape[0], codes.shape[1]) || ckd_mul(&elems, elems, codes.shape[2]) ||
+      elems != tensors_.bytes(codes))
     throw std::runtime_error(name + ": invalid expert tensor shape or expert index");
   const auto N = unsigned(codes.shape[1]), row_bytes = unsigned(codes.shape[2]);
-  const unsigned K = row_bytes * (nv ? 2 : 1), groups = K / group;
+  const unsigned groups = K / group;
   const size_t rows = codes.shape[0] * N;
   // MXFP8's [32,32] config stores a scale byte for each row's K32 block.
   if (N % (fused ? 32 : 16) || K % 64 ||

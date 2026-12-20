@@ -17,6 +17,7 @@
 #include "runtime/buffer_sizes.h"
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/profile.h"
+#include "runtime/prefill/fp32_operands.h"
 
 // The ten launches of one GDN layer's chunk, in order. Every one takes `C` as a
 // RUNTIME argument, so one binary set serves every chunk width `--prefill-chunk` can
@@ -198,7 +199,6 @@ bool qkvz_bf16(const model::ModelDesc& d, uint32_t C) {
 
 const char* gdn_scan_entry_name() { return gdn_scan_entry(); }
 const char* gdn_scan_launched_entry() { return g_scan_launched.load(); }
-const char* gdn_a2_entry_name() { return gdn_a2_entry(); }
 
 // Stage S4's solve: `pf_gdn_solve`. The register entry (`pf_gdn_solve_register`, bit-identical
 // by construction) and its B70_PREFILL_GDN_SOLVE selector went in the zero-config cleanup; the
@@ -329,7 +329,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   require(!xq || ((dense || v16) && had_sgn && xs), "the int8 head is the sub-group form's, with its signs and scales");
   const std::string head = kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_OB");
   if (xq)
-    cx.launch(kc.get(head, "pf_gated_head_had"), 1, C, 1,
+    cx.launch(kc.get(kernels::fp32_form(head, fp32_operands()), "pf_gated_head_had"), 1, C, 1,
               {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(had_sgn), PtrArg(xq), PtrArg(xs)});
   else if (dense || v16)
     cx.launch(kc.get(head, "pf_gated_head_sg"), heads / 8, C, 1,

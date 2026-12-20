@@ -17,16 +17,17 @@
 //   a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes) in the sequences' state;
 // four cards (--parallel replica-tp): N in {1, 2, 4, 8, 16} requests as two pairs, each planned for ceil(N / 2) as
 // above, the same combinations, and 17 refused;
+// every plan holds the split flash's partials at its depth (check_split_planned);
 // and the pool beats replica's: at N = 4 (MTP, bf16 KV, l0, auto) the tp pool holds more positions than two one-card
 // pools of the same request count would at the cards' whole KV share (each card holds half of every position).
 #include <array>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
 #include "check.h"
+#include "fp32_operands_env.h"
+#include "contract_death.h"
 #include "cli/pipeline_args.h"
 #include "common/json.h"
 #include "model/dflash.h"
@@ -40,20 +41,35 @@
 
 namespace {
 constexpr std::array<size_t, 2> kWeights{size_t(10.56e9), size_t(10.56e9)}, kDevice{size_t(32.53e9), size_t(32.53e9)};
-constexpr size_t kReserve = size_t(1.5e9);
+constexpr size_t kReserve = size_t(runtime::kDefaultReserveGb * 1e9);
+// The split flash's partials planned at one sequence's depth `len` (PrefillScratchDims::sizes' pf_split, beside the slab,
+// the a||b slabs and int8 KV's widening): every span of its deepest chunk of kSplitMaxRows rows, so the split never
+// turns off for room at any depth the plan reaches.
+void check_split_planned(const runtime::MemoryPlan& p, const model::ModelDesc& d, uint32_t len, uint32_t chunk_cap,
+                         runtime::KvCache kv) {
+  using D = runtime::PrefillScratchDims;
+  const runtime::PrefillScratchSizes s = D::sizes(len, d, chunk_cap);
+  CHECK(s.pf_split >= size_t{(len - 1) / D::kFoldSpan + 1} * d.fa_q_heads * D::kSplitMaxRows * (256 + 2) * 4);
+  CHECK_EQ(p.prefill_lazy, s.slab + runtime::route_slab_bytes(d, 0, d.layers) +
+                               (kv == runtime::KvCache::Int8 ? s.kv8_raw : 0) + s.pf_split);
+}
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
+  fp32_operands_from_env();   // the *_fp32_operands twin: the fp32 forms' plans
   const model::ModelDesc& card = model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded);
   const model::TpCrossing c = model::TpCrossing::Folded;
-  const auto read_half = [](const std::string& path) {
-    std::ifstream f(path);
-    std::stringstream text;
-    text << f.rdbuf();
-    return model::dflash_tp_card_desc(model::dflash_desc_from_config(common::json::parse(text.str())));
+  static constexpr char kDFlash2Config[] = {
+#embed "../model/dflash/qwen38_dflash2_config.json" suffix(, 0)
   };
-  const model::DFlashDesc dd = read_half(argc > 1 ? argv[1] : "tests/model/dflash/qwen38_dflash2_config.json");
-  const model::DFlashDesc ds = read_half(argc > 2 ? argv[2] : "tests/model/qwen38_dspine/config.json");
+  static constexpr char kDSpineConfig[] = {
+#embed "../model/qwen38_dspine/config.json" suffix(, 0)
+  };
+  const auto read_half = [](const char* config) {
+    return model::dflash_tp_card_desc(model::dflash_desc_from_config(common::json::parse(config)));
+  };
+  const model::DFlashDesc dd = read_half(kDFlash2Config);
+  const model::DFlashDesc ds = read_half(kDSpineConfig);
   const runtime::DrafterPlan dflash =
       runtime::dflash::drafter_plan(dd, card.hidden, card.lm_int8.shape.N, loader::DraftFormat::Int8, true);
   const runtime::DrafterPlan dspine =
@@ -73,14 +89,8 @@ int main(int argc, char** argv) {
     runtime::PrefillPath path;
     path.backend = backend;
     ++combos;
-    if (n == 1) {   // one sequence: today's plan, the pool planner refuses it
-      bool refused = false;
-      try {
-        runtime::tp_plan_pool(card, c, {1, 16, 32768}, kWeights[0], kv, path, mtp, drafter);
-      } catch (const std::invalid_argument&) {
-        refused = true;
-      }
-      CHECK(refused);
+    if (n == 1) {   // one sequence: today's plan; the pool planner's caller bug
+      CHECK(dies([&] { runtime::tp_plan_pool(card, c, {1, 16, 32768}, kWeights[0], kv, path, mtp, drafter); }));
       const uint32_t L2 =
           runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
       CHECK(L2 >= std::min(runtime::kMinAutoMaxLen, limit));
@@ -92,6 +102,8 @@ int main(int argc, char** argv) {
       for (uint32_t r = 0; r < 2; ++r)
         CHECK(runtime::tp_card_plan(card, c, L4, kWeights[r], kv, wide, mtp, drafter).total() + kReserve <=
               kDevice[r]);
+      check_split_planned(runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter), card, L4,
+                          wide.chunk_cap, kv);
       // one sequence with a proposer holds no GDN slot (its lists keep the rows pending): --max-len auto's gain over
       // a card's 7 slots (a drafter) or 3 (MTP), planned as a larger reserve
       CHECK_EQ(runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).drafter_slots, size_t(0));
@@ -125,6 +137,12 @@ int main(int argc, char** argv) {
         for (uint32_t r = 0; r < 2; ++r)
           CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve <=
                 kDevice[r]);
+        // the wide caps are the int8 pass's, and keep kWideSlabRoom free on both cards
+        if (backend != runtime::PrefillBackend::L0Int8) CHECK(cap <= runtime::PrefillScratchDims::kCMax);
+        if (cap > runtime::PrefillScratchDims::kCMax)
+          for (uint32_t r = 0; r < 2; ++r)
+            CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve +
+                      runtime::kWideSlabRoom <= kDevice[r]);
       }
       if (limit == 262144 && show)
         std::printf("tp one request %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",
@@ -154,6 +172,8 @@ int main(int argc, char** argv) {
     for (uint32_t r = 0; r < 2; ++r)
       CHECK(runtime::tp_plan_pool(card, c, s, kWeights[r], kv, path, mtp, drafter).total() + kReserve <=
             kDevice[r]);
+    check_split_planned(runtime::tp_plan_pool(card, c, s, kWeights[0], kv, path, mtp, drafter), card, s.cap,
+                        path.chunk_cap, kv);   // at the per-request cap
     // several sequences: one GDN state a further sequence with a proposer too, SlotBuffers' (the lists keep the rows
     // pending); the pool's gain over slot 0's 7 and every further sequence's 8 (MTP: 3 and 4), planned as a larger
     // reserve

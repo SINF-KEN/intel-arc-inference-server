@@ -31,19 +31,45 @@
 // One sub-group per 1024-block, NBLK sub-groups per token row. Lane l's value j
 // is element 16 j + l of the block (sub-group block reads), then pf_had.h's
 // rotation and quantisation.
+// QUANT_F32 1: x is fp32 rows at pitch ldx floats (a producer's values before their bf16 rounding: the SiLU
+// epilogue's SILU_F32 rows) - the value times its sign, then the same rotation and quantisation
+// (tests/kernels/rotq_ref.h's dense_row).
+#ifndef QUANT_F32
+#define QUANT_F32 0
+#endif
+#if QUANT_F32
+#define QUANT_X_T float
+#else
+#define QUANT_X_T ushort
+#endif
 __attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void pf_quant_had(__global const ushort* restrict x, __global const float* restrict sgn,
+__kernel void pf_quant_had(__global const QUANT_X_T* restrict x, __global const float* restrict sgn,
                            __global char* restrict xq, __global float* restrict xs, uint ldx) {
   const uint K = NBLK * 1024u;
   const uint m = get_group_id(0);
   const uint b = get_sub_group_id();
   const uint l = get_sub_group_local_id();
-  __global const ushort* src = x + (size_t)m * ldx + b * 1024u;
+  __global const QUANT_X_T* src = x + (size_t)m * ldx + b * 1024u;
   __local float red[NBLK];
   float v[64];
 #pragma unroll
   for (uint r = 0; r < 8u; ++r) {
+#if QUANT_F32
+#ifdef PAD_K
+    const float8 u = b * 1024u + r * 128u < ldx
+        ? as_float8(intel_sub_group_block_read8((__global const uint*)(src + r * 128u))) : (float8)(0.0f);
+#else
+    const float8 u = as_float8(intel_sub_group_block_read8((__global const uint*)(src + r * 128u)));
+#endif
+    const float8 sg = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(sgn + b * 1024u + r * 128u)));
+    v[8u * r + 0u] = u.s0 * sg.s0; v[8u * r + 1u] = u.s1 * sg.s1;
+    v[8u * r + 2u] = u.s2 * sg.s2; v[8u * r + 3u] = u.s3 * sg.s3;
+    v[8u * r + 4u] = u.s4 * sg.s4; v[8u * r + 5u] = u.s5 * sg.s5;
+    v[8u * r + 6u] = u.s6 * sg.s6; v[8u * r + 7u] = u.s7 * sg.s7;
+  }
+#else
 #ifdef PAD_K
     const ushort8 u = b * 1024u + r * 128u < ldx ? intel_sub_group_block_read_us8(src + r * 128u)
                                                 : (ushort8)(0u);
@@ -57,6 +83,7 @@ __kernel void pf_quant_had(__global const ushort* restrict x, __global const flo
     v[8u * r + 4u] = bf16f(u.s4) * sg.s4; v[8u * r + 5u] = bf16f(u.s5) * sg.s5;
     v[8u * r + 6u] = bf16f(u.s6) * sg.s6; v[8u * r + 7u] = bf16f(u.s7) * sg.s7;
   }
+#endif  // QUANT_F32
   pf_had_quant(v, red, xq + (size_t)m * K, xs + m);
 }
 #endif  // PF_QUANT_HAD
@@ -237,6 +264,18 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef SILU_SIG
 #define SILU_SIG 0
 #endif
+// SILU_F32 1 (with SILU_EPI): the epilogue stores the product silu(gate) x up as fp32, without its bf16 rounding
+// (the gate, up and the SiLU rounded as in the bf16 form) - `C` fp32 rows at pitch ldc floats, pf_quant_had's
+// QUANT_F32 rows.
+#ifndef SILU_F32
+#define SILU_F32 0
+#endif
+#if SILU_F32 && !SILU_EPI
+#error "pf_gemm_i8: SILU_F32 is the SiLU epilogue's"
+#endif
+#if SILU_F32
+#pragma OPENCL FP_CONTRACT OFF
+#endif
 #if SILU_SIG && !SILU_EPI
 #error "pf_gemm_i8: the SiLU table is the SiLU epilogue's"
 #endif
@@ -293,6 +332,25 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #if HC8_FIN
 #pragma OPENCL FP_CONTRACT OFF
 #endif
+// FIN_F32 1 (with HC8_FIN): the fin also stores its fp32 value (the 4-stream mean before its bf16 rounding) into `xf`,
+// fp32 [M][HC8_FIN], one more argument after nw - the rows pf_quant_had's QUANT_F32 form (the mixer's linears) and
+// pf_moe_i8_quant's (the experts) read. x's bf16 rows are written as without it.
+// FIN_Q64 1 (with FIN_F32): the fin also quantises that value a row and 64-column group, pf_moe_i8_quant's rule and
+// layout from the fp32 value (tests/kernels/rotq_ref.h's quant_g64; no rotation, no signs): a work-group's four column
+// sub-groups hold exactly one group of each of its rows, so their maxima meet in local memory behind one barrier.
+// Two more arguments after xf: `gq` int8 [M][HC8_FIN] and `gs` fp32 [M][HC8_FIN / 64].
+#ifndef FIN_F32
+#define FIN_F32 0
+#endif
+#ifndef FIN_Q64
+#define FIN_Q64 0
+#endif
+#if (FIN_F32 && !HC8_FIN) || (FIN_Q64 && !FIN_F32)
+#error "pf_gemm_i8: FIN_F32 is the up-mix fin's (HC8_FIN), FIN_Q64 its fp32 rows' quantiser"
+#endif
+#if FIN_Q64 && HC8_FIN % 64 != 0
+#error "pf_gemm_i8: FIN_Q64 needs whole 64-column groups"
+#endif
 // I8_WG_M: the work-group's rows (128: 16 sub-groups, two work-groups a core where 256 rows hold one).
 #ifndef I8_WG_M
 #define I8_WG_M (HC8_FIN ? 128 : 256)
@@ -342,6 +400,12 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
 #elif HC8_FIN
                          , __global const ushort* restrict xn, __global const ushort* restrict sig,
                            __global const float* restrict rs, __global const float* restrict nw
+#if FIN_F32
+                         , __global float* restrict xf
+#endif
+#if FIN_Q64
+                         , __global uchar* restrict gq, __global float* restrict gs
+#endif
 #endif
                          ) {
 #if I8_RASTER
@@ -493,6 +557,13 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
 #else
 #define PF_SILU(g) rne_bf16(silu_f32(bf16f(g)))
 #endif
+#if SILU_F32
+#define PF_SILU_OUT(v) (v)
+#define PF_SILU_T float
+#else
+#define PF_SILU_OUT(v) rne_bf16(v)
+#define PF_SILU_T ushort
+#endif
 #define PF_SILU_ROW_I8(r)                                                     \
   do {                                                                        \
     const float xsr = xs[mb + 8u * (uint)a + r];                              \
@@ -500,7 +571,7 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     const float u = (float)acc[a][2 * p + 1].s##r * (wu * xsr);               \
     const ushort g_b = rne_bf16(g), u_b = rne_bf16(u);                        \
     const ushort s_b = PF_SILU(g_b);                                          \
-    xv[r] = rne_bf16(bf16f(s_b) * bf16f(u_b));                                \
+    xv[r] = PF_SILU_OUT(bf16f(s_b) * bf16f(u_b));                             \
   } while (0)
 #pragma unroll
   for (int p = 0; p < NB / 2; ++p) {
@@ -509,14 +580,23 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     const float wu = as_float(intel_sub_group_block_read((__global const uint*)(ws + ng + 16u)));
 #pragma unroll
     for (int a = 0; a < NA; ++a) {
-      ushort xv[8];
+      PF_SILU_T xv[8];
       PF_SILU_ROW_I8(0); PF_SILU_ROW_I8(1); PF_SILU_ROW_I8(2); PF_SILU_ROW_I8(3);
       PF_SILU_ROW_I8(4); PF_SILU_ROW_I8(5); PF_SILU_ROW_I8(6); PF_SILU_ROW_I8(7);
+#if SILU_F32
+      // the same tile as fp32: x's N / 2 columns of 4 B, column ng / 2
+      intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)C, o_w, o_h, (int)(ldc * 4u),
+                                                 (int2)((int)(ng >> 1), (int)(mb + 8u * (uint)a)),
+                                                 (__private uint*)xv);
+#else
       intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)X, o_w, o_h, o_p,
                                                  (int2)((int)(ng >> 1), (int)(mb + 8u * (uint)a)), xv);
+#endif
     }
   }
 #undef PF_SILU_ROW_I8
+#undef PF_SILU_OUT
+#undef PF_SILU_T
 #undef PF_SILU
 #elif HC8_FIN
   const uint lane = get_sub_group_local_id(), col = nb / 4u;
@@ -526,10 +606,16 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     ws_[b] = ws[nb + 16u * b + lane];
     norm[b] = nw ? nw[b * HC8_FIN + col + lane] : 0.0f;
   }
+#if FIN_Q64
+  float fq[NA][8];   // the sub-group's 32 rows x 16 columns of the fin's fp32 value
+#endif
 #pragma unroll
   for (uint a = 0; a < NA; ++a) {
     const uint row = mb + 8u * a;
     ushort xv[4][8], ov[8];
+#if FIN_F32
+    float fv[8];
+#endif
     float r01 = 0.0f, r23 = 0.0f;
     if (nw) {
       const size_t i = (size_t)(row + (lane & 7u)) * 4u + (lane >> 3u);
@@ -555,11 +641,59 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
         const float u = (float)acc[a][b][r] * (xsc * ws_[b]);
         p[b] = bf16f(rne_bf16(bf16f(sig[rne_bf16(u)]) * bf16f(xv[b][r])));
       }
+#if FIN_F32
+      fv[r] = (((p[0] + p[1]) + p[2]) + p[3]) * 0.25f;
+      ov[r] = rne_bf16(fv[r]);
+#else
       ov[r] = rne_bf16((((p[0] + p[1]) + p[2]) + p[3]) * 0.25f);
+#endif
     }
     intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)C, 2 * HC8_FIN, M, 2u * ldc,
                                               (int2)(col, row), ov);
+#if FIN_F32
+    intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)xf, 4 * HC8_FIN, M, 4 * HC8_FIN, (int2)(col, row),
+                                               (__private uint*)fv);
+#endif
+#if FIN_Q64
+#pragma unroll
+    for (uint r = 0; r < 8; ++r) fq[a][r] = fv[r];
+#endif
   }
+#if FIN_Q64
+  // each row's max |f| over this sub-group's 16 columns (lanes 0-7 store a block's eight rows), then lane l takes
+  // the sub-group's rows l and l + 16: the max over the four column sub-groups of the row's group, 127 / max
+  __local float red[4][WG_M];
+  const uint mr0 = mb - m0;   // the sub-group's first row in the work-group
+#pragma unroll
+  for (uint a = 0; a < NA; ++a) {
+    float mine = 0.0f;
+#pragma unroll
+    for (uint r = 0; r < 8; ++r) {
+      const float mr = sub_group_reduce_max(fabs(fq[a][r]));
+      mine = lane == r ? mr : mine;
+    }
+    if (lane < 8u) red[s & 3u][mr0 + 8u * a + lane] = mine;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float inv[2];
+#pragma unroll
+  for (uint i = 0; i < 2; ++i) {
+    const uint rw = mr0 + lane + 16u * i;
+    float gm = 0.0f;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) gm = fmax(gm, red[j][rw]);
+    inv[i] = gm > 0.0f ? 127.0f / gm : 0.0f;
+    if ((s & 3u) == 0u && m0 + rw < M) gs[(size_t)(m0 + rw) * (HC8_FIN / 64) + col / 64u] = gm / 127.0f;
+  }
+#pragma unroll
+  for (uint a = 0; a < NA; ++a) {
+    uchar qv[8];
+#pragma unroll
+    for (uint r = 0; r < 8; ++r)
+      qv[r] = (uchar)convert_char_sat_rte(fq[a][r] * intel_sub_group_shuffle(inv[(8u * a + r) / SG], (8u * a + r) % SG));
+    intel_sub_group_2d_block_write_8b_8r16x1c((__global void*)gq, HC8_FIN, M, HC8_FIN, (int2)(col, mb + 8u * a), qv);
+  }
+#endif
 #elif RESID_EPI
 #if !I8_WIDE
 #error "pf_gemm_i8: the residual fold is the wide tile's (atom pairs of 32 columns)"

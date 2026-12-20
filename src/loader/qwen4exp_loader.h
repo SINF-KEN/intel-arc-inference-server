@@ -104,7 +104,6 @@ struct Q4LoadedModel {
   size_t unconsumed = 0, read_per_token = 0, subnormal_scales = 0, skipped = 0;
   double seconds = 0, lm_head_quant_seconds = 0;
   double expert_check_ms = 0;                      // the table check's cost: the loader's sampling + the device pass
-  size_t total_bytes() const;                     // every part's weights + RoPE (the PLE table apart)
 };
 
 // True when `snapshot_dir`'s config.json says model_type "qwen4_exp" (or "qwen4_exp_text") - the CLIs' dispatch.
@@ -121,7 +120,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // count, max_len within the trained 262144, the quantisation invariants (assert_quant_invariants +
 // check_quant_scan; quantization_config.group_size 64, the experts' scales g64), the forms from
 // the names, every name accounted for both ways, the plan (runtime::qwen4exp::plan + require_fits at the
-// default 1.5 GB reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
+// default 1 GB reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
 // [0, layers_limit) (development mode; the later layers' tensors consumed by design, one note line). `mtp`
 // loads the MTP head (its bf16 experts RTN-quantised to int4 g64). The PLE table: q4_ple_dir(snapshot).
 // After: zero unconsumed tensors and each part's bytes equal to q4_device_weight_bytes. One report line per

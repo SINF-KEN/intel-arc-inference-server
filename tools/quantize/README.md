@@ -42,7 +42,7 @@ them.
 | `quantize/quantize_qwen4exp.sh` (Flash-Next) | **the LATEST of our fork: the hash branch `local-patches-v2` of `~/auto-round` (`AR_REPO`, `AR_REF`) has when the run starts** (2026-11-13: `8186d8b66af4bd56c9c352951786216bff7281f5` = intel/auto-round main `42db5d3a` + the cached-OpenCodeInstruct commit; version string 0.17.0), **no patch file** (`AR_PATCH=0`); the resolved hash and its upstream base go into the export's README and `qwen4exp_recipe.json`; `tools/quantize/ar_latest.sh` | per-block resume, the vectorised QSA indexer, its own MTP export, OpenCodeInstruct from the cache; see "Qwen3.8-Flash-Next: our AutoRound export" below |
 | `quantize/quantize_dflash.sh` (the DFlash 2 drafter) | the same: the latest `local-patches-v2` head, hash and upstream base recorded in `dflash_recipe.json` and the README, `AR_PATCH=0` | the calibration rows are our own tensors, so neither fix of the patch is on its path; see "The DFlash 2 drafter" below |
 | `quantize/quantize_qwen4.sh` (Qwen4-35B-A3B) | the same: the latest `local-patches-v2` head, recorded in `<OUT>/ar_commit`, `qwen4exp_recipe.json` and the README, `AR_PATCH=0`; the venv's own transformers (the Qwen4 classes) | see "Qwen4-35B-A3B" below |
-| `quantize/quantize_d1.sh` (d1-Omni-2B W8A8) | the same: the latest `local-patches-v2` head, recorded in `<OUT>/ar_commit` and the file's header, `AR_PATCH=0`; the d1 venv's own transformers 5.19.0 | the rotation and the activation rounding are registered from `d1/d1_w8a8.py`; see "d1-Omni-2B" below |
+| `quantize/quantize_d1.sh` (d1-Omni-2B and d1-2B W8A8) | the same: the latest `local-patches-v2` head, recorded in `<OUT>/ar_commit` and the file's header, `AR_PATCH=0`; the d1 venv's own transformers 5.19.0 | the rotation and the activation rounding are registered from `d1/d1_w8a8.py`; see "d1-Omni-2B and d1-2B" below |
 
 **Latest, not a pin (Flash-Next and DFlash scripts).** `ar_latest.sh` runs `git rev-parse` on `AR_REF` in `AR_REPO` once when `start` / `run` begins and exports the 40-hex hash as `AR_COMMIT` (the detached run builds that same hash even if the branch moves); it never fetches, pulls or rebases `~/auto-round`. `ar_pin.sh` keys the package cache on the hash (`~/.cache/auto-round-<hash8>-plain-pkg`), so a moved branch rebuilds. A run records its hash in `ar_commit` (Flash-Next: `<OUT>/ar_commit`; DFlash: `<OUT>.work/ar_commit`) and never switches: `start` or `run` on a run whose branch has moved refuses and names the recorded hash; `AR_COMMIT=<recorded hash>` resumes on the old build (an old run with progress but no record needs the same).
 
@@ -684,12 +684,18 @@ index's; `$B70_DATA/logs/ripple-quant/selftest-20261120-043938.log`): `RIPPLE SE
 | reload vs the engine's dequantisation | relative L2 1.5e-3, argmax 30/30 | 1.7e-3, 30/30 |
 | `check_gptq_export.py` | VERIFIED B70-READY | VERIFIED B70-READY |
 
-## d1-Omni-2B: our W8A8 file (`tools/quantize/quantize_d1.sh`)
+## d1-Omni-2B and d1-2B: our W8A8 file (`tools/quantize/quantize_d1.sh`)
 
-`LiquidAI/d1-Omni-2B` (text model) -> `d1-w8a8.safetensors`: AutoRound INT8_W8A8 over the model rotated by the
-int8 pass's R_K, in the engine's own layout. The engine loads this file for the W8A8 pass; the bf16 checkpoint is the
-reference the judge compares it against. `--iters 0` (AutoRound's RTN) is a smoke test of the pipeline, not a
-product. The commands, stages, flags and run times are in the script's header. What is particular:
+`LiquidAI/d1-Omni-2B` or `LiquidAI/d1-2B` (text model) -> `d1-w8a8.safetensors`: AutoRound INT8_W8A8 over the model
+rotated by the int8 pass's R_K, in the engine's own layout. The engine loads this file for the W8A8 pass; the bf16
+checkpoint is the reference the judge compares it against. `--iters 0` (AutoRound's RTN) is a smoke test of the
+pipeline, not a product. The commands, stages, flags and run times are in the script's header. What is particular:
+
+- **The model** is the snapshot's config.json `model_type` (`lfm3_omni`: d1-Omni-2B, `lfm3_vl`: d1-2B;
+  `d1_ref.model_of`): its pinned revision (a snapshot at another one is refused), its d1 code (prompts, packing,
+  tokenizer) for the samples, and its own runs - `MODEL=LiquidAI/d1-2B tools/quantize/quantize_d1.sh start` writes
+  `$QUANT_ROOT/d1-2B-W8A8-<date>` and links `d1-2B-current`; d1-Omni-2B keeps `d1-Omni-2B-W8A8-<date>` and
+  `d1-current`. The engine looks for each model's file in its own repo (`urakozz/<model>-W8A8-AutoRound`).
 
 - **The model AutoRound tunes** is `d1/model.py`: `tools/oracle/d1_ref.py`'s `D1Text.forward` as torch modules
   (`test_d1_w8a8.py` checks it bitwise equal in fp32 and bf16). The int8 linears are the engine's fused ones: a conv
@@ -710,6 +716,7 @@ product. The commands, stages, flags and run times are in the script's header. W
   right-padded to `--seqlen` with the padding out of the loss. The file's header records the set's sha256.
 - **The file**: per linear `<name>.w8` int8 [Kq/4][Np][4] (u32 VNNI-4 words, one slab over all columns) and
   `<name>.ws` fp32 [Np], N padded to a multiple of 1024 with zero columns (scale 1), w13 in the engine's
-  interleave16 order; a JSON header (`b70` metadata key) with the model revision, the rotation, AutoRound's version,
-  commit and call, the calibration summary and its hash. `d1_w8a8.py check` re-reads it against the checkpoint and
+  interleave16 order; a JSON header (`b70` metadata key) with the model's repo and revision (the engine refuses an
+  export of the other model by them), the rotation, AutoRound's version, commit and call, the calibration summary
+  and its hash. `d1_w8a8.py check` re-reads it against the checkpoint and
   checks every int8 within 1 of a direct rounding of W R_K at the file's scales.

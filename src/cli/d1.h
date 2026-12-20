@@ -13,6 +13,7 @@
 #include "l0/context.h"
 #include "loader/snapshot.h"
 #include "model/lfm3.h"
+#include "runtime/prefill_backend.h"
 #include "runtime/lfm3/lfm3_pass.h"
 
 namespace cli::d1 {
@@ -50,11 +51,9 @@ inline runtime::lfm3::Sequence synthetic(uint32_t len, uint32_t questions, uint3
   return s;
 }
 
-// --prefill-backend l0-int8 on d1: the W8A8 export (runtime::lfm3::Pass::kW8a8Repo) in place of the bf16 linears.
-inline bool w8a8(bool given, const std::string& backend) {
-  if (given && backend != "l0" && backend != "l0-int8")
-    throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + backend + "'");
-  return given && backend == "l0-int8";
+// --prefill-backend l0-int8 on d1: the model's W8A8 export (loader::lfm3_w8a8_source) in place of the bf16 linears.
+inline bool w8a8(bool given, runtime::PrefillBackend backend) {
+  return given && backend == runtime::PrefillBackend::L0Int8;
 }
 
 // b70-decode d1 --bench --prefill-length a,b,...: each length with 1 and 16 questions, a warm-up pass and the median of

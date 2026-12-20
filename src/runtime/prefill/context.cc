@@ -159,8 +159,8 @@ void Context::wait() {
   zc(zeCommandListHostSynchronize(p_->list, UINT64_MAX), "zeCommandListHostSynchronize");
 }
 
-void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz,
-                     std::initializer_list<KernelArg> args, l0::Event* signal) {
+void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
+                     l0::Event* signal) {
   using Clock = std::chrono::steady_clock;
   const auto begin = p_->profiler ? Clock::now() : Clock::time_point{};
   if (p_->profiler && signal)

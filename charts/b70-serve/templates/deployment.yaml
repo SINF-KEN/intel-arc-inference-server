@@ -1,0 +1,123 @@
+{{- if not (has (int .Values.cards) (list 1 2)) }}
+{{- fail "cards: a pod takes 1 or 2 cards" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "b70-serve.fullname" . }}
+  labels:
+    {{- include "b70-serve.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # A new pod needs the cards the old one holds: the old one stops first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "b70-serve.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "b70-serve.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      containers:
+        - name: b70-serve
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - {{ .Values.model | quote }}
+            - --port
+            - "8000"
+            {{- if eq (int .Values.cards) 2 }}
+            - --parallel
+            - {{ .Values.parallel | quote }}
+            {{- end }}
+            {{- with .Values.servedModelName }}
+            - --served-model-name
+            - {{ . | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.maxQueuedRequests) }}
+            - --max-queued-requests
+            - {{ .Values.maxQueuedRequests | int | quote }}
+            {{- end }}
+            {{- if .Values.requestTimeout }}
+            - --request-timeout
+            - {{ .Values.requestTimeout | int | quote }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: HF_HOME
+              value: {{ .Values.hfCache.mountPath | quote }}
+            {{- with .Values.apiKeySecret }}
+            {{- if .name }}
+            - name: B70_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name | quote }}
+                  key: {{ .key | quote }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8000
+          resources:
+            {{- with .Values.resources.requests }}
+            requests:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+            limits:
+              {{- with .Values.resources.limits }}
+              {{- toYaml . | nindent 14 }}
+              {{- end }}
+              {{ .Values.gpuResource }}: {{ .Values.cards }}
+          # /health is 503 while the model loads: the startup probe waits the load out, then the liveness probe takes
+          # over. /ready is 503 until the model is loaded and while the request queue is full.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          volumeMounts:
+            - name: hf-cache
+              mountPath: {{ .Values.hfCache.mountPath | quote }}
+      volumes:
+        - name: hf-cache
+          {{- if .Values.hfCache.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.hfCache.existingClaim | quote }}
+          {{- else }}
+          hostPath:
+            path: {{ .Values.hfCache.hostPath | quote }}
+            type: Directory
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

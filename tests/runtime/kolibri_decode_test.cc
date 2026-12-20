@@ -19,6 +19,7 @@
 #include "kolibri_rig.h"
 #include "loader/kolibri1_layout.h"
 #include "runtime/kolibri/kolibri_sizes.h"
+#include "runtime/memory_plan.h"
 
 namespace {
 constexpr uint32_t kMaxLen = 4096, kGen = 32, kRingPos = 600;
@@ -57,7 +58,7 @@ int main(int argc, char** argv) {
   bool int8 = false;
   for (int i = 3; i < argc; ++i) int8 = int8 || std::string(argv[i]) == "int8";
   const model::Kolibri1Desc d0 = loader::kolibri1_checkpoint_desc(snap);
-  if (!runtime::kolibri::fits_one_card(d0, int8, size_t(32530000000ull), size_t(1.5e9))) {
+  if (!runtime::kolibri::fits_one_card(d0, int8, size_t(32530000000ull), size_t(runtime::kDefaultReserveGb * 1e9))) {
     std::printf("SKIP: %s (%u layers) does not fit one card\n", snap.c_str(), d0.layers);
     return 77;
   }

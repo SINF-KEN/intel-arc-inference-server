@@ -118,6 +118,49 @@ inline void repack_int4_layout1_cols(uint32_t K, uint32_t N_total,
     }
 }
 
+// int3 layout 1 (loader/qwen4exp_layout.h kQ4Tile3U32: Qwen3.8-Flash-Next's int3 routed experts): per (n_tile of 16,
+// k_group of 64) one 104-u32 tile, ordered as layout 1's. A part's qweight is GPTQ's 3-bit stream along K: code k of a
+// column at bits 3k .. 3k + 2 of its words [K * 3 / 32] (crossing a word where it falls so). Lane l's (column
+// 16 n_tile + l's) 64 codes of the group as a 2-bit plane, words [w][l] w < 4 - code 16 w + 8 s + i's low two bits at
+// bits 4 i + 2 s - and a 1-bit plane, words [4 + v][l] v < 2 - code 32 v + 8 t + i's bit 2 at bit 4 i + t; then the 16
+// f16 scales two a word, as layout 1's. Layout 1's nibble word j (codes 8 j .. 8 j + 7) is then
+//   ((P[j / 2] >> 2 (j % 2)) & 0x33333333) + 0x44444444 + (((Q[j / 4] >> (j % 4)) & 0x11111111) << 2)
+// (P the 2-bit plane's words, Q the 1-bit plane's: int3_layout1_word), each nibble code + 4 - so the int4 decode's
+// q - 8 is the int3 level code - 4, and the weight (code - 4) x scale.
+inline uint32_t int3_code(const uint32_t* qweight, uint32_t n_part, uint32_t n, uint32_t k) {
+  const uint32_t b = 3 * k, w = b / 32, o = b % 32;
+  uint64_t v = uint64_t(qweight[size_t(w) * n_part + n]) >> o;
+  if (o > 29) v |= uint64_t(qweight[size_t(w + 1) * n_part + n]) << (32 - o);
+  return uint32_t(v) & 7u;
+}
+inline void repack_int3_layout1_cols(uint32_t K, uint32_t N_total, const std::vector<ColSource>& cols, uint32_t* out) {
+  const uint32_t G = K / 64, NT = N_total / 16;
+  for (uint32_t nt = 0; nt < NT; ++nt)
+    for (uint32_t g = 0; g < G; ++g) {
+      uint32_t* tile = out + (size_t(nt) * G + g) * 104;
+      std::memset(tile, 0, 96 * 4);
+      for (uint32_t l = 0; l < 16; ++l) {
+        const ColSource& c = cols[nt * 16 + l];
+        for (uint32_t kl = 0; kl < 64; ++kl) {
+          const uint32_t code = int3_code(c.qweight, c.n_part, c.n, g * 64 + kl);
+          tile[(kl / 16) * 16 + l] |= (code & 3u) << (4 * (kl % 8) + 2 * ((kl % 16) / 8));
+          tile[(4 + kl / 32) * 16 + l] |= (code >> 2) << (4 * (kl % 8) + (kl % 32) / 8);
+        }
+      }
+      for (uint32_t l = 0; l < 16; l += 2) {
+        const ColSource& c0 = cols[nt * 16 + l];
+        const ColSource& c1 = cols[nt * 16 + l + 1];
+        tile[96 + l / 2] = uint32_t(c0.scales[size_t(g) * c0.n_part + c0.n]) |
+                           (uint32_t(c1.scales[size_t(g) * c1.n_part + c1.n]) << 16);
+      }
+    }
+}
+// Layout 1's nibble word j (0..7) of lane l of an int3 tile (the kernels' synthesis, on the host).
+inline uint32_t int3_layout1_word(const uint32_t* tile, uint32_t lane, uint32_t j) {
+  const uint32_t p = tile[(j / 2) * 16 + lane], q = tile[(4 + j / 4) * 16 + lane];
+  return ((p >> (2 * (j % 2))) & 0x33333333u) + 0x44444444u + (((q >> (j % 4)) & 0x11111111u) << 2);
+}
+
 // bf16 tiles [n_tile][k_octet][8 k][16 n] from HF row-major [N][K].
 inline void repack_bf16_tiled(const uint16_t* w, uint32_t K, uint32_t N, uint16_t* out) {
   const uint32_t K8 = K / 8;

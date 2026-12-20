@@ -8,8 +8,7 @@
 //       step of its 2 rows) from the same state - every row's id and logits row; the commit of both runs then leaves
 //       each request as its run alone does (its next 8 plain steps' ids equal).
 //   L3  two requests decoding together (row steps of one row each, 24 steps) against each alone (one-row steps):
-//       their ids equal, or part at a near-tie of the lone row (the two ids its top two within 2 bf16 ulp - the row
-//       step's M-row GEMMs round differently from the one-row GEMV).
+//       their ids equal, and request 0's logits rows bitwise (the row step's forms keep a row's one-request bits).
 //   L4  isolation: request 0's ids and logits in L3's row steps are the same bits when request 1's prompt changes.
 //   J1  the row step against the f32 judge: the golden prompts teacher-forced on their references' ids in row steps of
 //       4 rows a request, every row's argmax judged (a rejected id within 20 bf16 ulp of the f32 top passes), and alone.
@@ -620,8 +619,12 @@ int main(int argc, char** argv) {
     uint32_t i = 0;
     while (i < kSteps && own[i] == both[s][i]) ++i;
     std::printf("L3: request %u: %u of %u ids equal its run alone\n", s, i, kSteps);
-    if (i < kSteps) CHECK(i > 0 && near_tie(rows[i - 1], own[i], both[s][i]));
+    CHECK(i == kSteps);
+    if (s == 0)
+      for (uint32_t j = 0; j < kSteps; ++j)
+        CHECK(std::memcmp(rows0[j].data(), rows[j].data(), rows[j].size() * sizeof(float)) == 0);
   }
+  std::printf("L3: request 0's %u logits rows in the row steps bitwise its one-row steps alone\n", kSteps);
   std::vector<std::vector<float>> rows0b;
   const auto both_b = together(code, agentic, &rows0b);
   CHECK(both_b[0] == both[0]);

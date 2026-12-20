@@ -49,10 +49,6 @@ struct PersistentBuffers : PersistentDims {
   // `control_kind`: the Control's memory (shared; tensor parallel: device memory with a host copy, TpEngine::Card)
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                     KvCache kv = default_kv_cache(), l0::MemKind control_kind = l0::MemKind::Shared);
-  // pipeline parallel: one stage's state - `gdn_layers` GDN and `fa_layers` FA
-  // slices (PersistentDims::stage_sizes), in the same layout and allocation order.
-  PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, KvCache kv,
-                    uint32_t gdn_layers, uint32_t fa_layers);
 
   l0::Mem control;        // shared (tp: device), sizeof(Control)
   // the widths are the descriptor's; the brackets give Qwen3.8's.
@@ -172,9 +168,10 @@ struct PrefillScratch : PrefillScratchDims {
   l0::Mem pf_o;         // fp32 [24][kC][256]           O = PV, all heads
   l0::Mem pf_rowsum;    // fp32 [24][kC]
   uint32_t max_len;
-  // The positions kv8_raw_buffer() holds, K's then V's at k + kv8_len x kv-heads x 256. One sequence prefills at
-  // a time and its rows are slot-relative (kv_base apart), so with several sequences it is the per-request cap, not
-  // max_len (the pool's positions) - runtime::plan_pool counts it the same way.
+  // The positions kv8_raw_buffer() holds, K's then V's at k + kv8_len x kv-heads x 256, and the depth pf_split_buffer()
+  // holds the spans of. One sequence prefills at a time and its rows are slot-relative (kv_base apart), so with several
+  // sequences it is the per-request cap, not max_len (the pool's positions) - runtime::plan_pool counts both the same
+  // way.
   uint32_t kv8_len;
 
   // The most rows a chunk may have in this scratch: every per-chunk buffer above
@@ -205,6 +202,9 @@ struct PrefillScratch : PrefillScratchDims {
   l0::Mem& pf_p_buffer();      // bf16 [s_heads()][kC][max_len]  P = softmax(S)
   l0::Mem& kv8_raw_buffer();   // bf16 [2][kv8_len][4][256], exact int8 values, scales applied by flash
                                // (a tp card's l0-int8 split chunk, its own rows as their rotated bf16)
+  // the split flash's span partials (prefill/attn.cc split_area): every span of a chunk of at most kSplitMaxRows rows
+  // at most kv8_len deep, so the split never turns off for room.
+  l0::Mem& pf_split_buffer();
   // weight `w`'s pf_gemm B slab, `bytes` long, allocated on the first call (`fresh` true:
   // the caller fills it - prefill::tiled_slab) and kept for the session; runtime::route_slab_bytes counts them.
   l0::Mem& gemm_slab(const void* w, size_t bytes, bool& fresh);
@@ -217,7 +217,7 @@ struct PrefillScratch : PrefillScratchDims {
   size_t resident_bytes() const;
   // The lazy allocations (PrefillLazySizes' names), null until their accessor above makes them. Public so the
   // reflected walks reach them; the accessors are the way in.
-  std::unique_ptr<l0::Mem> slab, pf_s, pf_p, kv8_raw;
+  std::unique_ptr<l0::Mem> slab, pf_s, pf_p, kv8_raw, pf_split;
 
  private:
   PrefillScratch(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, uint32_t chunk_cap,

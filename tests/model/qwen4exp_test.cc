@@ -7,8 +7,6 @@
 // value, and make_synth.py's 4-layer synthetic (layers 4, ngram_vocab_size_base 1000, a
 // quantization_config) the same way.
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -96,13 +94,12 @@ void refused(const std::string& cfg, const std::string& from, const std::string&
 }
 
 // tools/quantize/qwen4exp/shapes/<name>.config.json: the shape configs transformers' Qwen4Config / Qwen4MoeConfig wrote.
-std::string shape_config(const char* name) {
-  std::ifstream f(std::string(B70_SOURCE_DIR) + "/tools/quantize/qwen4exp/shapes/" + name + ".config.json");
-  std::stringstream ss;
-  ss << f.rdbuf();
-  CHECK(!ss.str().empty());
-  return ss.str();
-}
+constexpr char kQ4dConfig[] = {
+#embed "../../tools/quantize/qwen4exp/shapes/q4d.config.json" suffix(, 0)
+};
+constexpr char kQ4mConfig[] = {
+#embed "../../tools/quantize/qwen4exp/shapes/q4m.config.json" suffix(, 0)
+};
 
 template <class F>
 bool throws_invalid(F f) {
@@ -269,6 +266,8 @@ int main() {
     refused_desc("\"hc_count\": 4", "\"hc_count\": 1", "hc_count");
     refused_desc("\"indexer_budget\": 2048, \"indexer_compress_ratio\": 4",
                  "\"indexer_budget\": 2048, \"indexer_compress_ratio\": 2", "indexer_compress_ratio");
+    // two MTP layers: the loader reads mtp.layers.0 only, so every draft step would run the first
+    refused_desc("\"mtp_num_hidden_layers\": 1", "\"mtp_num_hidden_layers\": 2", "mtp_num_hidden_layers");
     // index_share_for_mtp_iteration only changes a draft step's selection (the verify selects afresh): read, not refused
     CHECK(desc(replaced(synth4_config(), "\"split_ngram_parts\"", "\"index_share_for_mtp_iteration\": true, \"split_ngram_parts\""))
               .layers == 4);
@@ -295,10 +294,11 @@ int main() {
       refused_by(replaced(cfg, from, to), key, [](const common::json::Value& c) { model::qwen4exp_desc(c, Q4Forms{}); });
     };
     // q4d: the dense Qwen4 (the 27B guess) - no experts, no PLE, the silu gate, the class's 16 x 256 indexer
-    const std::string q4d = shape_config("q4d");
+    const std::string q4d = kQ4dConfig;
     const Qwen4ExpDesc dn = desc(q4d);
     CHECK(dn.model_type == "qwen4" && dn.name == "qwen4-27b" && model::q4_model_name(dn) == "Qwen4-27B");
-    CHECK(dn.dense() && !dn.has_ple() && dn.gate_silu && dn.layers == 64 && dn.hidden == 5120 && dn.hc_low == 320);
+    CHECK(dn.dense() && !dn.has_ple() && dn.gate_silu && dn.layers == 64 && dn.hidden == 5120 && dn.hc_low == 640);
+    CHECK(dn.hc_down_rows() == 656 && dn.trained_max_len == 1048576u);
     CHECK(dn.dense_inter == 17408 && dn.experts == 0 && dn.top_k == 0 && dn.moe_inter == 0 && dn.ple_heads == 0);
     CHECK(dn.q_heads == 24 && dn.kv_heads == 4 && dn.gqa() == 6 && dn.gdn_k_heads == 16 && dn.gdn_v_heads == 48);
     CHECK(dn.idx_heads == 16 && dn.idx_dim == 256 && dn.idx_n() == 4352 && dn.rope_dims == 64 && dn.qsa_before(64) == 16);
@@ -320,7 +320,7 @@ int main() {
     // PLE 16 x 128 on layer 1, the n-gram table at base 10,000,000 padded to 512; its `mtp` block,
     // mtp_use_dedicated_embeddings and mamba_ssm_dtype are not the engine's keys, and norm_topk_prob,
     // number_of_conv_states and seed are absent (transformers' defaults: true, 3 with a PLE layer, 1234)
-    const std::string q4m = shape_config("q4m");
+    const std::string q4m = kQ4mConfig;
     const Qwen4ExpDesc mo = desc(q4m);
     CHECK(mo.model_type == "qwen4_moe" && mo.name == "qwen4-35b-a3b" && !mo.dense() && mo.has_ple() && !mo.gate_silu);
     CHECK(mo.layers == 40 && mo.hidden == 2048 && mo.hc_low == 256 && mo.hc_down_rows() == 272 && mo.q_heads == 16);

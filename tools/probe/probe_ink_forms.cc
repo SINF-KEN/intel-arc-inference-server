@@ -9,7 +9,7 @@
 //   probe_ink_forms [--depth N] [case ...]
 //
 // A case is <family><rows>[_tp], the engine's launches (runtime::inkling2::Engine::record_target) of:
-//   qkv      the fused q / k / v / gate / relative / sink projection (gemm_sm_i8w; a tp card's one row gemv_i8w)
+//   qkv      the fused q / k / v / gate / relative / sink projection (gemm_sm_i8w at every row count)
 //   oproj    o_proj (one card's one row: with the output convolution and partial sum in its epilogue)
 //   moe_nv   the routed experts of an NVFP4 layer: one row's gate || up and down (one card: down with the
 //   moe_mx   convolution, _POST), more rows' union plan, gate || up, down and finish; one card's 16 rows the row
@@ -157,7 +157,7 @@ void qkv(Case& c, uint32_t m, bool tp) {
   for (uint32_t i = 0; i < copies; ++i) {
     std::vector<const l0::Mem*> w;
     for (const uint32_t n : cols) w.push_back(&c.upload(host.data(), size_t(H) * n));
-    c.sets.push_back({{name, m == 1 && tp ? "gemv_i8w" : "gemm_sm_i8w", 64, groups, 1, 1,
+    c.sets.push_back({{name, "gemm_sm_i8w", 64, groups, 1, 1,
                        {P(*w[0]), P(*sc[0]), P(x), P(*o[0]), P(*w[1]), P(*sc[1]), P(x), P(*o[1]), P(*w[2]), P(*sc[2]),
                         P(x), P(*o[2]), P(*w[3]), P(*sc[3]), P(*o[3]), P(*w[4]), P(*sc[4]), P(*o[4]), P(*w[5]),
                         P(*sc[5]), P(*o[5])}}});

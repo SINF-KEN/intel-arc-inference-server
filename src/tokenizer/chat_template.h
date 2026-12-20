@@ -1,7 +1,5 @@
 #pragma once
 
-#include <chrono>
-#include <functional>
 #include <memory>
 #include <string>
 
@@ -18,8 +16,8 @@ class Template {
   Template(const std::string& snapshot_dir, const std::string& template_file);
   ~Template();
 
-  Template(const Template&) = delete;
-  Template& operator=(const Template&) = delete;
+  Template(const Template&) = delete("owns the parsed template; pass it by reference");
+  Template& operator=(const Template&) = delete("owns the parsed template; pass it by reference");
 
   // `messages` and `tools` are rendered in their own key order (the template's tojson and `| items` print it, as
   // transformers' Jinja does over Python dicts); a nlohmann::json argument converts in its sorted order.
@@ -33,9 +31,6 @@ class Template {
   const std::string& eos_token() const;
   // the sha256 (hex) of the template source as read (before any fallback / patch keyed on it).
   const std::string& source_sha256() const;
-  // the clock strftime_now reads (transformers' strftime_now: the host's local time at the render).
-  // Default: the system clock at each render; a test fixes it.
-  void set_clock(std::function<std::chrono::system_clock::time_point()> clock);
 
  private:
   struct Impl;

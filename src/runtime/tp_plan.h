@@ -22,15 +22,17 @@ namespace runtime {
 // absolute position `pos`: {position, rows} per chunk, in order, every two a pair - a pair takes up to 2 x `chunk`
 // rows and splits them on the 64-grid (the first chunk min(chunk, half rounded up to 64), never shorter than the
 // second), so a 2048-id prompt is two 1024-row chunks whose crossings hide behind each other's compute. `chunk` a
-// positive multiple of 64. Host arithmetic (tp_plan_test).
+// positive multiple of 64 (TpEngine::prefill refuses others first). Host arithmetic (tp_plan_test).
 // `block` non-zero (a block hook is set) - a pair never crosses a snapshot point (runtime/prefill_chunks.h's
 // prefill_snapshot_point) at the pair's stride: its rows (2 x chunk) rounded up to whole `block`s, 4096
 // at the default 2048-row cap (rule (A): the blocks between are stored as KV by the hook's store call), and
 // `block` over the prompt's last `tail` positions (runtime::prefill_chunk_rows' `tail`), where a pair is two half-block chunks and the hook
-// fires at every block end. `n` is the call's whole rest of the prompt.
+// fires at every block end. `n` is the call's whole rest of the prompt. `grid`: also never past the prompt's grid
+// point (prefill_grid_point; Qwen3.8 where prefill::prefill_grid holds).
 inline constexpr uint32_t kTpPrefillChunks = 2;
 std::vector<std::array<uint32_t, 2>> tp_prefill_chunks(uint32_t pos, size_t n, uint32_t chunk, uint32_t block = 0,
-                                                       uint32_t tail = 0);
+                                                       uint32_t tail = 0, bool grid = false)
+  pre(chunk != 0 && chunk % 64 == 0 && block % 64 == 0);
 // The device bytes TpEngine's prefill holds on a card beside its PrefillScratch: the second chunk's residual, each
 // chunk's own half of the row-parallel output and its two landing slots.
 size_t tp_prefill_extra_bytes(const model::ModelDesc& card, uint32_t chunk_cap);
@@ -120,8 +122,9 @@ uint32_t tp_max_len_that_fits(const model::ModelDesc& card, model::TpCrossing c,
                               size_t reserve_bytes, uint32_t cap, KvCache kv = default_kv_cache(),
                               const PrefillPath& path = PrefillPath{false}, bool mtp = false,
                               const DrafterPlan& drafter = {});
-// The prefill chunk a card for one request at an explicit max_len: 4096 rows (PrefillScratchDims::kCMax) when both
-// cards' plans hold its scratch beside max_len, else 2048 (kCDefault); `path.chunk_cap` is not read. --max-len auto
+// The prefill chunk a card for one request at an explicit max_len: on the int8 pass 16384 or 8192 rows when both
+// cards' plans hold the scratch beside max_len with kWideSlabRoom to spare; else 4096 rows (PrefillScratchDims::kCMax)
+// when both hold its scratch beside max_len, else 2048 (kCDefault); `path.chunk_cap` is not read. --max-len auto
 // plans its context at 4096 instead (b70-serve's serve_tp), as one card's auto does.
 uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing c, uint32_t max_len,
                                 const std::array<size_t, 2>& model_bytes, const std::array<size_t, 2>& device_bytes,
@@ -137,12 +140,14 @@ uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing 
 // a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes), with MTP every sequence's hidden rows
 // (MtpDims::tp_sizes' `seqs`), with a drafter every further sequence's drafter session (DrafterPlan::session at the
 // cap) and the batched draft's rows (DrafterPlan::rows). The crossing's
-// buffers and the prefill extras do not grow with the pool. Throws std::invalid_argument outside [2,
-// SlotDims::kMaxTpSeqs] sequences (above kMaxTpDflashSeqs beside a drafter, naming --spec mtp) or for a cap off the
-// grid or past the pool.
+// buffers and the prefill extras do not grow with the pool. 2..SlotDims::kMaxTpSeqs sequences and a cap on the grid
+// within the pool, as plan_pool's; throws std::invalid_argument above kMaxTpDflashSeqs beside a drafter, naming
+// --spec mtp.
 MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const PoolShape& s, size_t model_bytes,
                         KvCache kv = default_kv_cache(), const PrefillPath& path = PrefillPath{false},
-                        bool mtp = false, const DrafterPlan& drafter = {});
+                        bool mtp = false, const DrafterPlan& drafter = {})
+  pre(s.seqs >= 2 && s.seqs <= SlotDims::kMaxTpSeqs)
+  pre(s.cap != 0 && s.cap % kMaxLenQuantum == 0 && uint64_t(s.cap) <= s.positions());
 // The largest pool both cards hold (each card's tp_plan_pool + `reserve_bytes` <= its device): pool_that_fits' search
 // (the cap min(pages x kKvPage, `limit` on the quantum grid), no more pages than `seqs` requests at the cap use).
 // pages 0 when not even a pool of kv_pages(min(kMinAutoMaxLen, limit)) fits.

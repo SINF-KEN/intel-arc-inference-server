@@ -8,8 +8,8 @@ class Fence {
  public:
   explicit Fence(Queue& q);
   ~Fence();
-  Fence(const Fence&) = delete;
-  Fence& operator=(const Fence&) = delete;
+  Fence(const Fence&) = delete("owns a Level Zero handle it destroys; pass it by reference");
+  Fence& operator=(const Fence&) = delete("owns a Level Zero handle it destroys; pass it by reference");
   ze_fence_handle_t handle() const { return f_; }
   void wait();
   // wait at most `timeout_ns`. True (and the fence reset, as wait() does) when

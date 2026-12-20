@@ -1,11 +1,14 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "l0/context.h"
@@ -17,6 +20,7 @@
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 // Qwen3.8-Flash-Next's prefill - one chunk of at most kPfC positions (or kPfCWide, the
@@ -189,6 +193,13 @@ struct Q4TpPrefill {
   Control* pctl = nullptr;
   void* ple_ring = nullptr;
   void* peer_ple_ring = nullptr;
+  // An int3 layer's SwiGLU rotation (q4_exp_rot.cl ROT_TP): the block across the cut crosses through this chunk's
+  // mailbox, u32 [routed rows][64] - each card puts into the peer's and takes (and zeroes) its own; `state` the card's
+  // first-failure record, `spin_limit` a wait's flag loads (the decode crossings' own)
+  uint32_t* rot_box = nullptr;
+  uint32_t* peer_rot_box = nullptr;
+  uint32_t* state = nullptr;
+  uint32_t spin_limit = 0;
 };
 
 // The host-memory experts read ahead. With the expert tier a layer's missed experts
@@ -234,8 +245,8 @@ struct Q4PfRing {
 struct Q4PfRingState {
   Q4PfRingState(l0::Context& ctx, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card);
   ~Q4PfRingState();
-  Q4PfRingState(const Q4PfRingState&) = delete;
-  Q4PfRingState& operator=(const Q4PfRingState&) = delete;
+  Q4PfRingState(const Q4PfRingState&) = delete("owns card memory and Level Zero objects; pass it by reference");
+  Q4PfRingState& operator=(const Q4PfRingState&) = delete("owns card memory and Level Zero objects; pass it by reference");
   Q4PfRing view(bool issue_first, bool issue_rest, bool deferred = false);
   void reset();
   void read_all();   // every layer's copies into its buffer on the list, no events (the caller waits)
@@ -251,7 +262,7 @@ struct Q4PfRingState {
   l0::Context& ctx;
   std::vector<const void*> mirror;    // each layer's mirror (null: none)
   std::vector<size_t> mirror_bytes;
-  size_t gu = 0, dn = 0;              // a gate||up and a down block's bytes
+  std::vector<size_t> gu, dn;         // each layer's gate||up and down block bytes (an int3 layer's are smaller)
   uint32_t E = 0;
   std::array<std::vector<uint64_t>, 5> rows_at;                 // host: the staged rows over each level's table
   std::array<std::vector<std::vector<Q4PfRingSeg>>, 5> segs_at;   // each level's copies, a layer each
@@ -287,18 +298,26 @@ struct Q4LendState {
     bool far = false;    // only a walk wider than kPfCWide rows writes it
   };
   // `regions`: the idle buffers, the far tails first, then the tails, then the kept ones; `tier`: the device's (rank
-  // empty: nothing lent); `list`: the copy-engine list.
+  // empty: nothing lent); `list`: the copy-engine list. `segments`: the KV pool's segments (runtime::ElasticKv's
+  // runs, each in its arena), placed before the regions - the next-ranked experts after the residents, segment 0 the
+  // highest - their rows in every level (a prompt reads them in place, as residents'); the last `borrowed` of them
+  // are the pool's now and hold nothing until lend_segment.
   Q4LendState(l0::Context& ctx, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card,
-              const ExpertTier& tier, const std::vector<Region>& regions, ze_command_list_handle_t list);
+              const ExpertTier& tier, const std::vector<Region>& regions, ze_command_list_handle_t list,
+              const std::vector<std::vector<std::pair<void*, size_t>>>& segments = {}, uint32_t borrowed = 0);
+  ~Q4LendState();   // a segment's copy still in flight is waited for (it writes the arena)
+  Q4LendState(const Q4LendState&) = delete("its copy ops point at its list and events");
+  Q4LendState& operator=(const Q4LendState&) = delete("its copy ops point at its list and events");
   void fill();      // after a prefill
   void fill_now();  // at load: every copy, waited for, the rows in
-  // before a decode step, when ready(): each landed batch's rows in and the next batch appended. True when the table's
-  // rows changed (rows() to the CPU's copy).
+  // before a decode step, when ready(): each landed batch's rows in and the next batch appended (the fill's, and a
+  // segment's coming back: its rows once its last batch has landed). True when the table's rows changed (rows() to the
+  // CPU's copy; with `replan` the levels changed too: the read ahead plans them again, Q4PfRingState::plan_levels).
   bool lend();
-  // the fill's batches waited for until the last has landed, every copied row in (lend()'s end state at once); true
-  // when the table's rows changed
+  // the fill's and the segments' batches waited for until the last has landed, every copied row in (lend()'s end state
+  // at once); true when the table's rows changed
   bool finish();
-  bool ready() const;   // a fill's oldest batch has landed: lend() has work
+  bool ready() const;   // a fill's or a segment's oldest batch has landed: lend() has work
   // before a prefill: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
   // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); true when the table's rows changed
   bool reclaim(bool staged, uint32_t walk = kPfC);
@@ -312,6 +331,15 @@ struct Q4LendState {
   void lend_request(uint32_t g);
   void reclaim_request(uint32_t g);
   uint32_t request_experts(uint32_t g) const { return uint32_t(reqs_[g].copies.size() / 2); }
+  // The KV pool borrows segment j: every row into it back to its host mirror, in every level (the caller re-plans
+  // the read ahead: Q4PfRingState::plan_levels); a copy of it still coming back is waited for or dropped first.
+  // lend_segment(j) when it comes back (mapped into its arena again): its experts' copy starts on the list beside
+  // decode (SegmentReturns), nothing waited for; lend() moves the rows to them once it has landed.
+  void unlend_segment(uint32_t j);
+  void lend_segment(uint32_t j);
+  uint32_t segment_experts() const;   // the experts the segments hold now (their rows at them)
+  bool segments_copying() const { return ret_ && ret_->busy(); }
+  bool replan = false;   // a segment's rows moved, in every level: the read ahead plans again (the caller clears it)
   bool all_lent() const { return level_ == 4; }   // every copy in place, the table pointing at them
   uint32_t experts() const { return n_; }   // the experts lent (both blocks each)
   uint32_t kept_experts() const { return k_; }   // of them in the kept regions, the tails or the far tails
@@ -347,6 +375,23 @@ struct Q4LendState {
     bool lent = false;
   };
   std::vector<Group> reqs_;
+  std::vector<Group> segs_;       // the KV pool's segments (`lent`: in the arena, holding their experts)
+  // the segments' copies in: the list and two events of their own (SegmentReturns)
+  struct SegOps final : CopyOps {
+    ze_command_list_handle_t list = nullptr;
+    l0::SyncEventPool* ev = nullptr;
+    void copy(void* dst, const void* src, size_t bytes) override;
+    void fence(uint32_t slot) override;
+    bool landed(uint32_t slot) override;
+    void wait(uint32_t slot) override;
+  } seg_ops_;
+  std::unique_ptr<l0::SyncEventPool> seg_ev_;
+  std::unique_ptr<SegmentReturns> ret_;
+  std::vector<std::chrono::steady_clock::time_point> seg_t0_;   // [segment]: when its copy in began
+  bool land(const std::vector<uint32_t>& done);   // those segments' rows at their copies; true when any moved
+  std::vector<uint64_t> host_;    // the load's table: each row's home (its mirror, or its resident slot)
+  Group place(const std::vector<Region>& regions);   // the next-ranked experts no region holds yet, into `regions`
+  void set_rows(const Group& g, bool in);              // g's rows in every level: at its copies, or at home
   std::vector<uint8_t> placed_;   // [layer][expert]: copied into some region (the scratch's or a group's)
   const ExpertTier* tier_ = nullptr;
   uint32_t first_ = 0, layers_ = 0, E_ = 0;
@@ -354,6 +399,12 @@ struct Q4LendState {
   std::vector<uint64_t> cur_;     // the table as written: at[level_], a fill's landed copies, the lent groups' rows
   void write_table();
 };
+// After a lend state's rows moved in every level (Q4LendState::replan): the read ahead plans its copies again.
+inline void replan_levels(Q4LendState& L, Q4PfRingState& ring) {
+  if (!L.replan) return;
+  ring.plan_levels(L.at);
+  L.replan = false;
+}
 // The buffers of a device's prefill that hold nothing between prefills: the read ahead's two buffers and `w` (kept:
 // no prefill without the read ahead writes them), then the scratch's working rows (not its routes, selections, scores
 // or H, which the accessors read after a prefill).
@@ -389,6 +440,18 @@ bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& 
                      const model::Qwen4ExpDesc& card, uint32_t max_len, uint32_t rows, const void* taps, uint32_t pos,
                      uint32_t n);
 
+// A chunk's images (qwen4exp_media.h; a shape set with M-RoPE bound - Flash-Next's or Qwen4-35B-A3B's loaded with the
+// vision tower - whose _MR binaries read it: every chunk carries one, a text chunk's with the index as positions; every
+// other set none): `pos3` in device memory (copied there once a chunk), `rows` in host memory.
+// `pos3`: u32 [pos % kMediaBlock + C][3], (t, h, w) of tokens pos - pos % kMediaBlock .. pos + C - 1 (the attention
+// prep's rows and the indexer's group start before the chunk); `rows`: bf16 [C][hidden] with the chunk's row r at r,
+// valid in the chunk rows `runs` name ({first, count}, ascending): after the embedding gather the walk copies them over x.
+struct Q4PfMedia {
+  const uint32_t* pos3 = nullptr;
+  const uint16_t* rows = nullptr;
+  std::span<const std::array<uint32_t, 2>> runs;
+};
+
 // ONE chunk at absolute position `pos`, C rows, through every layer. The caller has written the ids into `ids` (the
 // chunk's slot of s.ids) and set `ctl` - this chunk's Control, host memory, a copy of the device's with pos = pos,
 // n_active = C (the HC, the prep, the indexer, the PLE kernels read both). The slots let the host write chunk j + 1's
@@ -404,7 +467,7 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
-                   const void* ple_stage = nullptr, uint32_t rows = 0);
+                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr);
 
 // One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
 struct Q4PfRun {
@@ -415,6 +478,7 @@ struct Q4PfRun {
   const void* ple_stage = nullptr;           // --n-gram-location ssd: its staged PLE q rows, or null
   const Qwen4ExpMtpPrefill* mtp = nullptr;   // its MTP head's pass (every run or none), or null
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of its rows (r0 from its first row), or null
+  const Q4PfMedia* media = nullptr;          // its images: pos3 / rows from its own first row (every run's or none's)
 };
 // Several requests' prompt pieces in ONE pass on one device holding every layer: the embedding, the hyper-connections,
 // every linear, the router and the MoE once over the pass's rows; per run, in order, what reads or writes a request's
@@ -433,6 +497,10 @@ void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs,
                   const Q4PfRing* ring = nullptr, uint32_t rows = 0,
                   const std::function<void(uint32_t h, uint32_t l, bool ple)>& before = {});
+
+// B70_MOE_COUNTS=<file>: the MoE blocks' expert row counts this call's walks recorded (card 0's, one card's), appended
+// to <file>; call once the call's lists have drained. Nothing without the variable.
+void moe_counts_flush();
 
 // a chunk on both tensor-parallel cards (Q4TpPrefill), prefill_chunk's contract per card at the
 // card's shapes (each appends prefill_device_launches at its descriptor and one placement). From one host thread, a
@@ -454,10 +522,14 @@ struct Q4TpChunk {
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of the chunk (card 1 beside the drafter), or null
   const void* ple_stage = nullptr;           // --n-gram-location ssd: the chunk's staged PLE rows (both cards read them)
   bool rsplit = false;                       // the gated residuals split by rows (Q4TpPrefill::x; both cards')
+  const Q4PfMedia* media = nullptr;          // the chunk's images (both cards read it: each gathers the embedding)
   // a pass of several requests' runs in place of one chunk (prefill_pass' rules on this card's layers; no row split):
   // pos / C / ctl / ids / mtp / ple_stage / taps are then the pass's (C its rows, ctl its Control, ids from its first
-  // row) or the runs' own; each run's state on its own buffers (Q4PfRun::b, this card's)
+  // row) or the runs' own, media the runs' own; each run's state on its own buffers (Q4PfRun::b, this card's)
   std::span<const Q4PfRun> runs = {};
+  // the runs' prefill_pass `before` (run h, layer l, ple) on this card: one request's prompt in two runs, the prefix
+  // cache's snapshot between them (Qwen4ExpTpEngine::prefill's grid tail)
+  std::function<void(uint32_t h, uint32_t l, bool ple)> before = {};
 };
 // `n` (1 to kTpPfChunks) consecutive chunks in flight on both cards - Qwen3.8's TP prefill
 // wavefront: each card appends, for unit u, chunk A's unit then chunk B's, each preceded by the wait for that
@@ -482,7 +554,7 @@ struct Q4TpChunk {
 // (the prefix cache's snapshot at a block end inside the set).
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,
                      const uint32_t* pos, const uint32_t* C, uint32_t n,
-                     const std::function<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>& before = {});
+                     std::optional<std::function_ref<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>> before = {});
 // A chunk of C rows whose gated residuals can be split by rows (Q4TpChunk::rsplit): at least 1024 rows. Card 0's rows
 // are whole 256-row tiles (tp_rows_cut: the up-mix GEMM pads its M, card 0's padding would write card 1's x rows);
 // card 1's may be ragged (a prefix-cache walk's last chunk ends at the prompt), its padding past C in the chunk's x.

@@ -114,6 +114,29 @@
 #if HC_SIG && !HC_FIN
 #error "pf_gemm: the gate table is the up-mix fin's"
 #endif
+// FIN_F32 1 (with HC_FIN): the fin also stores its fp32 value (the 4-stream mean before its bf16 rounding) into `xf`,
+// fp32 at pitch HC_FIN, offset as x is - one more argument, last. FIN_Q64 1 (with FIN_F32): and that value quantised a
+// row and 64-column group (pf_moe_i8_quant's rule and layout from the fp32 value: tests/kernels/rotq_ref.h's
+// quant_g64) into `gq` int8 at pitch HC_FIN and `gs` fp32 at pitch HC_FIN / 64, offset as x is, after xf - a
+// work-group's four column sub-groups hold one group of each of its rows (pf_int8.cl's HC8_FIN forms, the same
+// defines). x's bf16 rows are written as without them.
+#ifndef FIN_F32
+#define FIN_F32 0
+#endif
+#ifndef FIN_Q64
+#define FIN_Q64 0
+#endif
+#if (FIN_F32 && (!HC_FIN || WG_M != 128)) || (FIN_Q64 && (!FIN_F32 || HC_FIN % 64 != 0))
+#error "pf_gemm: FIN_F32 is the up-mix fin's at 128 rows a work-group, FIN_Q64 its fp32 rows' quantiser"
+#endif
+#if FIN_Q64
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#define FIN_ARGS , __global float* restrict xf, __global uchar* restrict gq, __global float* restrict gs
+#elif FIN_F32
+#define FIN_ARGS , __global float* restrict xf
+#else
+#define FIN_ARGS
+#endif
 #ifndef SILU_SIG
 #define SILU_SIG 0
 #endif
@@ -272,9 +295,10 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                       ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict sig) {
 #elif HC_FIN && HC_SIG
                       ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn,
-                      __global const ushort* restrict sig NORM_ARGS) {
+                      __global const ushort* restrict sig NORM_ARGS FIN_ARGS) {
 #elif HC_FIN
-                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn NORM_ARGS) {
+                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn NORM_ARGS
+                      FIN_ARGS) {
 #else
                       ulong strideA, ulong strideB, ulong strideC NORM_ARGS) {
 #endif
@@ -625,6 +649,9 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
 #elif HC_FIN
   // epilogue: acc[a][b].sR is stream b of x column c0 + lane, row m0 + 32 sm + 8 a + R
   const uint c0 = (n0 + 64u * sn) >> 2;
+#if FIN_Q64
+  float fq[4][8];   // the sub-group's 32 rows x 16 columns of the fin's fp32 value
+#endif
 #if NORM_A   // xn carries H: stream b's norm weight at column c0 + lane
   const uint ln = get_sub_group_local_id();
   float wn[4];
@@ -656,6 +683,9 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                             wn[b]);
 #endif
     ushort ov[8];
+#if FIN_F32
+    float fv[8];
+#endif
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
       float p[4];
@@ -666,10 +696,59 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
 #else
         p[b] = rf(rf(sigmoid_t(rf(acc[a][b][r]))) * bf16f(xv[b][r]));
 #endif
+#if FIN_F32
+      fv[r] = (((p[0] + p[1]) + p[2]) + p[3]) / 4.0f;
+      ov[r] = rne_bf16(fv[r]);
+#else
       ov[r] = rne_bf16((((p[0] + p[1]) + p[2]) + p[3]) / 4.0f);
+#endif
     }
     intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)C, c_w, c_h, c_p, (int2)((int)c0, row), ov);
+#if FIN_F32
+    intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)xf, (int)N, c_h, 4 * HC_FIN, (int2)((int)c0, row),
+                                               (__private uint*)fv);
+#endif
+#if FIN_Q64
+#pragma unroll
+    for (int r = 0; r < 8; ++r) fq[a][r] = fv[r];
+#endif
   }
+#if FIN_Q64
+  // each row's max |f| over this sub-group's 16 columns (lanes 0-7 store a block's eight rows), then lane l takes
+  // the sub-group's rows l and l + 16: the max over the four column sub-groups of the row's group, 127 / max
+  __local float red[4][WG_M];
+  const uint ql = get_sub_group_local_id();
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    float mine = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const float mr = sub_group_reduce_max(fabs(fq[a][r]));
+      mine = ql == (uint)r ? mr : mine;
+    }
+    if (ql < 8u) red[sn][32u * sm + 8u * (uint)a + ql] = mine;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float inv[2];
+#pragma unroll
+  for (uint i = 0; i < 2; ++i) {
+    const uint rw = 32u * sm + ql + 16u * i;
+    float gm = 0.0f;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) gm = fmax(gm, red[j][rw]);
+    inv[i] = gm > 0.0f ? 127.0f / gm : 0.0f;
+    if (sn == 0u && m0 + rw < M) gs[(size_t)(m0 + rw) * (HC_FIN / 64) + c0 / 64u] = gm / 127.0f;
+  }
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    uchar qv[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      qv[r] = (uchar)convert_char_sat_rte(fq[a][r] * intel_sub_group_shuffle(inv[(8 * a + r) / SG], (uint)((8 * a + r) % SG)));
+    intel_sub_group_2d_block_write_8b_8r16x1c((__global void*)gq, (int)(N / 4u), c_h, HC_FIN,
+                                              (int2)((int)c0, (int)(m0 + 32u * sm + 8u * (uint)a)), qv);
+  }
+#endif
 #else
 #if COL_SCALE
 #pragma unroll

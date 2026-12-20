@@ -35,6 +35,7 @@ struct PrefixCache::Entry {
   // (`bytes` and `state_alloc` are what a promotion allocates), its memory is gone.
   bool resident = true;
   bool with_head = false;                // a snapshot that keeps a head image
+  bool anywhere = false;                 // a restore point off the grid (reserve's `anywhere`)
   bool on_disk = false;                  // its file is complete
   bool writing = false;                  // queued for the writer: its memory must stay as it is
   bool dead = false;                     // its file is gone (or its parent's is): never a hit again
@@ -78,22 +79,21 @@ uint64_t store_root(uint64_t kv_form, uint64_t drafter_key) {
 }
 
 PrefixCache::PrefixCache(size_t budget_bytes, size_t state_bytes, size_t kv_bytes_per_pos,
-                         uint32_t block, HostAlloc& alloc, HashFn hash, uint64_t kv_form)
+                         uint32_t block, HostAlloc& alloc, HashFn hash, uint64_t kv_form, uint32_t grid)
     : PrefixCache(budget_bytes, state_bytes, [kv_bytes_per_pos](uint32_t n) { return kv_bytes_per_pos * n; },
-                  block, alloc, std::move(hash), kv_form) {}
+                  block, alloc, std::move(hash), kv_form, 0, grid) {}
 
 PrefixCache::PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_bytes, uint32_t block,
-                         HostAlloc& alloc, HashFn hash, uint64_t kv_form, size_t head_bytes)
+                         HostAlloc& alloc, HashFn hash, uint64_t kv_form, size_t head_bytes, uint32_t grid)
     : budget_(budget_bytes),
       state_bytes_(state_bytes),
       head_bytes_(head_bytes),
       kv_bytes_(std::move(kv_bytes)),
       block_(block),
+      grid_(grid),
       alloc_(alloc),
       hash_(std::move(hash)),
       root_(std::make_unique<Entry>()) {
-  if (block_ == 0) throw std::invalid_argument("PrefixCache: block must be > 0");
-  if (!kv_bytes_) throw std::invalid_argument("PrefixCache: no kv_bytes function");
   root_->ready = true;
   root_->hash = kv_form;   // every chain starts from the KV form (0 = bf16)
   root_->id = kv_form;
@@ -206,12 +206,11 @@ void* PrefixCache::alloc(size_t bytes) {
 }
 
 PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_t end,
-                                       bool is_block_end, bool head) {
+                                       bool is_block_end, bool head, bool anywhere) {
   reap();
   Slot slot;
   if (end == 0 || ids.size() < end) return slot;
-  if (is_block_end != (end % block_ == 0))
-    throw std::invalid_argument("PrefixCache::reserve: is_block_end disagrees with end");
+  contract_assert(is_block_end == (end % block_ == 0));
   const uint32_t base = end / block_ * block_;
   // The chain of present blocks, pinned so that making room cannot evict it.
   Entry* node = root_.get();
@@ -291,6 +290,7 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
   e->kv = q;
   e->head = hb ? static_cast<uint8_t*>(p) + state_bytes_ : nullptr;
   e->with_head = hb != 0;
+  e->anywhere = anywhere;
   e->state_alloc = sb;
   e->bytes = sb + kv;
   e->lru = ++clock_;
@@ -377,7 +377,7 @@ void PrefixCache::unkeep(uint64_t handle) {
 
 PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
                                     const std::vector<uint32_t>& resident, bool resident_valid,
-                                    bool whole) {
+                                    bool whole, bool continues) {
   Plan out;
   const uint32_t len = uint32_t(prompt.size());
   if (len == 0) return out;
@@ -390,11 +390,13 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     const size_t n = std::min(prompt.size(), resident.size());
     while (lcp < n && prompt[lcp] == resident[lcp]) ++lcp;
   }
-  const bool cont = resident_valid && !resident.empty() && resident.size() <= len - 1 &&
+  const bool cont = continues && resident_valid && !resident.empty() && resident.size() <= len - 1 &&
                     lcp == resident.size();
 
   // The snapshots whose ids are prompt[0:p], p <= len - 1 - or with `whole` p == len for one that keeps a head
   // image - each with the number of matched blocks below it; the deepest that can be restored is the restore point.
+  // Below len a prompt-pass snapshot counts only at a multiple of the grid: the prefill from there computes the rest
+  // as a cold run does. The prompt end it also keeps (at most grid - 1 further) serves the same prompt whole.
   const uint32_t top = whole ? len : len - 1;
   std::vector<Entry*> chain;             // matched blocks, root excluded
   struct Candidate {
@@ -408,6 +410,7 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
       if (c->is_block || !c->ready || c->dead) continue;
       const uint32_t e = c->end;
       if (e > len - 1 && (e > top || !c->with_head)) continue;
+      if (c->anywhere ? prompt_pass_only_ : e < len && e % grid_ != 0) continue;
       if (c->hash != hash(node->hash, prompt.data() + node->end, e - node->end)) continue;
       if (!same_ids(c->ids, prompt.data() + node->end)) continue;
       candidates.push_back({c, chain.size()});
@@ -497,6 +500,7 @@ DiskMeta PrefixCache::meta_of(const Entry& e) const {
   m.state_bytes = e.state_alloc;
   m.kv_bytes = e.bytes - e.state_alloc;
   m.head = e.with_head;
+  m.anywhere = e.anywhere;
   m.ids = e.ids;
   return m;
 }
@@ -554,6 +558,7 @@ void PrefixCache::enable_disk(const DiskConfig& cfg) {
     e->state_alloc = m.state_bytes;
     e->bytes = m.state_bytes + m.kv_bytes;
     e->with_head = m.head;
+    e->anywhere = m.anywhere;
     e->resident = false;
     e->ready = true;
     e->on_disk = true;
@@ -733,28 +738,43 @@ void PrefixCache::reap_dead() {
 
 // ---- the request path --------------------------------------------------------------
 
-PrefixSession::PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk)
-    : engine_(engine) {
+PrefixSession::PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk,
+                             bool recompute_answers)
+    : engine_(engine), recompute_(recompute_answers) {
   if (budget_bytes == 0) return;
   if (alloc == nullptr) throw std::invalid_argument("PrefixSession: a budget needs an allocator");
   cache_ = std::make_unique<PrefixCache>(budget_bytes, engine.state_bytes(),
                                          [this](uint32_t n) { return engine_.kv_bytes(n); },
                                          engine.block(), *alloc, PrefixCache::HashFn{},
                                          store_root(engine.kv_form(), engine.drafter_key()),
-                                         engine.head_bytes());
+                                         engine.head_bytes(), engine.restore_grid());
+  cache_->prompt_pass_only(recompute_);
   if (disk != nullptr) cache_->enable_disk(*disk);
   engine_.set_block_hook([this](uint32_t end, bool is_block_end) {
-    if (prompt_ != nullptr) store(*prompt_, end, is_block_end, end == head_at_);
+    if (prompt_ == nullptr) return;
+    // --prefix-split-last's prompt end (len - 1) is restored there wherever it sits - with recompute_answers only on
+    // the grid, as every prompt-pass snapshot
+    store(*prompt_, end, is_block_end, end == head_at_, split_ && end == prefill_end_ && !recompute_);
+    // a cancelled request stops at this snapshot point, now stored; every engine's hook may throw (its Control says
+    // the chunks written, the work it submitted finishes first)
+    if (end < prefill_end_ && cancel_ != nullptr && *cancel_ && (*cancel_)()) {
+      cancelled_at_ = end;
+      throw Cancelled(end, 0);
+    }
   });
 }
+
+PrefixSession::Cancelled::Cancelled(uint32_t at, uint32_t restart)
+    : std::runtime_error("the prompt pass was cancelled at " + std::to_string(at) + " ids"), at(at), restart(restart) {}
 
 PrefixSession::~PrefixSession() {
   if (cache_) engine_.set_block_hook({});
 }
 
-void PrefixSession::store(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head) {
+void PrefixSession::store(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head,
+                          bool anywhere) {
   const auto t0 = std::chrono::steady_clock::now();
-  PrefixCache::Slot slot = cache_->reserve(ids, end, is_block_end, head);
+  PrefixCache::Slot slot = cache_->reserve(ids, end, is_block_end, head, anywhere);
   if (!slot.empty()) {
     if (slot.head) engine_.save_head(slot.head);   // before pending_id() settles the first id
     if (defer_ && head) deferred_ = std::move(slot);
@@ -826,12 +846,15 @@ uint32_t PromptKv::begin(const std::vector<uint32_t>& prompt, uint32_t max_len, 
 }
 
 PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, bool split_last,
-                                           bool defer_prompt_end, bool reuse_prompt_kv, uint32_t max_tokens) {
+                                           bool defer_prompt_end, const std::function<bool()>& cancelled,
+                                           const std::vector<uint32_t>* keys, bool reuse_prompt_kv,
+                                           uint32_t max_tokens) {
   Report r;
+  const std::vector<uint32_t>& key = keys ? *keys : prompt;
   if (!cache_) {
     if (reuse_prompt_kv && valid_) {
       valid_ = false;
-      r.restart = prompt_kv_.begin(prompt, engine_.max_len(), max_tokens,
+      r.restart = prompt_kv_.begin(key, engine_.max_len(), max_tokens,
                                    [&](uint32_t rows, uint32_t at) { engine_.move_prompt_kv(rows, at); });
     } else {
       prompt_kv_ = {};
@@ -847,7 +870,7 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
     if (r.restart) engine_.prefill(std::vector<uint32_t>(prompt.begin() + r.restart, prompt.end()));
     else engine_.prefill(prompt);
     if (reuse_prompt_kv) {
-      prompt_kv_.ids = prompt;
+      prompt_kv_.ids = key;
       valid_ = true;
     }
     r.prefill_ms = ms_since(t0);
@@ -855,7 +878,15 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
   }
   // the whole prompt may be restored only where its prompt-end snapshot sits at len (no split).
   const auto t_plan = std::chrono::steady_clock::now();
-  const PrefixCache::Plan plan = cache_->plan(prompt, resident_, valid_, !split_last);
+  // recompute_answers: a session decode wrote into is not continued, and only its prompt-pass rows count as on the
+  // card (a restore further on reads the rest from the store)
+  const bool on_grid = resident_.size() % engine_.restore_grid() == 0;
+  const bool continues = recompute_ ? !decoded_ && on_grid : decoded_ || on_grid;
+  const PrefixCache::Plan plan =
+      recompute_ && decoded_
+          ? cache_->plan(key, std::vector<uint32_t>(resident_.begin(), resident_.begin() + pass_end_), valid_,
+                         !split_last, false)
+          : cache_->plan(key, resident_, valid_, !split_last, continues);
   r.plan_ms = ms_since(t_plan);
   valid_ = false;
   store_ms_ = 0;
@@ -880,13 +911,19 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
     // whole-prompt restore, which leaves nothing to prefill.
     const size_t end = split_last ? prompt.size() - 1 : prompt.size();
     if (plan.restart < end) {
-      prompt_ = &prompt;
+      prompt_ = &key;
       head_at_ = split_last ? 0 : end;
       defer_ = defer_prompt_end && !split_last;
+      split_ = split_last;
+      cancel_ = &cancelled;
+      prefill_end_ = end;
+      cancelled_at_ = 0;
       cache_->hold_writes(true);
       engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
       cache_->hold_writes(false);
       defer_ = false;
+      split_ = false;
+      cancel_ = nullptr;
       prompt_ = nullptr;
     }
     if (split_last) engine_.ingest({prompt.back()});
@@ -894,8 +931,12 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
   } catch (...) {
     prompt_ = nullptr;
     defer_ = false;
+    split_ = false;
+    cancel_ = nullptr;
     deferred_.reset();
     cache_->release();
+    // the hook's stop, whatever an engine made of it on the way out
+    if (cancelled_at_ != 0) throw Cancelled(std::exchange(cancelled_at_, 0u), plan.restart);
     throw;
   }
   r.kind = plan.kind;
@@ -904,14 +945,19 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
   r.disk_bytes = plan.disk_bytes;
   r.disk_ms = plan.disk_ms;
   r.store_ms = store_ms_;
-  resident_ = prompt;
+  resident_ = key;
   valid_ = true;
+  decoded_ = split_last;
+  pass_end_ = split_last ? key.size() - 1 : key.size();
   if (!deferred_) cache_->release();   // with one, store_deferred() releases
   return r;
 }
 
 void PrefixSession::fed(uint32_t id) {
-  if (cache_ && valid_) resident_.push_back(id);
+  if (cache_ && valid_) {
+    resident_.push_back(id);
+    decoded_ = true;
+  }
 }
 
 double PrefixSession::end() {
@@ -924,8 +970,9 @@ double PrefixSession::end() {
     return 0;
   }
   store_ms_ = 0;
+  if (recompute_ && decoded_) return 0;   // the prompt end and every block below it are stored already
   try {
-    store(resident_, pos, pos % cache_->block() == 0);
+    store(resident_, pos, pos % cache_->block() == 0, false, /*anywhere=*/decoded_);
   } catch (...) {
     valid_ = false;
     cache_->release();

@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mdspan>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -179,6 +180,9 @@ int main(int argc, char** argv) {
     f.read(reinterpret_cast<char*>(qw.data()), std::streamsize(q_bytes));
     f.read(reinterpret_cast<char*>(sc.data()), std::streamsize(s_bytes));
     if (!f) throw std::runtime_error(in_path + " is truncated");
+    const std::mdspan act_v(act.data(), kM, K);
+    const std::mdspan qw_v(qw.data(), K / 8, N);
+    const std::mdspan sc_v(sc.data(), K / kGroup, N);
 
     std::printf("# W8A8 SPEED probe: i8 x i8 k32, per-channel int8 weights\n");
     std::printf("# ZE_AFFINITY_MASK=%s\n", env_or_unset("ZE_AFFINITY_MASK"));
@@ -192,8 +196,8 @@ int main(int argc, char** argv) {
     std::vector<float> cs(N, 0.0f);
     for (uint32_t r = 0; r < K / 8; ++r)
       for (uint32_t n = 0; n < N; ++n) {
-        const uint32_t word = qw[size_t(r) * N + n];
-        const float s = common::f16_to_f32(sc[size_t(r / 8) * N + n]);
+        const uint32_t word = qw_v[r, n];
+        const float s = common::f16_to_f32(sc_v[r / 8, n]);
         for (uint32_t i = 0; i < 8; ++i) {
           const float v = float(int((word >> (4 * i)) & 0xFu) - 8) * s;
           cs[n] = std::max(cs[n], std::fabs(v));
@@ -239,14 +243,15 @@ int main(int argc, char** argv) {
     // rotated weights: W'_blk = H (d * w_blk) / 32 per column, the CPU reference
     // the device must reproduce bit for bit, and its per-channel scales
     std::vector<int8_t> wrot_ref(size_t(K) * N);
+    const std::mdspan wrot_v(wrot_ref.data(), K, N);
     std::vector<float> cs_rot(N), inv_rot(N);
     {
       std::vector<float> col(K);
       for (uint32_t n = 0; n < N; ++n) {
         for (uint32_t k = 0; k < K; ++k) {
-          const uint32_t word = qw[size_t(k / 8) * N + n];
+          const uint32_t word = qw_v[k / 8, n];
           col[k] = (float(int((word >> (4 * (k % 8))) & 0xFu) - 8) *
-                    common::f16_to_f32(sc[size_t(k / 64) * N + n])) * sgn[k];
+                    common::f16_to_f32(sc_v[k / 64, n])) * sgn[k];
         }
         for (uint32_t b = 0; b < K; b += 1024)
           for (uint32_t hh = 1; hh < 1024; hh <<= 1)
@@ -260,7 +265,7 @@ int main(int argc, char** argv) {
         for (float& v : col) { v *= 1.0f / 32.0f; amax = std::max(amax, std::fabs(v)); }
         cs_rot[n] = amax > 0.0f ? amax / 127.0f : 1.0f;
         inv_rot[n] = 1.0f / cs_rot[n];
-        for (uint32_t k = 0; k < K; ++k) wrot_ref[size_t(k) * N + n] = sat_rte(col[k] * inv_rot[n]);
+        for (uint32_t k = 0; k < K; ++k) wrot_v[k, n] = sat_rte(col[k] * inv_rot[n]);
       }
     }
     std::vector<uint32_t> sbits(K / 32, 0u);
@@ -269,10 +274,11 @@ int main(int argc, char** argv) {
     l0::Mem dsbits(ctx, l0::MemKind::Device, size_t(K / 32) * 4);
     // A_g = H64 diag(d_g), int8 row-major [K/64][64 j'][64 j]
     std::vector<int8_t> amat(size_t(K) * 64);
+    const std::mdspan amat_v(amat.data(), K / 64, 64, 64);
     for (uint32_t gi = 0; gi < K / 64; ++gi)
       for (uint32_t jp = 0; jp < 64; ++jp)
         for (uint32_t j = 0; j < 64; ++j)
-          amat[(size_t(gi) * 64 + jp) * 64 + j] =
+          amat_v[gi, jp, j] =
               int8_t(((__builtin_popcount(jp & j) & 1) ? -1 : 1) * (sgn[64 * gi + j] < 0.0f ? -1 : 1));
     l0::Mem damat(ctx, l0::MemKind::Device, amat.size());
     l0::Mem dcs_rot(ctx, l0::MemKind::Device, size_t(N) * 4);
@@ -499,15 +505,16 @@ int main(int argc, char** argv) {
 
     // (1) requant: every int8 weight against the CPU
     std::vector<uint32_t> w8h(size_t(K / 4) * N);
+    const std::mdspan w8_v(w8h.data(), K / 4, N);
     download(ctx, w8h.data(), w8full.ptr(), w8_bytes);
     size_t rq_diff = 0;
     for (uint32_t k = 0; k < K; ++k)
       for (uint32_t n = 0; n < N; ++n) {
-        const uint32_t word = qw[size_t(k / 8) * N + n];
+        const uint32_t word = qw_v[k / 8, n];
         const float v = float(int((word >> (4 * (k % 8))) & 0xFu) - 8) *
-                        common::f16_to_f32(sc[size_t(k / 64) * N + n]);
+                        common::f16_to_f32(sc_v[k / 64, n]);
         const int8_t want = sat_rte(v / cs[n]);
-        const int8_t got = int8_t((w8h[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu);
+        const int8_t got = int8_t((w8_v[k / 4, n] >> (8 * (k % 4))) & 0xFFu);
         rq_diff += (want != got);
       }
     std::printf("\n## checks\n\n| check | result |\n|---|---|\n");
@@ -523,15 +530,17 @@ int main(int argc, char** argv) {
     download(ctx, cfull.data(), c_full.ptr(), c_bytes);
     download(ctx, ctwo.data(), c_two.ptr(), c_bytes);
     download(ctx, cctl.data(), c_ctl.ptr(), c_bytes);
+    const std::mdspan xq_v(xq_h.data(), kM, K);
+    const std::mdspan cfull_v(cfull.data(), kM, N);
+    const std::mdspan cctl_v(cctl.data(), kM, N);
     double orc = 0.0;
     for (uint32_t m = 0; m < 32; ++m)
       for (uint32_t n = 0; n < 32; ++n) {
         int32_t acc = 0;
         for (uint32_t k = 0; k < K; ++k)
-          acc += int32_t(xq_h[size_t(m) * K + k]) *
-                 int32_t(int8_t((w8h[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu));
+          acc += int32_t(xq_v[m, k]) * int32_t(int8_t((w8_v[k / 4, n] >> (8 * (k % 4))) & 0xFFu));
         const float want = float(acc) * (cs[n] * xs_h[m]);
-        orc = std::max(orc, double(std::fabs(want - cfull[size_t(m) * N + n])));
+        orc = std::max(orc, double(std::fabs(want - cfull_v[m, n])));
       }
     std::printf("| pw8_gemm vs integer-exact oracle, 32 x 32 at full K | **max abs %.6g** |\n", orc);
     if (orc != 0.0) throw std::runtime_error("pw8_gemm disagrees with its oracle");
@@ -549,12 +558,13 @@ int main(int argc, char** argv) {
       std::vector<float> xsh_h(kM);
       download(ctx, xqh_h.data(), xqh.ptr(), xqh_h.size());
       download(ctx, xsh_h.data(), xsh.ptr(), kM * 4);
+      const std::mdspan xqh_v(xqh_h.data(), kM, K);
       int worst = 0;
       size_t off1 = 0;
       double sdiff = 0.0;
       std::vector<float> r(K);
       for (uint32_t m = 0; m < 64; ++m) {
-        for (uint32_t k = 0; k < K; ++k) r[k] = common::bf16_to_f32(act[size_t(m) * K + k]) * sgn[k];
+        for (uint32_t k = 0; k < K; ++k) r[k] = common::bf16_to_f32(act_v[m, k]) * sgn[k];
         for (uint32_t b = 0; b < K; b += 1024)
           for (uint32_t hh = 1; hh < 1024; hh <<= 1)
             for (uint32_t i = 0; i < 1024; i += 2 * hh)
@@ -568,7 +578,7 @@ int main(int argc, char** argv) {
         const float scale = amax / 127.0f;
         sdiff = std::max(sdiff, std::fabs(double(scale) - xsh_h[m]) / scale);
         for (uint32_t k = 0; k < K; ++k) {
-          const int d = std::abs(int(sat_rte(r[k] / scale)) - int(xqh_h[size_t(m) * K + k]));
+          const int d = std::abs(int(sat_rte(r[k] / scale)) - int(xqh_v[m, k]));
           worst = std::max(worst, d);
           off1 += (d != 0);
         }
@@ -597,13 +607,14 @@ int main(int argc, char** argv) {
     {
       std::vector<uint32_t> w2(size_t(K / 4) * N);
       download(ctx, w2.data(), w8full2.ptr(), w8_bytes);
+      const std::mdspan w2_v(w2.data(), K / 4, N);
       size_t d = 0;
       for (uint32_t k = 0; k < K; ++k)
         for (uint32_t n = 0; n < N; ++n) {
-          const uint32_t word = qw[size_t(k / 8) * N + n];
-          const float t = common::f16_to_f32(sc[size_t(k / 64) * N + n]) * inv[n];
+          const uint32_t word = qw_v[k / 8, n];
+          const float t = common::f16_to_f32(sc_v[k / 64, n]) * inv[n];
           const int8_t want = sat_rte(float(int((word >> (4 * (k % 8))) & 0xFu) - 8) * t);
-          d += (want != int8_t((w2[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu));
+          d += (want != int8_t((w2_v[k / 4, n] >> (8 * (k % 4))) & 0xFFu));
         }
       std::printf("| v2 int8 weights vs CPU (q * (s * inv_c)), all %zu | **%zu differ** |\n",
                   size_t(K) * N, d);
@@ -616,13 +627,14 @@ int main(int argc, char** argv) {
       download(ctx, s2.data(), xs2.ptr(), kM * 4);
       download(ctx, qh2.data(), xqh2.ptr(), qh2.size());
       download(ctx, sh2.data(), xsh2.ptr(), kM * 4);
+      const std::mdspan q2_v(q2.data(), kM, K), qh2_v(qh2.data(), kM, K);
       size_t dq_plain = 0, dq_had = 0, ds_bad = 0;
       std::vector<float> r(K);
       for (uint32_t m = 0; m < kM; ++m) {
         for (int had = 0; had < 2; ++had) {
           if (had && m >= 64) break;
           for (uint32_t k = 0; k < K; ++k)
-            r[k] = common::bf16_to_f32(act[size_t(m) * K + k]) * (had ? sgn[k] : 1.0f);
+            r[k] = common::bf16_to_f32(act_v[m, k]) * (had ? sgn[k] : 1.0f);
           if (had) {
             for (uint32_t b = 0; b < K; b += 1024)
               for (uint32_t hh = 1; hh < 1024; hh <<= 1)
@@ -639,7 +651,7 @@ int main(int argc, char** argv) {
           const float scale = amax / 127.0f;
           const float iv = scale == 0.0f ? 0.0f : 1.0f / scale;
           ds_bad += (scale != (had ? sh2[m] : s2[m]));
-          const int8_t* got = (had ? qh2.data() : q2.data()) + size_t(m) * K;
+          const int8_t* got = had ? &qh2_v[m, 0] : &q2_v[m, 0];
           size_t& dd = had ? dq_had : dq_plain;
           for (uint32_t k = 0; k < K; ++k) dd += (sat_rte(r[k] * iv) != got[k]);
         }
@@ -652,14 +664,14 @@ int main(int argc, char** argv) {
       std::vector<float> f2(size_t(kM) * N), t2(size_t(kM) * N);
       download(ctx, f2.data(), c_full2.ptr(), c_bytes);
       download(ctx, t2.data(), c_two2.ptr(), c_bytes);
+      const std::mdspan f2_v(f2.data(), kM, N);
       double o2 = 0.0;
       for (uint32_t m = 0; m < 32; ++m)
         for (uint32_t n = 0; n < 32; ++n) {
           int32_t acc = 0;
           for (uint32_t k = 0; k < K; ++k)
-            acc += int32_t(q2[size_t(m) * K + k]) *
-                   int32_t(int8_t((w2[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu));
-          o2 = std::max(o2, double(std::fabs(float(acc) * (cs[n] * s2[m]) - f2[size_t(m) * N + n])));
+            acc += int32_t(q2_v[m, k]) * int32_t(int8_t((w2_v[k / 4, n] >> (8 * (k % 4))) & 0xFFu));
+          o2 = std::max(o2, double(std::fabs(float(acc) * (cs[n] * s2[m]) - f2_v[m, n])));
         }
       size_t td = 0;
       double num2 = 0.0, den2 = 0.0;
@@ -681,21 +693,22 @@ int main(int argc, char** argv) {
       run_two_pass_rot();
       std::vector<uint32_t> wr(size_t(K / 4) * N);
       download(ctx, wr.data(), w8rot.ptr(), w8_bytes);
+      const std::mdspan wr_v(wr.data(), K / 4, N);
       size_t d = 0;
       for (uint32_t k = 0; k < K; ++k)
         for (uint32_t n = 0; n < N; ++n)
-          d += (wrot_ref[size_t(k) * N + n] !=
-                int8_t((wr[size_t(k / 4) * N + n] >> (8 * (k % 4))) & 0xFFu));
+          d += (wrot_v[k, n] != int8_t((wr_v[k / 4, n] >> (8 * (k % 4))) & 0xFFu));
       std::printf("| ROTATED int8 weights vs CPU H(d*w)/32 requant, all %zu | **%zu differ** |\n",
                   size_t(K) * N, d);
       if (d) throw std::runtime_error("pw8_requant_rot disagrees with the CPU");
       std::vector<float> cr(size_t(kM) * N);
       download(ctx, cr.data(), c_rot.ptr(), c_bytes);
+      const std::mdspan cr_v(cr.data(), kM, N);
       double num3 = 0.0, den3 = 0.0, worst_cos = 1.0;
       for (uint32_t m = 0; m < kM; ++m) {
         double dot = 0.0, na = 0.0, nb = 0.0;
         for (uint32_t n = 0; n < N; ++n) {
-          const double a = cr[size_t(m) * N + n], b = cctl[size_t(m) * N + n];
+          const double a = cr_v[m, n], b = cctl_v[m, n];
           num3 += (a - b) * (a - b);
           den3 += b * b;
           dot += a * b; na += a * a; nb += b * b;

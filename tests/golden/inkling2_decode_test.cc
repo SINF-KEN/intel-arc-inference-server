@@ -467,23 +467,21 @@ int judged(E& engine, const loader::Inkling2Checkpoint& checkpoint, int argc, ch
     engine.read_logits(0, actual);
     // the sampled acceptance's candidate row (Engine::read_top_logits): the row's best 64 live ids, each value bitwise
     // the capped logit read_logits gives, none of the others above the least of them
-    if constexpr (requires { engine.read_top_logits(0u, 1u, (uint32_t*)nullptr, (float*)nullptr); }) {
-      constexpr uint32_t C = E::kTopLogits;
-      CHECK_EQ(engine.top_logits_width(D::vocab_used), C);
-      std::array<uint32_t, C> top_ids{};
-      std::array<float, C> top_vals{};
-      engine.read_top_logits(0, 1, top_ids.data(), top_vals.data());
-      std::vector<bool> in(D::vocab_used, false);
-      float least = INFINITY;
-      for (uint32_t c = 0; c < C; ++c) {
-        CHECK(top_ids[c] < D::vocab_used && !in[top_ids[c]]);
-        in[top_ids[c]] = true;
-        CHECK(std::memcmp(&top_vals[c], &actual[top_ids[c]], 4) == 0);
-        least = std::min(least, top_vals[c]);
-      }
-      for (uint32_t id = 0; id < D::vocab_used; ++id) CHECK(in[id] || actual[id] <= least);
-      ++top_rows;
+    constexpr uint32_t C = E::kTopLogits;
+    CHECK_EQ(engine.top_logits_width(D::vocab_used), C);
+    std::array<uint32_t, C> top_ids{};
+    std::array<float, C> top_vals{};
+    engine.read_top_logits(0, 1, top_ids.data(), top_vals.data());
+    std::vector<bool> in(D::vocab_used, false);
+    float least = INFINITY;
+    for (uint32_t c = 0; c < C; ++c) {
+      CHECK(top_ids[c] < D::vocab_used && !in[top_ids[c]]);
+      in[top_ids[c]] = true;
+      CHECK(std::memcmp(&top_vals[c], &actual[top_ids[c]], 4) == 0);
+      least = std::min(least, top_vals[c]);
     }
+    for (uint32_t id = 0; id < D::vocab_used; ++id) CHECK(in[id] || actual[id] <= least);
+    ++top_rows;
     drift.c.push_back(golden::row_cos(row, actual.data(), D::vocab_used));
     if (!judge(i, next)) ++misses;
     if (twin) near.add(index - row0, row, next, actual.data(), twin_logits + size_t(index - row0) * D::vocab_used,

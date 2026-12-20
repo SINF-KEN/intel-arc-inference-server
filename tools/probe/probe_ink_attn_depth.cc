@@ -5,16 +5,18 @@
 // first are printed. After each depth every arm runs once more and its outputs are compared word for word with arm
 // 0's (0 bad words: bitwise the first arm).
 //   probe_ink_attn_depth <M> <visits> <depths,...> <binary> [<binary> ...]
-// The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT).
+// The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT), _Q12KV4_ a
+// tp card's half heads (every arm the first binary's heads).
 //   probe_ink_attn_depth pf<rows> <visits> <depths,...> <binary> [<binary> ...]
-// the prompt flash (kol_pf_flash_attn, a full visit's PAIR form) over a <rows>-row turn at each depth; a
-// *_SPLIT binary walks the keys in runtime::inkling2::attention_spans' spans, a *_VERIFY one in 32 spans from the
-// Control block (the deep verify's form), then kol_pf_flash_merge.
+// the prompt flash (kol_pf_flash_attn, a full visit's PAIR form) over a <rows>-row turn at each depth; a *_VERIFY
+// binary walks the keys in 32 spans from the Control block (the deep verify's form), then kol_pf_flash_merge.
 //   probe_ink_attn_depth rows<R>x<N> <visits> <depths,...> <binary> [<binary> ...]
 // a row step's attention: R requests of N rows each, every request's first row at the depth, each on its own pages
 // (full visits) or ring (a binary with W1024: the window visits); a kol_attn_M<R N>_..._ROWS binary (decode + reduce,
 // a work-group a run) or a kol_pf_flash_attn_..._ROWS one (the DPAS row form over 32 spans, then the merge). The
 // outputs are compared with arm 0's as the largest difference of a value in bf16 ulp of the larger magnitude.
+// With one request (rows1x<N>) a kol_attn_M<N>_..._PAGED binary is a request's own verify build on its page table
+// (an _RS2 one: its rows over grid z in two), what a lone verify runs without the row table.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -37,11 +39,11 @@
 #include "l0/queue.h"
 #include "runtime/batch_rows.h"
 #include "runtime/control.h"
-#include "runtime/inkling2/inkling2_prefill.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t kQ = 24, kKv = 8, kHd = 128, kRel = 16, kRelBias = 1024, kRounds = 7;
+constexpr uint32_t kHd = 128, kRel = 16, kRelBias = 1024, kRounds = 7;
+uint32_t kQ = 24, kKv = 8;   // the heads, from the first binary's name: Q24KV8 one card, Q12KV4 a tp card's half
 
 [[noreturn]] void fail(const std::string& what) {
   std::fprintf(stderr, "probe_ink_attn_depth: %s\n", what.c_str());
@@ -69,7 +71,7 @@ void seed(l0::Context& ctx, l0::CmdList& imm, void* dst, size_t bytes, uint32_t 
 
 struct Arm {
   std::string binary;
-  bool kv8 = false, split = false, verify = false;
+  bool kv8 = false, verify = false;
   uint32_t tgt = 32;
   std::unique_ptr<l0::Module> module;
   std::unique_ptr<l0::Mem> part, out;
@@ -91,7 +93,8 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
   auto imm = l0::CmdList::immediate(ctx);
   struct RowArm {
     std::string binary;
-    bool kv8 = false, window = false, flash = false;
+    bool kv8 = false, window = false, flash = false, plain = false;
+    uint32_t row_split = 1;
     std::unique_ptr<l0::Module> module;
     std::unique_ptr<l0::Mem> part, out;
     std::unique_ptr<l0::CmdList> list;
@@ -103,7 +106,10 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
   for (size_t a = 0; a < arms.size(); ++a) {
     RowArm& arm = arms[a];
     arm.binary = binaries[a];
-    if (!arm.binary.ends_with("_ROWS")) fail(arm.binary + ": not a row form");
+    arm.plain = arm.binary.ends_with("_PAGED");
+    if (!arm.binary.ends_with("_ROWS") && !arm.plain) fail(arm.binary + ": not a row form or a paged one");
+    if (arm.plain && R != 1) fail(arm.binary + ": a request's own build takes one request (rows1x<N>)");
+    arm.row_split = arm.binary.find("_RS2") != std::string::npos ? 2 : 1;
     arm.kv8 = arm.binary.find("_KV8") != std::string::npos;
     arm.window = arm.binary.find("_W1024") != std::string::npos;
     arm.flash = arm.binary.starts_with("kol_pf_flash_attn");
@@ -191,11 +197,13 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
         f.arg_ptr(i++, relq.ptr());
         f.arg_ptr(i++, rel_table.ptr());
       }
-      f.arg_ptr(i++, rows);
-      f.arg(i++, ring_stride);
+      if (!arm.plain) {
+        f.arg_ptr(i++, rows);
+        f.arg(i++, ring_stride);
+      }
       if (!arm.window) f.arg_ptr(i++, page_table.ptr());
       if (arm.flash) arm.list->launch(f, R, kKv, kSpans);
-      else arm.list->launch(f, kKv, kSpans, R);
+      else arm.list->launch(f, kKv, kSpans, arm.plain ? arm.row_split : R);
       auto& red = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "kol_pf_flash_merge" : "kol_attn_reduce"));
       red.group_size(kHd);
       if (arm.flash) {
@@ -211,7 +219,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
         red.arg_ptr(2, arm.out->ptr());
         red.arg_ptr(3, sinks.ptr());
         red.arg_ptr(4, gate.ptr());
-        red.arg_ptr(5, rows);
+        if (!arm.plain) red.arg_ptr(5, rows);
       }
       arm.list->launch(red, kQ, M);
     }
@@ -230,6 +238,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
     return f;
   };
   for (const uint32_t depth : depths) {
+    ctrl->pos = depth;   // a request's own build's first row
     *rows = runtime::BatchRowTable{};
     for (uint32_t r = 0; r < R; ++r)
       for (uint32_t n = 0; n < N; ++n) {
@@ -277,6 +286,10 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
 
 int main(int argc, char** argv) {
   if (argc < 5) fail("usage: probe_ink_attn_depth <M> <visits> <depths,...> <binary> [<binary> ...]");
+  if (std::string(argv[4]).find("_Q12KV4_") != std::string::npos) {
+    kQ = 12;
+    kKv = 4;
+  }
   const std::string mode = argv[1];
   if (mode.rfind("rows", 0) == 0) {
     const auto x = mode.find('x');
@@ -306,12 +319,11 @@ int main(int argc, char** argv) {
     Arm& arm = arms[a];
     arm.binary = argv[4 + a];
     arm.kv8 = arm.binary.find("_KV8") != std::string::npos;   // not the head shape's Q24KV8
-    arm.split = arm.binary.ends_with("_SPLIT");
     arm.verify = arm.binary.ends_with("_VERIFY");
     const auto t = arm.binary.find("_T");
     if (!pf && t == std::string::npos) fail(arm.binary + ": no _T<n>_ in the name");
     if (!pf) arm.tgt = uint32_t(std::stoul(arm.binary.substr(t + 2)));
-    if (pf) arm.tgt = arm.verify ? 32 : runtime::inkling2::attention_spans(M, UINT32_MAX);   // the partials' spans
+    if (pf) arm.tgt = arm.verify ? 32 : 1;   // the partials' spans
     (arm.kv8 ? any8 : any16) = true;
     arm.module = std::make_unique<l0::Module>(ctx, kernels::path(arm.binary));
     arm.part = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * arm.tgt * M * (kHd + 2) * 4);
@@ -351,7 +363,7 @@ int main(int argc, char** argv) {
     arm.kernels.clear();
     arm.list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx));
     for (uint32_t v = 0; v < visits && pf; ++v) {
-      const uint32_t spans = arm.verify ? 32 : arm.split ? runtime::inkling2::attention_spans(M, depth) : 1;
+      const uint32_t spans = arm.verify ? 32 : 1;
       auto& f = arm.kernels.emplace_back(arm.module->kernel("kol_pf_flash_attn"));
       f.group_size(16 * 2 * 3);
       uint32_t i = 0;
@@ -373,16 +385,14 @@ int main(int argc, char** argv) {
       f.arg_ptr(i++, table.ptr());
       f.arg_ptr(i++, sinks.ptr());
       f.arg_ptr(i++, gate.ptr());
-      if (arm.split) f.arg(i++, depth / spans / 64 * 64);
-      if (arm.split || arm.verify) f.arg_ptr(i++, arm.part->ptr());
+      if (arm.verify) f.arg_ptr(i++, arm.part->ptr());
       arm.list->launch(f, (M + 15) / 16, kKv, spans);
-      if (arm.split || arm.verify) {
+      if (arm.verify) {
         auto& mg = arm.kernels.emplace_back(arm.module->kernel("kol_pf_flash_merge"));
         mg.group_size(kHd);
         mg.arg_ptr(0, arm.part->ptr());
         mg.arg_ptr(1, arm.out->ptr());
-        if (arm.verify) mg.arg_ptr(2, ctrl);
-        else mg.arg(2, M);
+        mg.arg_ptr(2, ctrl);
         mg.arg(3, spans);
         mg.arg_ptr(4, sinks.ptr());
         mg.arg_ptr(5, gate.ptr());

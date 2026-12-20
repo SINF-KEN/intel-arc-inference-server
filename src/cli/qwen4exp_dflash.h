@@ -59,12 +59,14 @@ inline std::unique_ptr<loader::DeviceWeight> whole_int8_head(l0::Context& ctx, c
 struct Q4Drafter {
   // the card the drafter's weights load on: the last (tp: card 0, beside its layers)
   static l0::Context& card(const std::vector<l0::Context*>& ctx, bool tp) { return tp ? *ctx.front() : *ctx.back(); }
-  // `w`: the drafter's weights, loaded on card(ctx, tp)
+  // `w`: the drafter's weights, loaded on card(ctx, tp). Beside several requests of the batched draft (rows_drafter)
+  // the scratch takes its widest pass (dflash::seqs_rows: the int4 drafter's four blocks, past four requests eight on
+  // one card and tp alike: the one pass over both groups).
   Q4Drafter(const std::vector<l0::Context*>& ctx, const loader::Q4LoadedModel& m, bool tp, loader::DFlashWeights w,
             uint32_t max_len, uint32_t max_k)
       : head(tp ? whole_int8_head(*ctx.back(), *m.parts[0].lm_head, *m.parts[1].lm_head) : nullptr),
         d(card(ctx, tp), with_candidates(card(ctx, tp), std::move(w), head ? *head : *m.parts.back().lm_head),
-          m.desc.vocab, max_len, max_k) {}
+          m.desc.vocab, max_len, max_k, rows_drafter(m.desc) ? m.desc.seqs : 1, true) {}
 
   // its draft list over the target's embedding (tp: in host RAM) and the int8 head (tp: card 1's whole copy)
   runtime::dflash::DFlashTarget target(const loader::Q4LoadedModel& m) const {
@@ -97,8 +99,9 @@ struct Q4Drafter {
   // drafter only (Qwen3.8-Flash-Next's keeps a request a thread; its batched draft is not built)
   template <class E>
   static bool rows_drafter(const E& e) {
-    return e.model().desc.name == "qwen4-35b-a3b";
+    return rows_drafter(e.model().desc);
   }
+  static bool rows_drafter(const model::Qwen4ExpDesc& d) { return runtime::qwen4exp::rows_drafter(d); }
   // tp: each request's layers' list over its card 0 Control, its head's over its card 1 Control, and their batched draft
   void attach(runtime::qwen4exp::Qwen4ExpTpEngine& e, const std::vector<l0::Context*>& ctx, uint32_t max_len) {
     std::vector<const l0::Mem*> layers, heads;

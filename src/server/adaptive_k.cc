@@ -260,7 +260,7 @@ double RowCost::step(const std::vector<uint32_t>& ks) const {
 }
 
 std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::vector<uint32_t>& want, uint32_t budget,
-                                   const std::function<double(const std::vector<uint32_t>&)>& cost) {
+                                   std::function_ref<double(const std::vector<uint32_t>&)> cost) {
   std::vector<std::vector<double>> kept(alpha.size());
   for (size_t n = 0; n < alpha.size(); ++n)
     for (uint32_t j = 0; j < want[n]; ++j) kept[n].push_back(std::pow(alpha[n], j + 1.0));
@@ -268,7 +268,7 @@ std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::
 }
 
 std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
-                                   uint32_t budget, const std::function<double(const std::vector<uint32_t>&)>& cost) {
+                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost) {
   std::vector<uint32_t> k(kept.size(), 0);
   const auto rate = [&] {
     double e = 0;

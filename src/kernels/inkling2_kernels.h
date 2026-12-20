@@ -45,6 +45,9 @@ inline std::string int8(unsigned m, unsigned k, unsigned n) {
 // o_proj at one row on gemm_sm's in-work-group K split (36 column work-groups alone read at ~290 GB/s), the output
 // convolution and partial sum in its epilogue (gemm_sm.cl INK_ATTN_POST): 256 work-items, grid N / 32.
 inline std::string attn_post() { return name("attn_post"); }
+// The same at a row step's 2..16 rows (INK_ATTN_POST with the row table: a row's convolution over its run's earlier
+// rows and its request's history, the one-row build's values): the row table and the histories' stride after `next`.
+inline std::string attn_post_rows(unsigned m) { return name("attn_post_rows", {m}); }
 inline constexpr unsigned kTapColumns = 64;   // the full visits' k / v tap projections (gemv_i8w at every width)
 inline constexpr unsigned kTapKSplit = 16;    // their verify rows' K split (gemv_i8w GEMV_KSPLIT, M > 1)
 inline std::string qkv(unsigned m) { return name("qkv", {m}); }
@@ -86,8 +89,12 @@ inline constexpr std::string_view kPrefillSort = variant(kPrefillVariants, "pref
 inline constexpr std::string_view kPrefillMoe = variant(kPrefillVariants, "prefill_moe");
 inline std::string attn(unsigned m, bool local) { return name("attn", {m, local, kPartitions}); }
 // A row step's experts' union with its finish over each row's request (several requests' rows, M 2..16); its attention
-// is prefill_attn's `_PAIR_ROWS` (`_KV8_PAIR_ROWS`), one build for every row count.
+// is attn_rows below.
 inline std::string moe_rows(unsigned m, common::ExpertFpFormat format) { return name("moe_rows", {m, wfmt(format)}); }
+// A row step's decode attention over the row table (kol_attn.cl BATCH_ROWS, M 2..16; kv8: the full visits' int8
+// cache): each row's bits the one-request attn(m, local) gives it. Under --deterministic a request's own verify takes
+// the full visits' form too (runtime::inkling2::Engine::lone_rows_attn).
+inline std::string attn_rows(unsigned m, bool local, bool kv8) { return name("attn_rows", {m, local, kv8}); }
 // The 16-row step's embedding (ink_embed_norm): its ids in Control::wide_cur (argmax(16) writes wide_out).
 inline constexpr std::string_view kWideGlue = variant(kVariants, "wide_glue");
 inline std::string prefill_attn(bool local) { return prefill_name("prefill_attn", {local}); }
@@ -125,9 +132,12 @@ inline std::string tp_qkv(unsigned m) { return name("tp_qkv", {m}); }
 inline std::string tp_o_proj(unsigned m) { return name("tp_o_proj", {m}); }
 inline std::string tp_attn(unsigned m, bool local) { return name("tp_attn", {m, local, kPartitions}); }
 inline std::string tp_moe(unsigned m, common::ExpertFpFormat format) { return name("tp_moe", {m, wfmt(format)}); }
-// The verify rows (m > 1) cross on the bf16 wire (tp.cl TP_WIRE_BF16): half the bytes, the order kept, not bitwise the
-// fp32 wire. One row keeps the fp32 wire. A 16-row step crosses on its own landing laid out for 16 rows (TP_MROWS 16).
+// Past one row the bf16 wire (tp.cl TP_WIRE_BF16): half the bytes, the order kept, not bitwise the fp32 wire - the
+// DSpark drafter's crossings only. A 16-row step crosses on its own landing laid out for 16 rows (TP_MROWS 16).
 inline std::string tp_cross(unsigned m, unsigned rank) { return name("tp_cross", {m, rank, kTpFoldG}); }
+// The crossing on the fp32 wire at 2..16 rows (9..16 on the 16-row landing): a row's sum the one-row crossing's.
+inline std::string tp_cross_f32(unsigned m, unsigned rank) { return name("tp_cross_f32", {m, rank, kTpFoldG}); }
+inline std::string tp_attn_rows(unsigned m, bool local, bool kv8) { return name("tp_attn_rows", {m, local, kv8}); }
 inline constexpr std::string_view kTpPrep = variant(kVariants, "tp_prep");
 inline constexpr std::string_view kTpGlue = variant(kVariants, "tp_glue");
 // The tp prompt pass's: the glue (with the all-reduce's ink_tp_sum), prep and flash, the experts at 576 columns.
@@ -145,6 +155,7 @@ inline constexpr std::string_view kTpPrefillMoe = variant(kPrefillVariants, "tp_
 // softcapped SwiGLU in its epilogue; grid (1,152 / its columns a work-group, 4 x the sort's items).
 inline constexpr std::string_view kTpPrefillExpertI8 = variant(kPrefillVariants, "tp_prefill_expert_i8");
 inline constexpr unsigned kTpPrefillExpertI8WgN = 288;
+inline constexpr unsigned kTpPrefillExpertI8Wgr = 2;   // two sub-groups of 32 rows each 32 columns (WGR)
 inline constexpr unsigned kTpSwigluGroup = 48;
 // The drafter's layers under tp: a card's 12 q / 4 kv heads and 4,608 MLP columns (bf16_linear at those widths, the
 // context k / v at 512), their prep and attention; the prompt pass's context store at 4 kv heads.

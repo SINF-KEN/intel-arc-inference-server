@@ -16,7 +16,7 @@ it.
 | model | in short |
 |---|---|
 | Qwen4-35B-A3B | 40 layers: 30 GDN and 10 QSA sparse-attention layers (16 query and 2 KV heads of 256 in the QSA layers, an indexer of 4 query heads of 128), hidden size 2048; a 256-expert top-8 MoE with experts of width 512 plus a shared expert; 4-stream hyper-connections (low rank 256) whose mixers run in int8; a per-layer n-gram embedding table (PLE, 16 heads of 128) read from the model's drive; an MTP head and the DFlash 2 drafter `incoai/Qwen4-35B-A3B-DFlash2` (`RadixArk/Qwen4-35B-A3B-Dflash2` fine-tuned on long context, the same shape). It is Qwen3.8-Flash-Next's design at a smaller width, and the same `qwen4_exp` engine runs both. The experts and dense weights fit one card (19.5 GB of 32 GB): 262,144 tokens of context in bf16 and 524,288 with the int8 KV cache on one card, 1,048,576 on two (`tp`). It runs on one card, `tp`, `replica` and with several requests (up to 4 a card, 8 on `replica`); `--max-len auto` keeps every expert on the cards |
-| Qwen3.8-Flash-Next | 12 QSA sparse-attention layers and 36 GDN layers, a 512-expert top-10 MoE, 4-stream hyper-connections and a 51.8 GB n-gram embedding held in host memory. The whole model does not fit two 32 GB cards, so it is served on two cards with part of its routed experts read from host memory. Its chat template is Qwen3.8's byte for byte; its tokenizer is not (the original's split adds `\p{M}`) |
+| Qwen3.8-Flash-Next | 12 QSA sparse-attention layers and 36 GDN layers, a 512-expert top-10 MoE, 4-stream hyper-connections and a 51.8 GB n-gram embedding held in host memory. The whole model does not fit two 32 GB cards, so it is served on two cards with part of its routed experts read from host memory. Its chat template is Qwen3.8's byte for byte; its tokenizer is not (the original's split adds `\p{M}`). It reads images through the vision tower Qwen4-35B-A3B uses, with the output width of its own text, 2,560 (see RoPE below) |
 | Inkling 2 Mini | `inkling2_loop`: 24 layers run as 48 visits (layers 6-17 three times, the later passes steered by loop controllers); 20 sliding-window layers (1,024 keys) and 4 full-attention layers without RoPE, which are visited 8 times and hold 32 KiB of KV a position; hidden size 2304, 24 query and 8 KV heads of 128; 128 experts of width 1,152, top 8, in the release's own NVFP4 / MXFP8 codes decoded exactly in the kernels; about 3.4 B parameters active per token; trained context 1,048,576. The attention, gate and output projections run int8 (quantised at load). Its own DSpark drafter ships in the release, and a DFlash 2 drafter beside it. One card, `replica` and `tp` (one faster session), and several requests |
 | Kolibri-1 | 50 MoE layers (384 experts, top 6, plus a shared expert), 40 of them with sliding-window attention; needs two cards at int4; not served until its tensor-parallel engine |
 | d1-Omni-2B | LiquidAI's LFM3 text model (`lfm3_omni`): 24 layers of short convolutions (7 causal taps), full attention under d1's question mask and sliding-window attention (256 keys), hidden size 2048, 16 query and 4 KV heads of 128, the embedding tied to the head. No decode: one prompt pass a request, read at the rows the client asks for. bf16, or W8A8 from our AutoRound export (`--prefill-backend l0-int8`); one card |
@@ -176,6 +176,24 @@ RoPE (rotary position embedding) encodes each token's position by rotating pairs
 `rope_parameters` carries interleaved mRoPE (`mrope_section [11, 11, 10]`), a multi-stream form meant for images
 and video. For text the model expands one position id to every stream, so `apply_interleaved_mrope` copies each
 frequency onto itself, which is plain RoPE. The loader precomputes `cos/sin[max_model_len, 64]` once.
+
+**Images use the three streams** (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B; the vision tower is
+the same one, only its merger's width follows the model). The text RoPE of all four is the same interleaved mRoPE over
+32 frequencies (`theta 1e7`, `partial_rotary_factor 0.25`): frequency `i` takes its angle from the height stream when
+`i % 3 == 1 and i < 33`, from the width stream when `i % 3 == 2 and i < 30`, and from the time stream otherwise. A text
+token's three positions are equal; an image token at merged-grid row `r`, column `c` after `s` positions sits at
+`(s, s + r, s + c)`; text after an image continues at `s + max(rows, cols)`, so it sits at its index plus a shift of
+zero or less (the sum over the images before it), and a generated token at its index plus the final shift. Every
+attention layer's query and key (the Qwen4 engines' indexer too: its queries and compressed keys, a compressed key at
+its group's first token) read the cos/sin row of each frequency's stream from the same table. Everything else keeps the
+plain index: the KV slots, the page tables, the GDN layers and (the Qwen4 engines) the PLE n-gram path, which sees the
+pad id, as transformers does. A request's images enter the engine as a `runtime::PromptMedia`
+(`src/runtime/prompt_media.h`): the positions, the shift and the bf16 rows that replace the embedding rows of the image
+pad ids; `set_media` holds them until the next `set_media` - on `runtime::Engine` (one card, its sequence slots,
+`--parallel replica`) and `TpEngine` (`tp`) as on the Qwen4 engines. With several sequence
+slots each request's shift rides in its row of the row table (`BatchRow::shift`), so one step ropes each request's
+token at its own position. The MTP head and the DFlash drafter stay at index positions - they only propose drafts the
+target verifies.
 
 **Head.** `logits = W_lm · RMSNorm_{1+w}(x)`. `lm_head` is a separate tensor (`tie_word_embeddings: false`), and
 only the last token's logits are needed.

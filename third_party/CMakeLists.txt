@@ -25,3 +25,6 @@ target_link_libraries(b70_third_party_httplib INTERFACE OpenSSL::SSL OpenSSL::Cr
 # The same false -Warray-bounds with HTTPS on: g++ 16.2 at -O2 follows httplib::Client's https branch (a ClientImpl
 # allocation read as an SSLClient) into a file that only builds an http client (reconfigure_server_test.cc).
 target_compile_options(b70_third_party_httplib INTERFACE $<$<CXX_COMPILER_ID:GNU>:-Wno-array-bounds>)
+
+add_library(b70_third_party_stb INTERFACE)
+target_include_directories(b70_third_party_stb SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/enum_reflect.h"
 #include "cpu/expert_int4.h"
 #include "cpu/expert_q4.h"   // Q4Job
 #include "l0/context.h"
@@ -49,7 +50,12 @@ namespace runtime::qwen4exp {
 
 class CpuExperts {
  public:
-  enum class Mode { Off, Adaptive, All };
+  // The names are --host-experts' spellings (b70-decode, b70-serve), what each does as its refusal lists it.
+  enum class Mode {
+    Adaptive [[=common::Name("auto", "picked per step from a startup measurement")]],
+    Off [[=common::Name("gpu", "read over PCIe into the card")]],
+    All [[=common::Name("cpu", "computed on the CPU")]],
+  };
   static constexpr uint32_t kRows = kWideRows;      // the most rows a hand-off carries (the 16-row list's)
   static constexpr uint32_t kMaxN = kRows * 10;     // distinct experts a layer at most (top 10 a row)
 
@@ -62,8 +68,8 @@ class CpuExperts {
              const CpuExperts* pool_of = nullptr);
   ~CpuExperts();
   bool same_pool(const CpuExperts& o) const { return pool_mu_ == o.pool_mu_; }   // built with `o` as its pool_of
-  CpuExperts(const CpuExperts&) = delete;
-  CpuExperts& operator=(const CpuExperts&) = delete;
+  CpuExperts(const CpuExperts&) = delete("runs its own threads; pass it by reference");
+  CpuExperts& operator=(const CpuExperts&) = delete("runs its own threads; pass it by reference");
   static bool has_host_experts(const loader::Q4LoadedModel& m);
   // the widths its kernels are built for (Qwen3.8-Flash-Next's: 512 experts, top 10, hidden 2560, inter 640); other
   // models read their host-memory experts over PCIe

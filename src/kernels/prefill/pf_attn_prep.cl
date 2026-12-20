@@ -126,6 +126,16 @@
 
 #include "bf16.h"
 
+// -DMROPE_ROWS (Qwen4's M-RoPE, mrope.h): a last argument `rpos` holds each row's (t, h, w) and frequency i's cos / sin
+// come from the row of its axis. Unset, RCS(ii) is the row pointer `cs` and the source below is byte for byte what it
+// was.
+#ifdef MROPE_ROWS
+#include "mrope.h"
+#define RCS(ii) (rope + (size_t)rpos[(pos % MROPE_BLK + m) * 3 + mrope_axis(ii)] * 2 * ROT_HALF)
+#else
+#define RCS(ii) cs
+#endif
+
 // The fold before the linear's bf16 rounding. attn.cl sums `QKV_S` slices at
 // stride `s * M`; at QKV_S = 1 there is one slice, the stride is unreachable
 // and the row base is simply `m * QKV_N` -- which is the ONE place `M` was used
@@ -174,6 +184,9 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
 #ifdef KV_PAGED
                            , __global const uint* restrict pages
 #endif
+#ifdef MROPE_ROWS
+                           , __global const uint* restrict rpos
+#endif
                            ) {
 #ifdef KV_ONLY
   const uint wg = Q_HEADS + get_group_id(0);
@@ -214,9 +227,24 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
   for (uint j = 0; j < SGJ; ++j) y[j] = bf16f(rne_bf16(x[j] * rstd * w[j]));
 
   // the partial RoPE below over dims 0..63 (values 0..3): cos / sin of dim l + 16 j at l + 16 (j % 2)
+#ifdef MROPE_ROWS
+  // a row whose three positions are one (every text token) is that table row, block read as below; an image token's
+  // frequencies l and l + 16 come from their axes' rows. The branch is uniform: the sub-group is one row's.
+  __global const uint* restrict p3 = rpos + (pos % MROPE_BLK + m) * 3;
+  float2 c, sn;
+  if (p3[0] == p3[1] && p3[0] == p3[2]) {
+    __global const float* restrict cs = rope + (size_t)p3[0] * 2 * ROT_HALF;
+    c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
+    sn = as_float2(intel_sub_group_block_read2((const __global uint*)(cs + ROT_HALF)));
+  } else {
+    c = (float2)(RCS(l)[l], RCS(l + 16u)[l + 16u]);
+    sn = (float2)(RCS(l)[ROT_HALF + l], RCS(l + 16u)[ROT_HALF + l + 16u]);
+  }
+#else
   __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
   const float2 c = as_float2(intel_sub_group_block_read2((const __global uint*)cs));
   const float2 sn = as_float2(intel_sub_group_block_read2((const __global uint*)(cs + ROT_HALF)));
+#endif
   float o[SGJ];
   {
     const float t0 = y[2] * sn.s0, t1 = y[3] * sn.s1;
@@ -267,6 +295,9 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
 #ifdef KV_PAGED
                            , __global const uint* restrict pages
 #endif
+#ifdef MROPE_ROWS
+                           , __global const uint* restrict rpos
+#endif
                            ) {
 #ifdef KV_ONLY
   const uint wg = Q_HEADS + get_group_id(0);
@@ -303,15 +334,17 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
   // halves, dims 64..255 untouched):
   //   out_i      = x_i.cos_i     - x_{i+32}.sin_i
   //   out_{i+32} = x_{i+32}.cos_i + x_i.sin_i
+#ifndef MROPE_ROWS
   __global const float* restrict cs = rope + (size_t)(pos + m) * 2 * ROT_HALF;
+#endif
   float outv;
   if (i < ROT_HALF) {
-    const float c = cs[i], s = cs[ROT_HALF + i];
+    const float c = RCS(i)[i], s = RCS(i)[ROT_HALF + i];
     const float t = nrm[i + ROT_HALF] * s;
     outv = fma(nrm[i], c, -t);
   } else if (i < ROT_DIM) {
     const uint ii = i - ROT_HALF;
-    const float c = cs[ii], s = cs[ROT_HALF + ii];
+    const float c = RCS(ii)[ii], s = RCS(ii)[ROT_HALF + ii];
     const float t = nrm[ii] * s;
     outv = fma(nrm[i], c, t);
   } else {

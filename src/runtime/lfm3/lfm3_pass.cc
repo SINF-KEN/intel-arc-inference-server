@@ -85,11 +85,12 @@ Pass::Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8)
   std::unique_ptr<loader::Lfm3W8a8> q8;
   if (w8a8) {
     const std::string file = "d1-w8a8.safetensors";
-    q8 = std::make_unique<loader::Lfm3W8a8>(loader::resolve_snapshot(kW8a8Repo, file) + file, d_);
+    q8 = std::make_unique<loader::Lfm3W8a8>(
+        loader::resolve_snapshot(loader::lfm3_w8a8_source(d_).export_repo, file) + file, d_);
   }
   // a layer linear: the W8A8 file's (named `q8name`) or the checkpoint's bf16 [N][K] built by `rows`
   auto lin = [&](const std::string& q8name, uint32_t N, uint32_t K,
-                 const std::function<std::vector<uint16_t>()>& rows) {
+                 std::function_ref<std::vector<uint16_t>()> rows) {
     Lin L;
     L.K = K;
     L.N = N;
@@ -182,10 +183,18 @@ const l0::Mem& Pass::signs(uint32_t Kq) {
 void Pass::linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool silu, bool b16) {
   if (!w8a8_) {
     const GemmBatch gb{C, w.K, w.ld, 1, w.K, w.ld, silu ? 0 : w.ld, 0, 0, 0};
+    // pf_gemm_small up to C x ld = 2^20 outputs, pf_gemm past it: over the whole N with no dequant pf_gemm wins far
+    // below kPfSmallMaxRows (lfm3_kernels_test --bench-linears, card 0, us small / pf_gemm: gate||up 125 / 139 at 64
+    // rows, 246 / 140 at 128, 1706 / 484 at 1024; conv in_proj 41 / 70 at 128, 82 / 65 at 200; out_proj and down
+    // (ld 2048) small to 512 rows, 34 / 62 and 134 / 220, pf_gemm from 768, 115 / 58 and 506 / 207;
+    // q||k||v||gate alone turns at 200, 73 / 52, and keeps the small tile to 315 rows). Bitwise the same either way.
+    const uint32_t small_max = std::min(prefill::kPfSmallMaxRows, (1u << 20) / w.ld);
     if (silu)
-      prefill::gemm_l0_silu(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<uint16_t>(), w.N / 2, false);
+      prefill::gemm_l0_silu(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<uint16_t>(), w.N / 2, false,
+                            small_max);
     else
-      prefill::gemm_l0(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<float>(), false);
+      prefill::gemm_l0(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<float>(), false, false, false,
+                       small_max);
     return;
   }
   const uint32_t Mp = pad256(C), Kq = (w.K + 1023) / 1024 * 1024;

@@ -11,7 +11,10 @@
 // so one launch does the reference's `H = H0 + y (x) inj` (M:1294-1301: the product rounded to bf16, then the
 // add rounded) and the next gated residual's grouped norm. What is folded is the variant (the binary's name):
 //   HC_SRC 0  _E   layer 0: H[s] = the embedding row (embed_gather's), every stream (M:1472's repeat)
-//   HC_SRC 1  _S<S> the mixer's GEMV split-K slices: y = rne(sum_{j < SRC_S} slices[j][m][k]) ascending j
+//   HC_SRC 1  _S<S> the mixer's GEMV split-K slices: y = rne(sum_{j < SRC_S} slices[j][m][k]) ascending j; with
+//             SRC_RNE (the tp prompt pass's _S2: the two cards' fp32 partials of a chunk of at most 1024 rows) each
+//             slice rounded first, y = rne(sum_j f32(rne(slices[j][m][k]))) - _B2's sum of the bf16 partials a longer
+//             chunk crosses, so a row's fold is the same at every chunk row count
 //   HC_SRC 2  _Y   the MoE block's bf16 output
 //   HC_SRC 3  _X   nothing (H already materialised: the PLE block's output, the two-card hand-off's landing)
 //   HC_SRC 4  _B<S> a tensor-parallel MoE block's bf16 partials: y = rne(sum_{j < SRC_S} f32(slices[j][m][k])) ascending j
@@ -151,6 +154,9 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 #ifndef HC_RSTD
 #define HC_RSTD 0
 #endif
+#ifndef SRC_RNE
+#define SRC_RNE 0
+#endif
 #if HC_RSTD && (!HC_SG || !HC_NORM)
 #error "q4_hc_combine_norm _RS: the prompt pass's sub-group form with the norm"
 #endif
@@ -226,7 +232,10 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
     const ushort8 b = rd8((__global const ushort*)src + (size_t)m * HIDDEN + k0);
 #elif HC_SRC == 1
     float8 ys = (float8)(0.0f);
-    for (uint q = 0; q < SRC_S; ++q) ys += rd8f((__global const float*)src + ((size_t)q * M + m) * HIDDEN + k0);
+    for (uint q = 0; q < SRC_S; ++q) {
+      const float8 p = rd8f((__global const float*)src + ((size_t)q * M + m) * HIDDEN + k0);
+      ys += SRC_RNE ? bf16f8(rne8(p)) : p;
+    }
     const ushort8 b = rne8(bf16f8(rd8(h + k0)) + bf16f8(rne8(bf16f8(rne8(ys)) * w_inj)));
 #elif HC_SRC == 4
     float8 ys = (float8)(0.0f);
@@ -331,7 +340,10 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
     h[k] = hb;
 #elif HC_SRC == 1
     float ys = 0.0f;
-    for (uint q = 0; q < SRC_S; ++q) ys += ((__global const float*)src)[((size_t)q * M + m) * HIDDEN + k];
+    for (uint q = 0; q < SRC_S; ++q) {
+      const float p = ((__global const float*)src)[((size_t)q * M + m) * HIDDEN + k];
+      ys += SRC_RNE ? rf(p) : p;
+    }
     const ushort hb = rne_bf16(bf16f(h[k]) + rf(rf(ys) * w_inj));
     h[k] = hb;
 #elif HC_SRC == 4
@@ -496,9 +508,36 @@ __kernel void q4_hc_up_slab_i8(__global const uchar* restrict w, __global ushort
     o[(size_t)i * ns] = lo ? rne_bf16(v - bf16f(hi)) : hi;
   }
 }
+// FIN_F32 1: q4_hc_up_fin also stores its fp32 value (the 4-stream mean before its bf16 rounding) into `xf`, fp32
+// [M][HIDDEN], after x. FIN_Q64 1 (with FIN_F32): and that value quantised a row and 64-column group -
+// pf_moe_i8.cl's pf_moe_i8_quant rule and layout from the fp32 value (tests/kernels/rotq_ref.h's quant_g64) - into `gq`
+// int8 [M][HIDDEN] and `gs` fp32 [M][HIDDEN / 64] after xf: the work-group is one row's group, its four sub-groups'
+// maxima meet in local memory. pf_int8.cl's HC8_FIN and pf_gemm.cl's HC_FIN take the same defines.
+#ifndef FIN_F32
+#define FIN_F32 0
+#endif
+#ifndef FIN_Q64
+#define FIN_Q64 0
+#endif
+#if FIN_Q64 && !FIN_F32
+#error "q4_hc_up_fin: FIN_Q64 quantises FIN_F32's fp32 value"
+#endif
+#if FIN_Q64
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#endif
 __attribute__((reqd_work_group_size(64, 1, 1)))
+#if FIN_Q64
+__attribute__((intel_reqd_sub_group_size(16)))
+#endif
 __kernel void q4_hc_up_fin(__global const uint* restrict ctrl, __global const float* restrict sums,
-                           __global const ushort* restrict xn, __global ushort* restrict x) {
+                           __global const ushort* restrict xn, __global ushort* restrict x
+#if FIN_F32
+                           , __global float* restrict xf
+#endif
+#if FIN_Q64
+                           , __global uchar* restrict gq, __global float* restrict gs
+#endif
+                           ) {
   const uint m = get_group_id(1);
   if (m >= n_rows(ctrl)) return;   // uniform
   const uint c = get_group_id(0) * 64 + get_local_id(0);
@@ -507,7 +546,24 @@ __kernel void q4_hc_up_fin(__global const uint* restrict ctrl, __global const fl
     const size_t n = (size_t)m * HCN + s * HIDDEN + c;
     p[s] = rf(rf(sigmoid_t(rf(sums[(size_t)m * HCN + UP_SUM(c, s)]))) * bf16f(xn[n]));
   }
+#if FIN_F32
+  const float f = (((p[0] + p[1]) + p[2]) + p[3]) / 4.0f;
+  x[(size_t)m * HIDDEN + c] = rne_bf16(f);
+  xf[(size_t)m * HIDDEN + c] = f;
+#else
   x[(size_t)m * HIDDEN + c] = rne_bf16((((p[0] + p[1]) + p[2]) + p[3]) / 4.0f);
+#endif
+#if FIN_Q64
+  __local float red[4];
+  const float sm = sub_group_reduce_max(fabs(f));
+  if (get_sub_group_local_id() == 0u) red[get_sub_group_id()] = sm;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float gm = 0.0f;
+  for (uint i = 0; i < 4; ++i) gm = fmax(gm, red[i]);
+  const float inv = gm > 0.0f ? 127.0f / gm : 0.0f;
+  gq[(size_t)m * HIDDEN + c] = (uchar)convert_char_sat_rte(f * inv);
+  if (get_local_id(0) == 0u) gs[(size_t)m * (HIDDEN / 64) + get_group_id(0)] = gm / 127.0f;
+#endif
 }
 #endif  // UP_GEMM
 

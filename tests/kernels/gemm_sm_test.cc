@@ -130,16 +130,31 @@ struct Bound {
   std::unique_ptr<l0::Module> mod;
   std::unique_ptr<l0::Kernel> k;
   uint32_t gx = 1, gy = 1, S = 1, M = 1;
+  // the 2-bit head past 8 rows: its row sums first (gemm_sm_rowsum, grid (K / 64, row blocks)) into `sums`, which the
+  // head reads as its scales
+  std::unique_ptr<l0::Kernel> rs;
+  std::unique_ptr<l0::Mem> sums;
+  uint32_t rs_gx = 0;
 };
-Bound bind_gemm_sm(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
+Bound bind_module(Dev& d, const std::string& variant, const kernels::SmallMTuning& t, uint32_t M) {
   Bound b;
-  b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::gemm_sm_variant(M, t)));
+  b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(variant));
   b.k = std::make_unique<l0::Kernel>(*b.mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
   b.k->group_size(kernels::gemm_sm_wg_size(M, t));
   b.gx = t.N / kernels::gemm_sm_cols(M, t);
   b.gy = kernels::gemm_sm_grid_y(t);
   b.S = kernels::gemm_sm_out_s(t);
   b.M = M;
+  return b;
+}
+Bound bind_gemm_sm(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
+  Bound b = bind_module(d, kernels::gemm_sm_variant(M, t), t, M);
+  if (kernels::gemm_sm_rowsum(M, t)) {
+    b.rs = std::make_unique<l0::Kernel>(*b.mod, "gemm_sm_rowsum");
+    b.rs->group_size(16);
+    b.rs_gx = t.K / 64;
+    b.sums = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, size_t(t.K / 64) * ((M + 7) / 8 * 8) * 4);
+  }
   return b;
 }
 Bound bind_gemv(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
@@ -165,20 +180,30 @@ struct Buffers {
   size_t out_bytes = 0;
 };
 
+// One list of `b` (its row sums first where it has them) over the buffers.
+void execute(Dev& d, Buffers& bf, Bound& b) {
+  l0::CmdList list = l0::CmdList::regular(d.ctx);
+  if (b.rs) {
+    b.rs->arg_ptr(0, bf.x->ptr());
+    b.rs->arg_ptr(1, b.sums->ptr());
+    list.launch(*b.rs, b.rs_gx, (b.M + 7) / 8);
+  }
+  b.k->arg_ptr(0, bf.w->ptr());
+  b.k->arg_ptr(1, b.sums ? b.sums->ptr() : bf.sc->ptr());
+  b.k->arg_ptr(2, bf.x->ptr());
+  b.k->arg_ptr(3, bf.out->ptr());
+  list.launch(*b.k, b.gx, b.gy);
+  list.close();
+  d.q.execute(list, &d.f);
+  d.f.wait();
+}
+
 // Run `b` over rows `x` (M rows) and return the raw partials [S][M][N]; the output is NaN-filled first.
 std::vector<float> run(Dev& d, Buffers& bf, Bound& b, const std::vector<uint16_t>& x, uint32_t N) {
   l0::CmdList imm = l0::CmdList::immediate(d.ctx);
   imm.copy(bf.x->ptr(), x.data(), x.size() * 2);
   imm.fill(bf.out->ptr(), kNaN, bf.out_bytes);
-  b.k->arg_ptr(0, bf.w->ptr());
-  b.k->arg_ptr(1, bf.sc->ptr());
-  b.k->arg_ptr(2, bf.x->ptr());
-  b.k->arg_ptr(3, bf.out->ptr());
-  l0::CmdList list = l0::CmdList::regular(d.ctx);
-  list.launch(*b.k, b.gx, b.gy);
-  list.close();
-  d.q.execute(list, &d.f);
-  d.f.wait();
+  execute(d, bf, b);
   std::vector<float> p(size_t(b.S) * b.M * N);
   imm.copy(p.data(), bf.out->ptr(), p.size() * 4);
   return p;
@@ -189,15 +214,7 @@ std::vector<float> run_row(Dev& d, Buffers& bf, Bound& b, const std::vector<uint
   l0::CmdList imm = l0::CmdList::immediate(d.ctx);
   imm.copy(bf.x->ptr(), x.data(), x.size() * 2);
   imm.fill(bf.out->ptr(), kNaN, bf.out_bytes);
-  b.k->arg_ptr(0, bf.w->ptr());
-  b.k->arg_ptr(1, bf.sc->ptr());
-  b.k->arg_ptr(2, bf.x->ptr());
-  b.k->arg_ptr(3, bf.out->ptr());
-  l0::CmdList list = l0::CmdList::regular(d.ctx);
-  list.launch(*b.k, b.gx, b.gy);
-  list.close();
-  d.q.execute(list, &d.f);
-  d.f.wait();
+  execute(d, bf, b);
   std::vector<float> r(size_t(b.S) * N);
   for (uint32_t s = 0; s < b.S; ++s)
     imm.copy(r.data() + size_t(s) * N, static_cast<const float*>(bf.out->ptr()) + (size_t(s) * b.M + i) * N,
@@ -341,6 +358,19 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
         ++fails;
       } else {
         std::printf("  %s M=%u: bitwise %s\n", name0.c_str(), M, kernels::gemm_sm_variant(M, pl).c_str());
+      }
+    }
+    // the 2-bit head: bitwise its plain form (no 2D row reads, the row sums beside each column tile) where
+    // tools/probe builds it (probe_df2_linears' pdf2_gemm_sm_l3 arms)
+    const std::string l3p = "pdf2_gemm_sm_l3_M" + std::to_string(M) + "_K" + std::to_string(t.K) + "_N" +
+                            std::to_string(t.N) + "_rs0_xa0";
+    if (t.layout == 3 && t.magic && exists(l3p)) {
+      Bound b4 = bind_module(d, l3p, t, M);
+      if (!bitwise(p, run(d, bf, b4, xm, t.N))) {
+        std::printf("FAIL %s M=%u: not bitwise %s\n", name0.c_str(), M, l3p.c_str());
+        ++fails;
+      } else {
+        std::printf("  %s M=%u: bitwise %s\n", name0.c_str(), M, l3p.c_str());
       }
     }
     // today's n-major order, bitwise, where the probe builds it at this M

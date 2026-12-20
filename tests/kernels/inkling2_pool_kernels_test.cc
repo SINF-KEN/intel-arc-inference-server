@@ -1,15 +1,18 @@
 // Inkling's kernels for several requests on the KV page pool, each against its one-request build, bitwise, at one card's
-// heads (24 q / 8 kv) and at a tp card's (12 q / 4 kv; the prompt pass's PAIR forms, no split or deep verify there):
+// heads (24 q / 8 kv) and at a tp card's (12 q / 4 kv; the prompt pass's PAIR forms, no deep verify there):
 //   * a request's own forms (_PAGED: the full visits through its page table) against the contiguous builds - one
 //     request with an identity page table and with a scattered one: the decode prep (bf16, int8 cache), the decode
-//     attention (F, F_KV8 at 1..8 rows), the prompt prep and the bound prompt flash forms (PAIR, KV8 / I8S, their
-//     split forms), the deep verify;
+//     attention (F, F_KV8 at 1..8 rows), the prompt prep and the bound prompt flash forms (PAIR, KV8 / I8S), the deep
+//     verify;
 //   * the row step's forms (_ROWS: rows of several requests, the row table) against each request's rows run alone:
 //     the decode prep (window ring, full bf16 / int8), the output convolution, the experts' finish, the convolution
 //     histories' commit - three requests at different positions, runs of 3, 2 and 1 rows, a run crossing a page; and
 //     steps of 16 rows (runs of 8, 5 and 3) and 12 (7, 4 and 1);
 //   * the row step's attention (the prompt flash's row form on DPAS: window, F, F_KV8): bitwise each request's run as
-//     a row step alone, and within q's and P's bf16 rounding of the one-request decode attention (cosine).
+//     a row step alone, and within q's and P's bf16 rounding of the one-request decode attention (cosine); kol_attn's
+//     row form (_ROWS) and o_proj's with the output convolution (attn_post's _ROWS) bitwise the one-request builds.
+//   * kol_attn's row build (window, F, F_KV8; steps of 2 .. the requests' rows, a lone request's list among them):
+//     every row bitwise the one-request decode attention of its request's rows.
 // inkling2_pool_kernels_test --prep-against <kernel dir>: the prompt pass's prep (one card and a tp card: a full visit
 // over the bf16 and the int8 cache, contiguous and paged, a window visit into its ring) over 4096 rows at pos 0, BITWISE
 // the same-named binary of that directory (another tree's) on q, relative and the cache rows and scales, then timed
@@ -387,7 +390,8 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
     // the decode and its reduce of `m` rows; out [m][q_n] bf16
     const auto attend = [&](const std::string& v, uint32_t m, const l0::Mem& ctrl, const l0::Mem& qd, const l0::Mem& rd,
                             const l0::Mem& gd, const l0::Mem& sd, const l0::Mem& kc, const l0::Mem& vc,
-                            const l0::Mem* ks, const l0::Mem* vs, const l0::Mem* rows, const l0::Mem* pages) {
+                            const l0::Mem* ks, const l0::Mem* vs, const l0::Mem* rows, const l0::Mem* pages,
+                            std::vector<float>* parts = nullptr) {
       auto part = g.up(std::vector<float>(size_t(Q) * kParts * m * (HD + 2)));
       auto out = g.up(std::vector<uint16_t>(size_t(m) * S::QN));
       const uint32_t ring_stride = kRing * KW;
@@ -418,16 +422,37 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         g.run(v, "kol_attn_reduce", 128, Q, m, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rw);
       else
         g.run(v, "kol_attn_reduce", 128, Q, m, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr());
+      if (parts) *parts = g.down<float>(part, size_t(Q) * kParts * m * (HD + 2));
       return g.down<uint16_t>(out, size_t(m) * S::QN);
+    };
+    // A row's partials of every block (its max, its sum, its 128 sums) in a launch of `n` rows against row k of the
+    // one-request build of `ref_rows` rows: the blocks that differ, the first one printed.
+    const auto parts_differ = [&](const std::vector<float>& ref, uint32_t ref_rows, uint32_t k,
+                                  const std::vector<float>& got, uint32_t n, uint32_t row) {
+      uint32_t bad = 0;
+      for (uint32_t h = 0; h < Q; ++h)
+        for (uint32_t b = 0; b < kParts; ++b) {
+          const float* x = &ref[((size_t(h) * kParts + b) * ref_rows + k) * (HD + 2)];
+          const float* y = &got[((size_t(h) * kParts + b) * n + row) * (HD + 2)];
+          const bool mx = std::memcmp(x, y, 4) != 0, sm = std::memcmp(x + 1, y + 1, 4) != 0,
+                     acc = std::memcmp(x + 2, y + 2, HD * 4) != 0;
+          if ((mx || sm || acc) && bad++ == 0)
+            std::printf("%s decode attention %s: row %u of %u rows, head %u, block %u: the partial's%s%s%s differ from "
+                        "the one-request build's (max %a / %a, sum %a / %a)\n", card, form, row, n, h, b,
+                        mx ? " max" : "", sm ? " sum" : "", acc ? " 128 sums" : "", x[0], y[0], x[1], y[1]);
+        }
+      return bad;
     };
     // each request alone, contiguous
     std::vector<std::vector<uint16_t>> want;
+    std::vector<std::vector<float>> want_part(reqs.size());
     for (uint32_t i = 0; i < reqs.size(); ++i) {
       const Req& r = reqs[i];
       auto ctrl = g.control(r.pos, r.rows);
       auto qd = g.up(q[i]), rd = g.up(rel[i]), gd = g.up(gate[i]), sd = g.up(sinks[i]);
       auto kc = g.up(cache_k[i]), vc = g.up(cache_v[i]), ks = g.up(scale_k[i]), vs = g.up(scale_v[i]);
-      want.push_back(attend(variant(r.rows), r.rows, ctrl, qd, rd, gd, sd, kc, vc, &ks, &vs, nullptr, nullptr));
+      want.push_back(
+          attend(variant(r.rows), r.rows, ctrl, qd, rd, gd, sd, kc, vc, &ks, &vs, nullptr, nullptr, &want_part[i]));
     }
     // tp's row-split build alone, contiguous (a request's own lists of 2..8 rows)
     std::vector<std::vector<uint16_t>> want_split = want;
@@ -548,8 +573,212 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
       std::printf("%s decode attention %s: the row step's DPAS form bitwise each run alone; against the one-request "
                   "build max %.1f bf16 ulp, cosine 1 - %.2e\n", card, form, worst, 1 - cosine);
       CHECK(1 - cosine < 1e-6);
+      // the row step's decode form (kol_attn BATCH_ROWS): every request's rows in one launch, a work-group a run (grid
+      // z: the runs and one past them, which returns) - bitwise each request's rows in the one-request build
+      uint32_t n = 0;
+      for (const Req& r : reqs) n += r.rows;
+      auto ctrl = g.control(0, n);
+      auto qd = g.up(concat(q)), rd = g.up(concat(rel)), gd = g.up(concat(gate)), sd = g.up(concat(sinks));
+      auto rowd = g.up(row_table(reqs));
+      auto part = g.up(std::vector<float>(size_t(Q) * kParts * n * (HD + 2)));
+      auto out = g.up(std::vector<uint16_t>(size_t(n) * S::QN));
+      const auto v = TP ? ink::tp_attn_rows(n, window, kv8) : ink::attn_rows(n, window, kv8);
+      const uint32_t runs = uint32_t(reqs.size()) + 1;
+      if (kv8)
+        g.run(v, "kol_attn_decode", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
+              part.ptr(), rd.ptr(), td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
+      else if (window)
+        g.run(v, "kol_attn_decode", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+              td.ptr(), rowd.ptr(), ring_stride);
+      else
+        g.run(v, "kol_attn_decode", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+              td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
+      g.run(v, "kol_attn_reduce", 128, Q, n, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rowd.ptr());
+      {   // the partials first: which of a block's max, sum and sums parts from the one-request build
+        const auto got_part = g.down<float>(part, size_t(Q) * kParts * n * (HD + 2));
+        uint32_t row = 0, bad = 0;
+        for (uint32_t i = 0; i < reqs.size(); ++i)
+          for (uint32_t k = 0; k < reqs[i].rows; ++k, ++row)
+            bad += parts_differ(want_part[i], reqs[i].rows, k, got_part, n, row);
+        CHECK(bad == 0);
+      }
+      CHECK(g.down<uint16_t>(out, size_t(n) * S::QN) == concat(want));
+      std::printf("%s decode attention %s: the row step's kol_attn form (_ROWS) bitwise each request's rows alone\n",
+                  card, form);
+      // kol_attn's row build (a work-group a run, one barrier a wave): steps of 2 .. the requests' rows - the first
+      // request's rows alone (a lone request's list), then the next requests' beside them - every row bitwise the
+      // one-request build of its request's rows
+      std::vector<l0::Mem> ak, av, aks, avs;
+      for (uint32_t i = 0; i < reqs.size(); ++i) {
+        ak.push_back(g.up(cache_k[i])); av.push_back(g.up(cache_v[i]));
+        aks.push_back(g.up(scale_k[i])); avs.push_back(g.up(scale_v[i]));
+      }
+      std::map<std::pair<uint32_t, uint32_t>, std::vector<uint16_t>> own;   // (request, rows): its one-request output
+      std::map<std::pair<uint32_t, uint32_t>, std::vector<float>> own_part;   // and partials
+      uint32_t total = 0;
+      for (const Req& r : reqs) total += r.rows;
+      for (uint32_t n = 2; n <= total; ++n) {
+        std::vector<Req> part_reqs;
+        std::vector<std::vector<float>> sq, sr, sg, ss;
+        std::vector<uint16_t> expect;
+        for (uint32_t i = 0, left = n; i < reqs.size() && left; ++i) {
+          const uint32_t k = std::min(reqs[i].rows, left);
+          left -= k;
+          part_reqs.push_back({reqs[i].slot, reqs[i].pos, k});
+          sq.emplace_back(q[i].begin(), q[i].begin() + k * S::QN);
+          sr.emplace_back(rel[i].begin(), rel[i].begin() + k * Q * REL);
+          sg.emplace_back(gate[i].begin(), gate[i].begin() + k * S::QN);
+          ss.emplace_back(sinks[i].begin(), sinks[i].begin() + k * 64);
+          auto& w = own[{i, k}];
+          if (w.empty()) {
+            auto ctrl = g.control(reqs[i].pos, k);
+            auto qd = g.up(sq.back()), rd = g.up(sr.back()), gd = g.up(sg.back()), sd = g.up(ss.back());
+            w = attend(variant(k), k, ctrl, qd, rd, gd, sd, ak[i], av[i], &aks[i], &avs[i], nullptr, nullptr,
+                       &own_part[{i, k}]);
+          }
+          expect.insert(expect.end(), w.begin(), w.end());
+        }
+        auto ctrl = g.control(0, n);
+        auto qd = g.up(concat(sq)), rd = g.up(concat(sr)), gd = g.up(concat(sg)), sd = g.up(concat(ss));
+        auto rowd = g.up(row_table(part_reqs));
+        const std::string rows_build = TP ? ink::tp_attn_rows(n, window, kv8) : ink::attn_rows(n, window, kv8);
+        split = uint32_t(part_reqs.size()) + 1;   // a work-group a run and one past the runs (returns)
+        std::vector<float> rows_part;
+        const auto rows_out =
+            attend(rows_build, n, ctrl, qd, rd, gd, sd, kc, vc, &ks, &vs, &rowd, window ? nullptr : &pages, &rows_part);
+        split = 1;
+        uint32_t row = 0, bad = 0;
+        for (uint32_t i = 0; i < part_reqs.size(); ++i)
+          for (uint32_t k = 0; k < part_reqs[i].rows; ++k, ++row)
+            bad += parts_differ(own_part[{i, part_reqs[i].rows}], part_reqs[i].rows, k, rows_part, n, row);
+        CHECK(bad == 0);
+        CHECK(rows_out == expect);
+      }
+      std::printf("%s decode attention %s: kol_attn's row build at 2..%u rows bitwise the one-request build\n", card,
+                  form, total);
     }
     std::printf("%s decode attention %s: _PAGED bitwise the one-request build\n", card, form);
+  }
+}
+
+// ---- the decode attention's row build at depth -------------------------------------------------------------------
+// Two requests' full visits in one row step: three rows from position 34,814 - blocks of 1,088 and 1,152 keys (the
+// row past 34,816 keys takes the next stride), 68 and 72 waves each, a page change every 2,048 keys, the run crossing
+// page 16 -> 17, its last page the pool's last - and two rows from position 100 beside it. Every row's partials and
+// output bitwise the one-request build over its request's contiguous cache; bf16 and int8 cache.
+template <bool TP>
+void test_attention_deep(Gpu& g) {
+  using S = Heads<TP>;
+  constexpr uint32_t Q = S::Q, KV = S::KV, KW = S::KW;
+  const char* card = TP ? "tp" : "one card";
+  constexpr uint32_t kDeepPages = 18, kPool = kDeepPages + 1;   // the table: the deep request's 18 pages, the other's one
+  const std::vector<Req> reqs{{0, 34814, 3}, {1, 100, 2}};
+  const uint32_t pages_of[2] = {kDeepPages, 1}, base_of[2] = {0, kDeepPages * kPage}, n = 5;
+  std::vector<uint32_t> tab(kPool);
+  for (uint32_t i = 0; i < kPool; ++i) tab[i] = (5 * i + 9) % kPool;   // scattered; the deep request's page 17 -> 18
+  std::vector<runtime::BatchRow> rowt;
+  for (const Req& r : reqs)
+    for (uint32_t j = 0; j < r.rows; ++j) {
+      runtime::BatchRow b;
+      b.pos = r.pos + j;
+      b.kv_base = base_of[r.slot];
+      b.slot = r.slot;
+      rowt.push_back(b);
+    }
+  rowt.resize(32);
+  std::vector<float> table(REL * 1024);
+  fill(table, 71, .25f);
+  auto td = g.up(table), rowd = g.up(rowt), pages = g.up(tab);
+  for (const bool kv8 : {false, true}) {
+    const size_t row_bytes = kv8 ? KW : KW * 2;
+    std::vector<uint8_t> pk(size_t(kPool) * kPage * row_bytes), pv = pk, psk(size_t(kPool) * kPage * KV * 2), psv = psk;
+    std::vector<float> qa, ra, ga, sa, part_want[2];
+    std::vector<uint16_t> want;
+    for (uint32_t i = 0; i < 2; ++i) {
+      const Req& r = reqs[i];
+      const size_t rows_of = size_t(pages_of[i]) * kPage;
+      std::vector<uint8_t> ck(rows_of * row_bytes), cv = ck, sk(rows_of * KV * 2), sv = sk;
+      if (kv8) {
+        fill_codes(ck, 80 + i);
+        fill_codes(cv, 90 + i);
+        for (auto* s : {&sk, &sv}) {   // fp16 scales ~1/64, K's and V's apart, not periodic in the position
+          auto* h = reinterpret_cast<uint16_t*>(s->data());
+          uint32_t x = 0x9E3779B9u * (i + 1) + (s == &sv);
+          for (size_t j = 0; j < s->size() / 2; ++j) {
+            x = x * 1664525u + 1013904223u;
+            h[j] = uint16_t(0x2000 + (x >> 23));
+          }
+        }
+      } else {
+        std::vector<uint16_t> k(rows_of * KW), v(k.size());
+        fill(k, 80 + i, 1.f);
+        fill(v, 90 + i, 1.f);
+        std::memcpy(ck.data(), k.data(), ck.size());
+        std::memcpy(cv.data(), v.data(), cv.size());
+      }
+      for (size_t p = 0; p < rows_of; ++p) {   // into the pool at the request's pages
+        const size_t row = size_t(tab[base_of[i] / kPage + p / kPage]) * kPage + p % kPage;
+        std::memcpy(&pk[row * row_bytes], &ck[p * row_bytes], row_bytes);
+        std::memcpy(&pv[row * row_bytes], &cv[p * row_bytes], row_bytes);
+        std::memcpy(&psk[row * KV * 2], &sk[p * KV * 2], KV * 2);
+        std::memcpy(&psv[row * KV * 2], &sv[p * KV * 2], KV * 2);
+      }
+      std::vector<float> q(r.rows * S::QN), rel(r.rows * Q * REL), gate(r.rows * S::QN), sinks(r.rows * 64);
+      fill(q, 100 + i, .25f); fill(rel, 110 + i, .25f); fill(gate, 120 + i, 1.f); fill(sinks, 130 + i, 1.f);
+      for (auto& x : sinks) x += 2.f;
+      // the request alone, contiguous
+      const std::string v = (TP ? ink::tp_attn(r.rows, false) : ink::attn(r.rows, false)) + (kv8 ? "_KV8" : "");
+      auto ctrl = g.control(r.pos, r.rows);
+      auto qd = g.up(q), rd = g.up(rel), gd = g.up(gate), sd = g.up(sinks);
+      auto kc = g.up(ck), vc = g.up(cv), ks = g.up(sk), vs = g.up(sv);
+      auto part = g.up(std::vector<float>(size_t(Q) * kParts * r.rows * (HD + 2)));
+      auto out = g.up(std::vector<uint16_t>(size_t(r.rows) * S::QN));
+      if (kv8)
+        g.run(v, "kol_attn_decode", 128, KV, kParts, 1, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
+              part.ptr(), rd.ptr(), td.ptr());
+      else
+        g.run(v, "kol_attn_decode", 128, KV, kParts, 1, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+              td.ptr());
+      g.run(v, "kol_attn_reduce", 128, Q, r.rows, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr());
+      part_want[i] = g.down<float>(part, size_t(Q) * kParts * r.rows * (HD + 2));
+      const auto o = g.down<uint16_t>(out, size_t(r.rows) * S::QN);
+      want.insert(want.end(), o.begin(), o.end());
+      qa.insert(qa.end(), q.begin(), q.end()); ra.insert(ra.end(), rel.begin(), rel.end());
+      ga.insert(ga.end(), gate.begin(), gate.end()); sa.insert(sa.end(), sinks.begin(), sinks.end());
+    }
+    // the row step: both requests' rows in one launch, a work-group a run and one past the runs
+    auto ctrl = g.control(0, n);
+    auto qd = g.up(qa), rd = g.up(ra), gd = g.up(ga), sd = g.up(sa);
+    auto kc = g.up(pk), vc = g.up(pv), ks = g.up(psk), vs = g.up(psv);
+    auto part = g.up(std::vector<float>(size_t(Q) * kParts * n * (HD + 2)));
+    auto out = g.up(std::vector<uint16_t>(size_t(n) * S::QN));
+    const auto v = TP ? ink::tp_attn_rows(n, false, kv8) : ink::attn_rows(n, false, kv8);
+    const uint32_t ring_stride = kRing * KW;
+    if (kv8)
+      g.run(v, "kol_attn_decode", 128, KV, kParts, 3, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
+            part.ptr(), rd.ptr(), td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
+    else
+      g.run(v, "kol_attn_decode", 128, KV, kParts, 3, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+            td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
+    g.run(v, "kol_attn_reduce", 128, Q, n, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rowd.ptr());
+    const auto got_part = g.down<float>(part, size_t(Q) * kParts * n * (HD + 2));
+    uint32_t row = 0, bad = 0;
+    for (uint32_t i = 0; i < 2; ++i)
+      for (uint32_t k = 0; k < reqs[i].rows; ++k, ++row)
+        for (uint32_t h = 0; h < Q; ++h)
+          for (uint32_t b = 0; b < kParts; ++b) {
+            const float* x = &part_want[i][((size_t(h) * kParts + b) * reqs[i].rows + k) * (HD + 2)];
+            const float* y = &got_part[((size_t(h) * kParts + b) * n + row) * (HD + 2)];
+            if (std::memcmp(x, y, (HD + 2) * 4) != 0 && bad++ == 0)
+              std::printf("%s decode attention at depth%s: row %u, head %u, block %u: the partial differs from the "
+                          "one-request build's (max %a / %a, sum %a / %a)\n", card, kv8 ? " int8 cache" : "", row, h, b,
+                          x[0], y[0], x[1], y[1]);
+          }
+    CHECK(bad == 0);
+    CHECK(g.down<uint16_t>(out, size_t(n) * S::QN) == want);
+    std::printf("%s decode attention at depth%s: the row build at 34,814 keys (68 / 72 waves a block, 17 page changes, "
+                "the pool's last page) bitwise the one-request build, partials and outputs\n", card,
+                kv8 ? " int8 cache" : "");
   }
 }
 
@@ -589,9 +818,8 @@ void test_prompt(Gpu& g) {
       fill(k, 21, 1.f);
       std::memcpy(base.data(), k.data(), base.size());
     }
-    std::vector<std::string> flashes{"_PAIR", "_PAIR_SPLIT"};
-    if (kv8) flashes = {"_KV8_PAIR", "_KV8_I8S_PAIR", "_KV8_PAIR_SPLIT", "_KV8_I8S_PAIR_SPLIT"};
-    if (TP) flashes.resize(flashes.size() / 2);   // tp's half heads keep one span: no split forms
+    std::vector<std::string> flashes{"_PAIR"};
+    if (kv8) flashes = {"_KV8_PAIR", "_KV8_I8S_PAIR"};
     // run: the prep then every flash form; returns the caches and each form's output
     const auto pass = [&](bool paged, const std::vector<uint32_t>& tab) {
       std::vector<uint8_t> ck(paged ? size_t(kPoolPages) * kPage * row_bytes : base.size()), cs(ck.size() / row_bytes * KV * 2);
@@ -635,24 +863,9 @@ void test_prompt(Gpu& g) {
       for (const auto& f : flashes) {
         const std::string fv = (TP ? ink::tp_prefill_attn(false) : ink::prefill_attn(false)) + f + (paged ? "_PAGED" : "");
         auto out = g.up(std::vector<uint16_t>(size_t(C) * S::QN));
-        const bool split = f.find("SPLIT") != std::string::npos;
-        const uint32_t spans = split ? 4 : 1, span = pos / spans / 64 * 64;
-        auto part = g.up(std::vector<float>(size_t(spans) * C * Q * (HD + 2)));
         // the prep rewrote q (and KV8: rotated it): the flash reads it
         const void* pg = paged ? pages.ptr() : nullptr;
-        if (split && kv8)
-          paged ? g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, spans, qd.ptr(), kc.ptr(),
-                        vc.ptr(), ks.ptr(), vs.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), span,
-                        part.ptr(), pg)
-                : g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, spans, qd.ptr(), kc.ptr(),
-                        vc.ptr(), ks.ptr(), vs.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), span,
-                        part.ptr());
-        else if (split)
-          paged ? g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, spans, qd.ptr(), kc.ptr(),
-                        vc.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), span, part.ptr(), pg)
-                : g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, spans, qd.ptr(), kc.ptr(),
-                        vc.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), span, part.ptr());
-        else if (kv8)
+        if (kv8)
           paged ? g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
                         vc.ptr(), ks.ptr(), vs.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), pg)
                 : g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
@@ -662,7 +875,6 @@ void test_prompt(Gpu& g) {
                         vc.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), pg)
                 : g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
                         vc.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr());
-        if (split) g.run(fv, "kol_pf_flash_merge", HD, Q, C, 1, part.ptr(), out.ptr(), C, spans, sd.ptr(), gd.ptr());
         outs.push_back(g.down<uint8_t>(out, size_t(C) * S::QN * 2));
       }
       return outs;
@@ -743,22 +955,60 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
     fill(residual.back(), 30 + i, 1.f);
   }
   const std::string glue(ink::kGlue);
-  // ink_post_conv
-  {
+  // ink_post_conv, one card's glue and a tp card's (after each all-reduce)
+  for (const std::string& pglue : {std::string(ink::kGlue), std::string(ink::kTpGlue)}) {
     std::vector<std::vector<float>> want;
     for (uint32_t i = 0; i < reqs.size(); ++i) {
       auto in = g.up(input[i]), h = g.up(hist[reqs[i].slot]), res = g.up(residual[i]);
       auto out = g.up(std::vector<float>(input[i].size()));
-      g.run(glue, "ink_post_conv", 128, H / 128, reqs[i].rows, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
+      g.run(pglue, "ink_post_conv", 128, H / 128, reqs[i].rows, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
             nullptr);
       want.push_back(g.down<float>(out, input[i].size()));
     }
     auto in = g.up(concat(input)), h = g.up(concat(hist)), res = g.up(concat(residual));
     auto out = g.up(std::vector<float>(size_t(m) * H));
-    g.run(glue + "_ROWS", "ink_post_conv", 128, H / 128, m, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
+    g.run(pglue + "_ROWS", "ink_post_conv", 128, H / 128, m, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
           nullptr, rowd.ptr(), 3 * H);
     CHECK(g.down<float>(out, size_t(m) * H) == concat(want));
-    std::puts("ink_post_conv: _ROWS bitwise each request's rows alone");
+    std::printf("ink_post_conv (%s): _ROWS bitwise each request's rows alone\n", pglue.c_str());
+  }
+  // o_proj with the output convolution in its epilogue (gemm_sm INK_ATTN_POST): the row step's build over the row table
+  // against the one-row build row by row, each row's history its request's then its run's earlier raw outputs
+  {
+    constexpr uint32_t K = D::q_n;
+    std::vector<uint8_t> w(size_t(K) * H);
+    fill_codes(w, 40);
+    std::vector<float> sc(H);
+    fill(sc, 41, 1.f / 64);
+    std::vector<std::vector<uint16_t>> x;
+    for (uint32_t i = 0; i < reqs.size(); ++i) {
+      x.emplace_back(size_t(reqs[i].rows) * K);
+      fill(x.back(), 50 + i, 1.f);
+    }
+    auto wd = g.up(w), sd = g.up(sc);
+    std::vector<std::vector<float>> want_raw, want_next;
+    for (uint32_t i = 0; i < reqs.size(); ++i) {
+      std::vector<float> seq(hist[reqs[i].slot]);   // the request's three rows, then its outputs a row at a time
+      for (uint32_t j = 0; j < reqs[i].rows; ++j) {
+        auto xd = g.up(std::vector<uint16_t>(x[i].begin() + size_t(j) * K, x[i].begin() + size_t(j + 1) * K));
+        auto hd = g.up(std::vector<float>(seq.end() - 3 * H, seq.end()));
+        auto res = g.up(std::vector<float>(residual[i].begin() + size_t(j) * H, residual[i].begin() + size_t(j + 1) * H));
+        auto raw = g.up(std::vector<float>(H)), nx = g.up(std::vector<float>(H));
+        g.run(ink::attn_post(), "gemm_sm_i8w", 256, H / 32, 1, 1, wd.ptr(), sd.ptr(), xd.ptr(), raw.ptr(), hd.ptr(),
+              tapd.ptr(), res.ptr(), nx.ptr());
+        const auto r = g.down<float>(raw, H), nv = g.down<float>(nx, H);
+        want_raw.push_back(r);
+        want_next.push_back(nv);
+        seq.insert(seq.end(), r.begin(), r.end());
+      }
+    }
+    auto xd = g.up(concat(x)), h = g.up(concat(hist)), res = g.up(concat(residual));
+    auto raw = g.up(std::vector<float>(size_t(m) * H)), nx = g.up(std::vector<float>(size_t(m) * H));
+    g.run(ink::attn_post_rows(m), "gemm_sm_i8w", 256, H / 32, 1, 1, wd.ptr(), sd.ptr(), xd.ptr(), raw.ptr(), h.ptr(),
+          tapd.ptr(), res.ptr(), nx.ptr(), rowd.ptr(), 3 * H);
+    CHECK(g.down<float>(raw, size_t(m) * H) == concat(want_raw));
+    CHECK(g.down<float>(nx, size_t(m) * H) == concat(want_next));
+    std::puts("attn_post: _ROWS bitwise each request's rows in the one-row build");
   }
   // kol_moe_union_finish (one card's finish a row)
   for (const auto fmt : {common::ExpertFpFormat::Nvfp4, common::ExpertFpFormat::Mxfp8}) {
@@ -984,6 +1234,8 @@ int main(int argc, char** argv) {
     test_attention<true>(g, *reqs);
     test_glue(g, *reqs);
   }
+  test_attention_deep<false>(g);
+  test_attention_deep<true>(g);
   test_prompt<false>(g);
   test_prompt<true>(g);
   std::puts("inkling2_pool_kernels_test OK");

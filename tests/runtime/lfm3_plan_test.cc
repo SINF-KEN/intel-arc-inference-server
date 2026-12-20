@@ -1,7 +1,14 @@
 // lfm3_plan_test - d1-Omni-2B's one pass on the host (no device): the descriptor of its config.json and its refusals,
-// the weights' host layouts against the checkpoint's [N][K], a sequence's question spans, and the device bytes of a
-// pass, bf16 and W8A8, at one row, the 4096 of the bench and the largest (65536 rows) inside one 32 GB card.
+// the weights' host layouts against the checkpoint's [N][K], a sequence's question spans, the device bytes of a
+// pass, bf16 and W8A8, at one row, the 4096 of the bench and the largest (65536 rows) inside one 32 GB card, and each
+// model's W8A8 export: its repo, and an export's recorded source checkpoint held to the model run.
+#include <unistd.h>
+
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -9,6 +16,7 @@
 #include "cli/d1.h"
 #include "common/json.h"
 #include "loader/lfm3_loader.h"
+#include "loader/snapshot.h"
 #include "model/lfm3.h"
 #include "runtime/lfm3/lfm3_pass.h"
 
@@ -23,6 +31,39 @@ const char* kConfig = R"({"model_type": "lfm3_omni", "text_config": {"bos_token_
  "pad_token_id": 124893, "rope_parameters": {"full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1000000.0,
  "rope_type": "default"}, "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}}, "sliding_window": 256,
  "tie_word_embeddings": true, "use_sandwich_norm": true, "vocab_size": 128000}})";
+
+// A W8A8 export with no tensors, its `b70` header naming `repo` at `revision` and d's layer types.
+std::string w8a8_file(const std::filesystem::path& dir, const model::Lfm3Desc& d, const std::string& repo,
+                      const std::string& revision) {
+  std::string types;
+  for (model::Lfm3Layer k : d.kinds)
+    types += std::string(types.empty() ? "\"" : ", \"") +
+             (k == model::Lfm3Layer::Conv   ? "conv"
+              : k == model::Lfm3Layer::Full ? "full_attention"
+                                            : "sliding_attention") +
+             "\"";
+  const std::string b70 = R"({"format": "b70-d1-w8a8", "version": 1, "model": {"repo": ")" + repo +
+                          R"(", "revision": ")" + revision + R"(", "layer_types": [)" + types + "]}}";
+  std::string quoted;   // b70 as a JSON string
+  for (char c : b70) quoted += c == '"' ? std::string("\\\"") : std::string(1, c);
+  const std::string header = R"({"__metadata__": {"b70": ")" + quoted + "\"}}";
+  const std::string path = (dir / (repo.substr(repo.find('/') + 1) + ".safetensors")).string();
+  std::ofstream f(path, std::ios::binary);
+  const uint64_t n = header.size();
+  f.write(reinterpret_cast<const char*>(&n), 8);
+  f << header;
+  return path;
+}
+
+bool loads(const std::string& path, const model::Lfm3Desc& d, std::string* why = nullptr) {
+  try {
+    loader::Lfm3W8a8 q(path, d);
+  } catch (const std::runtime_error& e) {
+    if (why) *why = e.what();
+    return false;
+  }
+  return true;
+}
 
 bool refuses(std::string text, const std::string& from, const std::string& to, const std::string& names) {
   text.replace(text.find(from), from.size(), to);
@@ -49,8 +90,16 @@ int main() {
   CHECK(refuses(kConfig, "\"partial_rotary_factor\": 0.5", "\"partial_rotary_factor\": 0.25", "partial_rotary_factor"));
   CHECK(refuses(kConfig, "\"use_sandwich_norm\": true", "\"use_sandwich_norm\": false", "use_sandwich_norm"));
   CHECK(refuses(kConfig, "\"conv\", \"conv\",", "\"conv\", \"mamba\",", "layer_types"));
+  CHECK(d.name == "d1-Omni-2B");
+  // d1-2B: the same text model under `lfm3_vl` (vision in place of audio), named for the W8A8 refusal
+  std::string vl = kConfig;
+  vl.replace(vl.find("lfm3_omni"), 9, "lfm3_vl");
+  const model::Lfm3Desc v = model::lfm3_desc(common::json::parse(vl));
+  CHECK(v.name == "d1-2B" && v.layers == 24 && v.kinds == d.kinds && v.qkvg_n() == d.qkvg_n());
+  CHECK(model::is_lfm3_model_type("lfm3_vl") && !model::is_lfm3_model_type("lfm2_vl"));
+  CHECK(refuses(vl, "\"text_config\"", "\"text\"", "text_config"));
   std::printf("1. the descriptor of d1-Omni-2B's config.json: 13 conv, 6 full, 5 sliding layers; 5 refusals name "
-              "their key\n");
+              "their key; d1-2B's (lfm3_vl) the same layers\n");
 
   // the RoPE tables: zero-tail partial on the full layers (pairs 32..63 cos 1, sin 0), the whole head on the sliding
   const std::vector<float> rf = model::lfm3_rope_table(d, false, 300), rs = model::lfm3_rope_table(d, true, 300);
@@ -119,6 +168,36 @@ int main() {
     }
   }
   std::printf("4. the device bytes, bf16 and W8A8, at 1, 4096 and 65536 rows (64 head rows) inside one card\n");
+
+  // each model's W8A8 export: d1-2B looks for its own repo (missing: the hf download line), and an export is loaded
+  // only for the model its header names
+  {
+    const loader::Lfm3W8a8Source &so = loader::lfm3_w8a8_source(d), &sv = loader::lfm3_w8a8_source(v);
+    CHECK(std::string(so.export_repo) == "urakozz/d1-Omni-2B-W8A8-AutoRound" &&
+          std::string(so.repo) == "LiquidAI/d1-Omni-2B" &&
+          std::string(so.revision) == "a0b7ef8eb06a45718a171cf08ac774a5d34432b8");
+    CHECK(std::string(sv.export_repo) == "urakozz/d1-2B-W8A8-AutoRound" && std::string(sv.repo) == "LiquidAI/d1-2B" &&
+          std::string(sv.revision) == "8d1a2371d74692795ed438fef5c425f2978c80f0");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("lfm3_plan_test_" + std::to_string(::getpid()));
+    fs::create_directories(dir / "hf");
+    ::setenv("HF_HOME", (dir / "hf").c_str(), 1);
+    std::string why;
+    try {
+      (void)loader::resolve_snapshot(sv.export_repo, "d1-w8a8.safetensors");
+    } catch (const std::runtime_error& e) {
+      why = e.what();
+    }
+    CHECK(why.find("hf download urakozz/d1-2B-W8A8-AutoRound") != std::string::npos);
+    const std::string omni = w8a8_file(dir, d, so.repo, so.revision), d12b = w8a8_file(dir, v, sv.repo, sv.revision);
+    CHECK(loads(omni, d) && loads(d12b, v));
+    CHECK(!loads(omni, v, &why) && why.find("not d1-2B's LiquidAI/d1-2B") != std::string::npos);
+    CHECK(!loads(d12b, d, &why) && why.find("quantised from LiquidAI/d1-2B") != std::string::npos);
+    CHECK(!loads(w8a8_file(dir, d, so.repo, sv.revision), d));   // the right repo at another revision
+    fs::remove_all(dir);
+  }
+  std::printf("5. W8A8 exports: d1-Omni-2B's and d1-2B's repos; each loads for its own model, the other model's "
+              "refused by its recorded repo and revision\n");
   std::printf("lfm3_plan_test OK\n");
   return 0;
 }

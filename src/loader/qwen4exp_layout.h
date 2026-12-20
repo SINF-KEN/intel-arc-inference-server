@@ -33,7 +33,9 @@
 //                     (cols_interleave16(gate, up) {2560, 1280}) and q4_down_offset(d, e) = e x 870,400 B
 //                     ({640, 2560}): 512 x 2,611,200 = 1,336,934,400 B a layer. Each expert's two blocks are
 //                     ONE contiguous range each (its host mirror copies or reads one range per
-//                     expert; its indirection table replaces exactly these two offsets)
+//                     expert; its indirection table replaces exactly these two offsets). An int3 layer
+//                     (Q4Forms::routed_bits): the same blocks in 104-u32 tiles, 1,331,200 + 665,600 = 1,996,800 B an
+//                     expert, 1,022,361,600 B a layer
 //   shared            ONE allocation: int4 - a gate||up layout-1 block then a down block, an expert's
 //                     shapes (2,611,200 B); the MTP head's bf16 - tiles {2560, 1280} (gate||up interleave16)
 //                     then {640, 2560} (9,830,400 B)
@@ -52,8 +54,15 @@
 namespace loader {
 
 inline constexpr uint32_t kQ4TileU32 = 136;   // layout 1: 128 nibble + 8 scale u32 per tile
+// The int3 routed experts' layout 1 (Q4Forms::routed_bits 3): the same tiles - (n_tile of 16, k_group of 64), g-inner
+// - of 104 u32: per lane (column) of the tile its 64 codes as a 2-bit plane of 4 words and a 1-bit plane of 2 words,
+// [word][lane] (common/repack.h repack_int3_layout1_cols), then the 16 f16 scales as layout 1's 8 words. The kernels'
+// block reads take the 6 words and make layout 1's 8 nibble words (nibble = code + 4, so the int4 decode's q - 8 is
+// the int3 level code - 4).
+inline constexpr uint32_t kQ4Tile3U32 = 104;
 
 inline constexpr size_t q4_layout1_bytes(uint32_t K, uint32_t N) { return size_t(N / 16) * (K / 64) * kQ4TileU32 * 4; }
+inline constexpr size_t q4_layout1_bytes3(uint32_t K, uint32_t N) { return size_t(N / 16) * (K / 64) * kQ4Tile3U32 * 4; }
 inline constexpr size_t q4_layout0_bytes(uint32_t K, uint32_t N) {
   return size_t(K / 8) * N * 4 + size_t(K / 64) * N * 2;
 }
@@ -66,8 +75,11 @@ inline model::Qwen4ExpDesc q4_mtp_desc(const model::Qwen4ExpDesc& d) {
   model::Qwen4ExpDesc m = d;
   m.forms.dense = model::Q4Form::Bf16;
   m.forms.shared = model::Q4Form::Bf16;
+  m.forms.routed_bits.clear();   // the head's experts are int4
   return m;
 }
+// The layer index the MTP head's layer is sized at (past every routed_bits entry: int4).
+inline constexpr uint32_t kQ4MtpLayer = 0xffffffffu;
 
 // A linear's device bytes in the descriptor's form (int4: layout 0 words + scales; bf16: tiles).
 inline size_t q4_linear_bytes(const model::Qwen4ExpDesc& d, model::Q4LinearId id) {
@@ -78,6 +90,27 @@ inline size_t q4_linear_bytes(const model::Qwen4ExpDesc& d, model::Q4LinearId id
 // --- the routed experts: the ONE address formula ------------------------------------------------------------
 inline size_t q4_gate_up_block_bytes(const model::Qwen4ExpDesc& d) { return q4_layout1_bytes(d.hidden, 2 * d.moe_inter); }
 inline size_t q4_down_block_bytes(const model::Qwen4ExpDesc& d) { return q4_layout1_bytes(d.moe_inter, d.hidden); }
+// layer `layer`'s blocks in its form (int4, or int3's 104-u32 tiles)
+inline size_t q4_gate_up_block_bytes(const model::Qwen4ExpDesc& d, uint32_t layer) {
+  return d.forms.int3(layer) ? q4_layout1_bytes3(d.hidden, 2 * d.moe_inter) : q4_gate_up_block_bytes(d);
+}
+inline size_t q4_down_block_bytes(const model::Qwen4ExpDesc& d, uint32_t layer) {
+  return d.forms.int3(layer) ? q4_layout1_bytes3(d.moe_inter, d.hidden) : q4_down_block_bytes(d);
+}
+inline size_t q4_expert_bytes(const model::Qwen4ExpDesc& d, uint32_t layer) {
+  return q4_gate_up_block_bytes(d, layer) + q4_down_block_bytes(d, layer);
+}
+// The largest expert of any layer (int4's unless every layer is int3) and every layer's experts summed.
+inline size_t q4_expert_bytes_max(const model::Qwen4ExpDesc& d) {
+  size_t m = 0;
+  for (uint32_t l = 0; l < d.layers; ++l) m = q4_expert_bytes(d, l) > m ? q4_expert_bytes(d, l) : m;
+  return d.layers ? m : q4_gate_up_block_bytes(d) + q4_down_block_bytes(d);
+}
+inline size_t q4_routed_bytes(const model::Qwen4ExpDesc& d) {
+  size_t n = 0;
+  for (uint32_t l = 0; l < d.layers; ++l) n += size_t(d.experts) * q4_expert_bytes(d, l);
+  return n;
+}
 inline size_t q4_gate_up_offset(const model::Qwen4ExpDesc& d, uint32_t e) { return size_t(e) * q4_gate_up_block_bytes(d); }
 inline size_t q4_down_offset(const model::Qwen4ExpDesc& d, uint32_t e) { return size_t(e) * q4_down_block_bytes(d); }
 
@@ -175,7 +208,7 @@ struct Q4LayerBytes {
 };
 
 namespace detail {
-inline Q4LayerBytes q4_layer_bytes_of(const model::Qwen4ExpDesc& d, bool qsa, bool ple) {
+inline Q4LayerBytes q4_layer_bytes_of(const model::Qwen4ExpDesc& d, bool qsa, bool ple, uint32_t layer) {
   using model::Q4LinearId;
   Q4LayerBytes b;
   b.hc_attn = b.hc_mlp = q4_hc_offsets(d, true).total;
@@ -195,8 +228,8 @@ inline Q4LayerBytes q4_layer_bytes_of(const model::Qwen4ExpDesc& d, bool qsa, bo
     b.mlp_down = q4_linear_bytes(d, Q4LinearId::MlpDown);
   } else {
     b.router = q4_linear_bytes(d, Q4LinearId::Router);
-    b.gate_up = q4_gate_up_block_bytes(d) * d.experts;
-    b.down = q4_down_block_bytes(d) * d.experts;
+    b.gate_up = q4_gate_up_block_bytes(d, layer) * d.experts;
+    b.down = q4_down_block_bytes(d, layer) * d.experts;
     b.shared_gate_up = q4_shared_gate_up_bytes(d);
     b.shared_down = q4_shared_down_bytes(d);
   }
@@ -206,11 +239,11 @@ inline Q4LayerBytes q4_layer_bytes_of(const model::Qwen4ExpDesc& d, bool qsa, bo
 }  // namespace detail
 
 inline Q4LayerBytes q4_layer_bytes(const model::Qwen4ExpDesc& d, uint32_t layer) {
-  return detail::q4_layer_bytes_of(d, d.is_qsa(layer), layer == d.ple_layer);
+  return detail::q4_layer_bytes_of(d, d.is_qsa(layer), layer == d.ple_layer, layer);
 }
 // The MTP head's layer (QSA, bf16 dense and shared, int4 experts, no PLE).
 inline Q4LayerBytes q4_mtp_layer_bytes(const model::Qwen4ExpDesc& d) {
-  return detail::q4_layer_bytes_of(q4_mtp_desc(d), true, false);
+  return detail::q4_layer_bytes_of(q4_mtp_desc(d), true, false, kQ4MtpLayer);
 }
 
 inline size_t q4_embed_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.vocab) * d.hidden * 2; }
@@ -248,7 +281,7 @@ inline bool q4_device_has_qsa(const model::Qwen4ExpDesc& d, const model::Q4Place
 inline size_t q4_layer_read_per_token(const model::Qwen4ExpDesc& d, uint32_t layer) {
   const Q4LayerBytes b = q4_layer_bytes(d, layer);
   return b.hc_attn + b.hc_mlp + b.gdn_qkvz + b.gdn_ab + b.gdn_out + b.gdn_small + b.qsa_qkvg + b.qsa_idx + b.qsa_o +
-         b.qsa_small + b.router + size_t(d.top_k) * (q4_gate_up_block_bytes(d) + q4_down_block_bytes(d)) + b.shared() +
+         b.qsa_small + b.router + size_t(d.top_k) * q4_expert_bytes(d, layer) + b.shared() +
          b.mlp_gate_up + b.mlp_down + b.ple;
 }
 

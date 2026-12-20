@@ -24,6 +24,8 @@
 //                  ds_message within 1 bf16 ulp (exp) with row 0 zero and row 1 from the anchor's TSV row
 //   df_select DSPINE  the serial refinement walk at K 15, rank 512: scores within 1e-5 relative (the gate's exp), the
 //                  picks equal but at a near tie, the drafts in ctrl.wide_cur[1..15]
+//   df_ctx_store SEQS 8  Qwen4-35B-A3B's drafter (kQwen4Moe), the rows projection's store at 32 rows: eight blocks
+//                  into eight rings bitwise the four-ring build's over the same rows (blocks 0..3, then 4..7 as 0..3)
 //   df_select      the walk at rank 256 over 248320-row codebooks, K 7: greedy - ids, choices, scores bitwise and
 //                  ctrl.cur_token[1..7] the ids; sampled (T 0.7, a 64-bit seed) - the choices equal wherever the
 //                  twin's top two Gumbel scores are 1e-5 apart (log / log1p are not correctly rounded)
@@ -34,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -144,6 +147,68 @@ std::vector<float> split_input(std::vector<float>& plain, unsigned slices, unsig
 }
 
 #ifndef DF_FLASH_NEXT
+// df_ctx_store's SEQS 8 build at Qwen4-35B-A3B's drafter (32 rows, eight blocks of 1..4 committed rows, some across
+// the ring's wrap) against the four-ring build: the first four blocks in one launch, the last four renumbered 0..3 in
+// a second, every ring value bitwise (rows outside a block's committed rows and every other slot untouched).
+int check_store_seqs8(Dev& d, const l0::Mem& brope) {
+  const kd::Shape& q = kd::kQwen4Moe;
+  const std::string four = kd::prep_seqs_variant(kd::kSeqsRows, false, q.NH, q.H),
+                    eight = kd::prep_seqs_wide_variant(kd::kSeqsRows, false, q.NH, q.H);
+  if (!std::ifstream(kernels::path(four)).good() || !std::ifstream(kernels::path(eight)).good()) {
+    std::printf("df_ctx_store SEQS 8: SKIP (the Qwen4-35B-A3B drafter's binaries are not built)\n");
+    return 0;
+  }
+  const uint32_t L = 5, R = kd::kSeqsRows, kvn = q.NKV * q.HD, words = R + 8 * kd::kSeqsWide;
+  const std::vector<float> kv = rnd_f32(size_t(L) * R * 2 * kvn, -2, 2, 71), qk = rnd_f32(size_t(L) * 2 * q.HD, 0.5f, 1.5f, 72);
+  // block z: rows 4z .. 4z + n - 1 (n 1..4), its first position near the ring's end for odd z (the wrap)
+  const auto table = [&](uint32_t first, uint32_t count, uint32_t z_base) {
+    std::vector<uint32_t> t(words, 0);
+    for (uint32_t r = 0; r < R; ++r) t[r] = 0xFFFFFFFFu;
+    for (uint32_t z = first; z < first + count; ++z) {
+      const uint32_t n = z % 4 + 1, b = z - z_base;
+      for (uint32_t i = 0; i < n; ++i) t[4 * z + i] = b;
+      t[R + 8 * b] = 4 * z;
+      t[R + 8 * b + 1] = n;
+      t[R + 8 * b + 2] = z % 2 ? q.ring * z + q.ring - 2 : 100 * z;
+    }
+    return t;
+  };
+  const size_t ring_elems = size_t(L) * q.ring * q.NKV * q.HD;
+  const std::vector<uint16_t> init(ring_elems, 0x1234);
+  l0::Mem bkv = d.up(kv), bqk = d.up(qk);
+  const auto store = [&](const std::string& v, const std::vector<uint32_t>& t, uint32_t S) {
+    l0::Module m(d.ctx, kernels::path(v));
+    l0::Mem bt = d.up(t);
+    std::vector<l0::Mem> rings;
+    for (uint32_t z = 0; z < 2 * S; ++z) rings.push_back(d.up(init));
+    l0::Kernel k(m, "df_ctx_store");
+    k.group_size(q.HD);
+    k.arg_ptr(0, bt.ptr());
+    k.arg_ptr(1, bkv.ptr());
+    k.arg_ptr(2, bqk.ptr());
+    k.arg_ptr(3, brope.ptr());
+    for (uint32_t z = 0; z < 2 * S; ++z) k.arg_ptr(4 + z, rings[z].ptr());
+    d.run(k, L * 2 * q.NKV, R);
+    std::vector<std::vector<uint16_t>> out;   // ring_k0..S-1, then ring_v0..S-1
+    for (const l0::Mem& r : rings) out.push_back(d.read<uint16_t>(r, ring_elems));
+    return out;
+  };
+  const auto e8 = store(eight, table(0, 8, 0), 8), lo = store(four, table(0, 4, 0), 4), hi = store(four, table(4, 4, 4), 4);
+  size_t e = 0, written = 0;
+  for (uint32_t z = 0; z < 8; ++z)
+    for (const uint32_t kvi : {0u, 1u}) {   // k, then v
+      const std::vector<uint16_t>& want = z < 4 ? lo[kvi * 4 + z] : hi[kvi * 4 + z - 4];
+      const std::vector<uint16_t>& got = e8[kvi * 8 + z];
+      for (size_t i = 0; i < ring_elems; ++i) {
+        e += got[i] != want[i];
+        written += want[i] != 0x1234;
+      }
+    }
+  std::printf("df_ctx_store SEQS 8: eight blocks into eight rings - %zu of %zu ring values differ from the four-ring "
+              "build's (%zu written)\n", e, size_t(16) * ring_elems, written);
+  return int(e != 0 || written == 0);
+}
+
 // Isolate the split producer from the consumers: compare separate multiply/add and contracted group sums.
 int check_int4_groups(Dev& d) {
   constexpr unsigned K = 5120, N = 2048, slices = 8;
@@ -1093,6 +1158,7 @@ int main() {
 #ifndef DF_FLASH_NEXT
   bad += check_bridge(d);
   bad += check_select_dspine(d);
+  bad += check_store_seqs8(d, brope);
   Bins split(d, true);
   bad += check_prep(d, split);
   bad += check_heads(d, split, rope, brope);

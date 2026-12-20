@@ -26,10 +26,12 @@
 //       engine): last logits, first id and H bitwise where the hook's chunks are the bench's (the prompt's last block
 //       end on the chunk grid; gated); (b) from each mid-prompt save: reset, load_kv, load_state, the rest of the prompt
 //       with the hook - bitwise the hooked prefill from the last block end below the prompt's end (a follow-up turn's
-//       restart; gated), the others printed (a shorter rest walks narrower chunks)
+//       restart) and from the grid point, the last multiple of 64 (a longer prompt's prompt hit; gated), the others
+//       printed (a shorter rest walks narrower chunks). Both hook modes load the hyper-connection slabs b70-serve makes.
 //   onehook  tphook's checks on one card (the whole
 //       model's tier needs host memory for 44 GB of experts - a --layers N run with B70_Q4_RESIDENT=random:<f>:<seed>
-//       reads the misses through the read ahead as the whole model does): last logits and first id
+//       reads the misses through the read ahead as the whole model does): last logits, first id and the state
+//       (save_state's bytes: the GDN states and the open blocks' keys, which the walk's H feeds)
 //   tpwidths <widths>: one tp load whose scratch is the widest of the comma list (2048,4096,8192), then a
 //       prefill at each width as the chunk (reset between): each one's launches, and against the first width's the
 //       first id and 32 greedy ids (gated) and its last logits and both cards' H (printed: two widths' H differ in the
@@ -65,6 +67,7 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
 #include "runtime/prefill/profile.h"
+#include "runtime/prefill_chunks.h"
 #include "runtime/qwen4exp_rig.h"
 
 namespace {
@@ -153,7 +156,13 @@ int main(int argc, char** argv) {
   const char* data = std::getenv("B70_DATA");
   const std::string wcache = data ? std::string(data) + "/cache/weights" : "";
   const std::array<size_t, model::kTpSize> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
-  const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
+  // the hook walks with the hyper-connection slabs b70-serve makes at load (bf16, under l0-int8 also the up linear's
+  // int8 weights), reserved before the experts' tier
+  const auto hc_slabs = [&](const model::Qwen4ExpDesc& c) { return hooks ? rq::hc_slab_plan(c, 0, c.layers).bytes : 0; };
+  const auto set_hc_slabs = [&](loader::Q4LoadedModel& m) {
+    for (const loader::Q4DevicePart& part : m.parts) m.hc_slab_bytes[part.device] = hc_slabs(m.desc);
+  };
+  const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9) + hc_slabs(d);
   const std::vector<uint32_t> prof = whole ? loader::load_q4_profile(snap, d) : std::vector<uint32_t>{};
   const std::vector<uint32_t>* pc = prof.empty() ? nullptr : &prof;
   std::unique_ptr<rq::Qwen4ExpEngine> one;
@@ -163,11 +172,10 @@ int main(int argc, char** argv) {
     std::optional<rq::ExpertTier> t;
     if (whole) t = rq::fill_tier(d, rq::expert_budget(d, pl, max_len, true, false, true, caps, reserve, pf_rows), pc);
     const std::vector<l0::Context*> ctx{rig.ctx[0]};
-    one = std::make_unique<rq::Qwen4ExpEngine>(
-        *rig.ctx[0],
-        loader::load_qwen4exp(ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t ? &*t : nullptr,
-                              nullptr, pf_rows, kv8, true, i8, wcache),
-        max_len);
+    loader::Q4LoadedModel m = loader::load_qwen4exp(ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false,
+                                                    t ? &*t : nullptr, nullptr, pf_rows, kv8, true, i8, wcache);
+    set_hc_slabs(m);
+    one = std::make_unique<rq::Qwen4ExpEngine>(*rig.ctx[0], std::move(m), max_len);
     one->prepare_prefill();
   } else {
     const model::Q4Placement pl = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
@@ -178,11 +186,11 @@ int main(int argc, char** argv) {
       t1 = rq::tp_fill_tier(d, b, 1, pc);
       std::printf("tp-prefill: the whole model: f %.4f / %.4f a card\n", rq::tp_card_f(b, 0), rq::tp_card_f(b, 1));
     }
-    tp = std::make_unique<rq::Qwen4ExpTpEngine>(
-        *rig.c0, *rig.c1,
-        loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t0 ? &*t0 : nullptr,
-                              t1 ? &*t1 : nullptr, pf_rows, kv8, true, i8, wcache),
-        max_len);
+    loader::Q4LoadedModel m = loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false,
+                                                    t0 ? &*t0 : nullptr, t1 ? &*t1 : nullptr, pf_rows, kv8, true, i8,
+                                                    wcache);
+    set_hc_slabs(m);
+    tp = std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1, std::move(m), max_len);
     tp->prepare_prefill();
   }
   const auto reset = [&] { one ? one->reset() : tp->reset(); };
@@ -242,7 +250,13 @@ int main(int argc, char** argv) {
         s.pieces.push_back(std::move(k));
       };
     };
-    const auto H = [&] { return tp ? tp->read_H(0) : std::vector<uint16_t>{}; };   // tp's: both cards' (equal)
+    // tp: H (both cards' equal); one card: the state save_state copies
+    const auto H = [&] {
+      if (tp) return tp->read_H(0);
+      std::vector<uint16_t> s((one->state_bytes() + 1) / 2);
+      one->save_state(s.data());
+      return s;
+    };
     const char* what = one ? "one card" : "tp";
     bool ok = true;
     for (uint32_t len : lens) {
@@ -266,7 +280,7 @@ int main(int argc, char** argv) {
       std::string at;
       for (const auto& [e, s] : saves) at += " " + std::to_string(e);
       std::printf("tp-prefill: %s hook %u ids (chunk %u): snapshot points%s; last logits, first id %u%s %s the walk "
-                  "without the hook%s\n", what, len, cw, at.c_str(), first, tp ? ", H" : "",
+                  "without the hook%s\n", what, len, cw, at.c_str(), first, tp ? ", H" : ", state",
                   same ? "bitwise" : "DIFFER from", grid ? "" : " (printed: its chunks are not the hook's)");
       ok = ok && (!grid || same);
       for (const auto& [e, s] : saves) {
@@ -279,12 +293,14 @@ int main(int argc, char** argv) {
         one ? one->load_state(s.state.data(), e) : tp->load_state(s.state.data(), e);
         prefill(std::vector<uint32_t>(p.begin() + e, p.end()));
         const bool r_same = logits() == lg && pending() == first && H() == h;
+        const bool gated = e == last || e == uint32_t(runtime::prefill_grid_point(len));
         std::printf("tp-prefill: %s hook %u ids: restored at %u, the rest prefilled: last logits, first id %u%s %s the "
-                    "hooked prefill%s\n", what, len, e, pending(), tp ? ", H" : "", r_same ? "bitwise" : "DIFFER from",
-                    e == last ? "" : " (printed)");
-        ok = ok && (e != last || r_same);
+                    "hooked prefill%s\n", what, len, e, pending(), tp ? ", H" : ", state", r_same ? "bitwise" : "DIFFER from",
+                    gated ? "" : " (printed)");
+        ok = ok && (!gated || r_same);
       }
       CHECK(saves.count(last) || last == 0);
+      CHECK(saves.count(uint32_t(runtime::prefill_grid_point(len))) || uint32_t(runtime::prefill_grid_point(len)) == 0);
     }
     set_hook(rq::Qwen4ExpEngine::BlockHook{});
     CHECK(ok);

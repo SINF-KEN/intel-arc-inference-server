@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""d1-Omni-2B (text model) -> our W8A8 file: AutoRound INT8_W8A8 over the model rotated by the l0-int8 pass's R_K.
+"""d1-Omni-2B or d1-2B (text model) -> our W8A8 file: AutoRound INT8_W8A8 over the model rotated by the l0-int8
+pass's R_K. The model is the snapshot's (d1_ref.model_of: its config.json model_type), at d1_ref's pinned revision;
+the header records its repository and revision, which the engine checks.
 
     d1_w8a8.py quant SNAPSHOT --out DIR [--iters 200] [--nsamples 128] [--seqlen 2048] [--batch-size 8]
                                         [--seed 42] [--device cpu|xpu] [--threads 22]
@@ -66,9 +68,9 @@ class NoTokenizer:
 
 def check_snapshot(snapshot: Path) -> None:
     """The weights at the code's pinned revision: a Hugging Face cache snapshot is named by its commit."""
-    name = snapshot.resolve().name
-    if len(name) == 40 and all(c in "0123456789abcdef" for c in name) and name != ref.REVISION:
-        raise SystemExit(f"{snapshot} is revision {name}; d1_ref pins {ref.REVISION}")
+    name, model = snapshot.resolve().name, ref.model_of(snapshot)
+    if len(name) == 40 and all(c in "0123456789abcdef" for c in name) and name != model.revision:
+        raise SystemExit(f"{snapshot} is revision {name} of {model.repo}; d1_ref pins {model.revision}")
 
 
 def engine_parts(text, i: int) -> dict:
@@ -209,7 +211,7 @@ def run(snapshot: Path, out: Path, iters: int, nsamples: int, seqlen: int, batch
     check_snapshot(snapshot)
     R_KConfig = autoround_parts()
     t0 = time.time()
-    r = ref.reader(ref.d1_package())(snapshot, torch.float32)
+    r = ref.reader(ref.d1_package(ref.model_of(snapshot)))(snapshot, torch.float32)
     data = CalibData(r, nsamples, seqlen, seed)
     summary = data.summary()
     print("calibration: " + json.dumps(summary), flush=True)
@@ -240,7 +242,7 @@ def run(snapshot: Path, out: Path, iters: int, nsamples: int, seqlen: int, batch
                           "fuse": fuse, "parts": parts}
     header = {
         "format": FORMAT, "version": VERSION,
-        "model": {"repo": ref.REPO, "revision": ref.REVISION, "snapshot": snapshot.resolve().name,
+        "model": {"repo": text.model.repo, "revision": text.model.revision, "snapshot": snapshot.resolve().name,
                   "layer_types": text.kinds},
         "rotation": ROTATION, "layout": HEADER_LAYOUT, "tensors": meta, "kept_bf16": KEPT_BF16,
         "autoround": {**autoround_info(), "call": call, "algorithm": algorithm,
@@ -268,7 +270,11 @@ def check(snapshot: Path, path: Path) -> bool:
     ok = header.get("format") == FORMAT and header.get("version") == VERSION
     if not ok:
         print(f"{path}: format {header.get('format')!r} version {header.get('version')!r}, not {FORMAT} {VERSION}")
-    text = ref.D1Text(snapshot, torch.float32, ref.d1_package())
+    text = ref.D1Text(snapshot, torch.float32)
+    if (header["model"]["repo"], header["model"]["revision"]) != (text.model.repo, text.model.revision):
+        print(f"quantised from {header['model']['repo']} {header['model']['revision']}, the snapshot is "
+              f"{text.model.repo} {text.model.revision}")
+        return False
     if header["model"]["layer_types"] != text.kinds:
         print("layer types differ from the checkpoint's")
         return False
@@ -327,7 +333,8 @@ def main() -> None:
     if a.command == "check":
         sys.exit(0 if check(a.snapshot, a.file) else 1)
     if a.command == "calib":
-        r = ref.reader(ref.d1_package())(a.snapshot, torch.bfloat16)   # the prompts only: the smaller load
+        # the prompts only: the smaller load
+        r = ref.reader(ref.d1_package(ref.model_of(a.snapshot)))(a.snapshot, torch.bfloat16)
         print(json.dumps(CalibData(r, a.nsamples, a.seqlen, a.seed).summary(), indent=1))
         return
     if a.device == "cpu":

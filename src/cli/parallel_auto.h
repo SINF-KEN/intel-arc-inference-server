@@ -50,9 +50,10 @@ inline bool int8_context_model(const std::string& path) {
 // (runtime::pp_weights at the int8 head, plus the MTP head when it loads); `--max-len auto` asks for
 // runtime::kMinAutoMaxLen, the smallest context auto plans (it then gives the card's largest). The
 // load-time plan (cli::settle) holds an explicit length to the real bytes and refuses with its
-// breakdown, so an estimate a little off costs a clear message, never a wrong run.
+// breakdown, so an estimate a little off costs a clear message, never a wrong run. `vision_bytes`: b70-serve's
+// --vision tower, which one card holds beside the model (cli::VisionSide::planned_bytes; 0 without it).
 inline bool fits_one_card(const std::string& snapshot_dir, const MaxLenArg& max_len, bool mtp, runtime::KvCache kv,
-                          const runtime::PrefillPath& pf, size_t card_bytes, size_t reserve) {
+                          const runtime::PrefillPath& pf, size_t card_bytes, size_t reserve, size_t vision_bytes) {
   std::ifstream f(snapshot_dir + "config.json");
   if (!f) return true;   // the load reports the checkpoint's problem by name
   std::stringstream ss;
@@ -65,7 +66,7 @@ inline bool fits_one_card(const std::string& snapshot_dir, const MaxLenArg& max_
       runtime::pp_weights(d, model::WeightKind::Int8).total() + (mtp ? loader::mtp_head_bytes(d) : 0);
   const uint32_t len = max_len.is_auto ? runtime::kMinAutoMaxLen : max_len.value;
   const runtime::MemoryPlan p = runtime::plan(d, len, mtp, weights, pf, kv);
-  return p.total() + reserve <= card_bytes;
+  return p.total() + reserve + vision_bytes <= card_bytes;
 }
 
 // applied after the tensor-parallel bars: --parallel auto's tensor-parallel choice for b70-serve -

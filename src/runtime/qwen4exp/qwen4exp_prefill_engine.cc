@@ -59,6 +59,17 @@ struct Qwen4ExpPrefillState {
     std::unique_ptr<Q4LendState> lend;     // the scratch lent to the tier between prefills (with the ring)
     Dev(l0::Context& c, const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows)
         : cx(c), kc(c), s(c, d, max_len, rows), ctl(c, l0::MemKind::Host, kPfDepth * sizeof(Control)) {}
+    // with a vision tower (Qwen4ExpDesc::mrope), a request's images (qwen4exp_media.h), a chunk slot each outside the
+    // device plan: the chunk's rotary positions (u32 [rows + 4 * (seqs + 1)][3]: a pass's runs back to back) written in
+    // host memory and copied once a chunk to the device copy the walk's preps read (12 B a row: in the plan's reserve),
+    // the rows it takes (bf16 [rows][hidden], lazy: only a request with rows) and what the walk reads
+    [[=gs::Outside("host memory: a chunk's rotary positions")]] std::unique_ptr<l0::Mem> pos3[kPfDepth];
+    [[=gs::Outside("a chunk's rotary positions' device copy: 12 B a row, in the plan's reserve")]]
+    std::unique_ptr<l0::Mem> pos3_dev[kPfDepth];
+    [[=gs::Outside("host memory: a chunk's staged image rows")]] std::unique_ptr<l0::Mem> rows_stage[kPfDepth];
+    Q4PfMedia media[kPfDepth];
+    MediaRuns media_runs[kPfDepth];
+    const Q4PfMedia* media_at(uint32_t k) const { return pos3[k] ? &media[k] : nullptr; }
     Control* ctl_at(uint32_t k) { return ctl.as<Control>() + k; }
     uint32_t* ids_at(uint32_t k) { return s.ids.as<uint32_t>() + size_t(k) * s.rows; }
   };
@@ -112,7 +123,7 @@ void Qwen4ExpEngine::prepare_prefill() {
       require(std::ifstream(kernels::path(v)).good(),
               v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON");
   if (d.pf_int8)   // the int8 walk
-    for (const std::string& v : kernels::qwen4exp::pf_int8_variants(d))
+    for (const std::string& v : kernels::qwen4exp::pf_int8_variants(d, kernels::qwen4exp::shapes(d)))
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
   if (q().mtp)   // the head's pass per chunk, at each walk width
     for (const uint32_t w : {kPfC, std::min(rows, kPfCWide), rows})
@@ -129,6 +140,12 @@ void Qwen4ExpEngine::prepare_prefill() {
   ps->walk = rows;
   ps->dev = std::make_unique<Qwen4ExpPrefillState::Dev>(stage_ctx(), d, max_len_, rows);
   Qwen4ExpPrefillState::Dev& D = *ps->dev;
+  if (kernels::qwen4exp::shapes(d).mrope)   // every chunk's rotary positions, the index for a text request
+    for (uint32_t k = 0; k < kPfDepth; ++k) {   // a pass: each run starts up to 3 tokens early
+      const size_t bytes = size_t(rows + 4 * (seqs() + 1)) * 3 * 4;
+      D.pos3[k] = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, bytes);
+      D.pos3_dev[k] = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Device, bytes);
+    }
   if (q().mtp) {
     D.mtp_R = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Device, pf_dev_sizes(d, rows, true).mtp_R);
     D.hctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, kPfDepth * sizeof(Control));
@@ -159,9 +176,17 @@ void Qwen4ExpEngine::prepare_prefill() {
                                                          mid = walk_bytes(std::min(rows, kPfCWide));
     std::vector<Q4WalkBytes> bufs;
     for (size_t k = 0; k < narrow.size(); ++k) bufs.push_back({narrow[k].first, narrow[k].second, mid[k].second});
+    // the KV pool's segments while the expert cache holds them (Qwen4ExpPool's `elastic`)
+    std::vector<std::vector<std::pair<void*, size_t>>> segs;
+    const ElasticKv* e = kv_pool_ ? kv_pool_->elastic.get() : nullptr;
+    for (uint32_t j = 0; e && j < e->segments(); ++j) segs.push_back(e->segment_runs(j));
     D.lend = std::make_unique<Q4LendState>(stage_ctx(), model_.parts[0], d, model_.tier,
-                                           lend_tail_regions(bufs, lend_regions(D.s, D.ring.get())), D.ring->list);
+                                           lend_tail_regions(bufs, lend_regions(D.s, D.ring.get())), D.ring->list,
+                                           segs, e ? e->borrowed() : 0);
     D.ring->plan_levels(D.lend->at);   // the read ahead copies only what the prompt's level leaves on the host
+    if (e && e->segments() > 0)
+      std::fprintf(stderr, "experts: the KV pool's %u segments (%.3f GB) hold %u more experts until the pool borrows "
+                   "them\n", e->segments(), double(e->segments()) * e->segment_bytes() / 1e9, D.lend->segment_experts());
     if (D.lend->experts() > 0) {
       size_t res = 0;
       for (uint32_t l = 0; l < d.layers; ++l) res += model_.tier.n_vram(l);
@@ -194,9 +219,11 @@ void Qwen4ExpEngine::prepare_prefill() {
     Q4LendState* L = ps->dev->lend.get();
     if (!L) return false;
     const bool due = L->ready();
-    if (apply && (wait ? L->finish() : L->lend()))
+    if (apply && (wait ? L->finish() : L->lend())) {
+      replan_levels(*L, *ps->dev->ring);   // a segment's experts landed: the read ahead no longer copies them
       for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
         if (r->cpu) r->cpu->set_rows(0, L->rows());
+    }
     return due;
   };
   pf_unlend_ = [this, ps] {   // as the load left them: every lent expert's row back, then the fill the load ran
@@ -237,6 +264,46 @@ void Qwen4ExpEngine::lend_idle() {
   for (const std::unique_ptr<Seq>& r : seqs_)
     if (r->cpu) r->cpu->set_rows(0, L.rows());
   q().lent = true;
+}
+
+bool Qwen4ExpEngine::borrow_pages() {
+  if (!kv_pool_ || !kv_pool_->elastic) return false;
+  const std::unique_lock alone(run_mu_);   // no step of any request reads the table or the pages meanwhile
+  ElasticKv& e = *kv_pool_->elastic;
+  if (e.borrowed() == e.segments()) return false;
+  if (pf_settle_ && !pf_settle_())
+    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::borrow_pages: a prefill list is still running after " +
+                             std::to_string(opt_.prefill_timeout_ms) + " ms");
+  if (pf_)
+    if (Q4LendState* L = pf_->dev->lend.get()) {   // the segment's experts back to their mirrors
+      L->unlend_segment(e.next());
+      replan_levels(*L, *pf_->dev->ring);
+      for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
+        if (r->cpu) r->cpu->set_rows(0, L->rows());
+    }
+  kv_pool_->borrow(stage_imm());
+  const std::lock_guard lock(pool_mu_);
+  pool_->grow(e.seg_pages());
+  return true;
+}
+
+bool Qwen4ExpEngine::give_back_pages() {
+  if (!kv_pool_ || !kv_pool_->elastic || kv_pool_->elastic->borrowed() == 0) return false;
+  const std::unique_lock alone(run_mu_);
+  if (pf_settle_ && !pf_settle_())
+    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::give_back_pages: a prefill list is still running "
+                             "after " + std::to_string(opt_.prefill_timeout_ms) + " ms");
+  ElasticKv* const e = kv_pool_->elastic.get();
+  return give_back_segment(
+      std::span<ElasticKv* const>(&e, 1),
+      [&] {
+        const std::lock_guard lock(pool_mu_);
+        return pool_->shrink(e->seg_pages());
+      },
+      [&](uint32_t, uint32_t j) {   // its experts copied in beside the next steps; their rows once that has landed
+        if (pf_)
+          if (Q4LendState* L = pf_->dev->lend.get()) L->lend_segment(j);
+      });
 }
 
 double Qwen4ExpEngine::read_host_experts() {
@@ -326,6 +393,12 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   require(size_t(base) + ids.size() <= max_len_,
           "pos " + std::to_string(base) + " + " + std::to_string(ids.size()) + " ids exceeds max_len " +
               std::to_string(max_len_) + " - the KV, the indexer keys and the RoPE table stop there");
+  // a prompt that ends its media: the steps after it rope their token at p + shift, and a compressed key at its group's
+  // first token - so the prompt's last group (the group before its end) must be text after the last image
+  const PromptMedia* const pm = q().media.get();
+  require(!pm || base + ids.size() < pm->pos.size() ||
+              media_decodable(pm, base + uint32_t(ids.size()), base + uint32_t(ids.size()), d.hidden),
+          "the prompt ends inside an image's tokens: end it with text (the chat template's assistant turn)");
   require(settle(), "the last decode step is still running");   // no decode step in flight writes the state or the Control
   need_pages(base + uint32_t(ids.size()), "a prompt");   // several requests: the prompt's KV pages first
   if (injected_) require(bool(pf_inject_), "the injected run on prefill needs set_prefill_injector's lists");
@@ -372,8 +445,9 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   };
 
   // prefix cache: with a block hook every chunk ends at a multiple of its stride (prefill_snapshot_point: a 4096-row
-  // chunk's points are 4096 apart, no tail rule), at the prompt's last block end below its end, or at the prompt end.
-  // The snapshot points: each chunk's end before the prompt's. The walk copies the state at each into a host shadow
+  // chunk's points are 4096 apart, no tail rule), at the prompt's last block end below its end, at its grid point
+  // (prefill_grid_point), or at the prompt end. The snapshot points: each chunk's end before the prompt's that is a
+  // block end or the grid point. The walk copies the state at each into a host shadow
   // (shadow_copies: after the chunk, or inside a pass before each of the second run's parts) and the hooks run from the
   // shadows beside the next unit, their KV copies on the read ahead's copy-engine list after that walk's expert copies:
   // the device does not wait for the store. The last unit's hooks run before the head (it writes the Control a hook
@@ -400,10 +474,15 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // are past prefill::kPfSmallMaxRows rows (the GEMM class of the chunk alone and of the pass): only then, so the served
   // outputs are those of the chunks. The 4096-id prompt of a benchy run: 555 ms of walk as two 2048-row chunks, 512 ms
   // as one pass. With the drafter each run taps its own rows (Q4PfRun::taps) and project_unit projects them chunk by
-  // chunk.
+  // chunk. The chunk from the prompt's grid point to its end (at most 63 + kGridMargin rows) always joins the chunk before it, and
+  // that one then joins nothing before it: the grid point's snapshot is taken between the two runs of one pass, not
+  // after a call of its own, which read every weight again for those few rows (~45 ms a turn on Qwen4-35B-A3B).
+  const uint32_t grid_at = hooked ? uint32_t(prefill_grid_point(N)) : 0;
+  const auto grid_tail = [&](uint32_t j) { return j < n && j > 0 && chunks[j].pos == grid_at; };
   const auto joins = [&](uint32_t j) {
-    return j + 1 < n && !inj && chunks[j].C + chunks[j + 1].C <= wrows &&
-           std::min(chunks[j].C, chunks[j + 1].C) > prefill::kPfSmallMaxRows;
+    if (j + 1 >= n || inj || chunks[j].C + chunks[j + 1].C > wrows) return false;
+    return grid_tail(j + 1) ||
+           (!grid_tail(j + 2) && std::min(chunks[j].C, chunks[j + 1].C) > prefill::kPfSmallMaxRows);
   };
   std::vector<uint32_t> u0;   // each unit's first chunk
   for (uint32_t j = 0; j < n; j += joins(j) ? 2 : 1) u0.push_back(j);
@@ -417,10 +496,10 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   std::vector<std::vector<Snap>> snaps(nunit);
   for (uint32_t u = 0; hooked && u < nunit; ++u) {
     const uint32_t j0 = u0[u], m = unit_n(u), end = chunks[j0 + m - 1].pos + chunks[j0 + m - 1].C;
-    for (uint32_t h = 1; h < m; ++h)   // every chunk end is a snapshot point at a block end
-      if (chunks[j0 + h].pos % kBlock == 0)
+    for (uint32_t h = 1; h < m; ++h)   // a chunk end at a block end or the grid point is a snapshot point
+      if (prefill_hook_point(chunks[j0 + h].pos, N, kBlock))
         snaps[u].push_back({chunks[j0 + h].pos, h, nullptr, {}});
-    if (end < N && end % kBlock == 0) snaps[u].push_back({end, m, nullptr, {}});
+    if (end < N && prefill_hook_point(end, N, kBlock)) snaps[u].push_back({end, m, nullptr, {}});
     for (uint32_t k = 0; k < snaps[u].size(); ++k) {   // unit u's at shadows 2 (u % 2) + k: never a pending hook's
       std::unique_ptr<l0::Mem>& b = P.shadow[2 * (u % 2) + k];
       if (!b) b = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());
@@ -518,6 +597,16 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     *D.ctl_at(k) = *stage_control();
     D.ctl_at(k)->pos = c.pos;
     D.ctl_at(k)->n_active = c.C;
+    if (D.pos3[k]) {
+      const bool rows = pm && !pm->rows.empty();
+      if (rows && !D.rows_stage[k])
+        D.rows_stage[k] =
+            std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, size_t(model_.pf_rows) * d.hidden * 2);
+      fill_chunk_media(pm, c.pos, c.C, d.hidden, D.pos3[k]->as<uint32_t>(),
+                       rows ? D.rows_stage[k]->as<uint16_t>() : nullptr, 0, D.media_runs[k]);
+      D.cx.copy(D.pos3_dev[k]->ptr(), D.pos3[k]->ptr(), size_t(c.pos % kMediaBlock + c.C) * 3 * 4);   // before the walk
+      D.media[k] = {D.pos3_dev[k]->as<uint32_t>(), rows ? D.rows_stage[k]->as<uint16_t>() : nullptr, D.media_runs[k]};
+    }
     if (q().mtp) {   // the head's pass covers positions pos - 1 .. pos + C - 2 (from 0 at pos 0)
       Control* h = D.hctl->as<Control>() + k;
       *h = *hctl();
@@ -546,7 +635,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       runtime::qwen4exp::prefill_chunk(D.cx, D.kc, D.s, model_, model_.parts[0], stage_buffers(), chunks[j0].pos,
                                        chunks[j0].C, inj ? D.inj[k0].get() : nullptr, head ? &mp[k0] : nullptr,
                                        D.ctl_at(k0), D.ids_at(k0), staged ? &ring : nullptr,
-                                       drafter_ ? &ctaps[j0] : nullptr, ple_rows(j0), wrows);
+                                       drafter_ ? &ctaps[j0] : nullptr, ple_rows(j0), wrows,
+                                       D.media_at(k0));
     } else {
       // the runs' ids back to back in the first chunk's slot; each run its chunk's Controls and PLE rows
       std::array<Q4PfRun, 2> pr{};
@@ -562,12 +652,12 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         ple_issue(j);
         pr[h] = {row0, chunks[j].pos, chunks[j].C, &stage_buffers(), D.ctl_at(k), D.ids_at(k0) + row0,
                  ple ? ple_chunks_[j % kPleSlots]->ptr() : nullptr, head ? &mp[k] : nullptr,
-                 drafter_ ? &ctaps[j] : nullptr};
+                 drafter_ ? &ctaps[j] : nullptr, D.media_at(k)};
         row0 += chunks[j].C;
       }
       if (!P.pass_ctl)
         P.pass_ctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host,
-                                               (kPfDepth + 2 * (size_t(seqs()) + 1)) * sizeof(Control));
+                                               (kPfDepth + 4 * (size_t(seqs()) + 1)) * sizeof(Control));
       Control* const pc = P.pass_ctl->as<Control>();   // the pass's: the first run's at the pass's rows
       *pc = *D.ctl_at(k0);
       pc->n_active = row0;
@@ -631,7 +721,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       pf_kv_ = D.ring ? D.ring->list : nullptr;
       kv_queued = kv_queued || pf_kv_ != nullptr;
       try {
-        block_hook_(at, true);
+        block_hook_(at, at % kBlock == 0);
       } catch (...) {
         pf_shadow_ = nullptr;
         pf_kv_ = nullptr;
@@ -692,6 +782,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     const uint32_t end = base + uint32_t(ids.size());
     block_hook_(end, end % kBlock == 0);
   }
+  moe_counts_flush();
   if (D.lend) D.lend->fill();   // the scratch is idle until the next prefill: lend it to the tier
 }
 
@@ -734,7 +825,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     ~Done() { prefilling_ = nullptr; }
   } done;
   std::vector<uint32_t> base(K);
-  for (uint32_t i = 0; i < K; ++i) {
+  for (uint32_t i = 0; i < K; ++i) {   // every run checked before any takes pages, so a refused call holds none
     const PrefillRunIn& r = runs[i];
     use(r.slot);
     if (q().broken) throw std::runtime_error("prefill: a chunk failed earlier in this session; reset() first");
@@ -742,8 +833,20 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       require(r.ids[k] < d.vocab, "id " + std::to_string(r.ids[k]) + " is outside the vocabulary (" +
                                       std::to_string(d.vocab) + " rows)");
     base[i] = stage_control()->pos;
+    require(r.snap == 0 || (r.snap > base[i] && r.snap < base[i] + r.n),
+            "request " + std::to_string(r.slot) + "'s snapshot point is not inside its run");
+    q().snap_at = 0;
+    q().snap_view = false;
     require(size_t(base[i]) + r.n <= max_len_, "pos " + std::to_string(base[i]) + " + " + std::to_string(r.n) +
                                                     " ids exceeds max_len " + std::to_string(max_len_));
+    const PromptMedia* const pm = q().media.get();
+    require(!kernels::qwen4exp::shapes(d).mrope || !pm || base[i] + r.n < pm->pos.size() ||
+                media_decodable(pm, base[i] + r.n, base[i] + r.n, d.hidden),
+            "request " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
+  }
+  for (uint32_t i = 0; i < K; ++i) {
+    const PrefillRunIn& r = runs[i];
+    use(r.slot);
     require(settle(), "request " + std::to_string(r.slot) + "'s last decode step is still running");
     need_pages(base[i] + r.n, "a prompt");
     if (spec_on()) {
@@ -751,15 +854,20 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       q().verify_k = kNoVerify;
     }
   }
-  // The pass: the runs back to back.
+  // The pass: the runs back to back, a run with a snapshot point as two parts split there.
   struct Part {
     uint32_t k, pos, rows, row0;
   };
   std::vector<Part> parts;
   uint32_t fill = 0;
   for (uint32_t k = 0; k < K; ++k) {
-    parts.push_back({k, base[k], runs[k].n, fill});
-    fill += runs[k].n;
+    const uint32_t end = base[k] + runs[k].n;
+    for (uint32_t p = base[k]; p < end;) {
+      const uint32_t to = runs[k].snap > p ? runs[k].snap : end;
+      parts.push_back({k, p, to - p, fill});
+      fill += to - p;
+      p = to;
+    }
   }
   const uint32_t wrows = fill <= kPfC ? kPfC : fill <= kPfCWide ? std::min(cap, kPfCWide) : cap;
   prepare_prefill();
@@ -774,9 +882,8 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         if (r->cpu) r->cpu->set_rows(0, L->rows());
     D.ring->use_level(L->level_);
   }
-  // the Controls (host, lazy): the pass's, then a part's and its head's a part (at most a run a request and one split
-  // run)
-  const size_t nctl = kPfDepth + 2 * (size_t(seqs()) + 1);
+  // the Controls (host, lazy): the pass's, then a part's and its head's a part (at most two parts a request)
+  const size_t nctl = kPfDepth + 4 * (size_t(seqs()) + 1);
   if (!P.pass_ctl) P.pass_ctl = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, nctl * sizeof(Control));
   const auto part_ctl = [&](uint32_t j) { return P.pass_ctl->as<Control>() + kPfDepth + 2 * j; };
   // --n-gram-location ssd: each part's n-gram rows at its rows of the pass's staging slot
@@ -794,7 +901,9 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     uint32_t at = 0;
     for (uint32_t k = 0; k < K; ++k) {
       const uint64_t end = uint64_t(base[k]) + runs[k].n;
-      df_from[k] = uint32_t(end > w ? std::max<uint64_t>(base[k], end - w) : base[k]);
+      // a snapshot point's ring holds the window of the point
+      const uint64_t to = runs[k].snap ? runs[k].snap : end;
+      df_from[k] = uint32_t(to > w ? std::max<uint64_t>(base[k], to - w) : base[k]);
       stage0[k] = at;
       at += uint32_t(end - df_from[k]);
     }
@@ -805,6 +914,9 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   std::vector<Qwen4ExpMtpPrefill> mp(parts.size());
   std::vector<Q4PfTaps> taps(parts.size());
   std::vector<Q4PfRun> pr;
+  // each part's images: positions back to back in the pass's slot, rows at the part's rows
+  std::vector<Q4PfMedia> pmedia(parts.size());
+  std::vector<MediaRuns> pruns(parts.size());
   if (ple_ssd) {
     uint8_t* dst = ple_chunks_[0]->as<uint8_t>();
     for (const Part& t : parts) {
@@ -813,6 +925,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
                                       dst + size_t(t.row0) * Q4PleStage::row_bytes(d)));
     }
   }
+  uint32_t pos_off = 0;   // the positions staged so far (a part's from its group start)
   for (uint32_t j = 0; j < parts.size(); ++j) {
     const Part& t = parts[j];
     const PrefillRunIn& r = runs[t.k];
@@ -841,40 +954,94 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     *c = *stage_control();
     c->pos = t.pos;
     c->n_active = t.rows;
+    const Q4PfMedia* media = nullptr;
+    if (D.pos3[0]) {
+      const PromptMedia* pm = q().media.get();
+      const bool rows = pm && !pm->rows.empty();
+      if (rows && !D.rows_stage[0])
+        D.rows_stage[0] =
+            std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, size_t(model_.pf_rows) * d.hidden * 2);
+      uint32_t* pos3 = D.pos3[0]->as<uint32_t>() + size_t(pos_off) * 3;
+      uint16_t* stage = rows ? D.rows_stage[0]->as<uint16_t>() : nullptr;
+      fill_chunk_media(pm, t.pos, t.rows, d.hidden, pos3, stage, t.row0, pruns[j]);
+      pmedia[j] = {D.pos3_dev[0]->as<uint32_t>() + size_t(pos_off) * 3,
+                   stage ? stage + size_t(t.row0) * d.hidden : nullptr, pruns[j]};
+      media = &pmedia[j];
+    }
     pr.push_back({t.row0, t.pos, t.rows, &stage_buffers(), c, D.ids_at(0) + t.row0,
                   ple_ssd ? ple_chunks_[0]->as<uint8_t>() + size_t(t.row0) * Q4PleStage::row_bytes(d) : nullptr,
-                  q().mtp ? &mp[j] : nullptr, tp});
+                  q().mtp ? &mp[j] : nullptr, tp, media});
+    pos_off += t.pos % kMediaBlock + t.rows;
   }
+  if (D.pos3[0]) D.cx.copy(D.pos3_dev[0]->ptr(), D.pos3[0]->ptr(), size_t(pos_off) * 3 * 4);   // before the pass
   Control* pc = P.pass_ctl->as<Control>();   // the pass's Control: its first part's at the pass's rows
   *pc = *pr[0].ctl;
   pc->n_active = fill;
   if (D.ring) D.ring->reset();
   const Q4PfRing ring = D.ring ? D.ring->view(true, true) : Q4PfRing{};
   const bool rs = D.ring && pf_ring_staged(total, 0);
-  prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows);
+  // each snapshot point's state into its request's shadow before the run's second part of each layer (as prefill()'s
+  // grid point between the two runs of its last pass)
+  struct Snap {
+    uint32_t h;   // the second part
+    uint8_t* sh;
+    std::vector<ShadowCopy> sc;
+  };
+  std::vector<Snap> snaps;
+  for (uint32_t j = 1; j < parts.size(); ++j)
+    if (parts[j].k == parts[j - 1].k) {
+      use(runs[parts[j].k].slot);
+      if (!q().snap_sh) q().snap_sh = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());
+      snaps.push_back({j, q().snap_sh->as<uint8_t>(), shadow_copies(parts[j].pos)});
+    }
+  const auto before = [&](uint32_t h, uint32_t l, bool at_ple) {
+    for (const Snap& sn : snaps)
+      if (sn.h == h)
+        for (const ShadowCopy& c : sn.sc)
+          if (c.layer == l && c.ple == at_ple) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
+  };
+  prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
+               snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before);
   if (!D.cx.wait_for(tmo))
     fail("the prefill pass of " + std::to_string(K) + " runs (" + std::to_string(total) +
          " rows) did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
+  moe_counts_flush();
   P.last = 0;
   // each run's tapped rows into its drafter session's ring: at prefill width in the finished pass scratch (the rows
-  // the heads read are not touched), else 8 rows a replay
+  // the heads read are not touched), else 8 rows a replay; a run with a snapshot point up to it, the ring into the
+  // point's shadow, then the rest (as two calls cut there project them)
   if (drafter_) {
+    const size_t ring_at = state_snapshot_bytes(d, mtp());   // the drafter's ring in a shadow
     for (uint32_t k = 0; k < K; ++k) {
-      const uint32_t end = base[k] + runs[k].n;
-      if (end <= df_from[k]) continue;
+      const uint32_t end = base[k] + runs[k].n, snap = runs[k].snap;
       use(runs[k].slot);
       const auto df = df_use();
-      flush_projection();
-      const uint8_t* staging = df_staging_->as<uint8_t>() + size_t(stage0[k]) * tap_row;
-      if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, d, max_len_, wrows, staging, df_from[k], end - df_from[k])) {
-        drafter_project(staging, df_from[k], end - df_from[k]);
-        continue;
+      const auto project = [&](uint32_t from, uint32_t to) {
+        if (to <= from) return;
+        flush_projection();
+        const uint8_t* staging = df_staging_->as<uint8_t>() + (size_t(stage0[k]) + from - df_from[k]) * tap_row;
+        if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, d, max_len_, wrows, staging, from, to - from)) {
+          drafter_project(staging, from, to - from);
+          return;
+        }
+        if (!D.cx.wait_for(tmo))
+          fail("the drafter projection at " + std::to_string(from) + " did not finish within " +
+               std::to_string(opt_.prefill_timeout_ms) + " ms");
+      };
+      if (snap) {
+        project(df_from[k], snap);
+        flush_projection();
+        drafter_->save_ring(stage_imm(), q().snap_sh->as<uint8_t>() + ring_at);
       }
-      if (!D.cx.wait_for(tmo))
-        fail("the drafter projection at " + std::to_string(df_from[k]) + " did not finish within " +
-             std::to_string(opt_.prefill_timeout_ms) + " ms");
+      const uint64_t w = drafter_->window();
+      project(std::max({df_from[k], snap, end > w ? uint32_t(end - w) : 0u}), end);
     }
   }
+  for (uint32_t k = 0; k < K; ++k)
+    if (runs[k].snap) {
+      use(runs[k].slot);
+      q().snap_at = runs[k].snap;
+    }
   // where each run's last part is: its last row in the pass
   std::vector<uint32_t> last_at(K);
   for (const Part& t : parts) last_at[t.k] = t.row0 + t.rows - 1;

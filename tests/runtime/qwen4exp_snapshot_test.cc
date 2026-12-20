@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "check.h"
+#include "contract_death.h"
 #include "model/qwen4exp.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
@@ -258,17 +259,12 @@ void history(const Qwen4ExpDesc& d, uint32_t max_len) {
     CHECK(pr[0].offset == rq::kPleConvOff + 9 * ple && pr[0].bytes == 7 * ple && pr[1].offset == rq::kPleConvOff &&
           pr[1].bytes == 2 * ple);
   }
-  // The kv runs: [2048, 2052) holds blocks 512 only; [4096, 5000) blocks 1024..1249; a begin off the block grid throws.
+  // The kv runs: [2048, 2052) holds blocks 512 only; [4096, 5000) blocks 1024..1249; a begin off the block grid is a
+  // caller bug.
   CHECK_EQ(rq::kv_snapshot_bytes(d, 2048, 2052, false), size_t(qsa) * (4 * 2048 + 72));
   CHECK_EQ(rq::kv_snapshot_bytes(d, 2048, 2051, false), size_t(qsa) * 3 * 2048);
   CHECK_EQ(rq::kv_snapshot_bytes(d, 4096, 5000, true), size_t(qsa + 1) * (904 * 2048 + 226 * 72));
-  bool threw = false;
-  try {
-    rq::kv_runs(d, one, max_len, 2, 8, false);
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  CHECK(threw);
+  CHECK(dies([&] { rq::kv_runs(d, one, max_len, 2, 8, false); }));
 }
 
 }  // namespace

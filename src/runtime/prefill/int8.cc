@@ -55,9 +55,11 @@ void check_walk(const loader::DeviceWeight& w, uint32_t M, uint32_t max_k, uint3
 // 3072 columns, down's 17408: 1024) - fewer, larger launches, the same bytes.
 // All on cx's in-order list; no host wait except the instrument's.
 template <class COut>
+// `f32` (fp32_operands()): silu - the epilogue writes fp32 rows (pf_gemm_i8_SILU_F32) at `c_at`, pitch ldc floats;
+// otherwise x is fp32 rows, read by the quantiser's fp32 form (pf_quant_had_K<K>_F32).
 void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight& w,
-          const uint16_t* x, uint32_t M, bool silu, COut c_at, uint32_t ldc, bool resid = false,
-          bool bf16_out = false, bool quantised = false) {
+          const void* x, uint32_t M, bool silu, COut c_at, uint32_t ldc, bool resid = false,
+          bool bf16_out = false, bool quantised = false, bool f32 = false) {
   const model::GemvShape& sh = w.shape;
   const std::pair<l0::Mem, l0::Mem>& sc = q.scales(cx, kc, w);   // cached after the first call
   const uint32_t Mp = pad256(M);
@@ -65,9 +67,10 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
   const uint32_t ldxq = Kq / 2;
   const l0::Mem& sgn = q.signs_f32(Kq);
   const l0::Mem& bits = q.sign_bits(Kq);
-  l0::Kernel& quant = kc(kernels::pf_quant_had_variant(sh.K), "pf_quant_had");
+  l0::Kernel& quant = kc(kernels::fp32_form(kernels::pf_quant_had_variant(sh.K), f32 && !silu), "pf_quant_had");
   l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout, sh.K != int8_padded_k(sh.K)), "pf_requant_rot");
-  const std::string gv = bf16_out ? std::string("pf_gemm_i8_B16") : kernels::pf_gemm_i8_variant(silu, resid);
+  const std::string gv =
+      bf16_out ? std::string("pf_gemm_i8_B16") : kernels::fp32_form(kernels::pf_gemm_i8_variant(silu, resid), f32 && silu);
   const uint32_t wgm = kernels::pf_gemm_i8_wg_m(Kq, sh.N, Mp);   // the work-group's rows
   l0::Kernel& gemm = kc(wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gv) : gv, "pf_gemm_i8");
   const uint16_t* sig = silu ? kc.silu_table(cx) : nullptr;   // the SiLU epilogue's table (SILU_SIG)
@@ -110,7 +113,7 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
 }
 }  // namespace
 
-Int8State::Int8State(l0::Context& ctx, uint32_t max_k, uint32_t chunk_cap)
+Int8State::Int8State(l0::Context& ctx, uint32_t max_k, uint32_t chunk_cap, bool f32_rows)
     : ctx_(ctx),
       max_k_(max_k),
       chunk_cap_(chunk_cap),
@@ -119,7 +122,12 @@ Int8State::Int8State(l0::Context& ctx, uint32_t max_k, uint32_t chunk_cap)
       // [chunk_cap], u32 [max_k / 4][kNs] - the sizes the memory planner adds up.
       xq_(ctx, l0::MemKind::Device, int8_scratch_sizes(max_k, chunk_cap).xq),
       xs_(ctx, l0::MemKind::Device, int8_scratch_sizes(max_k, chunk_cap).xs),
-      w8_(ctx, l0::MemKind::Device, int8_scratch_sizes(max_k, chunk_cap).w8) {}
+      w8_(ctx, l0::MemKind::Device, int8_scratch_sizes(max_k, chunk_cap).w8) {
+  if (f32_rows && fp32_down())
+    f32_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, int8_f32_rows_bytes(max_k, chunk_cap));
+}
+
+float* Int8State::f32_rows() { return f32_ ? f32_->as<float>() : nullptr; }
 
 const l0::Mem& Int8State::signs_f32(uint32_t K) {
   auto it = signs_.find(K);
@@ -189,7 +197,7 @@ l0::Mem& Int8State::xs() { return xs_; }
 l0::Mem& Int8State::w8_slab() { return w8_; }
 
 size_t Int8State::bytes() const {
-  size_t b = xq_.size() + xs_.size() + w8_.size();
+  size_t b = xq_.size() + xs_.size() + w8_.size() + (f32_ ? f32_->size() : 0);
   for (const auto& [ptr, p] : scales_) b += p.first.size() + p.second.size();
   return b;
 }
@@ -228,13 +236,15 @@ size_t linear_i8_launches(const model::GemvShape& sh, uint32_t max_k) {
 
 void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
                const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out, uint16_t* resid,
-               bool bf16_out, bool quantised) {
+               bool bf16_out, bool quantised, const float* xf) {
+  const bool f32 = xf != nullptr;
+  const void* const xa = f32 ? static_cast<const void*>(xf) : x;
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.chunk_cap()));
   const model::GemvShape& sh = w.shape;
   if (resid) {   // the sums folded into the bf16 residual in the store, `partials` untouched
     require(!out && !bf16_out, "the residual fold replaces partials, not a tensor-parallel or bf16 output");
-    walk(cx, kc, q, w, x, M, /*silu=*/false, [resid](uint32_t n0) { return resid + n0; }, sh.N, /*resid=*/true,
-         false, quantised);
+    walk(cx, kc, q, w, xa, M, /*silu=*/false, [resid](uint32_t n0) { return resid + n0; }, sh.N, /*resid=*/true,
+         false, quantised, f32);
     return;
   }
   require(out != nullptr || s.partials.size() >= size_t(pad256(M)) * sh.N * 4,
@@ -242,16 +252,17 @@ void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
   if (!out) out = s.partials.as<float>();
   if (bf16_out) {   // the B16 epilogue's pitch is in bf16 elements
     uint16_t* ob = reinterpret_cast<uint16_t*>(out);
-    walk(cx, kc, q, w, x, M, /*silu=*/false, [ob](uint32_t n0) { return reinterpret_cast<float*>(ob + n0); }, sh.N,
-         /*resid=*/false, /*bf16_out=*/true, quantised);
+    walk(cx, kc, q, w, xa, M, /*silu=*/false, [ob](uint32_t n0) { return reinterpret_cast<float*>(ob + n0); }, sh.N,
+         /*resid=*/false, /*bf16_out=*/true, quantised, f32);
     return;
   }
-  walk(cx, kc, q, w, x, M, /*silu=*/false, [out](uint32_t n0) { return out + n0; }, sh.N, false, false, quantised);
+  walk(cx, kc, q, w, xa, M, /*silu=*/false, [out](uint32_t n0) { return out + n0; }, sh.N, false, false, quantised,
+       f32);
 }
 
 void linear_i8_silu(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
                     const loader::DeviceWeight& w, const uint16_t* x, uint32_t M,
-                    uint16_t* out, uint32_t ldx, bool quantised) {
+                    uint16_t* out, uint32_t ldx, bool quantised, float* out_f32) {
   // partials untouched: the epilogue writes bf16 x straight into `out` (pad256(M) rows of
   // it, inside the scratch's x, which has chunk_cap rows)
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.chunk_cap()));
@@ -261,6 +272,11 @@ void linear_i8_silu(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& 
   // Every slab base is a multiple of 1024 and hence of 32, which keeps the
   // kernel's "atom 0 is gate" true of the global column too.
   static_assert(kNs % 32 == 0, "the slab width must keep the gate||up 32-column phase");
+  if (out_f32) {   // the epilogue's fp32 rows (fp32_down()), down's quantiser reads them
+    walk(cx, kc, q, w, x, M, /*silu=*/true, [out_f32](uint32_t n0) { return out_f32 + n0 / 2; }, ldx, false, false,
+         quantised, true);
+    return;
+  }
   walk(cx, kc, q, w, x, M, /*silu=*/true, [out](uint32_t n0) { return out + n0 / 2; }, ldx, false, false,
        quantised);
 }

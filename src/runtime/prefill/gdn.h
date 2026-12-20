@@ -110,9 +110,4 @@ bool qkvz_bf16(const model::ModelDesc& d, uint32_t C);
 const char* gdn_scan_entry_name();
 const char* gdn_scan_launched_entry();
 
-// The `pf_gdn_wy` entry that makes the scan's A2 (launch 8). The scan reads A2 as
-// packed hi / lo bf16 words (runtime/prefill/gdn_a2_pack.h), so a walk that binds
-// `gdn_scan_entry_name()` binds this A2 entry with it.
-const char* gdn_a2_entry_name();
-
 }  // namespace runtime::prefill

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <string>
 #include "check.h"
+#include "kernels/batch_kernels.h"
 #include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "model/model_desc.h"
@@ -63,6 +64,14 @@ void check_main_names(const Names& n) {
   CHECK_EQ(n.gdn, std::string("gdn_step_M1"));
   CHECK_EQ(n.gated, std::string("prep_gated_head_M1"));
   CHECK_EQ(n.attn_prep, std::string("attn_prep_M1"));
+  // the M-RoPE builds: `_MR` after the shape suffix, before the KV form and the row build
+  CHECK_EQ(kernels::attn_prep_variant(1, 24, 4, true), std::string("attn_prep_M1_MR"));
+  CHECK_EQ(kernels::attn_prep_kv8_variant(2, 16, 2, true), std::string("attn_prep_M2_Q16KV2_MR_KV8"));
+  CHECK_EQ(kernels::kv_paged(kernels::attn_prep_rows_variant(5, false, true, 12, 2, true)),
+           std::string("attn_prep_M5_Q12KV2_MR_KV8_ROWS_PG2048"));
+  CHECK_EQ(kernels::pf_attn_prep_q16_variant(24, 4, true), std::string("pf_attn_prep_q16_MR"));
+  CHECK_EQ(kernels::pf_attn_prep_kv8_variant(16, 2, true, true), std::string("pf_attn_prep_kv8_own_Q16KV2_MR"));
+  CHECK_EQ(kernels::pf_attn_prep_kv8_i8s_variant(12, 2, true), std::string("pf_attn_prep_kv8_I8S_Q12KV2_MR"));
   CHECK_EQ(n.attn_prep_s1, std::string("attn_prep_M3_S1"));
   CHECK_EQ(n.attn_dec, std::string("attn_decode_M1_L16384_B64"));
   CHECK_EQ(n.attn_red, std::string("attn_reduce_M1_L16384_B64"));

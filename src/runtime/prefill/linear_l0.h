@@ -41,9 +41,4 @@ void linear_l0_silu(Context& cx, KernelCache& kc, PrefillScratch& s,
 // n0 x K): linear_l0 reads them instead of dequantising each chunk - the same bf16 values, the same GEMM.
 void make_resident_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::DeviceWeight& w);
 
-// Launches one linear appends on the slab walk: a dequant and a GEMM per slab. The same for
-// both forms above -- the fusion removes a CONSUMER launch, not a slab. (A pf_gemm_q4 chunk,
-// appends one.)
-size_t linear_l0_launches(const model::GemvShape& sh);
-
 }  // namespace runtime::prefill

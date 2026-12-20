@@ -150,7 +150,21 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 #define CN (16 * NB)
 #define WG_N (CN * WGN)
 #define G (K / GROUP)
+// EXP_BITS 3 (the `_X3` binaries, Flash-Next's int3 routed experts): a routed item's block is int3 tiles (q4_exp3.h:
+// the same nibble words for q4_half, read from the planes); the shared expert's items stay int4. Its A rows are the
+// rotated ones (the gather's from x_rot, the down's h rotated in place: q4_exp_rot.cl) - nothing here changes for it.
+#ifndef EXP_BITS
+#define EXP_BITS 4
+#endif
+#if EXP_BITS == 3
+#if WFMT != 0 || PF_W || COMBINE_TP || A_IDX
+#error "pf_moe_q4gemm EXP_BITS 3: the int4 tile path (WFMT 0) without the tile-strided prefetch, the combine or A_IDX"
+#endif
+#include "q4_exp3.h"
+#define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE3_U32)
+#else
 #define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE_U32 + EXPERT_OUTER_WORDS)
+#endif
 #if N % WG_N != 0 || K % GROUP != 0
 #error "pf_moe_q4gemm: N whole work-group blocks, K whole 64-k groups"
 #endif
@@ -383,6 +397,23 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #else
   uint wq[NB][8];
   float sc[NB];
+#if EXP_BITS == 3
+// a routed item's int3 tile (uniform across the work-group: one expert an item), the shared expert's int4 one
+#define LOAD_GROUP(gg, WQ, SC)                                                                     \
+  _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
+    if (e == EXPERTS) {                                                                            \
+      __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE_U32; \
+      const uint8 v = intel_sub_group_block_read8(tl);                                             \
+      WQ[b][0] = v.s0; WQ[b][1] = v.s1; WQ[b][2] = v.s2; WQ[b][3] = v.s3;                          \
+      WQ[b][4] = v.s4; WQ[b][5] = v.s5; WQ[b][6] = v.s6; WQ[b][7] = v.s7;                          \
+      SC[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 128)));   \
+    } else {                                                                                       \
+      __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE3_U32; \
+      load_tile3(tl, WQ[b]);                                                                       \
+      SC[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + TILE3_SCALES))); \
+    }                                                                                              \
+  }
+#else
 #define LOAD_GROUP(gg, WQ, SC)                                                                     \
   _Pragma("unroll") for (int b = 0; b < NB; ++b) {                                                 \
     __global const uint* tl = Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE_U32;  \
@@ -391,6 +422,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
     WQ[b][4] = v.s4; WQ[b][5] = v.s5; WQ[b][6] = v.s6; WQ[b][7] = v.s7;                            \
     SC[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 128)));     \
   }
+#endif
 #if PF_W
   // A lane's 64-byte line of a 544-byte tile (lanes 0-8 cover it at either 32-byte phase), PF_W groups ahead, into L1
   // (OpenCL's prefetch() lowers to an L3-only message).
