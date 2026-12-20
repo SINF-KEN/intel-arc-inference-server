@@ -32,7 +32,11 @@ Kernel::Kernel(Module& m, const char* name) {
     if (res != ZE_RESULT_SUCCESS) {
       zeKernelDestroy(k_);
       k_ = nullptr;
-      ZE_CHECK(res);
+      if (res == ZE_RESULT_ERROR_DEVICE_LOST) {
+        std::print(stderr, "FATAL: ZE_RESULT_ERROR_DEVICE_LOST in zeKernelGetProperties\n");
+        std::abort();
+      }
+      throw Error("zeKernelGetProperties", res);
     }
     if (kp.spillMemSize > 0) {
       if (mode == SpillMode::Error) {
