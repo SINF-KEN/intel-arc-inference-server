@@ -18,9 +18,9 @@
 // SEL_CAP: S[c] = SEL_CAP · tanh((unary[j][c] + Σ) / SEL_CAP) - selector_softcap_mode after_correction,
 // the unary logits uncapped (df_topk_stage2's softcap 0); without it S[c] as above.
 //
-// The walk's chain a row is the predecessor's codebook row and the pick: every row's candidates, unary and (V2) this
-// lane's slices of their successor rows are read before the walk, the predecessor rows a pick can reach are
-// prefetched, and the pick runs on sub-group 0 (lane c = candidate c: the scores, the Gumbel terms and the readback's
+// The walk's chain a row is the predecessor's codebook row and the pick: every row's candidates and unary are staged
+// in SLM before the walk, (V2) successor rows stream per step with next-row successor and predecessor prefetches,
+// and the pick runs on sub-group 0 (lane c = candidate c: the scores, the Gumbel terms and the readback's
 // words at once, the argmax by sub-group reductions). The same products, sums and picks as one lane walking c
 // ascending: bitwise (tests/kernels/dflash_head_kernels_test.cc --bench compares the outputs with another build's).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable

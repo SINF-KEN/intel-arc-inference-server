@@ -8,19 +8,33 @@
 #include <string>
 
 namespace l0 {
+namespace {
+enum class SpillMode { Off, Warn, Error };
+SpillMode parse_spill_mode() {
+  const char* v = std::getenv("B70_CHECK_SPILL");
+  if (!v || !*v) return SpillMode::Off;
+  if (std::strcmp(v, "warn") == 0) return SpillMode::Warn;
+  if (std::strcmp(v, "error") == 0) return SpillMode::Error;
+  throw std::invalid_argument("B70_CHECK_SPILL must be 'warn' or 'error', got '" + std::string(v) + "'");
+}
+}  // namespace
+
 Kernel::Kernel(Module& m, const char* name) {
+  const SpillMode mode = parse_spill_mode();
   ze_kernel_desc_t d{};
   d.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
   d.pKernelName = name;
   ZE_CHECK(zeKernelCreate(m.handle(), &d, &k_));
-  static const char* spill_mode = std::getenv("B70_CHECK_SPILL");
-  if (spill_mode && *spill_mode) {
+  if (mode != SpillMode::Off) {
     ze_kernel_properties_t kp{};
     kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     if (zeKernelGetProperties(k_, &kp) == ZE_RESULT_SUCCESS && kp.spillMemSize > 0) {
-      if (std::strcmp(spill_mode, "error") == 0)
+      if (mode == SpillMode::Error) {
+        zeKernelDestroy(k_);
+        k_ = nullptr;
         throw std::runtime_error("l0::Kernel: '" + std::string(name) + "' spills " +
                                  std::to_string(kp.spillMemSize) + " B");
+      }
       std::fprintf(stderr, "l0: kernel '%s' spills %u B (private=%u B, max_sg=%u)\n",
                    name, kp.spillMemSize, kp.privateMemSize, kp.maxSubgroupSize);
     }
