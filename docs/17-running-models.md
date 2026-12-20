@@ -122,6 +122,9 @@ it. The server's presence and frequency penalties (the built-in one and the flag
 which legitimately repeats its keys and names; a penalty the request sends applies everywhere, as in vLLM. The startup
 line `loop default:` prints the value and where it came from.
 
+A chat request without tools (none named, `null` or an empty list) gets any tool-call text the model writes back as
+content, with `finish_reason` `stop`, as vLLM does.
+
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
 vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), or any repetition,
 presence or frequency penalty (the loop default too) makes the server read the whole row for every sampled token. The

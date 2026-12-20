@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/chat_format.h"
 #include "server/toolcall.h"
 
 namespace {
@@ -215,6 +216,49 @@ void case_no_tools() {
   CHECK_EQ(o.tool_calls.at(0).arguments.dump(), std::string("{\"z\":1,\"a\":{\"y\":{\"q\":1,\"c\":2},\"b\":[3]},\"m\":\"ü\"}"));
 }
 
+// A request that names no tools (absent, null, []): the chat format's parser leaves the call markup in the content and
+// emits no call, whole and byte by byte; with tools the same text is a call. Qwen and Qwen4.
+void case_request_without_tools() {
+  const std::string call = "<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n</function>\n"
+                           "</tool_call>";
+  const auto run = [](const server::ChatFormat& f, const std::string& prompt, const json& tools, const std::string& text,
+                      size_t piece) {
+    auto parser = server::make_output_parser(f, prompt, json::object(), tools);
+    std::vector<Delta> all;
+    for (size_t at = 0; at < text.size(); at += piece) {
+      const std::vector<Delta> d = parser->push(text.substr(at, piece));
+      all.insert(all.end(), d.begin(), d.end());
+    }
+    const std::vector<Delta> d = parser->finish();
+    all.insert(all.end(), d.begin(), d.end());
+    return collect(all);
+  };
+  struct Form {
+    server::ChatFormat format;
+    std::string prompt;   // ends in the format's think-open tag: the output opens with reasoning
+  };
+  for (const Form& form : {Form{server::ChatFormat{}, "<|im_start|>assistant\n<think>\n"},
+                           Form{server::ChatFormat::qwen4(), "<|im_start|>assistant\n<think>"}}) {
+    const std::string text = "plan it\n</think>\n\n" + call;
+    for (size_t piece : {text.size(), size_t(1)}) {
+      for (const json& none : {json(nullptr), json::array()}) {
+        const ParsedOutput p = run(form.format, form.prompt, none, text, piece);
+        CHECK_EQ(p.reasoning, std::string("plan it"));
+        CHECK_EQ(p.content, call);
+        CHECK(p.tool_calls.empty());
+        // A call cut by the end of generation is text too, not dropped.
+        CHECK_EQ(run(form.format, form.prompt, none, "</think>ok " + call.substr(0, 30), piece).content,
+                 "ok " + call.substr(0, 30));
+      }
+      const ParsedOutput with = run(form.format, form.prompt, kTools, text, piece);
+      CHECK_EQ(with.reasoning, std::string("plan it"));
+      CHECK(with.content.empty());
+      CHECK_EQ(with.tool_calls.size(), 1U);
+      CHECK_EQ(with.tool_calls.at(0).name, std::string("read"));
+    }
+  }
+}
+
 void case_thinking_off() {
   const std::string text = "plain\n</think>\n\nnot split";
   const ParsedOutput p = parse_checked(text, false, kTools);
@@ -238,6 +282,7 @@ int main(int argc, char** argv) {
   case_split_tags();
   case_no_tools();
   case_thinking_off();
-  std::printf("toolcall_test OK: 7 cases\n");
+  case_request_without_tools();
+  std::printf("toolcall_test OK: 8 cases\n");
   return 0;
 }

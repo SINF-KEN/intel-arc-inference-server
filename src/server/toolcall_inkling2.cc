@@ -144,6 +144,13 @@ void Inkling2OutputStream::run(std::vector<Delta>& out, bool final) {
       case State::Name: {
         const size_t j = buf_.find(kToolJson), e = buf_.find(kEnd);
         if (j != std::string::npos && (e == std::string::npos || j < e)) {
+          if (!parse_calls_) {   // no tools: the block is content, its name and JSON (the marker is a special token)
+            emit(out, Delta::Content, buf_.substr(0, j));
+            buf_.erase(0, j + kToolJson.size());
+            kind_ = Delta::Content;
+            state_ = State::Text;
+            continue;
+          }
           name_ = buf_.substr(0, j);
           buf_.erase(0, j + kToolJson.size());
           state_ = State::Call;
@@ -155,7 +162,8 @@ void Inkling2OutputStream::run(std::vector<Delta>& out, bool final) {
           state_ = State::Between;
           continue;
         }
-        if (final) {   // cut inside the call's name: dropped
+        if (final) {   // cut inside the call's name: dropped (no tools: content)
+          if (!parse_calls_) emit(out, Delta::Content, buf_);
           buf_.clear();
           state_ = State::Between;
         }

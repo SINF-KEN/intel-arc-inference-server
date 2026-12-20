@@ -218,6 +218,47 @@ int main(int argc, char** argv) {
     CHECK(collect(d).tool_calls.size() == 1);
   }
 
+  // A request that names no tools (null, []): a call block is content - its name and JSON, the marker left out - and no call,
+  // whole and byte by byte, a cut one kept as text too; thinking off (the prompt's open text block) alike. With tools a
+  // call.
+  {
+    const server::ChatFormat f = server::ChatFormat::for_model_type("inkling2_loop");
+    const auto run = [&f](const std::string& prompt, const json& t, const std::string& text, size_t piece) {
+      auto p = server::make_output_parser(f, prompt, json::object(), t);
+      std::vector<Delta> all;
+      for (size_t at = 0; at < text.size(); at += piece) {
+        const std::vector<Delta> d = p->push(text.substr(at, piece));
+        all.insert(all.end(), d.begin(), d.end());
+      }
+      const std::vector<Delta> d = p->finish();
+      all.insert(all.end(), d.begin(), d.end());
+      return collect(all);
+    };
+    const std::string json_body = R"({"name":"read","args":{"filePath":"/q"}})";
+    const std::string on = H + TH + "plan" + E + H + TX + "Reading." + E + H + "read" + TJ + json_body + E + ET;
+    const std::string off_prompt = H + TX;
+    const std::string off = "Reading." + E + H + "read" + TJ + json_body + E + ET;
+    for (size_t piece : {on.size(), size_t(1)}) {
+      for (const json& none : {json(nullptr), json::array()}) {
+        const ParsedOutput p = run("", none, on, piece);
+        CHECK_EQ(p.reasoning, std::string("plan"));
+        CHECK_EQ(p.content, "Reading.read" + json_body);
+        CHECK(p.tool_calls.empty());
+        const ParsedOutput q = run(off_prompt, none, off, piece);
+        CHECK_EQ(q.content, "Reading.read" + json_body);
+        CHECK(q.tool_calls.empty());
+        CHECK_EQ(run("", none, H + "read" + TJ + R"({"name":"re)", piece).content, std::string("read") + R"({"name":"re)");
+        CHECK_EQ(run("", none, H + TX + "ok" + E + H + "rea", piece).content, std::string("okrea"));
+      }
+      for (const std::string& prompt : {std::string(), off_prompt}) {
+        const ParsedOutput w = run(prompt, tools, prompt.empty() ? on : off, piece);
+        CHECK_EQ(w.content, std::string("Reading."));
+        CHECK_EQ(w.tool_calls.size(), 1U);
+        CHECK_EQ(w.tool_calls.at(0).name, std::string("read"));
+      }
+    }
+  }
+
   // The fuzz: generated outputs parse to their structure; cut at a random byte, every split parses alike.
   const std::vector<std::string> words = {"a", "b c", "ü", "{", "}", "\"q\"", "<|", "|>", "\n", "x<|end", "text"};
   for (int n = 0; n < 1000; ++n) {

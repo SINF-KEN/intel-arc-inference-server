@@ -96,7 +96,8 @@ std::string loop_default_line(const ChatFormat& format, bool override_presence, 
 
 // The parser of one chat request's output. `prompt` is the rendered prompt (its ending says
 // whether the output opens with reasoning), `kwargs` the request's chat_template_kwargs,
-// `tools` its tools (they type the call arguments).
+// `tools` its tools (they type the call arguments). Tools absent, null or an empty array: no call is parsed, the call
+// markup is content (OutputParser::set_parse_calls), as vLLM reads a request without tools.
 std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const std::string& prompt,
                                                  const nlohmann::json& kwargs,
                                                  const nlohmann::json& tools);

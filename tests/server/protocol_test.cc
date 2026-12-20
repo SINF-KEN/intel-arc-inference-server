@@ -592,6 +592,17 @@ void check_call(const json& call, uint32_t index, bool streamed) {
            json({{"filePath", "/w/x.cc"}}));
 }
 
+const json kReadTool = {{"type", "function"},
+                        {"function", {{"name", "read"},
+                                      {"parameters", {{"type", "object"},
+                                                      {"properties", {{"filePath", {{"type", "string"}}}}}}}}}};
+
+json tool_body() {
+  json b = chat_body();
+  b["tools"] = json::array({kReadTool});
+  return b;
+}
+
 void case_tool_calls() {
   Fixture fixture;
   fixture.tmpl.think_tag = true;
@@ -601,7 +612,7 @@ void case_tool_calls() {
   auto client = fixture.client();
 
   // Thinking on, non-streaming.
-  auto response = client.Post("/v1/chat/completions", chat_body().dump(), "application/json");
+  auto response = client.Post("/v1/chat/completions", tool_body().dump(), "application/json");
   CHECK(response);
   CHECK_EQ(response->status, 200);
   json body = json::parse(response->body);
@@ -615,7 +626,7 @@ void case_tool_calls() {
   CHECK_EQ(body.at("usage").at("prompt_tokens_details").at("cached_tokens"), 0);
 
   // Thinking off: no reasoning split, the call still parsed.
-  json off = chat_body();
+  json off = tool_body();
   off["chat_template_kwargs"] = {{"enable_thinking", false}};
   response = client.Post("/v1/chat/completions", off.dump(), "application/json");
   CHECK(response);
@@ -626,7 +637,7 @@ void case_tool_calls() {
   CHECK_EQ(choice.at("finish_reason"), std::string("tool_calls"));
 
   // Streaming, thinking on.
-  json streamed = chat_body();
+  json streamed = tool_body();
   streamed["stream"] = true;
   const StreamReply reply = stream(client, "/v1/chat/completions", streamed);
   CHECK_EQ(reply.status, 200);
@@ -649,6 +660,35 @@ void case_tool_calls() {
   CHECK_EQ(calls.size(), 1U);
   check_call(calls[0], 0, true);
   CHECK_EQ(finish, std::string("tool_calls"));
+
+  // No tools (absent, null, []), as an agent client's compaction call sends: the call markup is content and
+  // finish_reason stop, body and stream - vLLM parses calls only for a request with tools. The reasoning still splits.
+  const std::string call_text = std::string(kToolText).substr(std::string(kToolText).find("I'll"));
+  for (int form = 0; form < 3; ++form) {   // tools absent, null, []
+    json plain = chat_body();
+    if (form == 1) plain["tools"] = nullptr;
+    if (form == 2) plain["tools"] = json::array();
+    response = client.Post("/v1/chat/completions", plain.dump(), "application/json");
+    CHECK(response);
+    choice = json::parse(response->body).at("choices").at(0);
+    CHECK_EQ(choice.at("finish_reason"), std::string("stop"));
+    CHECK_EQ(choice.at("message").at("reasoning_content"), std::string("plan it"));
+    CHECK_EQ(choice.at("message").at("content"), call_text);
+    CHECK(!choice.at("message").contains("tool_calls"));
+    plain["stream"] = true;
+    const StreamReply r = stream(client, "/v1/chat/completions", plain);
+    CHECK_EQ(r.status, 200);
+    std::string text, end;
+    for (const std::string& frame : sse_frames(r.body)) {
+      if (frame == "data: [DONE]") continue;
+      const json c = frame_json(frame).at("choices").at(0);
+      CHECK(!c.at("delta").contains("tool_calls"));
+      if (c.at("delta").contains("content")) text += c.at("delta").at("content").get<std::string>();
+      if (!c.at("finish_reason").is_null()) end = c.at("finish_reason").get<std::string>();
+    }
+    CHECK_EQ(text, call_text);
+    CHECK_EQ(end, std::string("stop"));
+  }
 
   // /v1/completions: the raw text, as before.
   const json completion = {{"model", "mock-model"}, {"prompt", "hi"}};

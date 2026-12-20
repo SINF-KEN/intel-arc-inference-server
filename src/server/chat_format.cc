@@ -124,15 +124,20 @@ std::string inkling_prompt_end(const ChatFormat& format, const json& kwargs, boo
 
 std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const std::string& prompt,
                                                  const json& /*kwargs*/, const json& tools) {
+  std::unique_ptr<OutputParser> parser;
   // Kolibri: the model opens its reasoning itself; the parser reads it from the output.
-  if (format.kind == ChatFormat::Kind::Kolibri) return std::make_unique<KolibriOutputStream>(tools);
+  if (format.kind == ChatFormat::Kind::Kolibri) parser = std::make_unique<KolibriOutputStream>(tools);
   // Inkling: the model opens its blocks, unless thinking off opened the text block in the prompt.
-  if (format.kind == ChatFormat::Kind::Inkling)
-    return std::make_unique<Inkling2OutputStream>(tools, ends_with(prompt, kInklingAnswer));
+  else if (format.kind == ChatFormat::Kind::Inkling)
+    parser = std::make_unique<Inkling2OutputStream>(tools, ends_with(prompt, kInklingAnswer));
   // Qwen4: the prompt ends in "<think>" unless effort off closed it ("<think></think>").
-  if (format.kind == ChatFormat::Kind::Qwen4) return std::make_unique<OutputStream>(ends_with(prompt, "<think>"), tools);
+  else if (format.kind == ChatFormat::Kind::Qwen4)
+    parser = std::make_unique<OutputStream>(ends_with(prompt, "<think>"), tools);
   // Qwen: with thinking on, the prompt ends in "<think>\n" and the output opens with reasoning.
-  return std::make_unique<OutputStream>(ends_with(prompt, "<think>\n"), tools);
+  else parser = std::make_unique<OutputStream>(ends_with(prompt, "<think>\n"), tools);
+  // A request without tools gets the call markup as content (a client's compaction call sends none and reads text).
+  parser->set_parse_calls(tools.is_array() && !tools.empty());
+  return parser;
 }
 
 float default_presence_penalty(const ChatFormat& format, bool thinking) {

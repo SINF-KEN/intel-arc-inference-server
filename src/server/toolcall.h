@@ -46,6 +46,13 @@ struct OutputParser {
   virtual ~OutputParser() = default;
   virtual std::vector<Delta> push(const std::string& piece) = 0;  // a detokenised piece
   virtual std::vector<Delta> finish() = 0;                         // end of generation
+
+  // Off for a request that names no tools: the family's tool-call markup is content, verbatim, and no call is emitted
+  // (vLLM parses calls only when the request gives tools). Reasoning is read as before.
+  void set_parse_calls(bool on) { parse_calls_ = on; }
+
+ protected:
+  bool parse_calls_ = true;
 };
 
 // The whole of `text` through `stream` (push, then finish), its deltas folded into one ParsedOutput: every family's
