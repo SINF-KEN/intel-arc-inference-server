@@ -290,6 +290,7 @@ struct Scheduler::Impl {
   std::vector<uint32_t> call_rows;
   bool step_log = false;   // B70_STEP_LOG=1: each tick's prefill call and decode step on stderr
   bool in_prefill_yield = false;
+  std::vector<uint32_t> deferred_returns;
   std::atomic<double> kv_usage{0};            // SchedulerOptions::kv_usage: written by the tick thread
   PoolStatus pool_status;                     // SchedulerOptions::pool_status: written by the tick thread under mu
   double pool_status_at = -1;                 // ... when (now()): every 0.1 s at most (a replica card's figures wait
@@ -1823,7 +1824,12 @@ bool Scheduler::borrow(uint32_t slot) {
 }
 
 void Scheduler::give_back(uint32_t card) {
-  if (impl_->in_prefill_yield || engine_.pages_borrowed(card) == 0) return;
+  if (impl_->in_prefill_yield) {
+    auto& cards = impl_->deferred_returns;
+    if (std::find(cards.begin(), cards.end(), card) == cards.end()) cards.push_back(card);
+    return;
+  }
+  if (engine_.pages_borrowed(card) == 0) return;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     bool waits = !impl_->waiting.empty();
@@ -2082,9 +2088,10 @@ bool Scheduler::tick() {
       }
       pf_ms = std::max(0.0, (now() - t0) * 1e3 - yield_ms);
       if (!error) prefill_timed(0, call, pf_ms);
+      for (uint32_t card : std::exchange(impl_->deferred_returns, {})) give_back(card);
       prefill_done(call, error);
       for (std::shared_ptr<Job> j : impl_->slots)
-        if (j && std::exchange(j->pending_force, false)) force(j);
+        if (j && std::exchange(j->pending_force, false) && !j->cancelled_) force(j);
       did = true;
     }
     uint32_t decoding = 0;

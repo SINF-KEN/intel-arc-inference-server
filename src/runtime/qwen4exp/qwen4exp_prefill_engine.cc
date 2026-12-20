@@ -91,8 +91,14 @@ struct Qwen4ExpPrefillState {
     } catch (...) {
     }
   }
-  // reset()'s hook: true when the list is idle.
-  bool settle() { return dev->cx.wait_for(timeout_ns); }
+  std::atomic<bool> pending{false};
+  bool settle() {
+    pending = true;
+    const bool done = dev->cx.wait_for(timeout_ns);
+    const bool copied = !dev->ring || zeCommandListHostSynchronize(dev->ring->list, timeout_ns) == ZE_RESULT_SUCCESS;
+    pending = !done || !copied;
+    return done && copied;
+  }
 };
 // the state's own allocation - the state at a snapshot point, host memory (outside the plan), written at the block
 // end before save_state reads it.
@@ -414,6 +420,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
   prepare_prefill();
   Qwen4ExpPrefillState& P = *pf_;
+  if (P.pending && !P.settle()) fail("prefill queues are still running");
   P.walk = wrows;
   // the lent experts' rows back: this prefill overwrites the scratch - a prompt too short for the read ahead (no chunk
   // reaches kPfRingMinRows) not its buffers, whose experts stay lent, nor a narrower walk a wider scratch's
@@ -627,20 +634,20 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   };
   // Unit u appended (the device's lists idle) - chunk j0's walk, or the two chunks' pass - and the state at its
   // snapshot points into their shadows.
+  bool yield_more = true;
   const auto run_unit = [&](uint32_t u) {
     const uint32_t j0 = u0[u], m = unit_n(u), k0 = j0 % kPfDepth;
     const bool head = q().mtp != nullptr;
     for (uint32_t h = 0; h < m; ++h) fill(j0 + h);
     if (D.ring) D.ring->reset();   // the device's lists are idle: its previous unit has finished
     const Q4PfRing ring = D.ring ? D.ring->view(true, true) : Q4PfRing{};
-    const uint32_t ys = (pf_yield_ && !inj && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
+    const uint32_t ys = (yield_more && pf_yield_ && !inj && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
     std::function<void()> on_yield;
-    bool yield_more = true;
     if (ys > 0) {
       on_yield = [&] {
         if (!yield_more || !pf_yield_) return;
         if (!D.cx.wait_for(tmo)) {
-          if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
+          if (!P.settle()) fail("prefill queues did not drain after slice failure");
           fail("a prefill slice did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
         }
         const uint64_t s_ser = bound_serial_;
@@ -672,7 +679,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         try {
           yield_more = pf_yield_();
         } catch (...) {
-          if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
+          if (!P.settle()) fail("prefill queues did not drain after slice failure");
           throw;
         }
       };
@@ -739,9 +746,11 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         for (const ShadowCopy& c : sn.sc) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
   };
   const auto wait0 = [&](uint32_t u) {
-    if (!D.cx.wait_for(tmo))
+    if (!D.cx.wait_for(tmo)) {
+      if (!P.settle()) fail("prefill queues did not drain after timeout");
       fail("the prefill chunk at " + std::to_string(chunks[u0[u]].pos) + " did not finish within " +
            std::to_string(opt_.prefill_timeout_ms) + " ms");
+    }
   };
   // The unit's chunks' tapped rows into the drafter's ring, and the ring at each of its snapshot points into the
   // point's shadow (after the chunks before it).
@@ -773,9 +782,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       } catch (...) {
         pf_shadow_ = nullptr;
         pf_kv_ = nullptr;
-        D.cx.wait_for(tmo);
-        if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
         q().broken = true;
+        if (!P.settle()) fail("prefill queues did not drain after hook failure");
         throw;
       }
       pf_shadow_ = nullptr;
@@ -920,6 +928,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   const uint32_t wrows = fill <= kPfC ? kPfC : fill <= kPfCWide ? std::min(cap, kPfCWide) : cap;
   prepare_prefill();
   Qwen4ExpPrefillState& P = *pf_;
+  if (P.pending && !P.settle()) fail("prefill queues are still running");
   P.walk = wrows;
   const uint64_t tmo = P.timeout_ns;
   const bool staged = total >= kPfRingMinRows;
@@ -1055,7 +1064,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     on_yield = [&] {
       if (!yield_more || !pf_yield_) return;
       if (!D.cx.wait_for(tmo)) {
-        if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
+        if (!P.settle()) fail("prefill queues did not drain after slice failure");
         fail("a prefill slice of " + std::to_string(K) + " runs did not finish within " +
              std::to_string(opt_.prefill_timeout_ms) + " ms");
       }
@@ -1088,16 +1097,18 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       try {
         yield_more = pf_yield_();
       } catch (...) {
-        if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
+        if (!P.settle()) fail("prefill queues did not drain after slice failure");
         throw;
       }
     };
   }
   prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
                snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before, ys, on_yield);
-  if (!D.cx.wait_for(tmo))
+  if (!D.cx.wait_for(tmo)) {
+    if (!P.settle()) fail("prefill queues did not drain after timeout");
     fail("the prefill pass of " + std::to_string(K) + " runs (" + std::to_string(total) +
          " rows) did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
+  }
   moe_counts_flush();
   P.last = 0;
   // each run's tapped rows into its drafter session's ring: at prefill width in the finished pass scratch (the rows

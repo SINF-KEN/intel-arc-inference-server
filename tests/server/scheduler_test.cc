@@ -2585,6 +2585,11 @@ void test_layer_sliced_prefill() {
     Out a, b;
     std::shared_ptr<server::Job> ja;
     SchedRequest ra = make({P(319, 128), 20, {}}, a, eng);
+    ra.force_due = [&] { return a.ids.size() == 2; };
+    ra.take_forced = [](uint32_t) -> std::vector<uint32_t> {
+      CHECK(false);   // cancellation supersedes the deferred force
+      return {};
+    };
     auto orig_tok = ra.on_token;
     ra.on_token = [&, orig_tok](uint32_t id) {
       const bool ok = orig_tok(id);

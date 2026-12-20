@@ -158,12 +158,21 @@ struct Q4TpPrefillState {
     for (auto& d : dev)
       if (d && d->ring) d->ring->reset();
   }
-  // reset()'s hook: release a list waiting on a crossing that will not come; true when both lists are idle.
+  // A timed-out crossing can still have copies using its events on either card.
+  bool pending = false;
   bool settle() {
     release();
     bool ok = true;
-    for (auto& d : dev) ok = d->cx.wait_for(timeout_ns) && ok;
-    reset_events();
+    pending = true;
+    for (auto& d : dev) {
+      ok = d->cx.wait_for(timeout_ns) && ok;
+      if (d->bcs) ok = zeCommandListHostSynchronize(d->bcs, timeout_ns) == ZE_RESULT_SUCCESS && ok;
+      if (d->ring) ok = zeCommandListHostSynchronize(d->ring->list, timeout_ns) == ZE_RESULT_SUCCESS && ok;
+    }
+    if (ok) {
+      reset_events();
+      pending = false;
+    }
     return ok;
   }
   l0::SyncEventPool ev;
@@ -602,6 +611,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   need_pages(base + uint32_t(ids.size()), "a prompt");   // several requests: the prompt's KV pages first
   prepare_prefill();
   Q4TpPrefillState& P = *pf_;
+  if (P.pending && !P.settle()) fail("prefill queues are still running");
   // the walk's card descriptor is the selected request's (its buffers were built over that Card's copy; the state is
   // shared by every request)
   for (uint32_t r = 0; r < 2; ++r)
@@ -684,9 +694,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
           while (n < P.units && P.ev.signalled(c * P.units + n)) ++n;
           got += (c ? ", card 1 " : " (crossings sent: card 0 ") + std::to_string(n) + " of " + std::to_string(P.units);
         }
-        P.release();
-        P.dev[1 - r]->cx.wait_for(tmo);
-        P.dev[r]->cx.wait_for(tmo);
+        if (!P.settle()) fail("prefill queues did not drain after timeout");
         fail("card " + std::to_string(r) + "'s prefill " + what + " at position " + std::to_string(pos) +
              " did not finish within " + std::to_string(opt_.timeout_ms) + " ms" + got + ")");
       }
@@ -814,10 +822,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       } catch (...) {
         pf_shadow_ = nullptr;
         pf_kv_ = {};
-        for (auto& D : P.dev)
-          if (!D->cx.wait_for(tmo)) P.release();
-        for (auto& D : P.dev) D->cx.wait_for(tmo);
         q().broken = true;
+        if (!P.settle()) fail("prefill queues did not drain after hook failure");
         throw;
       }
       pf_shadow_ = nullptr;
@@ -829,6 +835,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   // own that reads every weight again for those rows; so it never leads a set.
   const uint32_t grid = hooked ? uint32_t(prefill_grid_point(N)) : 0;
   const auto grid_tail = [&](uint32_t p) { return hooked && p == grid && p > base && p < N; };
+  bool yield_more = true;
   for (size_t off = 0; off < ids.size();) {
     uint32_t pos[kTpPfChunks], C[kTpPfChunks], n = 0;
     for (size_t o = off; n < kTpPfChunks && o < ids.size(); ++n) {
@@ -872,7 +879,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     // was fed at each block's start and the PLE, indexer and router rows were split; they pay now (Qwen3.8-Flash-Next
     // l0-int8 int8 KV: 6000 ids in 2048-row chunks 1153.9 -> 1067.9 ms, 12000 ids in 4096-row chunks 1912.0 -> 1837.7;
     // profiled at 6000, each card's idle before the gated residuals' combine 91 -> 28 ms).
-    const uint32_t ys = (pf_yield_ && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
+    const uint32_t ys = (yield_more && pf_yield_ && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
     bool rsplit[kTpPfChunks] = {};   // a walk of two runs (or a layer-sliced walk) is not split (prefill_pair_tp)
     for (uint32_t h = 0; h < nw; ++h)
       rsplit[h] = ys == 0 && !q().mtp && !(two_runs && h + 1 == nw) && tp_rsplit_rows(wC[h]);
@@ -989,19 +996,11 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
             if (c.card == r && c.unit == u && c.ple == ple) P.dev[r]->cx.copy(m.sh + c.at, c.dev, c.bytes);
     };
     std::function<void()> on_yield;
-    bool yield_more = true;
     if (ys > 0) {
       on_yield = [&] {
         if (!yield_more || !pf_yield_) return;
         for (uint32_t r = 0; r < 2; ++r)
           if (!P.dev[r]->cx.wait_for(tmo)) {
-            P.release();
-            P.dev[1 - r]->cx.wait_for(tmo);
-            P.dev[r]->cx.wait_for(tmo);
-            for (auto& dv : P.dev) {
-              if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
-              if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
-            }
             fail("card " + std::to_string(r) + "'s prefill slice did not finish within " +
                  std::to_string(opt_.timeout_ms) + " ms");
           }
@@ -1037,13 +1036,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
                              : std::nullopt,
                       ys, on_yield);
     } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
-      P.release();
-      for (auto& dv : P.dev) {
-        dv->cx.wait_for(tmo);
-        if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
-        if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
-      }
       q().broken = true;
+      if (!P.settle()) fail("prefill queues did not drain after walk failure");
       throw;
     }
     if (!snaps.empty() && snaps.back().h == n)
@@ -1237,6 +1231,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   const uint32_t wide = wmax <= kPfC ? 0 : wmax <= kPfCWide ? 1 : 2;
   prepare_prefill();
   Q4TpPrefillState& P = *pf_;
+  if (P.pending && !P.settle()) fail("prefill queues are still running");
   const uint64_t tmo = P.timeout_ns;
   use(runs[0].slot);
   for (uint32_t r = 0; r < 2; ++r)   // the walk's card descriptor: the requests' (one copy a card)
@@ -1412,13 +1407,6 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
       if (!yield_more || !pf_yield_) return;
       for (uint32_t r = 0; r < 2; ++r)
         if (!P.dev[r]->cx.wait_for(tmo)) {
-          P.release();
-          P.dev[1 - r]->cx.wait_for(tmo);
-          P.dev[r]->cx.wait_for(tmo);
-          for (auto& dv : P.dev) {
-            if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
-            if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
-          }
           fail("card " + std::to_string(r) + "'s prefill slice did not finish within " +
                std::to_string(opt_.timeout_ms) + " ms");
         }
@@ -1454,20 +1442,13 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
                              : std::nullopt,
                     ys, on_yield);
   } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
-    P.release();
-    for (auto& dv : P.dev) {
-      dv->cx.wait_for(tmo);
-      if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
-      if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
-    }
     q().broken = true;
+    if (!P.settle()) fail("prefill queues did not drain after walk failure");
     throw;
   }
   for (uint32_t r = 0; r < 2; ++r)
     if (!P.dev[r]->cx.wait_for(tmo)) {
-      P.release();
-      P.dev[1 - r]->cx.wait_for(tmo);
-      P.dev[r]->cx.wait_for(tmo);
+      if (!P.settle()) fail("prefill queues did not drain after timeout");
       fail("card " + std::to_string(r) + "'s prefill of " + std::to_string(K) + " runs (" + std::to_string(total) +
            " rows) did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
     }
@@ -1585,8 +1566,7 @@ void Qwen4ExpTpEngine::prefill_head(uint32_t slot) {
   }
   for (uint32_t r = 0; r < 2; ++r)
     if (!P.dev[r]->cx.wait_for(P.timeout_ns)) {
-      P.release();
-      P.dev[1 - r]->cx.wait_for(P.timeout_ns);
+      if (!P.settle()) fail("prefill queues did not drain after head timeout");
       fail("card " + std::to_string(r) + "'s prefill head of request " + std::to_string(slot) +
            " did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
     }
