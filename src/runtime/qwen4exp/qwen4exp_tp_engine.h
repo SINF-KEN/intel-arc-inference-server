@@ -627,6 +627,7 @@ class Qwen4ExpTpEngine {
   std::function<bool()> pf_yield_;
   uint32_t layer_slice_ = 0;
   bool in_prefill_yield_ = false;
+  std::function<void(uint32_t card, l0::CmdList&, const Qwen4ExpBuffers&, uint32_t, uint32_t)> pf_decode_route_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};
