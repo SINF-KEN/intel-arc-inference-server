@@ -191,7 +191,7 @@ void require(bool ok, const std::string& what) {
 }
 }  // namespace
 
-bool Qwen4ExpTpEngine::layer_sliced() const { return prefill_layer_slice() > 0; }
+bool Qwen4ExpTpEngine::layer_sliced() const { return layer_slice_ > 0 && layer_slice_ < model_.desc.layers; }
 
 void Qwen4ExpTpEngine::prepare_prefill() {
   if (pf_) return;
@@ -872,7 +872,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     // was fed at each block's start and the PLE, indexer and router rows were split; they pay now (Qwen3.8-Flash-Next
     // l0-int8 int8 KV: 6000 ids in 2048-row chunks 1153.9 -> 1067.9 ms, 12000 ids in 4096-row chunks 1912.0 -> 1837.7;
     // profiled at 6000, each card's idle before the gated residuals' combine 91 -> 28 ms).
-    const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
+    const uint32_t ys = (pf_yield_ && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
     bool rsplit[kTpPfChunks] = {};   // a walk of two runs (or a layer-sliced walk) is not split (prefill_pair_tp)
     for (uint32_t h = 0; h < nw; ++h)
       rsplit[h] = ys == 0 && !q().mtp && !(two_runs && h + 1 == nw) && tp_rsplit_rows(wC[h]);
@@ -998,6 +998,10 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
             P.release();
             P.dev[1 - r]->cx.wait_for(tmo);
             P.dev[r]->cx.wait_for(tmo);
+            for (auto& dv : P.dev) {
+              if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
+              if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
+            }
             fail("card " + std::to_string(r) + "'s prefill slice did not finish within " +
                  std::to_string(opt_.timeout_ms) + " ms");
           }
@@ -1034,7 +1038,11 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
                       ys, on_yield);
     } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
       P.release();
-      for (auto& d : P.dev) d->cx.wait_for(tmo);
+      for (auto& dv : P.dev) {
+        dv->cx.wait_for(tmo);
+        if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
+        if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
+      }
       q().broken = true;
       throw;
     }
@@ -1161,7 +1169,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     q().snap_at = 0;
     q().snap_view = false;
   }
-  if (K == 1 && !(pf_yield_ && prefill_layer_slice() > 0)) {   // one run: prefill() of its ids, its head with it; a snapshot point: prefill() up to it, its state
+  if (K == 1) {   // one run: prefill() of its ids, its head with it; a snapshot point: prefill() up to it, its state
                   // saved into the shadow, then the rest (two calls cut there)
     use(runs[0].slot);
     const PrefillRunIn& r = runs[0];
@@ -1396,7 +1404,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
           if (c.card == r && c.unit == u && c.ple == ple) P.dev[r]->cx.copy(m.sh + c.at, c.dev, c.bytes);
   };
   const bool at_start = std::any_of(snaps.begin(), snaps.end(), [](const Snap& m) { return m.i == 0; });
-  const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
+  const uint32_t ys = (pf_yield_ && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
   std::function<void()> on_yield;
   bool yield_more = true;
   if (ys > 0) {
@@ -1407,6 +1415,10 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
           P.release();
           P.dev[1 - r]->cx.wait_for(tmo);
           P.dev[r]->cx.wait_for(tmo);
+          for (auto& dv : P.dev) {
+            if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
+            if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
+          }
           fail("card " + std::to_string(r) + "'s prefill slice did not finish within " +
                std::to_string(opt_.timeout_ms) + " ms");
         }
@@ -1443,7 +1455,11 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
                     ys, on_yield);
   } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
     P.release();
-    for (auto& dv : P.dev) dv->cx.wait_for(tmo);
+    for (auto& dv : P.dev) {
+      dv->cx.wait_for(tmo);
+      if (dv->bcs) zeCommandListHostSynchronize(dv->bcs, tmo);
+      if (dv->ring) zeCommandListHostSynchronize(dv->ring->list, tmo);
+    }
     q().broken = true;
     throw;
   }

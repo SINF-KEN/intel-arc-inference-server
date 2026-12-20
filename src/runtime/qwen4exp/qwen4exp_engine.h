@@ -763,6 +763,7 @@ class Qwen4ExpEngine {
   // submit() calls it before each step.
   std::function<bool(bool apply, bool wait)> pf_lend_;
   std::function<bool()> pf_yield_;
+  uint32_t layer_slice_ = 0;
   bool in_prefill_yield_ = false;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;

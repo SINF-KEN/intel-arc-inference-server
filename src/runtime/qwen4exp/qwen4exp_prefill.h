@@ -494,17 +494,6 @@ struct Q4PfRun {
 // `before`: called with (run h, layer l, ple) right before the list takes run h's own part of layer l - `ple` its PLE
 // prologue, l == the layers' count its head's pass - after run h - 1's same part: a copy it appends there holds the
 // state run h - 1 left (the prefix cache's snapshot between two pieces of one prompt).
-// Optional layer-sliced prefill stride (B70_PREFILL_LAYER_SLICE, default 0 = off).
-// When > 0, a prefill pass beside active decode steps drains and yields to decode every N layers.
-inline uint32_t prefill_layer_slice() {
-  const char* v = std::getenv("B70_PREFILL_LAYER_SLICE");
-  if (!v || !*v) return 0;
-  char* endp = nullptr;
-  const unsigned long x = std::strtoul(v, &endp, 10);
-  if (endp == v || *endp != '\0' || x >= 256)
-    throw std::invalid_argument("B70_PREFILL_LAYER_SLICE must be an integer in 0..255, got '" + std::string(v) + "'");
-  return uint32_t(x);
-}
 void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs,
                   const Q4PfRing* ring = nullptr, uint32_t rows = 0,

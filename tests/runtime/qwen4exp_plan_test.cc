@@ -2598,5 +2598,38 @@ int main(int argc, char** argv) {
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
               n_ours_1, b16, b16 / 1e9, f32, f32 / 1e9);
+  {
+    struct EnvGuard {
+      std::string prev;
+      bool had = false;
+      EnvGuard() {
+        if (const char* v = std::getenv("B70_PREFILL_LAYER_SLICE")) {
+          had = true;
+          prev = v;
+        }
+      }
+      ~EnvGuard() {
+        if (had) setenv("B70_PREFILL_LAYER_SLICE", prev.c_str(), 1);
+        else unsetenv("B70_PREFILL_LAYER_SLICE");
+      }
+    } guard;
+    unsetenv("B70_PREFILL_LAYER_SLICE");
+    if (rq::prefill_layer_slice() != 0) return 1;
+    setenv("B70_PREFILL_LAYER_SLICE", "8", 1);
+    if (rq::prefill_layer_slice() != 8) return 1;
+    for (const char* bad : {"foo", "256", "-1", "8x"}) {
+      setenv("B70_PREFILL_LAYER_SLICE", bad, 1);
+      bool threw = false;
+      try {
+        (void)rq::prefill_layer_slice();
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      if (!threw) {
+        std::fprintf(stderr, "FAIL: B70_PREFILL_LAYER_SLICE=%s was not rejected\n", bad);
+        return 1;
+      }
+    }
+  }
   return 0;
 }

@@ -1135,7 +1135,7 @@ void Scheduler::spec_rows(std::function_ref<bool(uint32_t card)> take, std::vect
   std::vector<uint32_t> ks;
   const std::vector<bool> busy = chunk_on_card();
   for (const auto& j : impl_->slots) {
-    if (!j || j->state != Job::State::Decoding) continue;
+    if (!j || j->state != Job::State::Decoding || j->cancelled_ || j->pending_force) continue;
     const uint32_t card = impl_->slot_card[static_cast<uint32_t>(j->slot)];
     if (busy[card] || !take(card)) continue;
     if (j->req.masked) engine_.redraw_banned(static_cast<uint32_t>(j->slot), *j->req.masked);
@@ -1357,7 +1357,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
             break;
           }
         }
-        forced = !impl_->in_prefill_yield && j->req.force_due && j->req.force_due();   // the rest of the run is dropped, the close takes its place
+        forced = j->req.force_due && j->req.force_due();   // the rest of the run is dropped, the close takes its place
       }
       j->fin.spec_accepted += static_cast<uint32_t>(used - 1);
       if (!ended && !forced) continue;
@@ -1370,7 +1370,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
           continue;
         }
       }
-      if (forced) forces.push_back(j);
+      if (forced) { if (impl_->in_prefill_yield) j->pending_force = true; else forces.push_back(j); }
       else ends.push_back({j, reason, {}});
     } catch (const std::exception& error) {
       if (cache_) cache_->fail(slot);   // the ids after the throw were never consumed by the request
@@ -1454,7 +1454,8 @@ bool Scheduler::decode_round() {
   const std::vector<bool> busy = chunk_on_card();
   bool finished = false;
   for (std::shared_ptr<Job> j : impl_->slots) {   // a copy: grow() may finish the job and empty its slot
-    if (!j || j->state != Job::State::Decoding || busy[impl_->slot_card[static_cast<uint32_t>(j->slot)]]) continue;
+    if (!j || j->state != Job::State::Decoding || j->cancelled_ || j->pending_force ||
+        busy[impl_->slot_card[static_cast<uint32_t>(j->slot)]]) continue;
     const uint32_t slot = static_cast<uint32_t>(j->slot);
     if (opts_.reuse_prompt_kv && j->steps != 0 && j->steps + 1 == j->max_tokens) {
       peek_pending(j, /*first=*/false);
@@ -1511,7 +1512,7 @@ bool Scheduler::decode_round() {
       if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
         if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
         if (j->first_ends) finish(j, *j->first_ends);
-        else if (!impl_->in_prefill_yield && j->req.force_due && j->req.force_due()) forces.push_back(j);
+        else if (j->req.force_due && j->req.force_due()) { if (impl_->in_prefill_yield) j->pending_force = true; else forces.push_back(j); }
         continue;
       }
       const bool is_eos = impl_->eos.contains(id);
@@ -1526,7 +1527,7 @@ bool Scheduler::decode_round() {
         continue;
       }
       if (j->steps >= j->max_tokens) finish(j, Finish::Length);
-      else if (!impl_->in_prefill_yield && j->req.force_due && j->req.force_due()) forces.push_back(j);
+      else if (j->req.force_due && j->req.force_due()) { if (impl_->in_prefill_yield) j->pending_force = true; else forces.push_back(j); }
     } catch (const std::exception& error) {
       finish(j, Finish::Error, error.what());
     }
@@ -2045,8 +2046,10 @@ bool Scheduler::tick() {
     const bool prefill = prefill_plan(call);
     double pf_ms = 0;
     if (prefill) {
-      const bool has_decoding = std::any_of(impl_->slots.begin(), impl_->slots.end(),
-                                            [](const auto& j) { return j && j->state == Job::State::Decoding; });
+      const auto can_yield_decode = [](const auto& j) {
+        return j && j->state == Job::State::Decoding && !j->cancelled_ && !j->pending_force;
+      };
+      const bool has_decoding = std::any_of(impl_->slots.begin(), impl_->slots.end(), can_yield_decode);
       const bool sliced = has_decoding && engine_.layer_sliced();
       double yield_ms = 0;
       if (sliced) {
@@ -2057,10 +2060,9 @@ bool Scheduler::tick() {
             bool& f;
             ~ClearFlag() { f = false; }
           } clr{impl_->in_prefill_yield};
-          decode_round();
+          const bool progressed = decode_round();
           yield_ms += (now() - yt0) * 1e3;
-          return std::any_of(impl_->slots.begin(), impl_->slots.end(),
-                             [](const auto& j) { return j && j->state == Job::State::Decoding; });
+          return progressed && std::any_of(impl_->slots.begin(), impl_->slots.end(), can_yield_decode);
         });
       }
       struct ClearYield {
@@ -2081,6 +2083,8 @@ bool Scheduler::tick() {
       pf_ms = std::max(0.0, (now() - t0) * 1e3 - yield_ms);
       if (!error) prefill_timed(0, call, pf_ms);
       prefill_done(call, error);
+      for (std::shared_ptr<Job> j : impl_->slots)
+        if (j && std::exchange(j->pending_force, false)) force(j);
       did = true;
     }
     uint32_t decoding = 0;

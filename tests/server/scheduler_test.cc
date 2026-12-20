@@ -2543,7 +2543,64 @@ void test_layer_sliced_prefill() {
     same_as_alone("layer-sliced pool defer, A", {P(315, 7), 6, {}}, a, 1024);
     same_as_alone("layer-sliced pool defer, B", {P(316, 4), 2, {}}, b, 1024);
   }
-  std::printf("layer-sliced prefill: full pass width kept, mid-prefill decode yields, early clear, pool borrow deferred\n");
+  // 4. Forced tokens triggered during a prefill yield are not skipped: slot pauses further yield steps and
+  //    replays its forced sequence right after prefill finishes.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    Scheduler s(eng, opts());
+    Out a, b;
+    bool fired = false;
+    bool took = false;
+    SchedRequest ra = make({P(317, 128), 6, {}}, a, eng);
+    ra.force_due = [&] { return a.ids.size() >= 2 && !fired; };
+    ra.take_forced = [&](uint32_t) -> std::vector<uint32_t> {
+      fired = true;
+      took = true;
+      return {1001, 1002};
+    };
+    CHECK(s.submit(std::move(ra)) != nullptr);
+    while (a.ids.size() < 1) s.tick();
+    CHECK(s.submit(make({P(318, 2048), 2, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK(took);
+    CHECK_EQ(eng.yields_run, 1u);   // slot A hit pending_force on slice 1 -> no more yield steps
+    CHECK(a.ids.size() == 6);
+    CHECK_EQ(a.ids[2], 1001u);
+    CHECK_EQ(a.ids[3], 1002u);
+  }
+  // 5. A slot cancelled while a prefill is yielding stops immediately on the next yield instead of stepping.
+  {
+    MockBatchEngine eng(2, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048;
+    eng.sliced = true;
+    eng.yield_slices = 4;
+    Scheduler s(eng, opts());
+    Out a, b;
+    std::shared_ptr<server::Job> ja;
+    SchedRequest ra = make({P(319, 128), 20, {}}, a, eng);
+    auto orig_tok = ra.on_token;
+    ra.on_token = [&, orig_tok](uint32_t id) {
+      const bool ok = orig_tok(id);
+      if (a.ids.size() == 2 && ja) s.cancel(ja);
+      return ok;
+    };
+    ja = s.submit(std::move(ra));
+    CHECK(ja != nullptr);
+    while (a.ids.size() < 1) s.tick();
+    CHECK(s.submit(make({P(320, 2048), 2, {}}, b, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(a.fin.reason, Finish::Cancelled);
+    CHECK_EQ(a.ids.size(), size_t(2));   // cancelled after 2nd token, did not keep stepping through yields
+    CHECK_EQ(eng.yields_run, 1u);
+  }
+  std::printf("layer-sliced prefill: full pass width kept, mid-prefill decode yields, early clear, pool borrow deferred, pending force & cancel safe\n");
 }
 
 int main() {

@@ -109,7 +109,7 @@ void require(bool ok, const std::string& what) {
 }
 }  // namespace
 
-bool Qwen4ExpEngine::layer_sliced() const { return prefill_layer_slice() > 0; }
+bool Qwen4ExpEngine::layer_sliced() const { return layer_slice_ > 0 && layer_slice_ < model_.desc.layers; }
 
 void Qwen4ExpEngine::prepare_prefill() {
   if (pf_) return;
@@ -633,7 +633,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     for (uint32_t h = 0; h < m; ++h) fill(j0 + h);
     if (D.ring) D.ring->reset();   // the device's lists are idle: its previous unit has finished
     const Q4PfRing ring = D.ring ? D.ring->view(true, true) : Q4PfRing{};
-    const uint32_t ys = (pf_yield_ && !inj) ? prefill_layer_slice() : 0u;
+    const uint32_t ys = (pf_yield_ && !inj && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
     std::function<void()> on_yield;
     bool yield_more = true;
     if (ys > 0) {
@@ -1048,7 +1048,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         for (const ShadowCopy& c : sn.sc)
           if (c.layer == l && c.ple == at_ple) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
   };
-  const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
+  const uint32_t ys = (pf_yield_ && layer_slice_ < model_.desc.layers) ? layer_slice_ : 0u;
   std::function<void()> on_yield;
   bool yield_more = true;
   if (ys > 0) {
