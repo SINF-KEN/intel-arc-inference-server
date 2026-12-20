@@ -17,17 +17,17 @@
 // ids a round, ids / s and the ids hash (the target's greedy ids: the same as the deepest K's where a verify row is
 // bitwise whatever the list's rows). The plain step and the profiles are not run then, but under tp the 4-row list
 // and the 5-row one (the 8-row lists' form) are profiled as the 8-row one is.
-// With `rows` (one card: four requests' room; tp: eight) requests whose prompts are cuts of the prompt step together as
+// With `rows` (eight requests' room, one card and tp) requests whose prompts are cuts of the prompt step together as
 // b70-serve's several requests do: one batched draft of their blocks, one verify over their rows, each request's
 // accepted prefix and deferred commit - two requests at K 7 (8 rows each), two at K 3, three at K 3 and at K 7 / 3 / 3
-// (one at 8 rows), then four (tp: up to eight, the 32-row list past four) at K 3, then the uneven counts a confidence cut
-// leaves (two at K 3 / 1, four at K 1 / 3 / 1 / 2, on tp eight at K 1 / 3 / 1 / 2 twice: each run's rows past its
+// (one at 8 rows), then three to eight at K 3 (past four the 32-row list where it is built, else the two row groups in turn), then the uneven counts a confidence cut
+// leaves (two at K 3 / 1, four at K 1 / 3 / 1 / 2, eight at K 1 / 3 / 1 / 2 twice: each run's rows past its
 // drafts are verified by no one), each 16
 // warm-up steps and `rounds` timed: each part's median ms, ids a step and ids / s of all, the ids hash; the two
-// requests' K 7 list and the four requests' K 3 list are profiled by kernel (both cards on tp), and on tp at six and
-// eight requests the 32-row list, each under a "== rows profile" line; one card with --launches also the batched
-// draft's list by kernel at two requests (8 rows) and four (32). On tp the one request's verify prices at 1-8
-// rows and its draft pass come first (b70-serve's load-time measure).
+// requests' K 7 list and the four requests' K 3 list are profiled by kernel (both cards on tp), and at six and eight
+// requests the 32-row list (one card: where it is built), each under a "== rows profile" line; one card with --launches also the batched
+// draft's list by kernel at two requests (8 rows), four (16) and eight (the one pass over every session, 32). On tp
+// the one request's verify prices at 1-8 rows and its draft pass come first (b70-serve's load-time measure).
 // `prompt.ids` may name several files, comma-separated: each runs in turn on the one load (the drafter's acceptance on
 // several texts without a load each).
 // With `list` (tools/probe/dflash_list.h) the third argument names a list of prompts ("<category> <ids file> <max ids>" a line, the files beside
@@ -513,9 +513,9 @@ void profile_draft(rq::Qwen4ExpEngine& e, cq::Q4Drafter& dr, l0::Context& c, uin
   std::fflush(stdout);
 }
 
-// one card beside four requests: the batched draft's list over two requests at K 3 (their blocks packed in 8 rows) and
-// over four (a block each of the 32-row list), built again with a timestamp event a launch, replayed `replays` times
-// through the drafter's batched draft (the requests where run_rows left them)
+// one card: the batched draft's list over two requests at K 3 (their blocks packed in 8 rows), over four (16 rows, the
+// first session group's) and over eight (the list over every session, 32 rows), built again with a timestamp event a
+// launch, replayed `replays` times through the drafter's batched draft (the requests where run_rows left them)
 void profile_draft_rows(rq::Qwen4ExpEngine& e, cq::Q4Drafter& dr, l0::Context& c, uint32_t replays) {
   namespace rd = runtime::dflash;
   namespace kd = kernels::dflash;
@@ -530,13 +530,18 @@ void profile_draft_rows(rq::Qwen4ExpEngine& e, cq::Q4Drafter& dr, l0::Context& c
     return runtime::TapDrafter::SlotAt{e.pos(), e.max_len(), e.pending()};
   };
   l0::Queue q(c);
-  for (const uint32_t n : {2u, 4u}) {
-    const uint32_t rows = n * 4 > kd::kM ? kd::kSeqsRows : kd::kM;
+  for (const uint32_t n : {2u, 4u, 8u}) {
+    // the smallest list the drafter packs n blocks of 4 rows into (its 8, 16 and 32 rows)
+    const uint32_t rows = n * 4 <= kd::kM ? kd::kM : n * 4 <= kd::kSeqsRowsHalf ? kd::kSeqsRowsHalf : kd::kSeqsRows;
     runtime::ProfileEvents pd(c);
     runtime::CaptureOptions od;
     od.profile = &pd;
-    runtime::CapturedStep draft = rd::build_dflash_draft_seqs(c, d.weights(), dr.target(e.model()), d.buffers(),
-                                                              ctrls, od, rows);
+    // past kSeqs sessions the drafter's lists are a group's (the first group's Controls for 2 and 4 requests) and the
+    // one over every session (8)
+    const size_t on = ctrls.size() > kd::kSeqs && n <= kd::kSeqs ? kd::kSeqs : ctrls.size();
+    runtime::CapturedStep draft = rd::build_dflash_draft_seqs(
+        c, d.weights(), dr.target(e.model()), d.buffers(),
+        std::vector<const void*>(ctrls.begin(), ctrls.begin() + on), od, rows);
     std::vector<runtime::TapDrafter::DraftRun> runs;
     for (uint32_t r = 0; r < n; ++r) runs.push_back({r, 3, 0.0f, 0});
     const std::string name = std::to_string(n) + " requests at K 3 (" + std::to_string(rows) + "-row list)";
@@ -590,7 +595,7 @@ int main(int argc_in, char** argv_in) {
   a.max_len = cli::MaxLenArg{false, max_len};
   a.kv8 = kv8;
   if (rows) {
-    a.seqs = mode == "tp" ? 8 : 4;
+    a.seqs = 8;
     a.host_experts = rq::CpuExperts::Mode::Off;   // the rows' lists are built without the CPU experts route
   }
   if (argc >= 7 && std::string(argv[6]) != "-") a.weights_cache = argv[6];
@@ -672,7 +677,7 @@ int main(int argc_in, char** argv_in) {
   else
     each([&](const Ids& prompt) {
       if (rows) {
-        run_rows(e, prompt, rounds, 4);
+        run_rows(e, prompt, rounds, 8);
         if (g_launches) profile_draft_rows(e, drafter, *ctx.back(), 16);
       } else {
         run(e, prompt, rounds, stop, seed);

@@ -37,6 +37,9 @@ struct Delta {
   std::string text;    // Reasoning / Content
   ToolCall call;       // Call (complete)
   uint32_t index = 0;  // Call: its position among this output's calls
+  // A Messages API request's first delta after the reasoning: the ids generated up to it (the thinking block's
+  // signature covers them). Empty on every other delta.
+  std::vector<uint32_t> reasoning_ids;
 };
 
 // what the server reads a chat request's generated text with - this file's Qwen

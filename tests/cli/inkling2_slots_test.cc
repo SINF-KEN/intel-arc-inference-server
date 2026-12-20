@@ -18,6 +18,9 @@
 //       the step scratch (the convolution rows, the drafter's taps), which the other request's split-last replay (a
 //       one-row verify) rewrites - the mock checks a lone verify's commit is the last one's.
 //   S10 set_media reaches the selected slot's request only, and null takes it away again.
+//   S11 a greedy request with a mask (tool_choice none: redraw_banned) gives the ids the model gives with the banned
+//       ids replaced by the row's best other id - its first id, inside a lone round and inside a row step of three -
+//       while the other two requests keep their ids alone.
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -122,14 +125,17 @@ struct MockInk {
     s().h.insert(s().h.end(), ids.begin(), ids.end());
     return model_next(s().h);
   }
-  void read_logits(uint32_t r, std::span<float> out) {
+  // a row's logits: its id first, the next id (model_next + 1) second
+  static void row(uint32_t id, std::span<float> out) {
     std::fill(out.begin(), out.end(), -1.f);
-    out[row_pred.at(r)] = 1.f;
+    out[id] = 1.f;
+    out[id + 1] = 0.5f;
   }
-  void read_prefill_logits(std::span<float> out) {
-    std::fill(out.begin(), out.end(), -1.f);
-    out[model_next(s().h)] = 1.f;
+  void read_logits(uint32_t r, std::span<float> out) {   // the engine's rule: the last verify's rows until their commit
+    CHECK(r < s().verified.size() && s().lone);
+    row(row_pred.at(r), out);
   }
+  void read_prefill_logits(std::span<float> out) { row(model_next(s().h), out); }
   uint32_t head_id() { return model_next(s().h); }
   std::span<const uint32_t> propose(uint32_t anchor, uint32_t count, float = 0.f, uint64_t = 0) {
     draft(s(), anchor);
@@ -192,10 +198,7 @@ struct MockInk {
     }
     return row_ids;
   }
-  void read_row_logits(uint32_t row, std::span<float> out) {
-    std::fill(out.begin(), out.end(), -1.f);
-    out[row_ids.at(row)] = 1.f;
-  }
+  void read_row_logits(uint32_t r, std::span<float> out) { row(row_ids.at(r), out); }
 };
 
 }  // namespace
@@ -229,6 +232,48 @@ std::vector<std::vector<uint32_t>> decode(cli::SlotsEngineT<MockInk>& e, const s
     for (uint32_t s : slots) rows.push_back({s, &greedy, &rng, k});
     const auto runs = e.step_spec(rows);
     for (size_t r = 0; r < slots.size(); ++r) out[r].insert(out[r].end(), runs[r].begin(), runs[r].end());
+  }
+  return out;
+}
+
+// The ids a masked greedy request gives: the model's, a banned id replaced by the row's second (model_next + 1).
+std::vector<uint32_t> masked_ids(std::vector<uint32_t> h, size_t n, const std::vector<uint32_t>& banned) {
+  std::vector<uint32_t> out;
+  while (out.size() < n) {
+    uint32_t x = model_next(h);
+    if (std::ranges::find(banned, x) != banned.end()) ++x;
+    out.push_back(x);
+    h.push_back(x);
+  }
+  return out;
+}
+
+// decode() as the scheduler runs a request with a mask: redraw_banned before each step, a run cut just before its
+// first banned id.
+std::vector<std::vector<uint32_t>> decode_masked(cli::SlotsEngineT<MockInk>& e, const std::vector<uint32_t>& slots,
+                                                 uint32_t n, uint32_t masked_slot, const server::Sampling& mask) {
+  static const server::Sampling greedy;
+  static std::mt19937_64 rng;
+  std::vector<std::vector<uint32_t>> out(slots.size());
+  for (uint32_t i = 0; i < n; ++i) {
+    std::vector<server::BatchEngineIface::SpecRow> rows;
+    const uint32_t k = std::min<uint32_t>(3, kRows / uint32_t(slots.size()) - 1);
+    for (uint32_t s : slots) {
+      if (s == masked_slot) e.redraw_banned(s, mask);
+      rows.push_back({s, &greedy, &rng, k});
+    }
+    auto runs = e.step_spec(rows);
+    for (size_t r = 0; r < slots.size(); ++r) {
+      std::vector<uint32_t>& run = runs[r];
+      if (slots[r] == masked_slot)
+        for (size_t at = 1; at < run.size(); ++at)
+          if (std::ranges::find(*mask.banned, run[at]) != mask.banned->end()) {
+            e.truncate_to(slots[r], e.pos(slots[r]) - uint32_t(run.size() - at));
+            run.resize(at);
+            break;
+          }
+      out[r].insert(out[r].end(), run.begin(), run.end());
+    }
   }
   return out;
 }
@@ -407,6 +452,44 @@ int main() {
     e.set_media(2, nullptr);
     CHECK(!m.seqs[2].media);
     std::printf("S10: set_media reaches the selected slot's request, reset keeps it, null clears it\n");
+  }
+  // S11: request 0 with a mask, alone and beside two others. The banned ids: its first id alone, and the ids at three
+  // later places of the stream that ban gives (each a fresh id there, so each is reached).
+  {
+    const auto p0 = prompt(0, 40);
+    std::vector<uint32_t> banned{alone[0][0]};
+    for (size_t at : {3, 7, 12}) {
+      const auto ids = masked_ids(p0, at + 1, banned);
+      if (std::ranges::find(ids.begin(), ids.end() - 1, ids[at]) == ids.end() - 1) banned.push_back(ids[at]);
+    }
+    CHECK(banned.size() == 4);
+    server::Sampling mask;
+    mask.ban(banned);
+    const auto want = masked_ids(p0, 24, banned);
+    for (const bool together : {false, true}) {
+      MockInk m(ctx, 4);
+      cli::SlotsEngineT<MockInk> e(m, D::vocab_used, 7, false, false, kRows, true);
+      CHECK(e.redraws_banned());
+      const server::Sampling greedy0;
+      const uint32_t n = together ? 3 : 1;
+      for (uint32_t s = 0; s < n; ++s) {
+        const auto p = prompt(s, 40 + 7 * s);
+        e.prefill({{s, p.data(), uint32_t(p.size()), true, false, &greedy0, 0, s == 0 ? &mask : nullptr}});
+      }
+      CHECK(*e.pending_id(0, greedy0) == want[0]);   // the first id redrawn at the prompt's end
+      std::vector<uint32_t> slots{0};
+      if (together) slots = {0, 1, 2};
+      const auto got = decode_masked(e, slots, 16, 0, mask);
+      CHECK(got[0].size() >= want.size() / 2 &&
+            std::equal(got[0].begin(), got[0].begin() + std::min(got[0].size(), want.size()), want.begin()));
+      for (size_t r = 1; r < slots.size(); ++r) {
+        const size_t k = std::min(got[r].size(), alone[r].size());
+        CHECK(k > 8 && std::equal(got[r].begin(), got[r].begin() + k, alone[r].begin()));
+      }
+      CHECK(together ? m.row_steps > 0 : m.row_steps == 0);
+    }
+    std::printf("S11: a masked request's banned ids replaced by the row's next best - first id, lone rounds, row "
+                "steps - the others' ids unchanged\n");
   }
   std::printf("inkling2_slots_test OK\n");
   return 0;

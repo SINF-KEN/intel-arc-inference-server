@@ -146,6 +146,13 @@ void Engine::select(uint32_t slot) {
 
 void Engine::loaded() {
   build_candidate_head();
+  if (std::filesystem::exists(kernels::path(std::string(k::kHeadCandidates)))) {
+    // read_top_logits' kernels built and launched once here (TopLogits::warm)
+    top_ = std::make_unique<TopLogits>(ctx_, std::string(k::kHeadCandidates), D::head_rows);
+    auto& s = buffers_.scratch;
+    auto list = l0::CmdList::immediate(ctx_);
+    top_->warm(list, s.logits->ptr(), s.attention_parts->ptr(), s.attention_parts->size());
+  }
   if (int8_pass_ && prefill_rows_) rotate_int8_linears();
   if (buffers_.weights.prompt_experts) make_s4_experts();
   reset();
@@ -382,6 +389,9 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
   void* current = residual(0);
   void* next = residual(1);
   const auto stage = [&](const char* name) { profile_stage_ = name; };
+  // a request's own verify on the row form's full visits: its one-run row table (lone_rows) first
+  const bool lone = !recording_rows_ && lone_rows_attn(m);
+  if (lone) list.copy(buffers_.persistent.row_table->ptr(), rows_host_, size_t(m) * sizeof(BatchRow));
   stage("embed");
   // more than kRows rows: the ids in Control::wide_cur
   launch(list, m > kRows ? wide_glue : glue, "ink_embed_norm", 128, m, 1, ctrl_, weight(root + "embed.weight"),
@@ -539,8 +549,11 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
       const size_t scale_off = size_t(v.kv_slot) * kv_rows_ * tp_.kv_heads() * bf16;
       void* ks = kv8 ? at(*p.full_k_scale, scale_off) : nullptr, *vs = kv8 ? at(*p.full_v_scale, scale_off) : nullptr;
       const bool rows = recording_rows_;
-      const void* rt = rows ? buffers_.persistent.row_table->ptr() : nullptr;
+      // under --deterministic a request's own full visits read through the row form too (lone_rows_attn)
+      const bool table = rows || (lone && !v.window);
+      const void* rt = table ? buffers_.persistent.row_table->ptr() : nullptr;
       const void* pages = v.window ? nullptr : rows ? buffers_.persistent.page_table->ptr() : view_.pages;
+      const void* attn_pages = table && !v.window ? buffers_.persistent.page_table->ptr() : pages;
       const uint32_t hist = uint32_t(conv_kv_stride_ / f32), ring_rows = uint32_t(ring_stride_ / bf16);
       const auto pv = prep_variant + (kv8 ? "_KV8" : "") + (rows ? "_ROWS" : "_PAGED");
       const uint32_t heads = tp_.q_heads() + 2 * tp_.kv_heads();
@@ -565,20 +578,20 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
       // a request's own list: the row split (attn_decode); a row step: kol_attn's row form over the row table, a
       // work-group a run of one request's rows (grid z: at most one run a request), each row's blocks, waves and sums
       // the one-request attn(m, local)'s, so a request's rows hold their bits beside other requests'.
-      const auto attn_rows = !rows    ? std::string()
+      const auto attn_rows = !table   ? std::string()
                              : tp_.on() ? k::tp_attn_rows(m, bool(v.window), kv8)
                                         : k::attn_rows(m, bool(v.window), kv8);
       const auto av = attn_decode + (v.window ? "" : "_PAGED");
-      const uint32_t runs = std::min(m, slots());
-      if (rows && kv8)
+      const uint32_t runs = rows ? std::min(m, slots()) : 1;
+      if (table && kv8)
         launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, ks,
-                  vs, part, relative, rel, rt, ring_rows, pages);
+                  vs, part, relative, rel, rt, ring_rows, attn_pages);
       else if (rows && v.window)   // the rings: no page table
         launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, part,
                   relative, rel, rt, ring_rows);
-      else if (rows)
+      else if (table)
         launch_3d(list, attn_rows, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, runs, ctrl_, q, ck, cv, part,
-                  relative, rel, rt, ring_rows, pages);
+                  relative, rel, rt, ring_rows, attn_pages);
       else if (flash && kv8)
         launch_3d(list, verify + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q,
                   ck, cv, ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
@@ -594,7 +607,7 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
       else
         launch_3d(list, av, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck, cv, part,
                   relative, rel, pages);
-      if (rows)
+      if (table)
         launch(list, attn_rows, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
                static_cast<std::byte*>(sinks) + q0 * f32, g, rt);
       else if (flash)
@@ -881,6 +894,7 @@ std::span<const uint32_t> Engine::verify(std::span<const uint32_t> ids, bool can
   std::copy(ids.begin(), ids.end(), ctrl_->cur_token);
   ctrl_->pos = committed_;
   ctrl_->n_active = m;
+  lone_rows(committed_, m);
   written_ = std::max(written_, committed_ + m);
   if (m == 1) set_commit_control(1);
   queue_.execute(*list);
@@ -895,6 +909,7 @@ void Engine::profile_target(std::span<const uint32_t> ids) {
   std::copy(ids.begin(), ids.end(), ctrl_->cur_token);
   ctrl_->pos = committed_;
   ctrl_->n_active = m;
+  lone_rows(committed_, m);
   profile_list("decode profile: " + std::to_string(m) + "-row target at " + std::to_string(committed_),
                [&](l0::CmdList& list) { record_target(list, m, true); });
   // The expert weights the step read: each visit's union of its rows' choices, each expert once (the union kernels).
@@ -972,7 +987,6 @@ void Engine::read_top_logits(uint32_t row0, uint32_t rows, uint32_t* ids, float*
   if (rows == 0 || size_t(row0 + rows) * D::head_rows * f32 > s.logits->size() ||
       TopLogits::scratch_bytes(D::head_rows, rows) > s.attention_parts->size())
     throw std::out_of_range("Inkling read_top_logits: " + std::to_string(rows) + " rows");
-  if (!top_) top_ = std::make_unique<TopLogits>(ctx_, std::string(k::kHeadCandidates), D::head_rows);
   auto list = l0::CmdList::immediate(ctx_);
   top_->read(list, at(*s.logits, size_t(row0) * D::head_rows * f32), rows, s.attention_parts->ptr(), 0, ids, logits,
              kTopLogits);
@@ -1378,6 +1392,7 @@ uint32_t Engine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vector<
     io->n_active = k + 1;
     io->k = kRows - 1;
     io->proj_n = 0;
+    lone_rows(committed_, k + 1);
     written_ = std::max(written_, committed_ + k + 1);
     queue_.execute(*list);
     queue_.synchronize();
@@ -1589,6 +1604,17 @@ void Engine::record_rows_commit(l0::CmdList& list, uint32_t m) {
            ring_of(*d.draft_ring_k, 0, l), ring_of(*d.draft_ring_k, 1, l), ring_of(*d.draft_ring_k, 2, l),
            ring_of(*d.draft_ring_k, 3, l), ring_of(*d.draft_ring_v, 0, l), ring_of(*d.draft_ring_v, 1, l),
            ring_of(*d.draft_ring_v, 2, l), ring_of(*d.draft_ring_v, 3, l));
+  }
+}
+
+void Engine::lone_rows(uint32_t pos, uint32_t m) {
+  if (!lone_rows_attn(m)) return;
+  for (uint32_t j = 0; j < m; ++j) {   // as rows_step's run of the selected request
+    BatchRow b;
+    b.pos = pos + j;
+    b.kv_base = cur_ * cap_pages_ * kKvPage;
+    b.slot = cur_;
+    rows_host_[j] = b;
   }
 }
 

@@ -29,8 +29,10 @@
 // Work-group z is block z: its ring (ring_k<z> / ring_v<z>), its rows at their positions pos + (i - row0), live while
 // i - row0 <= K; it writes only its own rows' partials. By property R a block's rows are bitwise the same block drafted
 // alone at rows 0.. (the probe probe_df_attn_seqs checks it).
-// M 32 (SEQS 4) and M 64 (SEQS 8), SEQS only: four or eight blocks of up to 8 rows - block z's DPAS row block is the
-// table rows row0 .. row0 + 7 (the host aligns row0 to 8), the same arithmetic as at M 8 for each.
+// M 16 and 32 (SEQS 4), M 32 and 64 (SEQS 8), SEQS only: four or eight blocks of up to 8 rows - block z's DPAS row
+// block is the 8 table rows that hold its row0 (row0 & ~7 ..: the host keeps a block inside one, several blocks may
+// share it; the rows before row0 and past the block's last are masked like another block's), the same arithmetic as
+// at M 8 for each.
 // M 16 (the ring form, DSpine's causal block of 16): grid (NKV, TGT, 2), work-group z the DPAS row block of rows
 // 8 z .. 8 z + 7, the same arithmetic as at M 8 for each; a row block past K, or a ring block no row of it sees (before
 // position 0 or before its first row's window), writes (-INF, 0, zeros) - what the walk gives a block with no live key
@@ -65,14 +67,14 @@
 #error "df_attn_dpas: KS must divide the block's key atoms"
 #endif
 #define KPS (KA / KS)
-#if defined(SEQS) && (M == 32 || M == 64)
-#define RB 1   // a block's DPAS rows start at its row0
+#if defined(SEQS) && (M == 16 || M == 32 || M == 64)
+#define RB 1   // a block's DPAS rows are the 8-row block that holds its row0
 #define RBG 0
 #elif !defined(SEQS) && !FULL_TARGETS && M == 16
 #define RB 0
 #define RBG 1   // the DPAS row block is the work-group's z
 #elif M != 8
-#error "df_attn_dpas: M 8 (one DPAS row block), 16 in the ring form (two) or 32 / 64 with SEQS (four / eight)"
+#error "df_attn_dpas: M 8 (one DPAS row block), 16 in the ring form (two) or 16 / 32 / 64 with SEQS (two / four / eight)"
 #else
 #define RB 0
 #define RBG 0
@@ -179,8 +181,8 @@ inline float f8(float8 v, int i) {
 
 #ifdef SEQS
 #define SEQ_NONE 0xFFFFFFFFu
-#if (SEQS != 4 && SEQS != 8) || (SEQS == 8) != (M == 64)
-#error "df_attn_dpas: SEQS binds four rings (M 8 or 32) or eight (M 64)"
+#if !((SEQS == 4 && (M == 8 || M == 16 || M == 32)) || (SEQS == 8 && (M == 32 || M == 64)))
+#error "df_attn_dpas: SEQS binds four rings (M 8, 16 or 32) or eight (M 32 or 64)"
 #endif
 #endif
 
@@ -517,7 +519,7 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
 #endif
   if (rows == 0) return;   // a slot with no rows this step (uniform: the whole group returns before any barrier)
 #if RB
-  const uint i0 = row0;   // the DPAS row block's first table row
+  const uint i0 = row0 & ~7u;   // the DPAS row block's first table row: the 8-row block that holds row0
 #endif
 #else
   const uint p = ctrl[CTRL_POS], K = dctl[DCTL_K];
@@ -551,7 +553,7 @@ __kernel void df_attn_part(__global const uint* restrict ctrl, __global const ui
   // ---- q as the A operand, hi, mid and lo ----------------------------------------------------------------------------
   short8 qh[DA], qm[DA], ql[DA];
 #if RB
-  q_split_rows(q, i0 / 8, h, qh, qm, ql);   // the host aligns row0 to 8
+  q_split_rows(q, i0 / 8, h, qh, qm, ql);   // the block's rows at rows row0 - i0 .. of the 8
 #elif RBG
   q_split_rows(q, rb, h, qh, qm, ql);
 #else

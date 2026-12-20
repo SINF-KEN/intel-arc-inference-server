@@ -198,15 +198,53 @@ void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
 Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                            uint32_t len, const model::Qwen4ExpDesc* hd)
     : desc(d), head(hd), placement(p), device(dev), rows(pool_rows(d, len)), cap_pages(kv_pages(len)) {
-  allocate(ctx, *this, pool_sizes(d, p, len, hd), device_memory);
+  const bool grows = d.pool_borrow != 0;
+  // growing: the K / V, scales and keys reserved at the ceiling (a tensor no page fills - the scales of bf16 rows, the
+  // head's off its device - stays its one line of device memory)
+  allocate(ctx, *this, pool_sizes(d, p, len, hd, pool_ceiling(d, len)), [&](std::string_view name) {
+    if (!grows || name == "page_table") return l0::MemKind::Device;
+    const bool scale = name == "kv_scale" || name == "mtp_kv_scale", mtp = name.starts_with("mtp_");
+    return (scale && kv_scale_row_bytes(d) == 0) || (mtp && !hd) ? l0::MemKind::Device : l0::MemKind::Reserved;
+  });
   model::validate(p, d);
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpPool: max_len " + std::to_string(len) + " is not whole indexer blocks");
   // every page as zero as a fresh request's contiguous KV; an entry no page backs reads page 0 (never read or written)
   l0::CmdList imm = l0::CmdList::immediate(ctx);
+  if (grows) {
+    // the slices in pool_page_bytes' order, each from its tensor's accessor
+    std::vector<KvSlice> slices;
+    const std::vector<size_t> pb = pool_page_bytes(d, p, hd);
+    const auto add = [&](void* va) { slices.push_back({static_cast<uint8_t*>(va), pb.at(slices.size())}); };
+    const auto kv_of = [&](void* k, void* v, void* ks, void* vs, void* keys, const model::Qwen4ExpDesc& x) {
+      add(k);
+      add(v);
+      if (kv_scale_row_bytes(x) != 0) {
+        add(ks);
+        add(vs);
+      }
+      add(keys);
+    };
+    for (uint32_t l = 0; l < p.layers; ++l)
+      if (d.is_qsa(l)) kv_of(k_layer(l), v_layer(l), k_scale_layer(l), v_scale_layer(l), idx_keys_layer(l), d);
+    if (hd) kv_of(mtp_k(), mtp_v(), mtp_k_scale(), mtp_v_scale(), mtp_idx_keys.ptr(), *hd);
+    vm = std::make_unique<l0::ZeVm>(ctx);
+    elastic = std::make_unique<ElasticKv>(*vm, std::move(slices), pool_pages(d, len), d.pool_seg, d.pool_borrow);
+    for (const auto& [ptr, bytes] : elastic->runs(0, elastic->base())) imm.fill(ptr, 0u, bytes);
+    for (const l0::Mem* m : {&kv, &kv_scale, &idx_keys, &mtp_kv, &mtp_kv_scale, &mtp_idx_keys, &page_table})
+      if (m->kind() == l0::MemKind::Device) imm.fill(m->ptr(), 0u, m->size());
+    return;
+  }
   for (const l0::Mem* m : {&kv, &kv_scale, &idx_keys, &mtp_kv, &mtp_kv_scale, &mtp_idx_keys, &page_table})
     imm.fill(m->ptr(), 0u, m->size());
 }
+
+uint32_t Qwen4ExpPool::borrow(l0::CmdList& imm) {
+  const uint32_t first = elastic->pages(), j = elastic->borrow();
+  for (const auto& [ptr, bytes] : elastic->runs(first, elastic->seg_pages())) imm.fill(ptr, 0u, bytes);
+  return j;
+}
+uint32_t Qwen4ExpPool::give_back() { return elastic->give_back(); }
 
 static uint32_t pool_index(const Qwen4ExpPool& p, uint32_t layer, const char* what) {
   if (layer >= p.placement.layers || !p.desc.is_qsa(layer))
@@ -231,7 +269,13 @@ void* Qwen4ExpPool::idx_keys_layer(uint32_t layer) const {
   return static_cast<uint8_t*>(idx_keys.ptr()) +
          size_t(pool_index(*this, layer, "idx_keys_layer")) * (rows / desc.idx_compress) * idx_key_slot_bytes(desc);
 }
-size_t Qwen4ExpPool::bytes(gs::Group g) const { return gs::buffer_bytes<l0::Mem, PoolSizes>(*this, g); }
+size_t Qwen4ExpPool::bytes(gs::Group g) const {
+  size_t n = gs::buffer_bytes<l0::Mem, PoolSizes>(*this, g);
+  if (!elastic || g != gs::Group::Kv) return n;
+  for (const l0::Mem* m : {&kv, &kv_scale, &idx_keys, &mtp_kv, &mtp_kv_scale, &mtp_idx_keys})
+    if (m->kind() == l0::MemKind::Reserved) n -= m->size();
+  return n + elastic->kv_bytes() / elastic->pages() * elastic->ceiling();
+}
 
 void Qwen4ExpPool::zero_rows(l0::CmdList& imm, uint32_t page, uint32_t n) const {
   if (n == 0) return;

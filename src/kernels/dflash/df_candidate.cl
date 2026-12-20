@@ -17,22 +17,58 @@
 #define NO_IDX 0x7FFFFFFFu
 
 inline int better(float a, uint ai, float b, uint bi) { return a > b || (a == b && ai < bi); }
-inline void insert(float* v, uint* id, uint n, float x, uint i) {
-  if (!better(x, i, v[n - 1], id[n - 1])) return;
-  uint p = n - 1;
-  while (p && better(x, i, v[p - 1], id[p - 1])) {
-    v[p] = v[p - 1];
-    id[p] = id[p - 1];
-    --p;
+// A lane's sorted list, best first: LMAX + 1 named values and ids, of which a kernel uses the first n (a constant). The
+// entries from n on are never written and stay (-inf, NO_IDX). No array and no place found at run time, so every entry
+// is a register: an array indexed by the insert's place or a pick's cursor is kept in per-thread scratch memory (8 KB a
+// thread), and the first launch that needed that scratch after a request had run lost the device.
+#define LMAX 20
+#if PER1 > LMAX || PER2 > LMAX
+#error "df_candidate: a lane's list holds at most LMAX entries"
+#endif
+#define L_ALL(F) F(0) F(1) F(2) F(3) F(4) F(5) F(6) F(7) F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15) F(16) F(17) \
+  F(18) F(19) F(20)
+#define L_DOWN(F, n) F(n, 19, 18) F(n, 18, 17) F(n, 17, 16) F(n, 16, 15) F(n, 15, 14) F(n, 14, 13) F(n, 13, 12) \
+  F(n, 12, 11) F(n, 11, 10) F(n, 10, 9) F(n, 9, 8) F(n, 8, 7) F(n, 7, 6) F(n, 6, 5) F(n, 5, 4) F(n, 4, 3) F(n, 3, 2) \
+  F(n, 2, 1) F(n, 1, 0)
+#define L_UP(F, n) F(n, 0, 1) F(n, 1, 2) F(n, 2, 3) F(n, 3, 4) F(n, 4, 5) F(n, 5, 6) F(n, 6, 7) F(n, 7, 8) F(n, 8, 9) \
+  F(n, 9, 10) F(n, 10, 11) F(n, 11, 12) F(n, 12, 13) F(n, 13, 14) F(n, 14, 15) F(n, 15, 16) F(n, 16, 17) F(n, 17, 18) \
+  F(n, 18, 19) F(n, 19, 20)
+#define L_DECL(k) float lv##k = -INFINITY; uint li##k = NO_IDX;
+// (x, i) into the list's first n, after the entries it is not better than. From the last entry up, s_ holds "better
+// than every entry from here to the last": such an entry takes the one above it, or (x, i) where that run ends.
+#define L_INSERT_STEP(n, k, j) \
+  if ((k) < (n)) { \
+    if ((k) == (n) - 1) s_ = better(x_, i_, lv##k, li##k); \
+    const int s1_ = s_ && better(x_, i_, lv##j, li##j); \
+    lv##k = s_ ? (s1_ ? lv##j : x_) : lv##k; \
+    li##k = s_ ? (s1_ ? li##j : i_) : li##k; \
+    s_ = s1_; \
   }
-  v[p] = x;
-  id[p] = i;
-}
+#define L_INSERT(n, x, i) \
+  { \
+    const float x_ = (x); \
+    const uint i_ = (i); \
+    int s_ = 0; \
+    L_DOWN(L_INSERT_STEP, n) \
+    if ((n) == 1) s_ = better(x_, i_, lv0, li0); \
+    lv0 = s_ ? x_ : lv0; \
+    li0 = s_ ? i_ : li0; \
+  }
+// the list without its head, where `take`: each entry takes the next one, the last (-inf, NO_IDX)
+#define L_POP_STEP(n, k, j) \
+  if ((k) < (n)) { \
+    lv##k = take_ ? lv##j : lv##k; \
+    li##k = take_ ? li##j : li##k; \
+  }
+#define L_POP(n, take) \
+  { \
+    const int take_ = (take); \
+    L_UP(L_POP_STEP, n) \
+  }
+// The work-group's best of the lanes' heads (x, i), a lane out of entries passing (-inf, NO_IDX).
 // Three workgroup barriers per pick, independent of C; no private 64-element output arrays.
-inline uint pick(float* v, uint* id, uint n, uint* cursor, __local float* sv, __local uint* si, float* value) {
+inline uint pick(float x, uint i, __local float* sv, __local uint* si, float* value) {
   const uint lid = get_local_id(0), sg = get_sub_group_id();
-  const float x = *cursor < n ? v[*cursor] : -INFINITY;
-  const uint i = *cursor < n ? id[*cursor] : NO_IDX;
   const float mx = sub_group_reduce_max(x);
   const uint mi = sub_group_reduce_min(x == mx ? i : NO_IDX);
   if (get_sub_group_local_id() == 0) { sv[sg] = mx; si[sg] = mi; }
@@ -49,7 +85,6 @@ inline uint pick(float* v, uint* id, uint n, uint* cursor, __local float* sv, __
   const float best = sv[0];
   const uint bi = si[0];
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (*cursor < n && bi != NO_IDX && id[*cursor] == bi) ++*cursor;
   *value = best;
   return bi;
 }
@@ -60,17 +95,15 @@ __kernel void df_candidate_stage1(__global const float* restrict logits, __globa
   const uint chunk = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
   __local float sv[WG / SG];
   __local uint si[WG / SG];
-  float v[PER1];
-  uint id[PER1];
-  for (uint k = 0; k < PER1; ++k) { v[k] = -INFINITY; id[k] = NO_IDX; }
+  L_ALL(L_DECL)
   for (uint k = 0; k < PER1; ++k) {
     const uint i = chunk * CH + k * WG + lid;
-    if (i < USED) insert(v, id, PER1, logits[(size_t)r * N + i], i);
+    if (i < USED) L_INSERT(PER1, logits[(size_t)r * N + i], i)
   }
-  uint cursor = 0;
   for (uint c = 0; c < C; ++c) {
     float value;
-    const uint i = pick(v, id, PER1, &cursor, sv, si, &value);
+    const uint i = pick(lv0, li0, sv, si, &value);
+    L_POP(PER1, i != NO_IDX && li0 == i)
     if (lid == 0) {
       const size_t at = ((size_t)r * CHUNKS + chunk) * C * 2 + c * 2;
       part[at] = value;
@@ -84,21 +117,19 @@ __kernel void df_candidate_stage1(__global const float* restrict logits, __globa
 inline void stage2_rank(__global const float* restrict part, __global uint* restrict cand, __global float* restrict val,
                         __local float* sv, __local uint* si) {
   const uint r = get_group_id(0), lid = get_local_id(0);
-  float v[PER2];
-  uint id[PER2];
-  for (uint k = 0; k < PER2; ++k) { v[k] = -INFINITY; id[k] = NO_IDX; }
+  L_ALL(L_DECL)
   for (uint k = 0; k < PER2; ++k) {
     const uint i = k * WG + lid;
     if (i < CHUNKS * C) {
       const size_t at = ((size_t)r * CHUNKS * C + i) * 2;
       const float fi = part[at + 1];
-      if (fi < (float)USED) insert(v, id, PER2, part[at], (uint)fi);
+      if (fi < (float)USED) L_INSERT(PER2, part[at], (uint)fi)
     }
   }
-  uint cursor = 0;
   for (uint c = 0; c < C; ++c) {
     float value;
-    const uint i = pick(v, id, PER2, &cursor, sv, si, &value);
+    const uint i = pick(lv0, li0, sv, si, &value);
+    L_POP(PER2, i != NO_IDX && li0 == i)
     if (lid == 0) {
       cand[(size_t)r * C + c] = i;
       if (val) val[(size_t)r * C + c] = value;

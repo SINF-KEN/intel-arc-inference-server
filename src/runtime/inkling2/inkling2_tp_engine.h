@@ -70,9 +70,11 @@ class TpEngine {
       pre(chunk > 0 && chunk <= prefill_rows_);
   // Several requests' prompt rows in one call of two chunks in flight (Engine::prefill_runs' contract on both cards):
   // the runs fill the first chunk (at most chunk_rows(prefill_rows()) rows; the run that does not fit splits on the
-  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids.
+  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids. `pass_cap` (a call the
+  // stall budget cut, BatchEngineIface::set_pass_cap): the first chunk holds at most that many rows, one run's chunks
+  // too.
   using PrefillRunIn = Engine::PrefillRunIn;
-  void prefill_runs(std::span<const PrefillRunIn> runs);
+  void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   uint32_t prefill_head(uint32_t slot);
   void read_prefill_logits(std::span<float> out) pre(prefill_logits_ && out.size() == model::Inkling2Desc::vocab_used);
   std::span<const uint32_t> verify(std::span<const uint32_t> tokens);

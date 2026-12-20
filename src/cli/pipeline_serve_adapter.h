@@ -166,12 +166,13 @@ struct PipelineEngineAdapterT : server::EngineIface {
 
   // A sampled acceptance's p rows [0, rows) of the last verify as candidates (server::TopRows: each row's best
   // Engine::kTopLogits ids and their logits, ~0.5 KB a row read back instead of ~1 MB) where the engine reads them and
-  // the request's filter is exact on them (server::top_rows_exact: top-k at most kTopLogits, no penalty); nullopt: the
-  // caller reads the whole rows.
+  // the request's filter allows (server::top_rows_usable: top-k at most kTopLogits, no penalty or one that only lowers
+  // logits - a row its candidates cannot decide is then read whole, whole_row); nullopt: the caller reads the whole
+  // rows.
   std::optional<server::TopRows> read_top(const server::Sampling& sampling, uint32_t rows) {
     if constexpr (HasTopLogits<Engine>::value) {
       const uint32_t w = eng.top_logits_width(vocab_used);
-      if (w == 0 || !server::top_rows_exact(sampling, Engine::kTopLogits)) return std::nullopt;
+      if (w == 0 || !server::top_rows_usable(sampling, Engine::kTopLogits)) return std::nullopt;
       top_ids_.resize(size_t(rows) * w);
       top_logits_.resize(size_t(rows) * w);
       eng.read_top_logits_into(top_ids_.data(), top_logits_.data(), rows);
@@ -180,25 +181,42 @@ struct PipelineEngineAdapterT : server::EngineIface {
     (void)sampling, (void)rows;
     return std::nullopt;
   }
+  // Row i of the last verify whole at row i of `p` where its candidates cannot decide it (server::WholeRow): the engine
+  // reads a request's rows from its first, so rows [0, i] are read, once for the rows the acceptance visits after it.
+  auto whole_row(float* p) {
+    return [this, p, read = uint32_t(0)](uint32_t i) mutable {
+      if (i >= read) {
+        eng.read_logits_into(p, i + 1);
+        read = i + 1;
+      }
+      return static_cast<const float*>(p + size_t(i) * V_);
+    };
+  }
   // The width of the MTP head's draft rows as candidates (read_draft_top) where the request reads the verify's rows as
   // candidates (read_top's rule), else 0: the drafts are drawn from the whole rows.
   uint32_t draft_top_width(const server::Sampling& sampling) {
     if constexpr (HasDraftTop<Engine>::value) {
       const uint32_t w = eng.top_logits_width(vocab_used);
-      return w != 0 && server::top_rows_exact(sampling, Engine::kTopLogits) ? w : 0;
+      return w != 0 && server::top_rows_usable(sampling, Engine::kTopLogits) ? w : 0;
     }
     (void)sampling;
     return 0;
   }
   // draft i's head row as candidates at q_ids_ / q_logits_ row i (width w), the draw from it with verify row i's
-  // noise (n: row 0's position)
-  uint32_t draft_from_top(const server::Sampling& sampling, uint32_t n, uint32_t i, uint32_t w) {
+  // noise (n: row 0's position), the penalty over `tail` (the pending id and the drafts before it); the head's row read
+  // whole into `q` where its candidates cannot decide it
+  uint32_t draft_from_top(const server::Sampling& sampling, uint32_t n, uint32_t i, uint32_t w,
+                          std::span<const uint32_t> tail, float* q) {
     if constexpr (HasDraftTop<Engine>::value) {
       eng.read_draft_top_logits_into(q_ids_.data() + size_t(i) * w, q_logits_.data() + size_t(i) * w, i);
+      const auto head_row = [&](uint32_t) {
+        eng.read_draft_logits_into(q, i);
+        return static_cast<const float*>(q);
+      };
       return server::sample_draft(server::TopRows{q_ids_.data(), q_logits_.data(), w, Engine::kTopLogits}, i,
-                                  vocab_used, sampling, noise(n));
+                                  vocab_used, sampling, noise(n), tail, head_row);
     }
-    (void)sampling, (void)n, (void)i, (void)w;
+    (void)sampling, (void)n, (void)i, (void)w, (void)tail, (void)q;
     throw std::logic_error("PipelineEngineAdapter: no candidate draft rows");
   }
   // The sampled acceptance over the last verify's rows [0, k] (row 0 at n) for drafts d_1..d_k after x: on the
@@ -206,11 +224,11 @@ struct PipelineEngineAdapterT : server::EngineIface {
   server::AcceptResult accept_rows(const server::Sampling& sampling, uint32_t n, uint32_t x,
                                    const std::vector<uint32_t>& d, uint32_t k, float* p) {
     seed_key(sampling);
-    if (const auto top = read_top(sampling, k + 1))
-      return server::accept_sampled(*top, d.data(), k, vocab_used, sampling, noise(n));
-    eng.read_logits_into(p, k + 1);
     std::vector<uint32_t> hist{x};
     hist.insert(hist.end(), d.begin(), d.begin() + k);
+    if (const auto top = read_top(sampling, k + 1))
+      return server::accept_sampled(*top, d.data(), k, vocab_used, sampling, noise(n), hist, whole_row(p));
+    eng.read_logits_into(p, k + 1);
     return server::accept_sampled(p, d.data(), k, vocab_used, V_, sampling, noise(n), hist);
   }
 
@@ -255,6 +273,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   // one call (TpEngine::prefill_runs) between them.
   void prefill_begin() { begin_request(); }
   void prefill_end() {
+    row_ = 0;
     first_ = true;
     first_host_ = false;
     gen_start_ = std::chrono::steady_clock::now();
@@ -314,6 +333,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint32_t step(const server::Sampling& sampling) override {
     sample_first(sampling);
     flush_commit();
+    row_ = 0;
     const uint32_t id = eng.generate(1)[0];
     if (!sampling.greedy) sample_into_pending(sampling, false, {&id, 1});   // id: not yet in `seen`
     ++gen_tokens_;
@@ -328,6 +348,28 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (pending_) return std::nullopt;
     sample_first(sampling);
     return eng.pending();
+  }
+
+  // EngineIface::redraw_banned: the pending id - a deferred run's next id (verify row pending_j_), after truncate_to the
+  // cut row's draft (verify row row_), else the last step's or the prompt's argmax (row 0, or the row load_head put
+  // in place) - redrawn from its own logits row with the mask when banned: the masked argmax, committed with the run
+  // or set as the engine's pending id. A greedy request with a ban keeps the device path and its drafter.
+  bool redraws_banned() override { return true; }
+  void redraw_banned(const server::Sampling& masked) override {
+    const uint32_t id = pending_ ? pending_next_ : eng.pending();
+    if (std::ranges::find(*masked.banned, id) == masked.banned->end()) return;
+    const uint32_t row = pending_ ? pending_j_ : row_;
+    const float* p = rows_ + size_t(Engine::kMaxDraft) * V_;   // load_head's row
+    if (!(first_ && first_host_)) {
+      eng.read_logits_into(rows_, row + 1);
+      p = rows_ + size_t(row) * V_;
+    }
+    first_ = first_host_ = false;
+    const uint32_t x = server::draw(server::filter_probs(p, vocab_used, masked), noise(pos() - 1));
+    if (pending_)
+      pending_next_ = x;
+    else
+      eng.set_token(x);
   }
 
   // --- one speculative iteration (EngineAdapter::step_many) -------------------------
@@ -365,7 +407,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
       q_logits_.resize(size_t(k) * wq);
       eng.draft(k, [&](uint32_t i) {
         if (wq != 0) {
-          hist.push_back(draft_from_top(sampling, n, i, wq));
+          hist.push_back(draft_from_top(sampling, n, i, wq, hist, q + size_t(i) * V_));
           return hist.back();
         }
         eng.read_draft_logits_into(q + size_t(i) * V_, i);
@@ -375,7 +417,8 @@ struct PipelineEngineAdapterT : server::EngineIface {
       eng.verify(k);
       pending_pos_ = n;
       if (const auto top = read_top(sampling, k + 1)) {
-        a = server::accept_sampled(*top, eng.draft_ids().data(), k, vocab_used, sampling, noise(n));
+        a = server::accept_sampled(*top, eng.draft_ids().data(), k, vocab_used, sampling, noise(n), hist,
+                                   whole_row(p));
       } else {
         eng.read_logits_into(p, k + 1);
         a = server::accept_sampled(p, eng.draft_ids().data(), k, vocab_used, V_, sampling, noise(n), hist);
@@ -738,6 +781,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
                              " is outside the last run [" + std::to_string(pending_pos_ + 1) + ", " +
                              std::to_string(pending_pos_ + pending_j_ + 1) + "]");
     const uint32_t m = p - pending_pos_ - 1;
+    row_ = m;
     gen_tokens_ -= pending_j_ - m;
     if (pending_lookup_) lk_ids_ -= pending_j_ - m;   // the lookup share counts kept ids only
     pending_ = false;
@@ -749,6 +793,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   void flush_commit(bool defer = false) {
     if (!pending_) return;
     pending_ = false;
+    row_ = pending_j_;
     pending_lookup_ = false;
     if constexpr (HasDeferredCommit<Engine>::value)
       eng.commit(pending_j_, pending_next_, defer);
@@ -824,6 +869,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     key_set = false;
     flush_commit();
     eng.ingest(ids);
+    row_ = 0;
     first_ = true;
     first_host_ = false;
   }
@@ -845,12 +891,12 @@ struct PipelineEngineAdapterT : server::EngineIface {
   void sample_into_pending(const server::Sampling& sampling, bool host = false, std::span<const uint32_t> tail = {}) {
     seed_key(sampling);
     const server::Noise n = noise(eng.pos() - 1);
+    float* row = rows_ + size_t(Engine::kMaxDraft) * V_;
     if (!host)
       if (const auto top = read_top(sampling, 1)) {
-        eng.set_token(server::draw(*top, 0, vocab_used, sampling, n));
+        eng.set_token(server::draw(*top, 0, vocab_used, sampling, n, tail, whole_row(row)));
         return;
       }
-    float* row = rows_ + size_t(Engine::kMaxDraft) * V_;
     if (!host) eng.read_logits_into(row, 1);
     eng.set_token(server::draw(server::filter_probs(row, vocab_used, sampling, tail), n));
   }
@@ -877,6 +923,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint64_t lk_iters_ = 0, lk_drafted_ = 0, lk_accepted_ = 0, lk_ids_ = 0, lk_wide_ = 0;
   bool pending_ = false;
   uint32_t pending_pos_ = 0, pending_j_ = 0, pending_next_ = 0;
+  uint32_t row_ = 0;   // with no deferred run: the last verify's or step's logits row of the pending id (redraw_banned)
   std::vector<uint32_t> pending_drafts_;
   std::vector<uint32_t> top_ids_;   // read_top's candidate rows
   std::vector<float> top_logits_;

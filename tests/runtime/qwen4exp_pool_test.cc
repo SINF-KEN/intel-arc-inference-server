@@ -43,7 +43,8 @@
 //      into its shadow) against the same ids cut there into two calls: its state at the point (save_state under
 //      snap_view) and both requests' traces bitwise - 200 ids at 192 and 2100 at 2048 beside a second request of 300
 //      ids, and on tp the second request first with 2048 ids (the point at the second pass's start) and 2900 (inside
-//      it).
+//      it); and each run alone (one card: one pass; tp: two prefill() calls cut there inside one prefill_runs), 200
+//      at 192, 2100 at 2048 and 3272 at 3264.
 // With `rows` (one card): the requests' prompts in pieces as above, then each iteration's verifies in one list
 // (each request's own draft chain; verify_rows: one verify over every request's 4 rows; each commits):
 //   V1 two requests, V2 every request (up to 4: 16 rows): each bitwise itself alone - its ids, its logits after each
@@ -525,6 +526,39 @@ int snap_case(E& e, const Ids& p0, const Ids& p1, uint32_t s, bool first1) {
          report((what + ", request 1").c_str(), t[1][1], t[0][1]);
 }
 
+// B8 alone (the file comment): request 0's p0 with its point at s, its run the call's only one.
+template <class E>
+int snap_alone(E& e, const Ids& p0, uint32_t s) {
+  using In = typename E::PrefillRunIn;
+  const size_t vocab = e.model().desc.vocab;
+  std::array<std::vector<uint8_t>, 2> st;
+  std::array<Trace, 2> t;
+  for (uint32_t way = 0; way < 2; ++way) {   // 0: two calls cut at s, 1: one call with the point inside
+    e.select(0);
+    e.reset();
+    const In a{0, p0.data(), way ? uint32_t(p0.size()) : s, way == 1, way ? s : 0u};
+    e.prefill_runs(std::span(&a, 1));
+    if (way) e.prefill_head(0);
+    st[way].resize(e.state_bytes());
+    if (way) {
+      e.snap_view(true);
+      e.save_state(st[way].data());
+      e.snap_view(false);
+    } else {
+      e.save_state(st[way].data());
+      const In rest{0, p0.data() + s, uint32_t(p0.size() - s), true};
+      e.prefill_runs(std::span(&rest, 1));
+      e.prefill_head(0);
+    }
+    for (uint32_t it = 0; it < kIters; ++it) iteration(e, t[way], vocab);
+    finish(e, t[way]);
+  }
+  const std::string what = "B8: " + std::to_string(p0.size()) + " ids alone, the point at " + std::to_string(s);
+  const bool same = st[0] == st[1];
+  std::printf("%s: the point's state %s\n", what.c_str(), same ? "bitwise the call cut there" : "DIFFERS");
+  return (same ? 0 : 1) + report(what.c_str(), t[1], t[0]);
+}
+
 template <class E>
 int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids& src, uint32_t n, bool two) {
   int bad = 0;
@@ -585,6 +619,9 @@ int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, co
   if (n >= 2) {
     bad += snap_case(*e, head(0, 200), head(1, 300), 192, false);
     bad += snap_case(*e, head(0, 2100), head(1, 300), 2048, false);
+    bad += snap_alone(*e, head(0, 200), 192);
+    bad += snap_alone(*e, head(0, 2100), 2048);
+    bad += snap_alone(*e, head(0, 3272), 3264);
     if (two) {
       bad += snap_case(*e, head(0, 2100), head(1, 2048), 2048, true);
       bad += snap_case(*e, head(0, 2100), head(1, 2900), 2048, true);

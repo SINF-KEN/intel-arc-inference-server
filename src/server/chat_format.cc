@@ -122,6 +122,83 @@ std::string inkling_prompt_end(const ChatFormat& format, const json& kwargs, boo
   return off ? kInklingAnswer : "";
 }
 
+ToolOpener::ToolOpener(const ChatFormat& format, const std::string& prompt, const std::string& name) {
+  const std::string quoted = json(name).dump();
+  switch (format.kind) {
+    case ChatFormat::Kind::Inkling:
+      inkling_ = true;
+      think_open_ = "<|message_model|><|content_thinking|>";
+      think_close_ = "<|end_message|>";
+      call_ = "<|message_model|>";
+      if (name.empty())
+        banned_ = {"<|content_text|>", "<|content_thinking|>", "<|content_tool_error|>", "<|content_invoke_tool_text|>"};
+      else
+        call_ += name + "<|content_invoke_tool_json|>{\"name\":" + quoted + ",\"args\":";
+      // thinking off: the prompt opened a text block, closed empty before the call
+      state_ = ends_with(prompt, kInklingAnswer) ? State::Due : State::Open;
+      if (state_ == State::Due) prefix_ = think_close_;
+      return;
+    case ChatFormat::Kind::Kolibri:
+      think_open_ = "<think>";
+      after_close_ = "\n\n";
+      call_ = "<tool_call>\n";
+      if (!name.empty()) call_ += "{\"name\": " + quoted + ", \"arguments\":";
+      state_ = ends_with(prompt, "</think>\n\n") ? State::Due : State::Open;
+      break;
+    case ChatFormat::Kind::Qwen4:
+    case ChatFormat::Kind::Qwen: {
+      // Qwen4's encoder writes the answer right after </think>, Qwen's template after "</think>\n\n"
+      const bool qwen4 = format.kind == ChatFormat::Kind::Qwen4;
+      after_close_ = qwen4 ? "" : "\n\n";
+      call_ = "<tool_call>\n";
+      if (!name.empty()) call_ += "<function=" + name + ">\n";
+      state_ = ends_with(prompt, qwen4 ? "<think>" : "<think>\n") ? State::Think : State::Due;
+      break;
+    }
+  }
+  think_close_ = "</think>";
+}
+
+void ToolOpener::push(std::string_view piece) {
+  if (state_ == State::Open) {
+    buf_.append(piece);
+    const size_t lead = buf_.find_first_not_of(" \t\r\n");
+    const std::string_view text = lead == std::string::npos ? std::string_view() : std::string_view(buf_).substr(lead);
+    if (text.size() < think_open_.size() && think_open_.starts_with(text)) return;
+    if (!text.starts_with(think_open_)) {
+      // the model answers without reasoning: a block it opened (Inkling) is closed first
+      state_ = State::Due;
+      if (inkling_ && text.starts_with("<|message_model|>")) prefix_ = think_close_;
+      return;
+    }
+    buf_.erase(0, lead + think_open_.size());
+    state_ = State::Think;
+    piece = {};
+  }
+  if (state_ != State::Think) return;
+  buf_.append(piece);
+  const size_t at = buf_.find(think_close_);
+  if (at == std::string::npos) {
+    if (buf_.size() > think_close_.size()) buf_.erase(0, buf_.size() - think_close_.size());
+    return;
+  }
+  // what the template writes after the close and the model has not written yet
+  const std::string_view after = std::string_view(buf_).substr(at + think_close_.size());
+  if (after_close_.starts_with(after)) prefix_ = after_close_.substr(after.size());
+  state_ = State::Due;
+}
+
+std::string ToolOpener::take() {
+  state_ = State::Done;
+  buf_.clear();
+  return prefix_ + call_;
+}
+
+std::vector<std::string> tool_call_markers(const ChatFormat& format) {
+  if (format.kind == ChatFormat::Kind::Inkling) return {"<|content_invoke_tool_json|>"};
+  return {"<tool_call>"};
+}
+
 std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const std::string& prompt,
                                                  const json& /*kwargs*/, const json& tools) {
   std::unique_ptr<OutputParser> parser;

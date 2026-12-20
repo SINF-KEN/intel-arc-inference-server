@@ -174,14 +174,16 @@ class TpEngine {
   // prefill() cuts it (tp_prefill_chunks), so one run and its prefill_head are prefill() of the same ids, bitwise.
   // Several runs fill the first pass in order (the run that does not fit splits on the 64-grid, its rest first in the
   // second pass), then the second; together at most two chunk caps, each pass at most one. Per run the MTP head's KV
-  // and the drafter's taps on its slot; an ending run's head row kept for prefill_head(slot).
+  // and the drafter's taps on its slot; an ending run's head row kept for prefill_head(slot). `pass_cap` (a call the
+  // stall budget cut, BatchEngineIface::set_pass_cap): the first pass holds at most that many rows (one run is a pair
+  // already).
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
   };
-  void prefill_runs(std::span<const PrefillRunIn> runs);
+  void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' vocabulary halves, the argmax merged into
   // its Controls (pos = the prompt's end, the first id pending), its logits row where read_logits_into reads it.
   void prefill_head(uint32_t slot);
@@ -286,6 +288,10 @@ class TpEngine {
   static constexpr uint32_t kTopLogits = runtime::kTopLogits;
   uint32_t top_logits_width(uint32_t vocab_used) const;
   void read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows);
+  // The candidate rows of the last verify_rows' rows [r0, r0 + n) (read_rows_logits_into's), one read a card, both
+  // started before either is waited on; false (nothing read) where they do not fit the scratch - the caller reads each
+  // request's own.
+  bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
   // the selected slot's draft i's head row (read_draft_logits_into's halves) as candidates, the same layout at one row.
   void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
   // run m's draft row of the last draft_rows step (read_draft_rows_logits_into's) as candidates, the same layout.
@@ -497,6 +503,10 @@ class TpEngine {
   TpTapDrafter* drafter_ = nullptr;
   std::array<std::inplace_vector<l0::CmdList*, SlotDims::kMaxTpSeqs>, model::kTpSize> pending_projection_{};
   uint32_t projection_slots_ = 0;   // the slots whose projection is pending (bit q: slot q)
+  // the slots' commits of a row step projected from the row lists' taps (the drafter's rows projection), one list a
+  // card for all of them: into pending_projection_ (stage_rows) before the next submit, the next row step's included
+  std::vector<TapDrafter::RowsCommit> rows_commits_;
+  void stage_rows();
   std::array<l0::CmdList*, model::kTpSize> pending_tail_{};
   BlockHook block_hook_;
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;

@@ -20,11 +20,27 @@
 //      (residual and x bit-exact).
 //   7. W8A8's conv ending in out_proj's quantiser: lfm3_short_conv_quant (1 and 4 sub-groups a 1024-block) against
 //      lfm3_short_conv + pf_quant_had over 300 rows, int8 rows and row scales bit-exact.
+// d1-Omni-2B's audio encoder and downsampler (tests/kernels/lfm3_ref.h's audio twins; the SiLU through the table the
+// card writes, pf_silu_table, itself held to the host's SiLU within one bf16 ulp):
+//   8. the 3x3 stride-2 convolutions (lfm3_audio_conv): conv_in over 128 mel bins (SiLU) and the depthwise ones over
+//      64 and 32 bins, at 1, 7, 8, 999 and 2,100 input rows, bit-exact; at 2,100 rows two chunks (the second from its
+//      halo row) give the whole run's bytes;
+//   9. vis_epi's bias + SiLU form over 37 rows x 256 columns, and the short convolution at 768 channels and 3 taps
+//      over 300 rows: bit-exact;
+//  10. the attention prep at head 96 (kol_attn_prep LFM2) over 1, 125 and 7,500 rows: q, k, v bit-exact;
+//  11. the window of 32 at head 96 (kol_pf_flash_attn LFM2) over 1, 31, 32, 33, 125 and 7,500 rows against fp64
+//      (cosine >= 0.99999 a row and head; the walk's dot order and the card's `exp` have no host copy); bitwise: a
+//      clip's first rows whatever its length, replay, and the window by its effect (a changed key moves the 32 rows
+//      that see it and no other).
 // --bench-norm-quant: 6's launches against the fused ones at 200 / 1k / 4k / 16k rows, interleaved after a warm-up.
 // --bench-quant-fold: 7's launches against the fused one at 200 / 1k / 4k / 16k rows, interleaved after a warm-up.
 // --bench-flash: the `set` forms at 1k / 4k / 16k rows (1 and 16 questions) and the sliding forms, interleaved after a
 // warm-up.
 // --bench-prep: the attention prep (bf16 store in) at 200 / 1k / 4k / 16k rows against its byte floor at 600 GB/s.
+// --bench-linears: the bf16 layer linears over their whole N (the pass's gemm_l0 / gemm_l0_silu) as pf_gemm_small
+// against pf_gemm at 64 to 1024 rows, interleaved after a warm-up.
+// --bench-audio: 8-11's kernels at a downsampler chunk of 2,048 frames and at 125 / 750 / 7,500 rows (10 / 60 / 600 s
+// of audio), the median of five rounds of twenty launches after a warm-up.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -39,6 +55,7 @@
 #include "kernels/lfm3_kernels.h"
 #include "kernels/lfm3_ref.h"
 #include "kernels/prep_ref.h"
+#include "kernels/vision/vision_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
@@ -740,6 +757,315 @@ int bench_prep(Dev& dv) {
   return 0;
 }
 
+// --bench-linears: each bf16 layer linear of the pass (K -> its ld, gate||up with the SiLU epilogue) at C rows as
+// pf_gemm_small (pf_small_tile's tile) and as pf_gemm (small_max 0), the median of five rounds of twenty launches
+// after a warm-up, interleaved. The two forms are bitwise the same (pf_gemm_test), so the faster one is the pick.
+int bench_linears(Dev& dv) {
+  const uint32_t N = 20, ROUNDS = 5;
+  struct Shape {
+    const char* name;
+    uint32_t K, ld;
+    bool silu;
+  };
+  const Shape shapes[] = {{"conv in_proj", H, 6144, false},     {"q||k||v||gate", H, kl::kQkvLd, false},
+                          {"out_proj / o_proj", H, H, false},   {"gate||up", H, 15360, true},
+                          {"down", 7680, H, false}};
+  std::printf("| rows | linear | pf_gemm_small us | pf_gemm us | pf_gemm / small |\n|---|---|---|---|---|\n");
+  for (uint32_t C : {64u, 128u, 200u, 256u, 384u, 512u, 768u, 1024u}) {
+    const uint32_t Cp = runtime::prefill::pad256(C);
+    for (const Shape& sh : shapes) {
+      l0::Mem a = dv.up(rbf16(size_t(Cp) * sh.K, -1.f, 1.f, 80)), w = dv.up(rbf16(size_t(sh.K) * sh.ld, -.05f, .05f, 81)),
+              out = dv.zeros(size_t(Cp) * sh.ld * 4);
+      const runtime::prefill::GemmBatch gb{C, sh.K, sh.ld, 1, sh.K, sh.ld, sh.silu ? 0 : sh.ld, 0, 0, 0};
+      auto timed = [&](uint32_t small_max) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < N; ++i) {
+          if (sh.silu)
+            runtime::prefill::gemm_l0_silu(dv.cx, dv.kc, gb, a.as<uint16_t>(), w.as<uint16_t>(), out.as<uint16_t>(),
+                                           sh.ld / 2, false, small_max);
+          else
+            runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, a.as<uint16_t>(), w.as<uint16_t>(), out.as<float>(), false,
+                                      false, false, small_max);
+        }
+        dv.cx.wait();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+      };
+      for (int r = 0; r < 3; ++r) {
+        timed(runtime::prefill::kPfSmallMaxRows);
+        timed(0);
+      }
+      std::vector<double> ts, tg;
+      for (uint32_t r = 0; r < ROUNDS; ++r) {
+        ts.push_back(timed(runtime::prefill::kPfSmallMaxRows));
+        tg.push_back(timed(0));
+      }
+      std::sort(ts.begin(), ts.end());
+      std::sort(tg.begin(), tg.end());
+      std::printf("| %u | %s | %.1f | %.1f | %.2f |\n", C, sh.name, ts[ROUNDS / 2], tg[ROUNDS / 2],
+                  tg[ROUNDS / 2] / ts[ROUNDS / 2]);
+    }
+  }
+  return 0;
+}
+
+// ---- 8-11. d1-Omni-2B's audio encoder and downsampler ---------------------------------------------
+namespace ka = kl::audio;
+namespace la = lr::audio;
+static_assert(ka::kHidden == la::kHidden && ka::kHd == la::kHd && ka::kQHeads == la::kQHeads &&
+                  ka::kKvHeads == la::kKvHeads && ka::kQkvN == la::kQkvN && ka::kTaps == la::kTaps &&
+                  ka::kWindow == la::kWindow,
+              "kernels::lfm3::audio and lfm3_ref::audio disagree");
+constexpr uint32_t AQN = ka::kQHeads * ka::kHd, AKVN = ka::kKvHeads * ka::kHd;
+
+// The SiLU table the card writes (pf_silu_table): entry h = rne(h / (1 + exp(-h))) by the card's `exp`.
+std::vector<uint16_t> silu_table(Dev& dv) {
+  const uint16_t* t = dv.kc.silu_table(dv.cx);
+  dv.cx.wait();
+  std::vector<uint16_t> sig(65536);
+  dv.imm.copy(sig.data(), t, sig.size() * 2);
+  uint32_t off = 0;
+  for (uint32_t h = 0; h < 65536; ++h) {
+    const float x = f32(uint16_t(h));
+    if (!std::isfinite(x)) continue;
+    const uint16_t want = rne(x / (1.0f + std::exp(-x)));
+    off += sig[h] != want;
+    CHECK(ulps16(sig[h], want) <= 1);
+  }
+  std::printf("   the card's SiLU table: %u of 65536 entries one bf16 ulp off the host's exp\n", off);
+  return sig;
+}
+
+// lfm3_audio_conv of `rows` output rows from the clip's row t0, `in` holding the clip's input rows from in0
+std::vector<uint16_t> run_audio_conv(Dev& dv, bool dw, const std::vector<uint16_t>& in, l0::Mem& taps, l0::Mem& bias,
+                                     uint32_t rows, uint32_t t0, uint32_t in0, uint32_t T, uint32_t F) {
+  const size_t n = size_t(rows) * (F / 2) * ka::kConvCh;
+  l0::Mem di = dv.up(in), out = dv.zeros(n * 2);
+  dv.go(ka::conv_variant(dw), "lfm3_audio_conv", F / 2, rows, 1,
+        {PtrArg(di.ptr()), PtrArg(taps.ptr()), PtrArg(bias.ptr()), PtrArg(out.ptr()), arg_val(t0), arg_val(in0),
+         arg_val(T), arg_val(F)});
+  return dv.rd<uint16_t>(out, n);
+}
+
+void audio_conv(Dev& dv, const std::vector<uint16_t>& silu) {
+  const uint32_t CH = ka::kConvCh;
+  std::vector<float> taps = rf32(size_t(9) * CH, -0.6f, 0.6f, 100), bias = rf32(CH, -0.5f, 0.5f, 101);
+  for (float& t : taps) t = rf(t);
+  for (float& b : bias) b = rf(b);
+  l0::Mem dt = dv.up(taps), db = dv.up(bias);
+  struct Form {
+    bool dw;
+    uint32_t F;
+  };
+  for (const Form f : {Form{false, ka::kMel}, Form{true, ka::kMel / 2}, Form{true, ka::kMel / 4}})
+    for (uint32_t T : {1u, 7u, 8u, 999u, 2100u}) {
+      const uint32_t in_ch = f.dw ? CH : 1, To = (T + 1) / 2;
+      const size_t in_row = size_t(f.F) * in_ch, out_row = size_t(f.F / 2) * CH;
+      const std::vector<uint16_t> in = rbf16(T * in_row, -2.f, 2.f, 110 + T + f.F);
+      std::vector<uint16_t> want(To * out_row);
+      la::conv(in.data(), taps.data(), bias.data(), want.data(), To, 0, 0, T, f.F, in_ch, CH,
+               f.dw ? nullptr : silu.data());
+      CHECK(run_audio_conv(dv, f.dw, in, dt, db, To, 0, 0, T, f.F) == want);
+      if (T != 2100) continue;
+      // two chunks at output row 512: the first given input rows 0 .. 1023 alone, the second from its halo row 1023
+      const uint32_t cut = 512, halo = 2 * cut - 1;
+      const std::vector<uint16_t> a(in.begin(), in.begin() + size_t(halo + 1) * in_row),
+          b(in.begin() + size_t(halo) * in_row, in.end());
+      CHECK(std::equal(want.begin(), want.begin() + size_t(cut) * out_row,
+                       run_audio_conv(dv, f.dw, a, dt, db, cut, 0, 0, T, f.F).begin()));
+      CHECK(std::equal(want.begin() + size_t(cut) * out_row, want.end(),
+                       run_audio_conv(dv, f.dw, b, dt, db, To - cut, cut, halo, T, f.F).begin()));
+    }
+  std::printf("8. audio convolutions 3x3 stride 2, %u channels: conv_in (128 mel bins, SiLU) and depthwise (64 and 32 "
+              "bins) at 1, 7, 8, 999 and 2100 input rows bit-exact; 2100 rows in two chunks: the whole run's bytes\n",
+              CH);
+}
+
+void audio_epi_conv(Dev& dv, const std::vector<uint16_t>& silu) {
+  {
+    const uint32_t R = 37, N = ka::kConvCh, LDC = 512, LDY = 256;
+    const std::vector<float> c = rf32(size_t(R) * LDC, -4.f, 4.f, 120);
+    const std::vector<uint16_t> bias = rbf16(N, -1.f, 1.f, 121);
+    l0::Mem dc = dv.up(c), db = dv.up(bias), y = dv.zeros(size_t(R) * LDY * 2);
+    dv.go(kernels::vision::epi_variant(kernels::vision::Epi::BiasSilu), "vis_epi", R, 1, 1,
+          {PtrArg(dc.ptr()), arg_val(LDC), PtrArg(db.ptr()), PtrArg(y.ptr()), arg_val(LDY), arg_val(N)});
+    std::vector<uint16_t> want(size_t(R) * LDY, 0);
+    la::epi_bias_silu(c.data(), LDC, bias.data(), want.data(), LDY, N, R, silu.data());
+    CHECK(dv.rd<uint16_t>(y, size_t(R) * LDY) == want);
+  }
+  const uint32_t C = 300, K = ka::kHidden, T = ka::kTaps;
+  const std::vector<float> part = rf32(size_t(C) * 3 * K, -2.f, 2.f, 122);
+  std::vector<float> taps = rf32(size_t(K) * T, -0.6f, 0.6f, 123), tm(size_t(K) * T);
+  for (float& t : taps) t = rf(t);
+  for (uint32_t c = 0; c < K; ++c)
+    for (uint32_t k = 0; k < T; ++k) tm[size_t(k) * K + c] = taps[size_t(c) * T + k];
+  l0::Mem dp = dv.up(part), dt = dv.up(tm), y = dv.zeros(size_t(C) * K * 2);
+  dv.go(ka::short_conv_variant(), "lfm3_short_conv", K / kl::kConvWg, C, 1,
+        {PtrArg(dp.ptr()), PtrArg(dt.ptr()), PtrArg(y.ptr()), arg_val(C)});
+  std::vector<uint16_t> want(size_t(C) * K);
+  lr::short_conv(part.data(), taps.data(), want.data(), C, K, T);
+  CHECK(dv.rd<uint16_t>(y, size_t(C) * K) == want);
+  std::printf("9. vis_epi bias + SiLU over 37 rows x 256 columns; short convolution at %u channels, %u taps over %u "
+              "rows: bit-exact\n", K, T, C);
+}
+
+// The encoder's RoPE table, [rows][2][48]: the whole head of 96 at theta 1e6, cos / sin rounded to bf16.
+std::vector<float> audio_rope(uint32_t rows) {
+  model::Lfm3Desc d;
+  d.head_dim = ka::kHd;
+  d.sliding_theta = 1e6;
+  return model::lfm3_rope_table(d, true, rows);
+}
+
+void audio_attn_prep(Dev& dv) {
+  const uint32_t HDA = ka::kHd;
+  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  std::vector<float> qkn(2 * HDA);
+  for (uint32_t i = 0; i < 2 * HDA; ++i) qkn[i] = rf(0.8f + float(i % 13) * 0.03f);
+  l0::Mem dq = dv.up(qkn);
+  for (uint32_t C : {1u, 125u, 7500u}) {
+    const std::vector<float> rope = audio_rope(C);
+    std::memset(ctrl.ptr(), 0, ctrl.size());
+    ctrl.as<runtime::Control>()->n_active = C;
+    const std::vector<float> part = rf32(size_t(C) * ka::kQkvN, -1.f, 1.f, 130 + C);
+    l0::Mem dp = dv.up(part), drope = dv.up(rope), aq = dv.zeros(size_t(C) * AQN * 2),
+            kc = dv.zeros(size_t(C) * AKVN * 2), vc = dv.zeros(size_t(C) * AKVN * 2);
+    dv.go(ka::attn_prep_variant(), "kol_attn_prep", 1, C, 1,
+          {PtrArg(ctrl.ptr()), PtrArg(dp.ptr()), PtrArg(dq.ptr()), PtrArg(drope.ptr()), PtrArg(aq.ptr()),
+           PtrArg(kc.ptr()), PtrArg(vc.ptr())});
+    const std::vector<uint16_t> q = dv.rd<uint16_t>(aq, size_t(C) * AQN), k = dv.rd<uint16_t>(kc, size_t(C) * AKVN),
+                                v = dv.rd<uint16_t>(vc, size_t(C) * AKVN);
+    for (uint32_t m = 0; m < C; ++m) {
+      const la::Prep want = la::attn_prep(part.data(), m, qkn.data(), rope.data() + size_t(m) * HDA);
+      CHECK(std::equal(want.q.begin(), want.q.end(), q.begin() + size_t(m) * AQN));
+      CHECK(std::equal(want.k.begin(), want.k.end(), k.begin() + size_t(m) * AKVN));
+      CHECK(std::equal(want.v.begin(), want.v.end(), v.begin() + size_t(m) * AKVN));
+    }
+  }
+  std::printf("10. attention prep at head %u (8 / 4 heads, RoPE over the whole head with three roundings, no gate) "
+              "over 1, 125 and 7500 rows: q, k, v bit-exact\n", HDA);
+}
+
+// The window flash over the first C rows of q / k / v
+std::vector<uint16_t> run_audio_flash(Dev& dv, uint32_t C, const std::vector<uint16_t>& q,
+                                      const std::vector<uint16_t>& k, const std::vector<uint16_t>& v) {
+  auto first = [&](const std::vector<uint16_t>& x, size_t row) {
+    return std::vector<uint16_t>(x.begin(), x.begin() + size_t(C) * row);
+  };
+  l0::Mem dq = dv.up(first(q, AQN)), dk = dv.up(first(k, AKVN)), dvv = dv.up(first(v, AKVN)),
+          out = dv.zeros(size_t(C) * AQN * 2);
+  dv.go(ka::flash_variant(), "kol_pf_flash_attn", (C + ka::kRpw - 1) / ka::kRpw, ka::kKvHeads,
+        ka::kQHeads / ka::kKvHeads / ka::kHpw,
+        {PtrArg(dq.ptr()), PtrArg(dk.ptr()), PtrArg(dvv.ptr()), PtrArg(out.ptr()), arg_val(0u), arg_val(C)});
+  return dv.rd<uint16_t>(out, size_t(C) * AQN);
+}
+
+void audio_flash(Dev& dv) {
+  const uint32_t Cmax = 7500, W = ka::kWindow, HDA = ka::kHd, QHA = ka::kQHeads;
+  const std::vector<uint16_t> kf = rbf16(size_t(Cmax) * AKVN, -1.f, 1.f, 140),
+                              vf = rbf16(size_t(Cmax) * AKVN, -1.f, 1.f, 141);
+  std::vector<float> q = rf32(size_t(Cmax) * AQN, -1.f, 1.f, 142);
+  for (float& x : q) x = rf(x);
+  const std::vector<uint16_t> qb = to_bf16(q);
+  const std::vector<uint16_t> full = run_audio_flash(dv, Cmax, qb, kf, vf);
+  CHECK(run_audio_flash(dv, Cmax, qb, kf, vf) == full);   // replay
+  double worst = 1.0;
+  for (uint32_t C : {1u, 31u, 32u, 33u, 125u, Cmax}) {
+    const std::vector<uint16_t> o = C == Cmax ? full : run_audio_flash(dv, C, qb, kf, vf);
+    CHECK(std::equal(o.begin(), o.end(), full.begin()));   // a clip's first rows whatever its length
+    for (uint32_t t = 0; t < C; t += (t < 2 * W || t + 2 * W > C) ? 1 : 61)
+      for (uint32_t h = 0; h < QHA; ++h) {
+        const std::vector<double> want =
+            lr::attention(q.data(), kf.data(), vf.data(), C, t, h, true, W, 0, nullptr, 1.0f, QHA, ka::kKvHeads, HDA);
+        worst = std::min(worst, cosine16(want, o.data() + (size_t(t) * QHA + h) * HDA));
+      }
+  }
+  CHECK(worst >= 0.99999);
+  // the window by its effect: key 1000 changed - rows 1000 .. 1031 move, every other row bitwise
+  const uint32_t k0 = 1000;
+  std::vector<uint16_t> k2 = kf, v2 = vf;
+  for (size_t i = size_t(k0) * AKVN; i < size_t(k0 + 1) * AKVN; ++i) {
+    k2[i] = rne(-f32(k2[i]));
+    v2[i] = rne(f32(v2[i]) * 0.5f);
+  }
+  const std::vector<uint16_t> o2 = run_audio_flash(dv, Cmax, qb, k2, v2);
+  CHECK(std::equal(o2.begin(), o2.begin() + size_t(k0) * AQN, full.begin()));
+  CHECK(std::equal(o2.begin() + size_t(k0 + W) * AQN, o2.end(), full.begin() + size_t(k0 + W) * AQN));
+  for (uint32_t t = k0; t < k0 + W; ++t)
+    CHECK(!std::equal(o2.begin() + size_t(t) * AQN, o2.begin() + size_t(t + 1) * AQN, full.begin() + size_t(t) * AQN));
+  std::printf("11. window flash at head %u, window %u, causal, no gate over 1, 31, 32, 33, 125 and 7500 rows: worst "
+              "%.7f vs fp64 (bar 0.99999); a clip's first rows bitwise whatever its length; replay bitwise; a changed "
+              "key moves the %u rows that see it and no other\n", HDA, W, worst, W);
+}
+
+// --bench-audio: each audio kernel, the median of five rounds of twenty launches after a warm-up.
+int bench_audio(Dev& dv) {
+  const uint32_t N = 20, ROUNDS = 5, CH = ka::kConvCh, K = ka::kHidden;
+  auto timed = [&](const std::function<void()>& launch) {
+    auto once = [&] {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (uint32_t i = 0; i < N; ++i) launch();
+      dv.cx.wait();
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+    };
+    for (int w = 0; w < 3; ++w) once();
+    std::vector<double> t;
+    for (uint32_t r = 0; r < ROUNDS; ++r) t.push_back(once());
+    std::sort(t.begin(), t.end());
+    return t[ROUNDS / 2];
+  };
+  std::printf("| kernel | rows | us a launch |\n|---|---|---|\n");
+  {   // one downsampler chunk: 2,048 frames -> 1,024 -> 512 -> 256 rows
+    l0::Mem dt = dv.up(rf32(size_t(9) * CH, -0.6f, 0.6f, 150)), db = dv.up(rf32(CH, -0.5f, 0.5f, 151)),
+            y = dv.zeros(size_t(512) * 32 * CH * 2);
+    uint32_t T = 2048, F = ka::kMel;
+    std::vector<l0::Mem> maps;   // the features, then each convolution's map
+    maps.push_back(dv.up(rbf16(size_t(T) * F, -2.f, 2.f, 152)));
+    for (int stage = 0; stage < 3; ++stage) {
+      maps.push_back(dv.zeros(size_t(T / 2) * (F / 2) * CH * 2));
+      const double us = timed([&] {
+        dv.cx.launch(dv.kc(ka::conv_variant(stage != 0), "lfm3_audio_conv"), F / 2, T / 2, 1,
+                     {PtrArg(maps[stage].ptr()), PtrArg(dt.ptr()), PtrArg(db.ptr()), PtrArg(maps[stage + 1].ptr()),
+                      arg_val(0u), arg_val(0u), arg_val(T), arg_val(F)});
+      });
+      std::printf("| %s | %u x %u | %.1f |\n", stage == 0 ? "conv_in" : stage == 1 ? "conv_mid" : "conv_end", T / 2,
+                  F / 2, us);
+      T /= 2;
+      F /= 2;
+    }
+    l0::Mem c = dv.up(rf32(size_t(512) * 32 * CH, -4.f, 4.f, 153)), bb = dv.up(rbf16(CH, -1.f, 1.f, 154));
+    for (uint32_t rows : {512u * 32u, 256u * 16u})   // lin_mid, lin_end
+      std::printf("| vis_epi bias + SiLU | %u | %.1f |\n", rows, timed([&] {
+        dv.cx.launch(dv.kc(kernels::vision::epi_variant(kernels::vision::Epi::BiasSilu), "vis_epi"), rows, 1, 1,
+                     {PtrArg(c.ptr()), arg_val(CH), PtrArg(bb.ptr()), PtrArg(y.ptr()), arg_val(CH), arg_val(CH)});
+      }));
+  }
+  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  l0::Mem dqn = dv.up(std::vector<float>(2 * ka::kHd, 1.0f)),
+          dtap = dv.up(rf32(size_t(ka::kTaps) * K, -0.6f, 0.6f, 155));
+  for (uint32_t C : {125u, 750u, 7500u}) {
+    std::memset(ctrl.ptr(), 0, ctrl.size());
+    ctrl.as<runtime::Control>()->n_active = C;
+    l0::Mem part = dv.up(rf32(size_t(C) * 3 * K, -1.f, 1.f, 156)), y = dv.zeros(size_t(C) * K * 2),
+            drope = dv.up(audio_rope(C)), aq = dv.zeros(size_t(C) * AQN * 2), kc = dv.zeros(size_t(C) * AKVN * 2),
+            vc = dv.zeros(size_t(C) * AKVN * 2), out = dv.zeros(size_t(C) * AQN * 2);
+    std::printf("| short conv, 3 taps | %u | %.1f |\n", C, timed([&] {
+      dv.cx.launch(dv.kc(ka::short_conv_variant(), "lfm3_short_conv"), K / kl::kConvWg, C, 1,
+                   {PtrArg(part.ptr()), PtrArg(dtap.ptr()), PtrArg(y.ptr()), arg_val(C)});
+    }));
+    std::printf("| attention prep | %u | %.1f |\n", C, timed([&] {
+      dv.cx.launch(dv.kc(ka::attn_prep_variant(), "kol_attn_prep"), 1, C, 1,
+                   {PtrArg(ctrl.ptr()), PtrArg(part.ptr()), PtrArg(dqn.ptr()), PtrArg(drope.ptr()), PtrArg(aq.ptr()),
+                    PtrArg(kc.ptr()), PtrArg(vc.ptr())});
+    }));
+    std::printf("| window flash | %u | %.1f |\n", C, timed([&] {
+      dv.cx.launch(dv.kc(ka::flash_variant(), "kol_pf_flash_attn"), (C + ka::kRpw - 1) / ka::kRpw, ka::kKvHeads,
+                   ka::kQHeads / ka::kKvHeads / ka::kHpw,
+                   {PtrArg(aq.ptr()), PtrArg(kc.ptr()), PtrArg(vc.ptr()), PtrArg(out.ptr()), arg_val(0u), arg_val(C)});
+    }));
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -749,6 +1075,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "--bench-flash") return bench_flash(dv);
   if (argc > 1 && std::string(argv[1]) == "--bench-quant-fold") return bench_quant_fold(dv);
   if (argc > 1 && std::string(argv[1]) == "--bench-prep") return bench_prep(dv);
+  if (argc > 1 && std::string(argv[1]) == "--bench-linears") return bench_linears(dv);
+  if (argc > 1 && std::string(argv[1]) == "--bench-audio") return bench_audio(dv);
   norms(dv);
   conv(dv);
   attn_prep(dv);
@@ -756,6 +1084,11 @@ int main(int argc, char** argv) {
   head(dv);
   norm_quant(dv);
   quant_fold(dv);
+  const std::vector<uint16_t> silu = silu_table(dv);
+  audio_conv(dv, silu);
+  audio_epi_conv(dv, silu);
+  audio_attn_prep(dv);
+  audio_flash(dv);
   std::printf("lfm3_kernels_test OK\n");
   return 0;
 }

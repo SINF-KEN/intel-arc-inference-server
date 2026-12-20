@@ -10,6 +10,9 @@
 //   EPI 4  y = bf16(y + bf16(gamma * h))           Inkling's layer-scaled residual after out_proj and c_proj: the
 //                                                  scaled branch is a bf16 of its own (`gamma`, bf16 [ncols], the
 //                                                  extra last argument of this form)
+//   EPI 5  y = bf16(silu(h))                       the 1x1 convolutions of d1-Omni-2B's audio downsampler (lin_mid,
+//                                                  lin_end): bias, then SiLU, h / (1 + exp(-h)) in fp32 from the
+//                                                  bf16 h
 //
 // A Linear without a bias (Inkling's patch embed and projector) is run with a zero bias vector: adding +0 leaves the
 // fp32 sum as it is.
@@ -25,7 +28,7 @@
 #include "bf16.h"
 
 #ifndef EPI
-#error "vis_epi: EPI must be defined (0 bias, 1 residual, 2 gelu tanh, 3 gelu erf, 4 scaled residual)"
+#error "vis_epi: EPI must be defined (0 bias, 1 residual, 2 gelu tanh, 3 gelu erf, 4 scaled residual, 5 silu)"
 #endif
 #define WG 256
 #if EPI == 4
@@ -50,8 +53,10 @@ __kernel void vis_epi(__global const float* restrict C, uint ldc, __global const
     y[r * ldy + c] = rne_bf16(0.5f * h * (1.0f + tanh(t)));
 #elif EPI == 3
     y[r * ldy + c] = rne_bf16(0.5f * h * (1.0f + erf(h * 0.7071067811865476f)));
-#else
+#elif EPI == 4
     y[r * ldy + c] = rne_bf16(bf16f(y[r * ldy + c]) + bf16f(rne_bf16(bf16f(gamma[c]) * h)));
+#else
+    y[r * ldy + c] = rne_bf16(h / (1.0f + exp(-h)));
 #endif
   }
 }

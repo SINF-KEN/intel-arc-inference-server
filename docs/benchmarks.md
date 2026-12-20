@@ -41,23 +41,63 @@ own greedy sets on one card (the bf16 releases loaded as int8, the same text) it
 calls against 3.06 and 3.28 on a 12k agentic session against 2.64; code, prose and plain 4k / 32k continuations are
 level.
 
-Several requests at once. BetterBench's concurrency sweep sends 48 requests at each level, at most N at a time. The
-total is all their ids over the level's wall time. The server runs with `--max-num-seqs` set to the largest N in the
-row. Total t/s at each level:
+Several requests at once, in three lanes. The server runs with `--max-num-seqs` set to the largest N in the row and
+the drafter on (`--spec auto`). One run a level, and every answer was read: none loops.
 
-| setup | profile | 1 request | 2 requests | 4 requests | 8 requests |
-|---|---|---:|---:|---:|---:|
-| one card | standard | 278 | 338 | 426 | |
-| two cards `tp` | standard | 319 | 399 | 485 | 577 |
-| two cards `replica` | standard | 274 | 506 | 572 | **750** |
-| two cards `replica` | greedy | 260 | 476 | 501 | **631** |
+**BetterBench, greedy.** Its corpus (29 prompts in 8 categories), 48 requests a level sent at most N at a time,
+temperature 0. The total is all their ids over the level's wall time, in t/s. The one-card and `tp` rows run
+`--max-num-seqs 8 --kv-cache int8`, levels 1 / 2 / 4 / 8 on one load after a warm-up sweep, with the CPU queue paused:
 
-The standard rows are the current build's, each cell the faster of two runs of it (the attention, PLE and indexer
-over every request in one launch lifted 4 requests on one card and every `tp` level); each request at the top level
-gets a median 129 t/s on one card (4 requests), 71 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
-`replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484 greedy); each request
-gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449 (499 greedy), code 606
-and prose 317.
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 289 | 380 | 456 | 555 |
+| two cards `tp` | 332 | 409 | 493 | 597 |
+| two cards `replica` | 277 | 506 | 643 | **802** |
+
+These are the README's cells (48 of 48 requests at every level). Each request's median decode and the median time to
+its first id, by level (1 / 2 / 4 / 8):
+
+| setup | each request's decode t/s | first id, ms |
+|---|---|---|
+| one card | 367 / 242 / 147 / 92 | 66 / 75 / 84 / 94 |
+| two cards `tp` | 459 / 280 / 164 / 102 | 106 / 109 / 117 / 126 |
+| two cards `replica` | 362 / 362 / 235 / 139 | 94 / 97 / 130 / 158 |
+
+The same sweep with the bf16 KV cache (the default), one card at `--max-num-seqs 4` and `tp` at 8, gives 293 / 379 /
+465 on one card and 326 / 411 / 497 / 595 on `tp`. Request by request (`served_compare.py`), the requests that write
+the same text decode x0.985-1.020 as fast with the int8 cache on one card and x0.979-1.018 on `tp`: level.
+
+**BetterBench, standard profile (sampled).** The same corpus, requests and levels at its default sampling:
+temperature 0.7, top-p 0.95, top-k 20, no fixed seed. Total t/s:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 254 | 324 | 387 | |
+| two cards `tp` | 261 | 309 | 364 | 413 |
+| two cards `replica` | 274 | 506 | 572 | **750** |
+
+48 of 48 requests at every level. Each request's median decode by level is 327 / 203 / 121 t/s on one card and
+336 / 192 / 116 / 71 on `tp`; the first id comes after a median 66 / 75 / 85 ms on one card and 108 / 115 / 127 / 138
+on `tp`. The `replica` row was measured on an earlier build, each cell the faster of two runs. The figures below were
+measured for 1.6.1: on `replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484
+greedy); each request gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449
+(499 greedy), code 606 and prose 317.
+
+**Own concurrency set, sampled T 1.0.** The repository's prose, code and cjk prompts (`tests/golden/prompts`) and its
+36 tool-call requests (`tests/golden/toolcall-qwen4`), 39 requests of at most 256 ids, N sent together, at the
+model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) with seed 1234, levels 1 / 2 / 4 on one card
+and 1 / 2 / 4 / 8 on two. The total is all their ids over the requests' summed decode time, times N. One server load a
+setup: a warm-up pass of the set at the top level, then each level from the server's loaded state (its prefix cache
+empty). Total t/s:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 247 | 363 | 498 | |
+| two cards `tp` | 296 | 444 | 592 | 680 |
+
+At every level 30 of the 36 tool-call requests end in a tool call. Greedy on the same set, measured on an earlier build
+(one load a level, after a warm-up run), the totals were 324 / 507 / 665 on one card and 380 / 575 / 766 / 835 on
+`tp`.
 
 Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram table on the drive), t/s:
 

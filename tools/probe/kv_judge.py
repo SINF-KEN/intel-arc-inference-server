@@ -1,7 +1,8 @@
 # kv_judge.py REF.golden.safetensors VOCAB_USED ARM=ROWS.f32 [...]: each arm's rows against the f32 reference's logits
 import sys, numpy as np
-from safetensors.numpy import load_file
-ref = load_file(sys.argv[1])["logits"].astype(np.float32)
+from safetensors import safe_open
+with safe_open(sys.argv[1], framework="numpy") as f:   # the logits only: a long context's golden holds ~30 GB more
+    ref = f.get_tensor("logits").astype(np.float32)
 U = int(sys.argv[2]); R = ref.shape[0]; V = ref.shape[1]
 ref = ref[:, :U]
 rt = ref.argmax(1)

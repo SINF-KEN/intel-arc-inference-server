@@ -12,6 +12,9 @@ using json = nlohmann::json;
 using ojson = nlohmann::ordered_json;
 
 const char* const kEfforts[] = {"xhigh", "high", "low", "off"};
+// An assistant message's reasoning ids (qwen4_prompt's reasoning_ids), carried on the message through the reorder; a
+// key of that name the request itself sent is removed first.
+const char* const kReasoningIds = "b70.reasoning_ids";
 
 // Python's json.dumps(v, ensure_ascii=False): ", " and ": " between items, non-ASCII kept, keys in their order.
 std::string py_dumps(const ojson& v) {
@@ -232,7 +235,10 @@ void assistant(Pieces& p, const ojson& m) {
     if (it->special || !(it->text = rstrip(it->text)).empty()) break;
   const ojson reasoning = m.contains("reasoning_content") ? m.at("reasoning_content") : m.value("reasoning", ojson());
   p.sp("<think>");
-  p.dt(rstrip(lstrip(reasoning_text(reasoning))));
+  if (const auto ids = m.find(kReasoningIds); ids != m.end())
+    p.out.push_back({rstrip(lstrip(reasoning_text(reasoning))), false, ids->get<std::vector<uint32_t>>()});
+  else
+    p.dt(rstrip(lstrip(reasoning_text(reasoning))));
   p.sp("</think>");
   for (PromptPiece& piece : block.out) piece.special ? p.sp(piece.text) : p.dt(piece.text);
   p.images.insert(p.images.end(), block.images.begin(), block.images.end());
@@ -281,13 +287,15 @@ Qwen4Controls qwen4_controls(const json& kwargs, const json& reasoning_effort) {
 }
 
 std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools, const Qwen4Controls& controls,
-                                      std::vector<std::string>* images) {
+                                      std::vector<std::string>* images,
+                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids) {
   ojson msgs = ojson::array();
   for (ojson m : messages) {
     if (m.value("role", std::string()) == "developer") m["role"] = "system";
     const std::string role = m.value("role", std::string());
     if (role != "system" && role != "user" && role != "assistant" && role != "tool")
       throw std::invalid_argument("unsupported message role '" + role + "': system, developer, user, assistant or tool");
+    if (m.is_object()) m.erase(kReasoningIds);
     msgs.push_back(std::move(m));
   }
   // preserve_thinking false: the reasoning of the assistant turns before the last user turn is dropped
@@ -298,6 +306,10 @@ std::vector<PromptPiece> qwen4_prompt(const ojson& messages, const ojson& tools,
   // the drop is decided on the request's order, before the tool results are reordered (as the release's encoder)
   for (size_t i = 0; i + 1 < last_user; ++i)
     if (msgs[i].at("role") == "assistant") msgs[i]["reasoning_content"] = ojson::array();
+  if (reasoning_ids)
+    for (const auto& [i, ids] : *reasoning_ids)
+      if (i < msgs.size() && msgs[i].at("role") == "assistant" && i + 1 >= last_user && !ids.empty())
+        msgs[i][kReasoningIds] = ids;
   msgs = reorder_tool_results(msgs);
   const ojson tools_norm = normalize_tools(tools);
 

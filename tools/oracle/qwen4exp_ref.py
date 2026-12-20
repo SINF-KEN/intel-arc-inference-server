@@ -1500,6 +1500,26 @@ def cmd_run(a) -> None:
     print(f"wall {time.time() - t0:.1f}s, peak RSS {rss:.1f} GiB{peak}, prefetch wait {pf.seconds:.1f}s")
 
 
+def attention_in_row_groups(rows: int):
+    """transformers' eager attention with its query rows taken `rows` at a time: each row's scores, softmax and
+    output are the same ops over the same keys, but the [heads][q][kv] weights never exceed `rows` rows (at 131k
+    positions a 1024-row chunk's are 8.6 GB a tensor and run the card out of memory past ~61k)."""
+    m = mq()
+
+    def attn(module, query, key, value, attention_mask, scaling, dropout=0.0, **kw):
+        k = m.repeat_kv(key, module.num_key_value_groups).transpose(2, 3)
+        v = m.repeat_kv(value, module.num_key_value_groups)
+        out = []
+        for r in range(0, query.shape[2], rows):
+            w = torch.matmul(query[:, :, r:r + rows], k) * scaling
+            if attention_mask is not None:
+                w = w + (attention_mask[:, :, r:r + rows] if attention_mask.shape[2] > 1 else attention_mask)
+            w = F.softmax(w, dim=-1, dtype=torch.float32).to(query.dtype)
+            out.append(torch.matmul(w, v))
+        return torch.cat(out, 2).transpose(1, 2).contiguous(), None
+    return attn
+
+
 def cmd_forced(a) -> None:
     """Every forced context <k>.prompt.ids + <k>.force.ids of --dir without <k>.golden.safetensors in --out, in ONE
     layer-major pass (layer_major: each layer's weights are read and materialised once for all the contexts; a
@@ -1547,6 +1567,8 @@ def cmd_forced(a) -> None:
         print(f"bf16 from the original: {' '.join(a.bf16)}")
     model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev,
                                      bf16_from=a.bf16_from, bf16_groups=groups, hc8=a.hc == "int8")
+    if a.attn_rows:
+        mq().eager_attention_forward = attention_in_row_groups(a.attn_rows)
     if a.lm_head == "int8":
         with torch.no_grad():
             model.lm_head.weight = torch.nn.Parameter(
@@ -1554,7 +1576,7 @@ def cmd_forced(a) -> None:
     seqs = {k: ids + force for k, ids, force in jobs}
     T = {k: len(ids) for k, ids, _ in jobs}
     chunk = {k: auto_chunk(len(q), a.chunk) or len(q) for k, q in seqs.items()}
-    rec = Recorder(model, tc, act_from=dict(T), want_scores=True)
+    rec = Recorder(model, tc, act_from=dict(T), want_scores=not a.no_scores)
     step_many = layer_major(model, pf, rec)
     state = {k: {} for k in seqs}
     rows = {k: [] for k in seqs}
@@ -1586,8 +1608,15 @@ def cmd_forced(a) -> None:
                         nll[k][lo:hi] = -torch.log_softmax(lf[: hi - lo], -1).gather(-1, ids_t[lo + 1:hi + 1, None])[:, 0]
                     if ra + lf.shape[0] > T[k] - 1:
                         rows[k].append(lf[max(0, T[k] - 1 - ra):].clone())
+        mem = ""
+        if dev.type == "xpu":
+            # the caches grow by a chunk each pass, so the allocator's freed blocks never fit the next, larger
+            # tensors: kept, they fill the card by ~58k positions and a driver allocation fails (error 40)
+            mem = (f", device {torch.xpu.memory_allocated(dev) / 2**30:.1f} GiB in use, "
+                   f"{torch.xpu.memory_reserved(dev) / 2**30:.1f} reserved")
+            torch.xpu.empty_cache()
         print(f"pass {n + 1}/{passes}: {len(items)} contexts, {sum(len(i[0]) for i in items)} ids, "
-              f"{time.time() - t1:.1f}s ({lazy.filled - filled} expert dequants)", flush=True)
+              f"{time.time() - t1:.1f}s ({lazy.filled - filled} expert dequants){mem}", flush=True)
     rec.remove()
     os.makedirs(a.out, exist_ok=True)
     for k, ids, force in jobs:
@@ -2232,6 +2261,10 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--bf16", action="append", default=[], metavar="GROUP[:A-B]",
                     help="an int4 export's group (shared, routed, qsa, gdn, all) in layers A..B read bf16 from --bf16-from")
     fo.add_argument("--bf16-from", help="the bf16 original snapshot for --bf16")
+    fo.add_argument("--attn-rows", type=int, default=0,
+                    help="the QSA layers' eager attention this many query rows at a time (0: the whole chunk)")
+    fo.add_argument("--no-scores", action="store_true",
+                    help="no qsa.score / route.top rows: their host copy grows with the square of the context (~86 GB at 131k, 44 GB at 55k)")
     im = sub.add_parser("image")
     common(im)
     im.add_argument("--image", action="append", required=True, help="an image file; every one is in the one request")

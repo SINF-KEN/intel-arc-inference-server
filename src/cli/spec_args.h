@@ -68,16 +68,22 @@ inline Spec resolve_spec(const std::string& arg, bool have_max, uint32_t max, bo
   return s;
 }
 
+// --spec auto's limit on every model where it can pick a DFlash drafter: `per_card` requests a card at once against
+// the `slots` a card serves with the drafter (cli/dflash_args.h kDflashSlots), where --spec dflash refuses to start.
+// "" when they fit, else why auto keeps the MTP head.
+inline std::string dflash_slots_exceeded(uint32_t per_card, uint32_t slots) {
+  if (per_card <= slots) return "";
+  return "--max-num-seqs gives a card " + std::to_string(per_card) + " requests at once; the DFlash 2 drafter serves " +
+         "up to " + std::to_string(slots);
+}
+
 // b70-serve's --spec auto on Qwen3.8: `drafter` is the DFlash 2 drafter's
 // repo found in the HF cache (empty: none), `per_card` the requests a card (a pair of cards, on four) serves at once, `slots` what a card serves
 // with the drafter (cli/dflash_args.h kDflashSlots). "" when auto takes the drafter, else why it keeps the MTP head.
 inline std::string auto_keeps_mtp(const std::string& drafter, uint32_t per_card, uint32_t slots) {
   if (drafter.empty())
     return "no DFlash 2 drafter in the HF cache; hf download urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound adds it";
-  if (per_card > slots)
-    return "--max-num-seqs gives a card " + std::to_string(per_card) + " requests at once; the DFlash 2 drafter serves " +
-           "up to " + std::to_string(slots);
-  return "";
+  return dflash_slots_exceeded(per_card, slots);
 }
 
 }  // namespace cli

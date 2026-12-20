@@ -39,8 +39,14 @@
 // {first, end} - both ways, nothing causal. A state row's walk takes every key tile; a question row block takes the
 // state's tiles, then the tiles from its first row's question start to its last row's question end. Epilogue:
 // rne(rne(O / l) x g), g the row's head gate (kol_prep.cl LFM3's gate_out [C][Q_HEADS], a bf16 value).
+// LFM2 (with LFM3 and QLANE: d1-Omni-2B's audio encoder, an LFM2; undefined on every other command line): the sliding
+// layers' walk over one clip's rows at head_dim HD = 96 (6 dim atoms, scale 96^-0.5), causal in its window, with no
+// gate: the epilogue is rne(O / l), and the kernel takes neither the `set` mask's arguments nor a gate.
 #ifndef LFM3
 #define LFM3 0
+#endif
+#ifndef LFM2
+#define LFM2 0
 #endif
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -91,6 +97,15 @@
 #endif
 #if QLANE && (!LFM3 || RPW != 16)
 #error "kol_pf_attn QLANE: LFM3's layers, RPW 16 (a sub-group's rows)"
+#endif
+#if LFM2 && !(QLANE && SLIDING)
+#error "kol_pf_attn LFM2: the sliding window on the query-in-the-lane walk (LFM3, QLANE, WINDOW)"
+#endif
+#ifndef HD
+#define HD 128
+#endif
+#if LFM2 ? HD != 96 : HD != 128
+#error "kol_pf_attn: head_dim 128 (LFM2: 96)"
 #endif
 #if KV8 && (SLIDING || !INK_PREFILL)
 #error "kol_pf_attn KV8: Inkling's full layers (INK_PREFILL, WINDOW 0, the default path)"
@@ -247,11 +262,14 @@
 #define Q_BF(x) rne_bf16(x)
 #endif
 #define SG 16
-#define HD 128
-#define NDA (HD / 16)                  /* 8 dim-atoms of O */
+#define NDA (HD / 16)                  /* 8 dim-atoms of O (LFM2: 6) */
 #define NKA (KT / 16)                  /* key atoms of S per tile */
 #define SGS (HPW * RPW / 8)            /* sub-groups per work-group */
+#if LFM2
+#define SSCALE 0.10206207261596575f    /* 1 / sqrt(96), as fp32 */
+#else
 #define SSCALE 0.08838834764831845f    /* 1 / sqrt(128), as fp32 (the reference's d ** -0.5) */
+#endif
 #if EXP2
 #define SCORE_SCALE (SSCALE * M_LOG2E_F)   /* scores in the log2 domain */
 #define LOG2_DOMAIN M_LOG2E_F              /* the PAIR form's relative bias and sinks there too */
@@ -659,8 +677,11 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 __attribute__((reqd_work_group_size(SG * HPW, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const ushort* restrict Kc,
-                                __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C,
-                                uint S, __global const uint* restrict qspan, __global const float* restrict gate) {
+                                __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C
+#if !LFM2
+                                , uint S, __global const uint* restrict qspan, __global const float* restrict gate
+#endif
+                                ) {
   // sub-group s's Q^T from s NDA 128 words: dim atom kk's word i of lane l at kk 128 + 16 i + l
   __local uint qt[HPW * NDA * 8 * SG];
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
@@ -788,7 +809,9 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
       }
   }
   if (row < C) {
+#if !LFM2
     const float g = gate[(size_t)row * Q_HEADS + h];
+#endif
     __global ushort* op = out + ((size_t)row * Q_HEADS + h) * HD;
 #pragma unroll
     for (uint d = 0; d < 2 * NDA; ++d) {
@@ -796,7 +819,11 @@ __kernel void kol_pf_flash_attn(__global const Q_T* restrict Q, __global const u
       vstore8(o[d] / lsum, 0, wv);
       ushort u[8];
 #pragma unroll
+#if LFM2
+      for (uint r = 0; r < 8u; ++r) u[r] = rne_bf16(wv[r]);
+#else
       for (uint r = 0; r < 8u; ++r) u[r] = rne_bf16(bf16f(rne_bf16(wv[r])) * g);
+#endif
       vstore8(vload8(0, u), 0, op + 8u * d);
     }
   }

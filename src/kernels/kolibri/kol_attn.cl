@@ -65,12 +65,14 @@
 #error "kol_attn: REL_DIM must accompany the relative bias extent"
 #endif
 #define SLIDING (WINDOW != 0)
-// ATTN_SPLIT (Inkling's verify rows, M > 1): a pair's wave weights (the bias, the max, the exps, their sum) computed by
-// one sub-group - pair pr by sub-group pr % NSG - into local memory, not by all eight; each sub-group then takes its
-// dims' P V from them. The same values in the same order: bitwise the unsplit form.
-// ATTN_SPLIT=2 (Inkling's row steps and a lone request's deep lists): the split with one barrier a wave and two
-// local-memory messages a pair and sub-group. Who computes what, and when, changes; no value or order does - bitwise
-// the forms above:
+// ATTN_SPLIT (Inkling at M > 1: the one-request builds' window and full visits, and the row steps' window visits): a
+// pair's wave weights (the bias, the max, the exps, their sum) computed by one sub-group - pair pr by sub-group pr %
+// NSG - into local memory, not by all eight; each sub-group then takes its dims' P V from them. The same values in the
+// same order: bitwise the unsplit form.
+// ATTN_SPLIT=2 (the full visits of Inkling's row steps, and under --deterministic a lone request's full-visit verify;
+// the window visits keep ATTN_SPLIT 1, and a lone request's deep lists by default the split DPAS flash): the split
+// with one barrier a wave and two local-memory messages a pair and sub-group. Who computes what, and when, changes;
+// no value or order does - bitwise the forms above:
 //   scores   a sub-group's two positions' dots of every pair collected a lane a pair and written as one block a
 //            position (sc_p [position][pair]) - not a store a pair; the next wave's scores are computed before the
 //            barrier that ends this wave's weights (both double buffered), so a wave costs one barrier, not two.

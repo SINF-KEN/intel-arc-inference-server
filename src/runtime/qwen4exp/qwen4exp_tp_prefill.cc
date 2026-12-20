@@ -328,9 +328,17 @@ void Qwen4ExpTpEngine::prepare_prefill() {
     std::vector<Q4LendState::Region> base = lend_regions(D.s, D.ring.get());
     for (const l0::Mem* m : {&D.fold, &D.yf, &D.x1}) base.push_back({m->ptr(), m->size()});
     const std::vector<Q4LendState::Region> rg = lend_tail_regions(bufs, std::move(base));
+    // the card's KV pool segments while the expert cache holds them (Qwen4ExpPool's `elastic`)
+    std::vector<std::vector<std::pair<void*, size_t>>> segs;
+    const ElasticKv* e = pools_.empty() ? nullptr : pools_[r]->elastic.get();
+    for (uint32_t j = 0; e && j < e->segments(); ++j) segs.push_back(e->segment_runs(j));
     D.lend = std::make_unique<Q4LendState>(q().cards[r]->ctx, model_.parts[r], q().cards[r]->desc, r ? model_.tier1 : model_.tier,
-                                           rg, D.ring->list);
+                                           rg, D.ring->list, segs, e ? e->borrowed() : 0);
     D.ring->plan_levels(D.lend->at);   // the read ahead copies only what the prompt's level leaves on the host
+    if (e && e->segments() > 0)
+      std::fprintf(stderr, "experts: card %u's KV pool segments (%u, %.3f GB) hold %u more experts' halves until the "
+                   "pool borrows them\n", r, e->segments(), double(e->segments()) * e->segment_bytes() / 1e9,
+                   D.lend->segment_experts());
     if (D.lend->experts() > 0) {
       const ExpertTier& t = r ? model_.tier1 : model_.tier;
       size_t res = 0;
@@ -366,9 +374,11 @@ void Qwen4ExpTpEngine::prepare_prefill() {
   pf_lend_ = [this, ps](bool wait) {
     for (uint32_t r = 0; r < 2; ++r)
       if (Q4LendState* L = ps->dev[r]->lend.get()) {
-        if (wait ? L->finish() : L->lend())
+        if (wait ? L->finish() : L->lend()) {
+          replan_levels(*L, *ps->dev[r]->ring);   // a segment's experts landed: the read ahead no longer copies them
           for (const std::unique_ptr<Seq>& sq : seqs_)   // every request's CPU copy of the rows
             if (sq->cpu) sq->cpu->set_rows(r, L->rows());
+        }
       }
   };
   pf_unlend_ = [this, ps] {   // as the load left them: every lent expert's row back, then the fill the load ran
@@ -409,6 +419,61 @@ void Qwen4ExpTpEngine::lend_idle() {
       if (sq->cpu) sq->cpu->set_rows(r, L.rows());
   }
   q().lent = true;
+}
+
+void Qwen4ExpTpEngine::quiesce(const char* what) {
+  if (pf_settle_ && !pf_settle_())
+    throw std::runtime_error(std::string("runtime::qwen4exp::Qwen4ExpTpEngine::") + what +
+                             ": a prefill list is still running after " + std::to_string(opt_.timeout_ms) + " ms");
+  const auto wait = [&](const std::unique_ptr<Card>& c) {
+    if (!c || !c->pending) return;
+    if (!c->fence.wait_for(uint64_t(opt_.timeout_ms) * 1000000ull))
+      throw std::runtime_error(std::string("runtime::qwen4exp::Qwen4ExpTpEngine::") + what +
+                               ": a step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
+    c->pending = false;
+  };
+  for (const std::unique_ptr<Seq>& sq : seqs_)
+    for (const auto& c : sq->cards) wait(c);
+  for (const RowGroup* g : {&groups_[0], &groups_[1], &all_})
+    for (const auto& c : g->cards) wait(c);
+}
+
+bool Qwen4ExpTpEngine::borrow_pages() {
+  if (pools_.empty() || !pools_[0]->elastic) return false;
+  const std::lock_guard running(run_mu_);
+  const ElasticKv& e = *pools_[0]->elastic;
+  if (e.borrowed() == e.segments()) return false;
+  quiesce("borrow_pages");
+  for (uint32_t r = 0; r < 2; ++r) {
+    if (pf_)
+      if (Q4LendState* L = pf_->dev[r]->lend.get()) {   // the segment's experts back to their mirrors
+        L->unlend_segment(pools_[r]->elastic->next());
+        replan_levels(*L, *pf_->dev[r]->ring);
+        for (const std::unique_ptr<Seq>& sq : seqs_)   // every request's CPU copy of the rows
+          if (sq->cpu) sq->cpu->set_rows(r, L->rows());
+      }
+    pools_[r]->borrow(q().cards[r]->imm);
+  }
+  const std::lock_guard lock(pool_mu_);
+  pool_->grow(e.seg_pages());
+  return true;
+}
+
+bool Qwen4ExpTpEngine::give_back_pages() {
+  if (pools_.empty() || !pools_[0]->elastic || pools_[0]->elastic->borrowed() == 0) return false;
+  const std::lock_guard running(run_mu_);
+  quiesce("give_back_pages");
+  const std::array<ElasticKv*, 2> cards{pools_[0]->elastic.get(), pools_[1]->elastic.get()};
+  return give_back_segment(
+      cards,
+      [&] {
+        const std::lock_guard lock(pool_mu_);
+        return pool_->shrink(cards[0]->seg_pages());
+      },
+      [&](uint32_t r, uint32_t j) {   // its experts copied in beside the next steps; their rows once that has landed
+        if (pf_)
+          if (Q4LendState* L = pf_->dev[r]->lend.get()) L->lend_segment(j);
+      });
 }
 
 double Qwen4ExpTpEngine::read_host_experts() {
@@ -998,6 +1063,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     c->imm.copy(c->ctl_host.ptr(), c->buffers.control.ptr(), sizeof(Control));
     c->imm.copy(c->state_host.ptr(), c->state.ptr(), c->state.size());
   }
+  moe_counts_flush();
   if (profiled) profile_report_tp(ids.size(), std::chrono::duration<double, std::milli>(
                                                   std::chrono::steady_clock::now() - t_call).count());
   merge_heads();
@@ -1009,7 +1075,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     if (D->lend) D->lend->fill();
 }
 
-void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
+void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap) {
   const model::Qwen4ExpDesc& d = model_.desc;
   const auto bad = [](const std::string& what) {
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill_runs: " + what);
@@ -1055,12 +1121,13 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     use(runs[0].slot);
     const PrefillRunIn& r = runs[0];
     const uint32_t cut = r.snap ? r.snap - q().cards[0]->ctl->pos : r.n;
-    prefill(std::vector<uint32_t>(r.ids, r.ids + cut));
+    const uint32_t chunk = pass_cap != 0 ? std::min(pass_cap, cap) : 0;   // a pass at most the scratch's rows
+    prefill(std::vector<uint32_t>(r.ids, r.ids + cut), chunk);
     if (r.snap) {
       if (!q().snap_sh) q().snap_sh = std::make_unique<l0::Mem>(q().cards[0]->ctx, l0::MemKind::Host, state_bytes());
       save_state(q().snap_sh->ptr());
       q().snap_at = r.snap;
-      prefill(std::vector<uint32_t>(r.ids + cut, r.ids + r.n));
+      prefill(std::vector<uint32_t>(r.ids + cut, r.ids + r.n), chunk);
     }
     if (r.last) pass_heads_.push_back({r.slot, 0, kHeadRan, 0});
     return;
@@ -1079,6 +1146,23 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         !media_decodable(pm, base[k] + runs[k].n, base[k] + runs[k].n, d.hidden))
       bad("request " + std::to_string(runs[k].slot) + "'s prompt ends inside an image's tokens");
   }
+  // The passes (tp_pass_parts): the runs in order, each pass up to cap rows, a run that does not fit split on the
+  // 64-position grid, a run with a snapshot point also split there.
+  using Part = TpPassPart;
+  std::array<std::vector<Part>, kTpPfChunks> parts;
+  uint32_t fill[kTpPfChunks] = {}, n = 0;
+  {
+    std::vector<TpPassRun> in(K);
+    for (uint32_t k = 0; k < K; ++k) in[k] = {base[k], runs[k].n, runs[k].snap};
+    std::vector<std::vector<Part>> pp = tp_pass_parts(in, pass_cap != 0 ? std::min(cap, pass_cap) : cap, kTpPfChunks);
+    if (pp.empty())
+      bad(std::to_string(total) + " rows cut on the 64-position grid do not fit " + std::to_string(kTpPfChunks) +
+          " passes of " + std::to_string(cap));
+    for (; n < pp.size(); ++n) {
+      fill[n] = pp[n].back().row0 + pp[n].back().rows;
+      parts[n] = std::move(pp[n]);
+    }
+  }
   for (uint32_t k = 0; k < K; ++k) {   // what prefill() does before its chunks, on the run's request
     use(runs[k].slot);
     q().rows_at = kNoRows;
@@ -1096,23 +1180,6 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     flush_projection();
     need_pages(base[k] + runs[k].n, "a prompt");
   }
-  // The passes: the runs in order, each pass up to cap rows (a run that does not fit leads the next with its rest), a
-  // run with a snapshot point also split there.
-  struct Part {
-    uint32_t k, pos, rows, row0;
-  };
-  std::array<std::vector<Part>, kTpPfChunks> parts;
-  uint32_t fill[kTpPfChunks] = {}, n = 1;
-  for (uint32_t k = 0; k < K; ++k)
-    for (uint32_t pos = base[k], left = runs[k].n; left != 0;) {
-      if (fill[n - 1] == cap) ++n;
-      uint32_t a = std::min(left, cap - fill[n - 1]);
-      if (runs[k].snap > pos && runs[k].snap < pos + a) a = runs[k].snap - pos;
-      parts[n - 1].push_back({k, pos, a, fill[n - 1]});
-      fill[n - 1] += a;
-      pos += a;
-      left -= a;
-    }
   const uint32_t wmax = *std::max_element(fill, fill + n);
   const uint32_t wide = wmax <= kPfC ? 0 : wmax <= kPfCWide ? 1 : 2;
   prepare_prefill();
@@ -1302,6 +1369,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       fail("card " + std::to_string(r) + "'s prefill of " + std::to_string(K) + " runs (" + std::to_string(total) +
            " rows) did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
     }
+  moe_counts_flush();
   // each run's tapped rows into its session's ring: card 1's staged rows into card 0's finished pass scratch by card
   // 1's copy engine, then at prefill width there (the rows the heads read are not touched), else 8 rows a replay
   if (drafter_) {

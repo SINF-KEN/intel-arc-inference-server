@@ -6,7 +6,9 @@
 
 #include "l0/context.h"
 #include "l0/memory.h"
+#include "l0/virtual_memory.h"
 #include "model/qwen4exp.h"
+#include "runtime/kv_elastic.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace l0 {
@@ -153,10 +155,15 @@ static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpMtpBuffers, MtpSizes>().empty
 // laid out as Qwen4ExpBuffers lays one request's at max_len, the MTP head's (the device holding it; `head` its
 // descriptor: one card's widths on a tp card too) and the page table, u32 [seqs][cap_pages]. Zeroed whole at
 // construction; after that each request's reset zeroes the rows it wrote on the pages it gives back (the engine's).
+// With d.pool_borrow the pool grows into the expert cache: its K / V, scales and keys are address ranges reserved at
+// the ceiling (rows: pool_ceiling pages), the pages past pool_pages backed only while borrowed (`elastic`; the
+// segments sit in its arena, where the expert tier lends experts into them, until then).
 struct Qwen4ExpPool {
   Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t device,
                uint32_t max_len, const model::Qwen4ExpDesc* head);
   l0::Mem kv, kv_scale, idx_keys, mtp_kv, mtp_kv_scale, mtp_idx_keys, page_table;
+  std::unique_ptr<l0::ZeVm> vm;              // with d.pool_borrow (else null)
+  std::unique_ptr<ElasticKv> elastic;
   const model::Qwen4ExpDesc& desc;
   const model::Qwen4ExpDesc* head;
   model::Q4Placement placement;
@@ -175,7 +182,12 @@ struct Qwen4ExpPool {
   }
   // request `seq`'s page table (device memory)
   uint32_t* table(uint32_t seq) const { return page_table.as<uint32_t>() + size_t(seq) * cap_pages; }
+  // the bytes of group g's buffers - with `elastic` the pool's physical memory: its pages and every segment's
   size_t bytes(gs::Group g) const;
+  // `elastic`: one segment more borrowed (its pages zeroed on `imm`, as a fresh pool's) / the last one given back;
+  // the segment's index either way. The caller has moved the expert tier out of it / copies experts back in.
+  uint32_t borrow(l0::CmdList& imm);
+  uint32_t give_back();
   // Rows [0, n) of page `page` of every K / V, scale and key allocation here (the head's too) zeroed on `imm` - a key
   // block is zeroed when any of its four positions is.
   void zero_rows(l0::CmdList& imm, uint32_t page, uint32_t n) const;

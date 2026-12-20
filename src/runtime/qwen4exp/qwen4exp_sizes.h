@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -527,12 +528,17 @@ inline constexpr uint32_t kTpRows = 32;   // kernels::qwen4exp::kTpRows
 //   - list8: two requests at 4 rows each in their 8-row list - one card 12.95, tp 10.04;
 //   - pass: one batched draft pass, the steps' draft medians over their passes (1 to 4) - one card 1.26, tp 1.34 (a
 //     lone request's own pass is 1.02 / 0.84); pass32: one pass past 8 rows (the int4 drafter's four blocks), the
-//     median of the steps of one such pass at 2 / 3 / 4 requests - one card 2.16, tp 2.32;
+//     median of the steps of one such pass at 2 / 3 / 4 requests - one card 2.16, tp 2.32; pass16: a pass whose
+//     blocks pack into two 8-row blocks (runtime::dflash::pack_rows), the median of the steps of one such pass at
+//     2 / 3 / 4 requests - one card 1.66, tp 1.84;
 //   - own: a group's lone run, its own verify of k drafts at k + 1 rows (own[k]): one card 7.04 at 1 row, 11.74 at
 //     8; tp 5.37 / 9.40.
 //   - list32: tp's 32-row list (five to eight requests loaded, a step over both groups) over requests 0 .. n - 1 at
 //     K 3, n two .. eight - 16.37 / 17.46 / 18.02 / 19.43 / 20.16 / 20.82 / 21.16 (a step of few requests with one in
-//     the second group runs more rows than these: n_active reaches its last request's).
+//     the second group runs more rows than these: n_active reaches its last request's). One card's 32-row list at
+//     five .. eight requests (qwen4_dflash_rounds rows, the 4k prompt's cuts, bf16 cache, the verify's median at K 3,
+//     card 0): 24.21 / 25.70 / 27.28 / 28.06; at two .. four (a step of few requests across both groups) its 16-row
+//     list of four (18.69) times tp's list32[n] / list16 of four (15.54).
 // tp past 4 requests verifies one group's list after the other's where no 32-row list is built: 5 / 6 / 7 / 8 requests
 // at K 3 measured 24.13 / 25.53 / 30.51 / 31.14 ms against the groups' 24.22 / 25.58 / 30.39 / 31.08 here.
 // Qwen3.8-Flash-Next runs on the same engines; its several requests step a request a thread (its drafter has no batched
@@ -542,28 +548,37 @@ struct RowsPrice {
   double list84, list8, pass;
   std::array<double, kDfRows> own;
   std::array<double, kTpRows / kVerifyRows - 1> list32{};   // two .. eight requests (tp)
-  double pass32 = 0;
+  double pass32 = 0, pass16 = 0;
 };
 inline constexpr RowsPrice kRowsPriceOneCard{{17.33, 17.37, 18.69}, 18.60, 12.95, 1.26,
-                                             {7.04, 7.98, 8.95, 9.50, 10.14, 10.81, 11.42, 11.74}, {}, 2.16};
+                                             {7.04, 7.98, 8.95, 9.50, 10.14, 10.81, 11.42, 11.74},
+                                             {19.69, 21.00, 21.67, 24.21, 25.70, 27.28, 28.06}, 2.16, 1.66};
 inline constexpr RowsPrice kRowsPriceTp{
     {14.74, 14.85, 15.54}, 15.46, 10.04, 1.34, {5.37, 6.75, 8.10, 8.68, 8.04, 8.56, 8.98, 9.40},
-    {16.37, 17.46, 18.02, 19.43, 20.16, 20.82, 21.16}, 2.32};
+    {16.37, 17.46, 18.02, 19.43, 20.16, 20.82, 21.16}, 2.32, 1.84};
 // the drafter's batched passes over the runs that draft, packed in call order while their rows fit `cap` (as
-// draft_tap_rows packs them)
+// draft_tap_rows packs them), each priced by the 8-row blocks its runs' blocks pack into (first fit, as
+// runtime::dflash::pack_rows packs them: one block the 8-row pass, two pass16, more pass32)
 inline double rows_passes_price(const RowsPrice& p, const std::vector<uint32_t>& ks, uint32_t cap) {
-  const auto pass = [&](uint32_t rows) { return rows > kDfRows ? p.pass32 : p.pass; };
+  std::vector<uint32_t> room;   // the open pass's 8-row blocks' free rows
+  const auto pass = [&] { return room.size() <= 1 ? p.pass : room.size() == 2 ? p.pass16 : p.pass32; };
   double ms = 0;
   uint32_t rows = 0;   // the open pass's
   for (uint32_t k : ks) {
     if (k == 0) continue;
     if (rows + k + 1 > cap) {
-      ms += pass(rows);
+      ms += pass();
       rows = 0;
+      room.clear();
     }
     rows += k + 1;
+    const auto b = std::ranges::find_if(room, [&](uint32_t r) { return r >= k + 1; });
+    if (b == room.end())
+      room.push_back(kDfRows - (k + 1));
+    else
+      *b -= k + 1;
   }
-  return rows > 0 ? ms + pass(rows) : ms;
+  return rows > 0 ? ms + pass() : ms;
 }
 // One row group's step over runs of these drafts (call order): a lone run its own verify and draft pass; else the list
 // verify_row_widths gives them (two at 4 rows each their 8-row list where `two8`) and the drafter's passes. Infinity
@@ -674,13 +689,18 @@ VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 // a tp card from the experts (resident f 0.650 / 0.574 -> 0.557 / 0.465 at 4 requests, 65536), and one request on
 // that server decoded x0.78-0.85 of a --max-num-seqs 1 server's speed. The page table: u32 [seqs][kv_pages(max_len)]
 // (a request's entry i is the page of its positions [i kKvPage, (i + 1) kKvPage)).
-// 4 requests a card: one card 4, tp 8 - each engine's cap (replica: an engine a card, 4 each).
-inline constexpr uint32_t kMaxSeqsCard = 4;
+// 8 requests a card: one card 8, tp 16 - each engine's cap (replica: an engine a card, 8 each).
+inline constexpr uint32_t kMaxSeqsCard = 8;
 inline constexpr uint32_t kMaxSeqs = 2 * kMaxSeqsCard;
 inline uint32_t max_seqs(uint32_t devices) { return devices == 1 ? kMaxSeqsCard : kMaxSeqs; }
 inline bool pooled(const model::Qwen4ExpDesc& d) { return d.seqs > 1; }
-// 0 with one request.
+// 0 with one request. The pages the pool starts with: d.pool_pages, else one request's context - with d.pool_seg a
+// whole number of segments (rounded up).
 uint32_t pool_pages(const model::Qwen4ExpDesc& d, uint32_t max_len);
+// The most the pool grows to: pool_pages and every segment it may borrow (d.pool_borrow of d.pool_seg pages).
+inline uint32_t pool_ceiling(const model::Qwen4ExpDesc& d, uint32_t max_len) {
+  return pool_pages(d, max_len) + d.pool_seg * d.pool_borrow;
+}
 // The pool's allocations on a device (Qwen4ExpPool holds one of each name): its QSA layers' (`kv`, `kv_scale`,
 // `idx_keys`), the head's (`mtp_*`, its device only) and the page table; zeroed page by page when a request gives
 // pages back (its rows below its written bound), never by a reset of the whole engine.
@@ -709,14 +729,48 @@ struct PoolSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<PoolSizes, SnapTensor>().empty(), gs::sizes_problem<PoolSizes, SnapTensor>());
-// d.seqs > 1: the card's pool at pool_pages(d, max_len); `head` the MTP head's descriptor where the card holds it
-// (its KV is one card's whole even on a tp card), null elsewhere. Every member one 64-byte line it does not use.
-// Throws std::invalid_argument above kMaxSeqs requests.
+// d.seqs > 1: the card's pool at pool_pages(d, max_len) (`pages`: at that many instead); `head` the MTP head's
+// descriptor where the card holds it (its KV is one card's whole even on a tp card), null elsewhere. Every member one
+// 64-byte line it does not use. Throws std::invalid_argument above kMaxSeqs requests.
 PoolSizes pool_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
-                     const model::Qwen4ExpDesc* head = nullptr)
+                     const model::Qwen4ExpDesc* head = nullptr, uint32_t pages = 0)
   pre(pooled(d));
-// The pool's rows of a layer (pool_pages x kKvPage) - its K, V and scales' row count; its keys' blocks a quarter.
-inline uint32_t pool_rows(const model::Qwen4ExpDesc& d, uint32_t max_len) { return pool_pages(d, max_len) * kKvPage; }
+// The pool's rows of a layer (pool_ceiling x kKvPage: the layout leaves room for every page it may borrow) - its K, V
+// and scales' row count; its keys' blocks a quarter.
+inline uint32_t pool_rows(const model::Qwen4ExpDesc& d, uint32_t max_len) { return pool_ceiling(d, max_len) * kKvPage; }
+
+// --- the pool's growth into the expert cache ---------------------------------------------------------------------
+// The pool's tensors are reserved address ranges at its ceiling (runtime/kv_elastic.h): each is slices a page fills
+// pool_page_bytes of - per QSA layer of the device its K and V, with --kv-cache int8 their scales, its indexer keys;
+// then the head's (`head` as pool_sizes) - in that order (Qwen4ExpPool's slices).
+std::vector<size_t> pool_page_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                    const model::Qwen4ExpDesc* head = nullptr);
+// The driver's virtual memory page for an object of `bytes` - 64 KiB below 2 MiB, 2 MiB from there, as the B70's
+// driver gives them; the planner's figure (the engine asks the driver, and refuses to start when it differs).
+inline size_t vm_page(size_t bytes) { return bytes >= (size_t(2) << 20) ? size_t(2) << 20 : size_t(64) << 10; }
+// A run's segment: its pages (runtime::seg_pages at vm_page over every device's slices - one card, or both tp cards
+// with the head's on card 1; 0: none up to 64 pages) and its bytes on each device.
+struct PoolSeg {
+  uint32_t pages = 0;
+  std::array<size_t, model::kQ4TpCards> bytes{};
+};
+PoolSeg pool_seg(const model::Qwen4ExpDesc& d, bool tp, bool mtp);
+// The segments the pool may borrow from the expert cache of budget `b` (its cache already less the read-ahead ring),
+// each `seg_bytes[r]` on device r: on every device the cache keeps its floor - the read-ahead ring's two buffers of
+// one layer's every expert (the least a prompt chunk streams its experts through; one buffer without a prefill), or
+// every expert where they all fit beside the rest of the plan (the segments then take only what is left over) - and
+// no more than `want` segments (every request's KV at the cap). Each segment taken comes out of the cache before the
+// ring (with_elastic).
+struct ExpertBudget;
+struct ElasticPlan {
+  uint32_t segments = 0;
+  std::array<size_t, model::kQ4TpCards> floor{};   // per device: the cache kept
+  std::array<size_t, model::kQ4TpCards> bytes{};   // per device: the cache the segments take
+};
+ElasticPlan elastic_plan(const ExpertBudget& b, const std::array<size_t, model::kQ4TpCards>& seg_bytes, uint32_t want);
+// `b` with `segments` of seg_bytes each out of every device's cache before its read-ahead ring is planned (the ring
+// then streams the experts the smaller tier leaves on the host).
+ExpertBudget with_elastic(ExpertBudget b, const std::array<size_t, model::kQ4TpCards>& seg_bytes, uint32_t segments);
 // The scratch's per-layer row offsets at `rows` rows a layer (1 without the head, kVerifyRows with it).
 inline size_t route_at_r(uint32_t layer, uint32_t rows) { return size_t(layer) * rows * kRouteWords * 4; }
 inline size_t list_at_r(uint32_t qsa_index, uint32_t rows) { return size_t(qsa_index) * rows * kListRow * 4; }
@@ -835,7 +889,11 @@ size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uin
                          uint32_t rows = kernels::dflash::kM);   // its weights + buffers, the scratch at `rows`
 // Whether several requests' steps draft in the drafter's batched pass: Qwen4-35B-A3B's drafter (Qwen3.8-Flash-Next's
 // requests each draft their own block, a request a thread).
-inline bool rows_drafter(const model::Qwen4ExpDesc& d) { return d.name == "qwen4-35b-a3b"; }
+// Up to 8 requests an engine: the batched draft's session groups take at most 4 sessions each (its rows projection's
+// table), so tp past 8 requests drafts and verifies a request at a time, as Qwen3.8-Flash-Next's requests do.
+inline bool rows_drafter(const model::Qwen4ExpDesc& d) {
+  return d.name == "qwen4-35b-a3b" && d.seqs <= kTpRows / kVerifyRows;
+}
 // The draft scratch's rows: beside several requests of the batched pass its widest list (runtime::dflash::seqs_rows -
 // the int4 drafter's four blocks of 8, 32; eight blocks, 64, beside more than four requests), else the block's 8.
 uint32_t df_draft_rows(const model::Qwen4ExpDesc& d, loader::DraftFormat f);
@@ -906,6 +964,11 @@ size_t hc_resident_launches(const model::Qwen4ExpDesc& card, uint32_t first, uin
 std::array<size_t, model::kQ4TpCards> reserve_hc_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
                                               std::vector<DevicePlan>& plan,
                                               const std::array<size_t, model::kQ4TpCards>& capacity, size_t reserve);
+// Each device's mixer and hyper-connection slab bytes in `plan` (those with a prefill scratch): what reserve_mixer_slabs
+// and reserve_hc_slabs take where the room is there (the int8 pass's hyper-connection slabs with the up linear's int8
+// copy). The planner takes them off the cards before the experts when it keeps the slabs resident.
+std::array<size_t, model::kQ4TpCards> resident_slab_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                                          const std::vector<DevicePlan>& plan);
 // Whether every device's plan + reserve fits its capacity.
 bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, model::kQ4TpCards>& device_bytes, size_t reserve);
 // `--layers auto`: the largest N in [min_layers(d), d.layers] whose truncated model (layers [0, N), the final
@@ -954,6 +1017,7 @@ struct ExpertBudget {
   std::array<size_t, model::kQ4TpCards> non_routed{};   // per device: plan(...) minus its layers' gate_up + down blocks
   std::array<size_t, model::kQ4TpCards> cache{};        // max(0, capacity - reserve - non_routed - 2 x ring)
   std::array<size_t, model::kQ4TpCards> ring{};         // with `prefill`: each read ahead buffer (one layer's misses)
+  std::array<size_t, model::kQ4TpCards> elastic{};      // the KV pool's segments out of the cache (with_elastic)
   std::array<uint32_t, model::kQ4TpCards> first{}, end{};
   uint32_t layers = 0, experts = 0, top_k = 0;
   size_t expert_bytes = 0;                       // one expert: gate_up + down blocks (2,611,200 B at int4 g64; the
@@ -1071,6 +1135,42 @@ tp::Layout tp_moe_layout(const model::Qwen4ExpDesc& one);
 // copy engine carries those copies and every crossing - with two 2048-row chunks it was busy the whole pass and the
 // crossings waited 3.1 s of a 12.7 s 32k pass a card; with four each copy serves 8192 rows. ~130 MB a chunk a card.
 inline constexpr uint32_t kTpPfChunks = 4;
+// The passes of several requests' prompt runs in one call (Qwen4ExpTpEngine::prefill_runs): the runs in order, each
+// pass up to `cap` rows. A run that does not fit the pass it starts in splits at the last multiple of kGdnChunk
+// positions that does, its rest leading the next pass - the gated delta rule's sub-chunks count from a part's first
+// position, so a part that starts off that grid rounds its rows apart from the same prompt prefilled alone; a run
+// with a snapshot point (`snap`, 0: none) also splits there. A part ends off the grid only where its run ends, and a
+// pass falls short of `cap` by less than kGdnChunk rows a run it hands on (the scheduler leaves that room). Empty: the
+// runs do not fit `passes` passes.
+struct TpPassRun {
+  uint32_t pos, n, snap;
+};
+struct TpPassPart {
+  uint32_t k, pos, rows, row0;   // its run, its first position, its rows, its first row in the pass
+};
+inline std::vector<std::vector<TpPassPart>> tp_pass_parts(std::span<const TpPassRun> runs, uint32_t cap,
+                                                          uint32_t passes) {
+  std::vector<std::vector<TpPassPart>> parts(1);
+  uint32_t fill = 0;
+  for (uint32_t k = 0; k < runs.size(); ++k)
+    for (uint32_t pos = runs[k].pos, end = runs[k].pos + runs[k].n; pos < end;) {
+      uint32_t to = std::min(end, pos + (cap - fill));
+      if (runs[k].snap > pos && runs[k].snap < to)
+        to = runs[k].snap;
+      else if (to < end)
+        to = to / kGdnChunk * kGdnChunk;
+      if (to <= pos) {   // no grid point inside the pass's room: the run leads the next pass
+        if (parts.size() == passes) return {};
+        parts.emplace_back();
+        fill = 0;
+        continue;
+      }
+      parts.back().push_back({k, pos, to - pos, fill});
+      fill += to - pos;
+      pos = to;
+    }
+  return parts;
+}
 size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows = kPfC);
 // a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
 // each name - in device memory both chunks' fold slots, the down GEMM's fp32 rows, the pair's second chunk's residual

@@ -1,0 +1,145 @@
+{
+  "fingerprint": "golden-model",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "cases": [
+    {
+      "name": "claude_code_tool_loop",
+      "store": [
+        {
+          "ids": [
+            9001,
+            9002,
+            9003,
+            9004,
+            198
+          ],
+          "text": "I should read both files at once.",
+          "signature": "ASrFwuxwkDcsUw5LoWEugIUEc8Og+GJ52FAGu99g5wRKtM9H5isS+wp4tCxoy3HH4b7s56grzbWthkGZGeBchGUuPyONgpfz9UGE/3cnhEUb"
+        }
+      ],
+      "output": {
+        "deltas": [
+          {
+            "kind": "reasoning",
+            "text": "build.sh exists, so the project builds with a script. "
+          },
+          {
+            "kind": "reasoning",
+            "text": "I'll read it and look for f."
+          },
+          {
+            "kind": "content",
+            "text": "Let me read build.sh and search for f.",
+            "reasoning_ids": [
+              7001,
+              7002,
+              7003,
+              7004
+            ]
+          },
+          {
+            "kind": "call",
+            "id": "call_00000000000000000000a001",
+            "name": "Read",
+            "arguments": {
+              "file_path": "/workspace/project/build.sh"
+            }
+          },
+          {
+            "kind": "call",
+            "id": "call_00000000000000000000a002",
+            "name": "Bash",
+            "arguments": {
+              "command": "grep -rn 'int f' .",
+              "description": "Search for the definition of f"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls",
+        "stop_sequence": "",
+        "out_ids": [
+          7001,
+          7002,
+          7003,
+          7004,
+          151668,
+          271,
+          7005
+        ],
+        "usage": {
+          "prompt_tokens": 1204,
+          "cached_tokens": 1024,
+          "completion_tokens": 61
+        }
+      }
+    },
+    {
+      "name": "opencode_image",
+      "store": [],
+      "output": {
+        "deltas": [
+          {
+            "kind": "content",
+            "text": "The password field is empty."
+          }
+        ],
+        "finish_reason": "stop",
+        "stop_sequence": "",
+        "out_ids": [
+          8001,
+          8002,
+          8003
+        ],
+        "usage": {
+          "prompt_tokens": 412,
+          "cached_tokens": 0,
+          "completion_tokens": 7
+        }
+      }
+    },
+    {
+      "name": "thinking_omitted",
+      "store": [
+        {
+          "ids": [
+            9201,
+            9202,
+            9203,
+            198
+          ],
+          "text": "The rename touches two call sites.",
+          "signature": "AYieSXxALlDVWiEz/KQTaBlLsOSpBt6RXJDB//i33dGkS1TOU1bHPE9SycocpNfZYnpRyATrIPkqChCjEwYCC7SZnsYACWyCF6AS+BOWQO16"
+        }
+      ],
+      "output": {
+        "deltas": [
+          {
+            "kind": "reasoning",
+            "text": "Both call sites are renamed."
+          },
+          {
+            "kind": "content",
+            "text": "Renamed foo to bar in util.py.",
+            "reasoning_ids": [
+              7101,
+              7102
+            ]
+          }
+        ],
+        "finish_reason": "stop",
+        "stop_sequence": "</done>",
+        "out_ids": [
+          7101,
+          7102,
+          151668,
+          7103
+        ],
+        "usage": {
+          "prompt_tokens": 380,
+          "cached_tokens": 352,
+          "completion_tokens": 12
+        }
+      }
+    }
+  ]
+}

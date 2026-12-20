@@ -255,5 +255,10 @@ inline constexpr uint32_t kInt8Bf16MlpMaxRows = 640;
 inline PrefillBackend dense_mlp_backend(PrefillBackend b, uint32_t C) {
   return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows && !prefill_row_invariant() ? PrefillBackend::L0 : b;
 }
+// The fewest rows a server's stall budget cuts a pass on backend `b` to: where dense_mlp_backend switches form, the
+// first multiple of 64 past kInt8Bf16MlpMaxRows (704), so a cut never makes a bf16 pass a longer one would run in int8.
+inline uint32_t dense_pass_floor(PrefillBackend b) {
+  return dense_mlp_backend(b, kInt8Bf16MlpMaxRows) != b ? (kInt8Bf16MlpMaxRows / 64 + 1) * 64 : 0;
+}
 
 }  // namespace runtime::prefill

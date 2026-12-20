@@ -1,5 +1,7 @@
 # Working in this repo
 
+If a `CLAUDE.local.md` sits beside this file, read it too: it holds the local machine's own rules.
+
 An inference engine for Intel Arc Pro B70 cards (Level Zero, OpenCL C kernels compiled ahead of time with ocloc).
 Tests that need model files or reference data skip (exit 77) when those are not present; `B70_DATA` names the
 reference data root where a test or tool reads from it (docs/environment-variables.md).

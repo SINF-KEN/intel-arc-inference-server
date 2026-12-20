@@ -254,6 +254,7 @@ std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
     std::copy(ids.begin(), ids.end(), e->ctrl_->cur_token);
     e->ctrl_->pos = pos;
     e->ctrl_->n_active = m;
+    e->lone_rows(pos, m);
     e->written_ = std::max(e->written_, pos + m);
     if (m == 1) e->set_commit_control(1);
   }
@@ -349,6 +350,7 @@ void TpEngine::profile_target(std::span<const uint32_t> ids) {
   std::copy(ids.begin(), ids.end(), e1.ctrl_->cur_token);
   e1.ctrl_->pos = position();
   e1.ctrl_->n_active = m;
+  e1.lone_rows(position(), m);
   e1.queue_.execute(list, fences_[1].get());
   lead().profile_target(ids);
   if (!fences_[1]->wait_for(timeout_ns_)) fail("card 1's profiled target step did not finish");
@@ -402,6 +404,7 @@ uint32_t TpEngine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vecto
       io->n_active = k + 1;
       io->k = kRows - 1;
       io->proj_n = 0;
+      e->lone_rows(position(), k + 1);
       e->written_ = std::max(e->written_, position() + k + 1);
     }
     run({cards_[0]->rounds_[k - 1].get(), cards_[1]->rounds_[k - 1].get()}, "a drafted step");

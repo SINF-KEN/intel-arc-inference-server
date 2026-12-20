@@ -46,6 +46,7 @@ decided each design.
 | | |
 |---|---|
 | [17-running-models.md](17-running-models.md) | the commands to download, serve and benchmark each model, per number of cards, and what each model supports |
+| [kubernetes.md](kubernetes.md) | the Helm chart: the GPU device plugin, the cards a pod takes, the probes, the model volume |
 | [19-reproducibility.md](19-reproducibility.md) | the same request gives the same output: what is guaranteed per model and mode, what `--deterministic` adds and costs, how to check it |
 | [benchmarks.md](benchmarks.md) | every measured speed: prefill and generation per model, setup and number of requests |
 | [18-development.md](18-development.md) | `b70-decode`: reproducible runs from token ids, speed rows, launch profiles; its flags and the environment variables |

@@ -602,7 +602,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   }
 }
 
-void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
+void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap) {
   auto bad = [](const std::string& what) { throw std::runtime_error("runtime::TpEngine::prefill_runs: " + what); };
   if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
   if (runs.empty() || runs.size() > kMaxPassRuns)
@@ -653,9 +653,10 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     for (uint32_t h = 0; h < ch.size(); ++h) parts[h].push_back({0, ch[h][0], ch[h][1], 0});
   } else {
     uint32_t fill[kPair] = {0, 0};
+    const uint32_t cap_a = pass_cap != 0 ? std::min(cap, pass_cap) : cap;
     for (uint32_t k = 0; k < K; ++k) {
       uint32_t pos = base[k], left = runs[k].n;
-      uint32_t a = std::min(left, cap - fill[0]);
+      uint32_t a = std::min(left, cap_a - fill[0]);
       if (a < left) a = a / 64 * 64;
       if (a != 0) {
         parts[0].push_back({k, pos, a, fill[0]});

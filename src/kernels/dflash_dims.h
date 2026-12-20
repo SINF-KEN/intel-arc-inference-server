@@ -22,6 +22,11 @@ inline constexpr unsigned kSeqsRows = kSeqs * kM;
 // serves four requests)
 inline constexpr unsigned kSeqsWide = 8;
 inline constexpr unsigned kSeqsRowsWide = kSeqsWide * kM;
+// the batched lists between: up to four blocks in two 8-row DPAS row blocks (16 rows), and a block may share its 8-row
+// block with others in every list - the host packs each block (k + 1 rows) into the first 8-row block with room
+// (runtime/dflash/dflash_rows.h), so four requests at K 3 take 16 rows and eight take 32 (eight blocks in a 32-row
+// list beside the split draft)
+inline constexpr unsigned kSeqsRowsHalf = 2 * kM;
 inline constexpr unsigned kTopkChunk = 4096;              // df_topk_stage1's logits per work-group
 // df_rerank's candidates a work-group (a 16-lane sub-group each; grid (C / kRerankCands, rows)); df_rerank_top ranks a
 // row's C candidates in one work-group of C (grid (rows))

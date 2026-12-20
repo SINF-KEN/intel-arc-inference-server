@@ -1,0 +1,68 @@
+# b70-serve's chart: one Deployment (one pod a replica, its cards its own) and a Service on port 8000.
+
+image:
+  repository: urakozz/intel-arc-inference-server
+  tag: ""   # empty: the chart's appVersion
+  pullPolicy: IfNotPresent
+
+# The model: a Hugging Face repo id in the mounted cache, or a snapshot directory in the pod. The engine never downloads:
+# fetch it into the cache on the node (or into the volume) first.
+model: urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+servedModelName: ""   # empty: the model's own name
+
+# The cards a pod takes: 1, or 2 (run with --parallel `parallel`, tp by default). Each pod has its cards to itself.
+cards: 1
+parallel: tp
+# The Intel GPU device plugin's resource: gpu.intel.com/xe for cards on the xe kernel driver (the B70 and B65);
+# gpu.intel.com/i915 only for a node that still runs the i915 driver.
+gpuResource: gpu.intel.com/xe
+
+# --max-queued-requests: the most requests that may wait beyond the running ones; one more gets 429 with Retry-After,
+# and GET /ready answers 503 while the queue is full, so the Service sends new requests to another pod. Unset: 4 may
+# wait and the next gets 503.
+maxQueuedRequests: null
+# --request-timeout, seconds: a request still running then ends with its partial output, finish_reason "timeout".
+# 0: no limit.
+requestTimeout: 0
+# The API key (--api-key) from a Kubernetes Secret, passed as B70_API_KEY so it stays out of the process list: a request
+# that sends another key gets 401, one that sends none is served; /health, /ready and /metrics are never checked.
+# Empty name: no key.
+apiKeySecret:
+  name: ""
+  key: api-key
+# Any other b70-serve flags, e.g. ["--prefix-split-last", "--metrics"].
+extraArgs: []
+
+# The Hugging Face cache with the model (and its drafter): a PersistentVolumeClaim, else a directory on the node.
+hfCache:
+  existingClaim: ""
+  hostPath: /var/lib/huggingface
+  mountPath: /root/.cache/huggingface
+
+# The probes. Startup covers the load (up to 10 minutes here: a first Qwen3.8-Flash-Next load that writes its
+# --weights-cache entry takes ~5); /health then answers liveness, /ready readiness.
+probes:
+  startup:
+    periodSeconds: 10
+    failureThreshold: 60
+  liveness:
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 5
+    failureThreshold: 1
+
+# CPU and memory requests and limits ({requests: {...}, limits: {...}}); the chart adds the cards to the limits. The
+# prefix cache's auto size reads the node's memory, not the pod's limit: with a memory limit, also pass
+# --prefix-cache-gb below it in extraArgs.
+resources: {}
+
+service:
+  type: ClusterIP
+  port: 8000
+
+replicaCount: 1
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

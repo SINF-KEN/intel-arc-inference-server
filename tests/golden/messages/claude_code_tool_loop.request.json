@@ -1,0 +1,187 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "max_tokens": 32000,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nUse two-space indents.\n</system-reminder>"
+        },
+        {
+          "type": "text",
+          "text": "Why does the build fail? Check main.cc and the CMake file."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "I should read both files at once.",
+          "signature": "ASrFwuxwkDcsUw5LoWEugIUEc8Og+GJ52FAGu99g5wRKtM9H5isS+wp4tCxoy3HH4b7s56grzbWthkGZGeBchGUuPyONgpfz9UGE/3cnhEUb"
+        },
+        {
+          "type": "text",
+          "text": "I'll read both files."
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01AaaaaaaaaaaaaaaaaaaaaA",
+          "name": "Read",
+          "input": {
+            "file_path": "/workspace/project/main.cc"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01BbbbbbbbbbbbbbbbbbbbbB",
+          "name": "Read",
+          "input": {
+            "file_path": "/workspace/project/CMakeLists.txt"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01AaaaaaaaaaaaaaaaaaaaaA",
+          "content": "     1\tint main() { return f(); }\n"
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01BbbbbbbbbbbbbbbbbbbbbB",
+          "content": [
+            {
+              "type": "text",
+              "text": "<tool_use_error>File does not exist.</tool_use_error>"
+            }
+          ],
+          "is_error": true
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "f is not declared, and the CMake file is missing. Let me look for it.",
+          "signature": "ARmkL/+r+7ZWC3Uv8z1ClceIs8iihntLpP/wq6S/Q9QgMSwq11onYihY0G5ZA+3FJh0r+3j6EYuSs5JBG2hWQ4Pz0Y8jInxtroywi8k0KI8F"
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01CcccccccccccccccccccccC",
+          "name": "Bash",
+          "input": {
+            "command": "ls",
+            "description": "List files in the project"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01CcccccccccccccccccccccC",
+          "content": "build.sh\nmain.cc\n",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "temperature": 1,
+  "system": [
+    {
+      "type": "text",
+      "text": "You are Claude Code, Anthropic's official CLI for Claude.",
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    },
+    {
+      "type": "text",
+      "text": "You are an interactive CLI tool that helps users with software engineering tasks.\n\n<env>\nWorking directory: /workspace/project\nPlatform: linux\n</env>",
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem. The file_path parameter must be an absolute path.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "The absolute path to the file to read"
+          },
+          "offset": {
+            "type": "number",
+            "description": "The line number to start reading from"
+          },
+          "limit": {
+            "type": "number",
+            "description": "The number of lines to read"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "Bash",
+      "description": "Executes a given bash command and returns its output.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The command to execute"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Optional timeout in milliseconds (max 600000)"
+          },
+          "description": {
+            "type": "string",
+            "description": "Clear, concise description of what this command does in 5-10 words"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    }
+  ],
+  "tool_choice": {
+    "type": "auto"
+  },
+  "metadata": {
+    "user_id": "user_2f1c_account__session_8d0e"
+  },
+  "thinking": {
+    "type": "enabled",
+    "budget_tokens": 31999
+  },
+  "stream": true
+}

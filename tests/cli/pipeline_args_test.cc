@@ -97,6 +97,11 @@ void check_names_and_spec() {
   CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 4, 4).empty());
   CHECK(cli::auto_keeps_mtp("", 1, 4).find("no DFlash 2 drafter in the HF cache") == 0);
   CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 5, 4).find("gives a card 5 requests") != std::string::npos);
+  // the same limit on Qwen3.8-Flash-Next / Qwen4-35B-A3B (cli::qwen4exp::auto_keeps_head): Flash-Next tp at 8 requests
+  // (one group of drafter sessions: 8 a card) keeps MTP, Qwen4-35B-A3B tp at 8 (4 a card, its two groups) the drafter
+  CHECK(cli::dflash_slots_exceeded(4, 4).empty());
+  CHECK(cli::dflash_slots_exceeded(8, 4) ==
+        "--max-num-seqs gives a card 8 requests at once; the DFlash 2 drafter serves up to 4");
 
 }
 

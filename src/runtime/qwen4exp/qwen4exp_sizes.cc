@@ -15,6 +15,7 @@
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/qwen4exp_layout.h"
 #include "runtime/control.h"
+#include "runtime/kv_elastic.h"   // seg_pages
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/dflash/dflash_sizes.h"   // the drafter's buffers
 #include "runtime/tp_protocol.h"   // tp::Layout (header-only)
@@ -416,8 +417,9 @@ uint32_t df_draft_rows(const model::Qwen4ExpDesc& d, loader::DraftFormat f) {
                                        : kernels::dflash::kM;
 }
 
-// a drafter session a request: every request of the pool has one (the buffers' row tables sized for kSeqs)
-static_assert(kMaxSeqsCard <= kernels::dflash::kSeqs, "a drafter session a request");
+// a drafter session a request: every request of the pool has one (past kSeqs the buffers' row tables are sized for
+// kSeqsWide blocks; a group of the drafter's sessions takes up to kSeqsWide)
+static_assert(kMaxSeqsCard <= kernels::dflash::kSeqsWide, "a drafter session a request");
 size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f, uint32_t seqs) {
   if (seqs < 2) return 0;
@@ -470,14 +472,19 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
     dp.state *= d.seqs;
     dp.scratch = (dp.scratch - tap) * d.seqs + tap;
     // the verify over several requests (Qwen4ExpEngine::build_rows): one more stage at the 16 rows a group of up to 4
-    // requests beside the head or the drafter (past 4 requests two groups)
-    if (d.seqs >= 2 && (mtp || dflash))
-      for (uint32_t g = 0; g < (d.seqs * kVerifyRows > kWideRows ? 2u : 1u); ++g) {
+    // requests beside the head or the drafter (past 4 requests two groups), and past 4 beside the drafter the 32-row
+    // list's stage (a step over both groups)
+    if (d.seqs >= 2 && (mtp || dflash)) {
+      const bool two = d.seqs * kVerifyRows > kWideRows;
+      std::vector<uint32_t> stages(two ? 2 : 1, kWideRows);
+      if (two && dflash) stages.push_back(kTpRows);
+      for (const uint32_t rows : stages) {
         dp.kv += ps.kv_total();
         dp.state += ps.state();
-        dp.scratch += scratch_sizes(d, max_len, kWideRows).total();
-        add_groups(dp, verify_sizes(d, p, kWideRows));
+        dp.scratch += scratch_sizes(d, max_len, rows).total();
+        add_groups(dp, verify_sizes(d, p, rows));
       }
+    }
     if (pooled(d)) add_groups(dp, pool_sizes(d, p, max_len, mtp && dev + 1 == p.devices ? &d : nullptr));
     dp.decode_state = dp.state + dp.scratch + dp.link;
     dp.prefill_scratch = prefill ? prefill_state(d, max_len, pf_rows) : 0;
@@ -543,6 +550,17 @@ std::array<size_t, model::kQ4TpCards> reserve_hc_slabs(const model::Qwen4ExpDesc
       dp.prefill_scratch += slabs.bytes;
       bytes[dp.device] = slabs.bytes;
     }
+  }
+  return bytes;
+}
+
+std::array<size_t, model::kQ4TpCards> resident_slab_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                                          const std::vector<DevicePlan>& plan) {
+  std::array<size_t, model::kQ4TpCards> bytes{};
+  for (const DevicePlan& dp : plan) {
+    if (!dp.prefill_scratch) continue;
+    const model::Qwen4ExpDesc card = p.tp ? model::q4_tp_card(d, dp.device) : d;
+    bytes[dp.device] = mixer_slab_plan(card, dp.first, dp.end).bytes + hc_slab_plan(card, dp.first, dp.end).bytes;
   }
   return bytes;
 }
@@ -1050,13 +1068,16 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
     dp.link = tp_crossing_bytes(one, mtp || dflash, mtp && r == 0);   // the verify rows' slots, card 0's draft Control
     if (pooled(one)) {
       // every request its own (the debug tap once); its contiguous K / V, scales and keys out, the card's pool in.
-      // Beside the drafter a card more a group of up to 4 requests: the row card of the verify over several requests
-      // (Qwen4ExpTpEngine::build_rows), a request's card at its 16 rows; past 4 requests one more, the 32-row list's
-      // (its scratch, verify rows and crossings' landings at kTpRows rows).
+      // Beside the batched drafter a card more a group of up to 4 requests: the row card of the verify over several
+      // requests (Qwen4ExpTpEngine::build_rows), a request's card at its 16 rows; past 4 requests one more, the 32-row
+      // list's (its scratch, verify rows and crossings' landings at kTpRows rows). Past 8 requests no row cards
+      // (rows_drafter: a request at a time).
       const bool head = mtp && p.holds_mtp(r);
       const size_t tap = debug_tap ? tap_bytes(c) : 0;
-      const bool wide = dflash && one.seqs * kVerifyRows > kWideRows;
-      const uint32_t n = one.seqs + (dflash ? (wide ? 3 : 1) : 0);
+      const bool rows = dflash && rows_drafter(one);
+      const bool wide = rows && one.seqs * kVerifyRows > kWideRows;
+      const uint32_t n = one.seqs + (rows ? (wide ? 3 : 1) : 0);
+      const uint32_t cards32 = wide ? 1 : 0;
       // (the head's buffers above are already mtp_sizes' pool form: `one` holds several requests)
       const PersistentSizes flat = persistent_sizes(c1, pc, max_len), own = persistent_sizes(c, pc, max_len);
       dp.kv -= flat.kv_total() - own.kv_total();
@@ -1064,7 +1085,7 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
       dp.state *= n;
       dp.scratch = (dp.scratch - tap) * n + tap;
       dp.link *= n;
-      if (wide) {
+      for (uint32_t i = 0; i < cards32; ++i) {
         DevicePlan w32{}, w16{};
         add_groups(w32, verify_sizes(c, pc, kTpRows));
         add_groups(w16, verify_sizes(c, pc, kWideRows));
@@ -1337,15 +1358,17 @@ VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 
 uint32_t pool_pages(const model::Qwen4ExpDesc& d, uint32_t max_len) {
   if (!pooled(d)) return 0;
-  return d.pool_pages != 0 ? d.pool_pages : kv_pages(max_len);
+  if (d.pool_pages != 0) return d.pool_pages;
+  const uint32_t seg = std::max<uint32_t>(d.pool_seg, 1);
+  return (kv_pages(max_len) + seg - 1) / seg * seg;
 }
 
 PoolSizes pool_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
-                     const model::Qwen4ExpDesc* head) {
+                     const model::Qwen4ExpDesc* head, uint32_t pages) {
   if (d.seqs > kMaxSeqs)
     throw std::invalid_argument("qwen4exp::pool_sizes: " + std::to_string(d.seqs) + " requests, at most " +
                                 std::to_string(kMaxSeqs));
-  const size_t rows = pool_rows(d, max_len), qsa = count_qsa(d, 0, p.layers);
+  const size_t rows = size_t(pages != 0 ? pages : pool_pages(d, max_len)) * kKvPage, qsa = count_qsa(d, 0, p.layers);
   PoolSizes s;
   s.kv = line(qsa * rows * 2 * kv_row_bytes(d));
   s.kv_scale = line(qsa * rows * 2 * kv_scale_row_bytes(d));
@@ -1355,6 +1378,69 @@ PoolSizes pool_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, 
   s.mtp_idx_keys = line(head ? rows / d.idx_compress * idx_key_slot_bytes(*head) : 0);
   s.page_table = size_t(d.seqs) * kv_pages(max_len) * 4;
   return s;
+}
+
+std::vector<size_t> pool_page_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                    const model::Qwen4ExpDesc* head) {
+  std::vector<size_t> b;
+  const auto kv = [&](const model::Qwen4ExpDesc& x) {
+    b.push_back(size_t(kKvPage) * kv_row_bytes(x));   // K
+    b.push_back(size_t(kKvPage) * kv_row_bytes(x));   // V
+    if (kv_scale_row_bytes(x) != 0) {
+      b.push_back(size_t(kKvPage) * kv_scale_row_bytes(x));
+      b.push_back(size_t(kKvPage) * kv_scale_row_bytes(x));
+    }
+    b.push_back(size_t(kKvPage / d.idx_compress) * idx_key_slot_bytes(x));
+  };
+  for (uint32_t l = 0; l < p.layers; ++l)
+    if (d.is_qsa(l)) kv(d);
+  if (head) kv(*head);
+  return b;
+}
+
+PoolSeg pool_seg(const model::Qwen4ExpDesc& d, bool tp, bool mtp) {
+  std::array<std::vector<size_t>, model::kQ4TpCards> cards;
+  std::vector<size_t> all;
+  for (uint32_t r = 0; r < (tp ? model::kQ4TpCards : 1u); ++r) {
+    const model::Qwen4ExpDesc c = tp ? model::q4_tp_card(d, r) : d;
+    cards[r] = pool_page_bytes(c, model::Q4Placement::one(c), mtp && (!tp || r == 1) ? &d : nullptr);
+    all.insert(all.end(), cards[r].begin(), cards[r].end());
+  }
+  PoolSeg s;
+  s.pages = runtime::seg_pages(all, vm_page);
+  for (uint32_t r = 0; r < model::kQ4TpCards; ++r)
+    for (const size_t b : cards[r]) s.bytes[r] += b * s.pages;
+  return s;
+}
+
+ElasticPlan elastic_plan(const ExpertBudget& b, const std::array<size_t, model::kQ4TpCards>& seg_bytes, uint32_t want) {
+  ElasticPlan e;
+  if (b.forms.any_int3()) return e;   // int3 experts stay resident and lend nothing: no segment to take
+  uint32_t n = want;
+  const size_t x = b.expert_bytes, E = b.experts;
+  for (uint32_t r = 0; r < b.devices; ++r) {
+    if (seg_bytes[r] == 0) return {};
+    const size_t pre = b.cache[r] + 2 * b.ring[r];   // the cache before the ring
+    // every expert resident at this budget: the segments only take what is left over
+    const bool all = b.ring[r] == 0 && b.cache[r] >= E * b.per_count[r];
+    e.floor[r] = all ? E * b.per_count[r] : (b.prefill ? 2 : 1) * E * x;
+    n = std::min<uint64_t>(n, pre > e.floor[r] ? (pre - e.floor[r]) / seg_bytes[r] : 0);
+  }
+  e.segments = n;
+  for (uint32_t r = 0; r < b.devices; ++r) e.bytes[r] = size_t(n) * seg_bytes[r];
+  return e;
+}
+
+ExpertBudget with_elastic(ExpertBudget b, const std::array<size_t, model::kQ4TpCards>& seg_bytes, uint32_t segments) {
+  for (uint32_t r = 0; r < b.devices; ++r) {
+    if (segments == 0) break;
+    const size_t pre = b.cache[r] + 2 * b.ring[r];
+    b.elastic[r] = size_t(segments) * seg_bytes[r];
+    b.cache[r] = pre - b.elastic[r];
+    b.ring[r] = 0;
+    if (b.prefill) ring_out_of_cache(b, r);
+  }
+  return b;
 }
 
 size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M) {

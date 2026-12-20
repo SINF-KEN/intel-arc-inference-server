@@ -92,6 +92,9 @@ struct BatchEngineIface {
     // during the call (the tail after it needs no call of its own); save_state reads it between snap_view(slot, true)
     // and snap_view(slot, false).
     uint32_t snap = 0;
+    // The request's mask (SchedRequest::masked) where the engine redraws banned ids: the first generated id is redrawn
+    // with it right after the prompt's last chunk (redraw_banned). Null: none.
+    const Sampling* masked = nullptr;
   };
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
   virtual bool pass_snaps() { return false; }
@@ -102,6 +105,14 @@ struct BatchEngineIface {
   // call's rows among every prefilling request (Scheduler's pack_pass); each chunk is still cut by prefill_cut.
   virtual uint32_t pass_rows() { return 0; }
   virtual uint32_t passes() { return 1; }
+  // The fewest rows the stall budget may cut a call to (0: kMinPassRun's floor only; on passes in flight, every
+  // pass's together): a pass engine whose linears change form at some pass width keeps every cut above it, so the cuts
+  // add no pass of the other form.
+  virtual uint32_t min_pass_rows() { return 0; }
+  // A call the stall budget cut on an engine with passes in flight (passes() > 1): every pass of the next prompt call
+  // on scheduler card `card` holds at most `rows` rows (half the call's, on the grid), so a short call keeps two passes
+  // in flight; 0: as pass_rows() fills them. Set before each prefill() / prefill_begin().
+  virtual void set_pass_cap(uint32_t /*card*/, uint32_t /*rows*/) {}
   // Per slot: EngineIface::pending_id's twin - the slot's pending id read without a decode step, which the
   // scheduler then sends before that step runs. std::nullopt (the default): the scheduler learns it from the step.
   virtual std::optional<uint32_t> pending_id(uint32_t /*slot*/, const Sampling& /*sampling*/) { return std::nullopt; }
@@ -235,6 +246,10 @@ struct BatchEngineIface {
     if (pos != this->pos(slot))
       throw std::logic_error("BatchEngineIface::truncate_to: no speculative run to shorten on this engine");
   }
+  // EngineIface::redraws_banned / redraw_banned for one slot: the slot's pending id redrawn when banned (the scheduler
+  // asks before each step of such a request, after cutting a run just before a banned id).
+  virtual bool redraws_banned() { return false; }
+  virtual void redraw_banned(uint32_t slot, const Sampling& masked) { (void)slot, (void)masked; }
 
   // an engine whose slots share one pool of KV pages, each page block() positions (kv_pool_pages() > 0; 0 =
   // no pool: each slot its own fixed length - one request on a card, or a test engine). slot_max_len is then the per-request cap, the same for every slot. A
@@ -261,6 +276,16 @@ struct BatchEngineIface {
   // places new ones and queues waiting ones per pair. 1: today's one card, two cards or one pair.
   virtual uint32_t pairs() { return 1; }
   virtual bool take_pages(uint32_t /*slot*/, uint32_t /*upto*/) { return true; }
+  // A pool that grows into the expert cache (kv_pool_ceiling(card) above card_pool_pages(card)): borrow_pages(card)
+  // adds one segment of the card's expert cache to its pool as free pages - false at the ceiling, where the expert
+  // cache is down to its floor; give_back_pages(card) returns the last segment borrowed when none of its pages is
+  // held (false, nothing changed, otherwise); pages_in_last(slot) the slot's pages in that segment. card_pool_pages
+  // counts the borrowed pages, pages_borrowed(card) says how many.
+  virtual bool borrow_pages(uint32_t /*card*/) { return false; }
+  virtual bool give_back_pages(uint32_t /*card*/) { return false; }
+  virtual uint32_t pages_borrowed(uint32_t /*card*/) { return 0; }
+  virtual uint32_t kv_pool_ceiling(uint32_t card) { return card_pool_pages(card); }
+  virtual uint32_t pages_in_last(uint32_t /*slot*/) { return 0; }
   // shared prefix pages: slot's next page becomes `from`'s page `index`, read-only for both until one
   // writes there (take_pages then gives the writer a private copy). The caller vouches for the same KV there (the
   // same ids, the page whole). False - nothing changed - when it cannot (no pool, or the tables do not line up).

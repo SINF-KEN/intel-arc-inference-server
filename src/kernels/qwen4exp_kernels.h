@@ -97,7 +97,8 @@ struct Q4Shapes {
   // The wide lists' row count whose MoE finish (tp: and tp_sum) runs the next normed combine in its own launch
   // (HC_TAIL, qwen4exp/q4_hc_tail.h, the same bits); 0: never. Kernels test, a block: q4m 16 rows 5.62 -> 4.57 us one
   // card, 35.03 -> 34.30 tp; slower at 5-8 rows on both models (q4m 3.83 -> 4.51 one card, 19.63 -> 20.01 tp) and on
-  // Flash-Next at 16 (4.76 -> 5.56 one card, 41.99 -> 43.31 tp).
+  // Flash-Next at 16 (4.76 -> 5.56 one card, 41.99 -> 43.31 tp), and on q4m's 32-row list, so no 32-row tail is built
+  // (the rows form's finish + combine 4.09 -> 4.67 one card, the mailbox + combine 62.15 -> 63.67 tp).
   unsigned hc_tail_rows = 0;
   // the target's attention and indexer preps take three rotary positions a token (M-RoPE: mrope.h, a request's images):
   // they bind the _MR twins (mr_tag). Only a set's kMropeSets form, what shapes_of gives a descriptor with a vision
@@ -1695,6 +1696,13 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
       }
       add(runs_variant(qsa_variant(M, false, sh)));
     }
+  }
+  if (mtp && m8 && is_set(sh, kQwen4Moe)) {   // its one-card kTpRows list over five to eight requests (8 runs)
+    for (const std::string& n : {attn_prep_q4_variant(kTpRows, 2, sh), qsa_attn_variant(kTpRows, sh)}) {
+      add(runs_variant(n, 8));
+      if (kv8) add(runs_variant(list_kv8_variant(n), 8));
+    }
+    if (!tp) add(runs_variant(qsa_variant(kTpRows, false, sh), 8));   // the indexer's: the tp card's name, below
   }
   if (tp && mtp && m8 && is_set(sh, kQwen4Moe)) {   // its tp card's kTpRows list over five to eight requests (8 runs)
     for (const std::string& n : {tp_attn_prep_variant(kTpRows, sh), tp_qsa_attn_variant(kTpRows, sh)}) {

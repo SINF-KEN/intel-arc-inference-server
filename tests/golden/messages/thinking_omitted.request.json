@@ -1,0 +1,90 @@
+{
+  "model": "claude-opus-4-6",
+  "max_tokens": 16000,
+  "stop_sequences": [
+    "</done>"
+  ],
+  "thinking": {
+    "type": "adaptive",
+    "display": "omitted"
+  },
+  "system": "You are a careful coding assistant.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Rename foo to bar in util.py."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "AYieSXxALlDVWiEz/KQTaBlLsOSpBt6RXJDB//i33dGkS1TOU1bHPE9SycocpNfZYnpRyATrIPkqChCjEwYCC7SZnsYACWyCF6AS+BOWQO16"
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_01DdddddddddddddddddddddD",
+          "name": "Edit",
+          "input": {
+            "file_path": "/srv/app/util.py",
+            "old_string": "foo",
+            "new_string": "bar",
+            "replace_all": true
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01DdddddddddddddddddddddD",
+          "content": [
+            {
+              "type": "text",
+              "text": "The file /srv/app/util.py has been updated."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "Edit",
+      "description": "Performs exact string replacements in files.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string"
+          },
+          "old_string": {
+            "type": "string"
+          },
+          "new_string": {
+            "type": "string"
+          },
+          "replace_all": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    }
+  ],
+  "tool_choice": {
+    "type": "any"
+  },
+  "top_k": 20,
+  "stream": false
+}

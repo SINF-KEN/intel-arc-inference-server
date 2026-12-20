@@ -150,8 +150,9 @@ class TapDrafter : public TapSink {
   }
   virtual void select(uint32_t slot) = 0;
   // Engine::verify_rows beside the drafter: every row list copies its rows' taps into rows_taps()
-  // ([8][taps][hidden] bf16, row r at row r), and the committed rows of several slots go into their own sessions' rings
-  // in one replay of the list rows_projection returns (each commit: slot, its first row, rows committed, first pos).
+  // ([rows][taps][hidden] bf16, row r at row r), and the committed rows of several slots go into their own sessions'
+  // rings in one replay of the lists rows_projection returns (each commit: slot, its first row, rows committed, first
+  // pos): one list, or past four sessions one a group of them - one launch a layer for every request's commit.
   struct RowsCommit {
     uint32_t slot = 0, row0 = 0, n = 0, pos = 0;
   };
@@ -159,7 +160,10 @@ class TapDrafter : public TapSink {
   // the drafter's 2-bit copy of the target's int8 head (gemm_sm's layout 3) when it has one, which the
   // engine's greedy verify lists read too (loader::LoadedModel::cand_head); null otherwise.
   virtual std::shared_ptr<const loader::DeviceWeight> candidate_head2() const { return nullptr; }
-  virtual l0::CmdList& rows_projection(const std::vector<RowsCommit>& commits) = 0;
+  virtual std::vector<l0::CmdList*> rows_projection(const std::vector<RowsCommit>& commits) = 0;
+  // the rows of rows_taps() the rows projection reaches (0: none built): a commit past them takes its session's own
+  // projection (its rows copied into taps() first)
+  virtual uint32_t rows_projection_rows() const { return 0; }
   // the batched draft: ONE pass of the block's 8 rows shared by the runs - each run a slot's block of k + 1
   // rows (its anchor cur_token[0] at its pos, k drafts, 1 <= k <= its max_verify_k(); greedy at temperature 0, else
   // the Gumbel walk keyed by `seed`), in run order, at most draft_rows_max() rows (past 8, a pass of
@@ -222,8 +226,10 @@ class TapDrafter : public TapSink {
 // Beside a TpEngine's sequence slots (TpEngine's constructor calls add_sessions(n) before the engine attaches the
 // drafter): a session per slot on both halves - its ring, taps, control block, readback and lists, the weights and the
 // scratch shared - and select(q) makes slot q's the one every call above acts on (card(r)'s TapSink calls too). The
-// slots draft one after another; rows_taps(r) is card r's buffer of the row lists' taps ([8][taps][hidden] bf16, row
-// i at row i), from which a slot's committed rows are copied into its session's taps before its projection.
+// slots draft one after another; rows_taps(r) is card r's buffer of the row lists' taps ([rows][taps][hidden] bf16, row
+// i at row i): the slots' committed rows go from there into their own rings in one rows projection a card
+// (rows_projection, TapDrafter's, where built: rows_projection_rows() > 0), else each slot's are copied into its
+// session's taps before its projection.
 class TpTapDrafter {
  public:
   static constexpr uint32_t kMaxSlots = SlotDims::kMaxTpDflashSeqs;   // a TpEngine's slots beside the drafter
@@ -242,6 +248,11 @@ class TpTapDrafter {
   virtual void add_sessions(uint32_t n) = 0;
   virtual void select(uint32_t slot) = 0;
   virtual l0::Mem& rows_taps(uint32_t r) = 0;
+  virtual uint32_t rows_projection_rows() const { return 0; }
+  virtual std::array<l0::CmdList*, 2> rows_projection(const std::vector<TapDrafter::RowsCommit>& commits) {
+    (void)commits;
+    throw std::logic_error("runtime::TpTapDrafter: this drafter has no rows projection");
+  }
   // The batched draft beside several slots (TpEngine::draft_tap_rows), where built (batched()): every run's block in
   // ONE draft list a card - draft_seqs fills both halves' row tables and returns the lists (each card's half up to its
   // candidates), merge_seqs merges both halves' candidates of every row and returns the tails (each block's drafts into

@@ -233,6 +233,46 @@ void check_share() {
 
 }  // namespace
 
+// Growth into the expert cache: grow(n) adds pages numbered on, free; they go only once the first pages are all held,
+// the lowest first, and a released one waits behind any free first page; shrink(n) takes the last n back only when
+// every one is free and grown (false, nothing changed, otherwise); held_from counts a sequence's pages from a page on.
+void check_grow_shrink() {
+  KvPool pool(4, 3, 16);
+  CHECK(pool.take(0, 3 * kKvPage));
+  pool.grow(4);
+  CHECK_EQ(pool.pages_total(), 8u);
+  CHECK_EQ(pool.pages_base(), 4u);
+  CHECK_EQ(pool.pages_free(), 5u);
+  check_consistent(pool);
+  CHECK(pool.take(1, 3 * kKvPage));                              // page 3, then the lowest grown ones
+  CHECK_EQ((pool.pages_of(1)), (std::vector<uint32_t>{3, 4, 5}));
+  CHECK_EQ(pool.held_from(1, 4), 2u);
+  CHECK(!pool.shrink(4));                                        // pages 4 and 5 are held
+  CHECK(!pool.shrink(5));                                        // past the grown pages
+  pool.release(0, 0);                                            // pages 0-2 free: taken before page 6
+  CHECK(pool.take(2, 4 * kKvPage));
+  CHECK_EQ((pool.pages_of(2)), (std::vector<uint32_t>{0, 1, 2, 6}));
+  check_consistent(pool);
+  pool.release(1, 0);                                            // grown 4 and 5 back to the grown set, 3 to the stack
+  CHECK(pool.take(0, 2 * kKvPage));                              // 3 first, then the lowest grown (4)
+  CHECK_EQ((pool.pages_of(0)), (std::vector<uint32_t>{3, 4}));
+  CHECK(!pool.shrink(4));
+  CHECK(pool.shrink(1));                                         // page 7 free and grown
+  CHECK_EQ(pool.pages_total(), 7u);
+  check_consistent(pool);
+  pool.release(0, 0);
+  pool.release(2, 0);
+  CHECK(pool.shrink(3));                                         // 4-6 free again
+  CHECK_EQ(pool.pages_total(), 4u);
+  CHECK_EQ(pool.pages_free(), 4u);
+  CHECK(!pool.shrink(1));                                        // the first pages never go
+  check_consistent(pool);
+  pool.grow(2);                                                  // again, numbered from 4
+  CHECK(pool.take(0, 6 * kKvPage));
+  CHECK_EQ((pool.pages_of(0)), (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+  check_consistent(pool);
+}
+
 int main() {
   check_take_release();
   check_take_fails_unchanged();
@@ -240,6 +280,7 @@ int main() {
   check_random();
   check_release_zeros();
   check_share();
+  check_grow_shrink();
   std::printf("kv_pool_test: ok\n");
   return 0;
 }

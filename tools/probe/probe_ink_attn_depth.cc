@@ -5,7 +5,8 @@
 // first are printed. After each depth every arm runs once more and its outputs are compared word for word with arm
 // 0's (0 bad words: bitwise the first arm).
 //   probe_ink_attn_depth <M> <visits> <depths,...> <binary> [<binary> ...]
-// The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT).
+// The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT), _Q12KV4_ a
+// tp card's half heads (every arm the first binary's heads).
 //   probe_ink_attn_depth pf<rows> <visits> <depths,...> <binary> [<binary> ...]
 // the prompt flash (kol_pf_flash_attn, a full visit's PAIR form) over a <rows>-row turn at each depth; a *_VERIFY
 // binary walks the keys in 32 spans from the Control block (the deep verify's form), then kol_pf_flash_merge.
@@ -14,6 +15,8 @@
 // (full visits) or ring (a binary with W1024: the window visits); a kol_attn_M<R N>_..._ROWS binary (decode + reduce,
 // a work-group a run) or a kol_pf_flash_attn_..._ROWS one (the DPAS row form over 32 spans, then the merge). The
 // outputs are compared with arm 0's as the largest difference of a value in bf16 ulp of the larger magnitude.
+// With one request (rows1x<N>) a kol_attn_M<N>_..._PAGED binary is a request's own verify build on its page table
+// (an _RS2 one: its rows over grid z in two), what a lone verify runs without the row table.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -39,7 +42,8 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t kQ = 24, kKv = 8, kHd = 128, kRel = 16, kRelBias = 1024, kRounds = 7;
+constexpr uint32_t kHd = 128, kRel = 16, kRelBias = 1024, kRounds = 7;
+uint32_t kQ = 24, kKv = 8;   // the heads, from the first binary's name: Q24KV8 one card, Q12KV4 a tp card's half
 
 [[noreturn]] void fail(const std::string& what) {
   std::fprintf(stderr, "probe_ink_attn_depth: %s\n", what.c_str());
@@ -89,7 +93,8 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
   auto imm = l0::CmdList::immediate(ctx);
   struct RowArm {
     std::string binary;
-    bool kv8 = false, window = false, flash = false;
+    bool kv8 = false, window = false, flash = false, plain = false;
+    uint32_t row_split = 1;
     std::unique_ptr<l0::Module> module;
     std::unique_ptr<l0::Mem> part, out;
     std::unique_ptr<l0::CmdList> list;
@@ -101,7 +106,10 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
   for (size_t a = 0; a < arms.size(); ++a) {
     RowArm& arm = arms[a];
     arm.binary = binaries[a];
-    if (!arm.binary.ends_with("_ROWS")) fail(arm.binary + ": not a row form");
+    arm.plain = arm.binary.ends_with("_PAGED");
+    if (!arm.binary.ends_with("_ROWS") && !arm.plain) fail(arm.binary + ": not a row form or a paged one");
+    if (arm.plain && R != 1) fail(arm.binary + ": a request's own build takes one request (rows1x<N>)");
+    arm.row_split = arm.binary.find("_RS2") != std::string::npos ? 2 : 1;
     arm.kv8 = arm.binary.find("_KV8") != std::string::npos;
     arm.window = arm.binary.find("_W1024") != std::string::npos;
     arm.flash = arm.binary.starts_with("kol_pf_flash_attn");
@@ -189,11 +197,13 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
         f.arg_ptr(i++, relq.ptr());
         f.arg_ptr(i++, rel_table.ptr());
       }
-      f.arg_ptr(i++, rows);
-      f.arg(i++, ring_stride);
+      if (!arm.plain) {
+        f.arg_ptr(i++, rows);
+        f.arg(i++, ring_stride);
+      }
       if (!arm.window) f.arg_ptr(i++, page_table.ptr());
       if (arm.flash) arm.list->launch(f, R, kKv, kSpans);
-      else arm.list->launch(f, kKv, kSpans, R);
+      else arm.list->launch(f, kKv, kSpans, arm.plain ? arm.row_split : R);
       auto& red = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "kol_pf_flash_merge" : "kol_attn_reduce"));
       red.group_size(kHd);
       if (arm.flash) {
@@ -209,7 +219,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
         red.arg_ptr(2, arm.out->ptr());
         red.arg_ptr(3, sinks.ptr());
         red.arg_ptr(4, gate.ptr());
-        red.arg_ptr(5, rows);
+        if (!arm.plain) red.arg_ptr(5, rows);
       }
       arm.list->launch(red, kQ, M);
     }
@@ -228,6 +238,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
     return f;
   };
   for (const uint32_t depth : depths) {
+    ctrl->pos = depth;   // a request's own build's first row
     *rows = runtime::BatchRowTable{};
     for (uint32_t r = 0; r < R; ++r)
       for (uint32_t n = 0; n < N; ++n) {
@@ -275,6 +286,10 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
 
 int main(int argc, char** argv) {
   if (argc < 5) fail("usage: probe_ink_attn_depth <M> <visits> <depths,...> <binary> [<binary> ...]");
+  if (std::string(argv[4]).find("_Q12KV4_") != std::string::npos) {
+    kQ = 12;
+    kKv = 4;
+  }
   const std::string mode = argv[1];
   if (mode.rfind("rows", 0) == 0) {
     const auto x = mode.find('x');

@@ -2,7 +2,7 @@
 #include <string>
 
 // The vision tower's binaries by name (src/kernels/vision/CMakeLists.txt) and the shapes they are built for. Every
-// kernel's `__kernel` entry is the file's name (vis_epi's five forms share the entry `vis_epi`).
+// kernel's `__kernel` entry is the file's name (vis_epi's six forms share the entry `vis_epi`).
 namespace kernels::vision {
 
 // Shapes the towers' kernels bake in, which the host otherwise takes from the checkpoint (VisionDesc / InklingDesc
@@ -21,8 +21,8 @@ inline constexpr unsigned kMropeSection[3] = {11, 11, 10};
 inline constexpr unsigned kMropeHEnd = 3 * kMropeSection[1], kMropeWEnd = 3 * kMropeSection[2];
 
 // vis_epi's epilogue after the GEMM's fp32 sums; ResidScaled (Inkling's layer scale) takes the scale vector as one more
-// argument
-enum class Epi { Bias, Resid, GeluTanh, GeluErf, ResidScaled };
+// argument; BiasSilu is the 1x1 convolutions of d1-Omni-2B's audio downsampler
+enum class Epi { Bias, Resid, GeluTanh, GeluErf, ResidScaled, BiasSilu };
 inline std::string epi_variant(Epi e) {
   switch (e) {
     case Epi::Bias: return "vis_epi_bias";
@@ -30,6 +30,7 @@ inline std::string epi_variant(Epi e) {
     case Epi::GeluTanh: return "vis_epi_gelu_tanh";
     case Epi::GeluErf: return "vis_epi_gelu_erf";
     case Epi::ResidScaled: return "vis_epi_resid_scaled";
+    case Epi::BiasSilu: return "vis_epi_bias_silu";
   }
   return "";
 }

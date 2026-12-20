@@ -4,9 +4,11 @@
 //                                            select1's pairs and select2's outputs compared byte for byte first)
 //                                            timed against the same names' binaries in <dir> (another tree's
 //                                            build/kernels): a list of 40 launches, A / B interleaved, the median of 7
-//                                            rounds in us a launch; the selector walk (df_select at 248320-row
-//                                            codebooks, K 7, T 0 and 0.7: A's and B's readback and Control compared
-//                                            byte for byte first)
+//                                            rounds in us a launch; the candidate readback's df_candidate_stage1 and
+//                                            df_candidate_values the same way (their outputs compared on random rows
+//                                            and on masked, penalised and tied ones); the selector walk (df_select at
+//                                            248320-row codebooks, K 7, T 0 and 0.7: A's and B's readback and Control
+//                                            compared byte for byte first)
 //   dflash_head_kernels_test --bench-rerank <dir>  every drafter's df_rerank build (Qwen4-35B-A3B's K 2048,
 //                                            Flash-Next's 2560, Qwen3.8's 5120 at 80 candidates, Inkling's 2304; the
 //                                            full vocabulary and a tp half) against the same names' binaries in <dir>,
@@ -44,6 +46,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -92,6 +95,116 @@ struct Env {
     fence.wait();
   }
 };
+
+// R logits rows of N for the candidate readback (runtime::TopLogits), by the row's number mod 4: masked ids (-inf,
+// a chunk all -inf, so real ids at -inf are candidates) and penalised ones; ties (more of one value in a chunk than
+// places, a whole chunk of one value, one value across chunks); a chunk with fewer live ids than places (the rest NaN)
+// and the float range's ends; a row all -inf but 5 ids. Ids at or above `used` hold +inf, as a head's padding may.
+std::vector<float> readback_rows(unsigned N, unsigned used, unsigned R, std::mt19937& g) {
+  std::normal_distribution<float> nd(0, 3);
+  std::vector<float> logits(size_t(R) * N);
+  for (auto& x : logits) x = nd(g);
+  for (unsigned r = 0; r < R; ++r) {
+    float* row = logits.data() + size_t(r) * N;
+    switch (r % 4) {
+      case 0:
+        for (unsigned i = 0; i < 2000; ++i) row[g() % used] = -INFINITY;
+        for (unsigned i = 4096; i < 8192; ++i) row[i] = -INFINITY;
+        for (unsigned i = 0; i < 2000; ++i) {
+          float& x = row[g() % used];
+          x = x > 0 ? x / 1.3f : x * 1.3f;
+        }
+        for (unsigned i = 0; i < 40; ++i) row[g() % used] = -1e30f;
+        break;
+      case 1:
+        for (unsigned i = 0; i < 300; ++i) row[2 * 4096 + 13 * i] = 9.5f;
+        for (unsigned i = 3 * 4096; i < 4 * 4096; ++i) row[i] = 9.5f;
+        for (unsigned i = 0; i < 90; ++i) row[(4093 * i + 7) % used] = 11.0f;
+        break;
+      case 2:
+        for (unsigned i = 0; i < 4096; ++i)
+          if (i % 400 != 3) row[i] = NAN;
+        row[g() % used] = INFINITY;
+        row[g() % used] = std::numeric_limits<float>::max();
+        row[g() % used] = std::numeric_limits<float>::lowest();
+        break;
+      default:
+        for (unsigned i = 0; i < used; ++i) row[i] = -INFINITY;
+        for (unsigned i = 0; i < 5; ++i) row[g() % used] = nd(g);
+    }
+    for (unsigned i = used; i < N; ++i) row[i] = INFINITY;
+  }
+  return logits;
+}
+
+// The candidate readback's two kernels on readback_rows at 1, 8, 16 and 32 rows: df_candidate_stage1's part is each
+// chunk's C best (the larger logit, then the lower id; NaN never), best first, each value bitwise its logit, (-inf,
+// 2^31) past the live ones; df_candidate_values' ids and values are the row's C best the same way, (0x7FFFFFFF, -inf)
+// past them. A row's bytes are the same at every row count (row r of 32 is row r of 8). `variant`: the binary of rows
+// of N with `used` real ids at C; one not built is skipped.
+void check_readback(Env& e, const std::string& variant, unsigned N, unsigned used, unsigned C) {
+  if (!std::filesystem::exists(kernels::path(variant))) {
+    std::printf("check_readback: %s not built, skipped\n", variant.c_str());
+    return;
+  }
+  const unsigned chunks = (N + 4095) / 4096, RMAX = 32;
+  std::mt19937 g(97);
+  const auto logits = readback_rows(N, used, RMAX, g);
+  auto in = e.up(logits);
+  auto part = e.up(std::vector<float>(size_t(RMAX) * chunks * C * 2));
+  auto cand = e.up(std::vector<uint32_t>(size_t(RMAX) * C));
+  auto val = e.up(std::vector<float>(size_t(RMAX) * C));
+  l0::Module mod(e.ctx, kernels::path(variant));
+  l0::Kernel k1(mod, "df_candidate_stage1"), k2v(mod, "df_candidate_values");
+  k1.group_size(256);
+  k1.arg_ptr(0, in.ptr());
+  k1.arg_ptr(1, part.ptr());
+  k2v.group_size(256);
+  k2v.arg_ptr(0, part.ptr());
+  k2v.arg_ptr(1, cand.ptr());
+  k2v.arg_ptr(2, val.ptr());
+  const float ninf = -INFINITY, none = 2147483648.0f;
+  // row r's expected part [chunks][C][2], ids [C] and values [C]
+  std::vector<float> want_part(size_t(RMAX) * chunks * C * 2), want_val(size_t(RMAX) * C);
+  std::vector<uint32_t> want_ids(size_t(RMAX) * C);
+  for (unsigned r = 0; r < RMAX; ++r) {
+    const float* row = logits.data() + size_t(r) * N;
+    const auto better = [&](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); };
+    std::vector<uint32_t> all;
+    for (unsigned ch = 0; ch < chunks; ++ch) {
+      std::vector<uint32_t> live;
+      for (uint32_t i = ch * 4096; i < std::min(used, (ch + 1) * 4096); ++i)
+        if (!std::isnan(row[i])) live.push_back(i);
+      std::sort(live.begin(), live.end(), better);
+      live.resize(std::min<size_t>(C, live.size()));
+      all.insert(all.end(), live.begin(), live.end());
+      for (unsigned c = 0; c < C; ++c) {
+        const size_t at = (size_t(r) * chunks + ch) * C * 2 + c * 2;
+        want_part[at] = c < live.size() ? row[live[c]] : ninf;
+        want_part[at + 1] = c < live.size() ? float(live[c]) : none;
+      }
+    }
+    std::sort(all.begin(), all.end(), better);
+    for (unsigned c = 0; c < C; ++c) {
+      want_ids[size_t(r) * C + c] = c < all.size() ? all[c] : 0x7FFFFFFFu;
+      want_val[size_t(r) * C + c] = c < all.size() ? row[all[c]] : ninf;
+    }
+  }
+  for (const unsigned R : {1u, 8u, 16u, 32u}) {
+    e.imm.copy(part.ptr(), std::vector<uint32_t>(part.size() / 4, 0xFFFFFFFFu).data(), part.size());
+    e.imm.copy(cand.ptr(), std::vector<uint32_t>(cand.size() / 4, 0xFFFFFFFFu).data(), cand.size());
+    e.imm.copy(val.ptr(), std::vector<uint32_t>(val.size() / 4, 0xFFFFFFFFu).data(), val.size());
+    e.run(k1, chunks, R);
+    e.run(k2v, R);
+    const auto parts = e.read<float>(part, size_t(R) * chunks * C * 2);
+    const auto ids = e.read<uint32_t>(cand, size_t(R) * C);
+    const auto vals = e.read<float>(val, size_t(R) * C);
+    CHECK(std::memcmp(parts.data(), want_part.data(), parts.size() * 4) == 0);
+    CHECK(std::memcmp(ids.data(), want_ids.data(), ids.size() * 4) == 0);
+    CHECK(std::memcmp(vals.data(), want_val.data(), vals.size() * 4) == 0);
+  }
+  std::printf("check_readback: %s OK\n", variant.c_str());
+}
 
 // C: 64 (the int4 head's) or 80 (2-bit head's default)
 void check_candidates(Env& e, unsigned C) {
@@ -374,6 +487,60 @@ void bench(Env& e, const std::string& adir) {
       tb.push_back(time_list(e, sb, R, 1, L, nop));
     }
     std::printf("bench %s R%u select2: A %.2f us, B %.2f us a launch\n", v.c_str(), R, median(ta), median(tb));
+    // the candidate readback (runtime::TopLogits): stage 1's part, then the ids and values, A's and B's compared byte
+    // for byte on these rows and on readback_rows' masked, penalised and tied ones
+    auto val = e.up(std::vector<float>(size_t(R) * C));
+    auto hard = e.up(readback_rows(N, used, R, g));
+    l0::Kernel ra(ma, "df_candidate_stage1"), rb(mb, "df_candidate_stage1");
+    l0::Kernel va(ma, "df_candidate_values"), vb(mb, "df_candidate_values");
+    for (l0::Kernel* k : {&ra, &rb}) {
+      k->group_size(256);
+      k->arg_ptr(1, part.ptr());
+    }
+    for (l0::Kernel* k : {&va, &vb}) {
+      k->group_size(256);
+      k->arg_ptr(0, part.ptr());
+      k->arg_ptr(1, cand.ptr());
+      k->arg_ptr(2, val.ptr());
+    }
+    for (const l0::Mem* rows : {&hard, &in}) {   // the random rows last: the timed lists read them
+      std::vector<float> a_part, a_val;
+      std::vector<uint32_t> a_ids;
+      for (const bool b : {false, true}) {
+        l0::Kernel& k1 = b ? rb : ra;
+        k1.arg_ptr(0, rows->ptr());
+        e.imm.copy(part.ptr(), std::vector<uint32_t>(part.size() / 4, 0xFFFFFFFFu).data(), part.size());
+        e.imm.copy(cand.ptr(), std::vector<uint32_t>(cand.size() / 4, 0xFFFFFFFFu).data(), cand.size());
+        e.imm.copy(val.ptr(), std::vector<uint32_t>(val.size() / 4, 0xFFFFFFFFu).data(), val.size());
+        e.run(k1, chunks, R);
+        e.run(b ? vb : va, R);
+        const auto got_part = e.read<float>(part, part.size() / 4);
+        const auto got_ids = e.read<uint32_t>(cand, size_t(R) * C);
+        const auto got_val = e.read<float>(val, size_t(R) * C);
+        if (!b) {
+          a_part = got_part;
+          a_ids = got_ids;
+          a_val = got_val;
+        } else {
+          std::printf("bench %s R%u readback (%s rows): A and B part %s, ids %s, values %s\n", v.c_str(), R,
+                      rows == &in ? "random" : "masked / tied",
+                      std::memcmp(got_part.data(), a_part.data(), part.size()) == 0 ? "identical" : "DIFFER",
+                      got_ids == a_ids ? "identical" : "DIFFER",
+                      std::memcmp(got_val.data(), a_val.data(), val.size()) == 0 ? "identical" : "DIFFER");
+        }
+      }
+    }
+    ta.clear();
+    tb.clear();
+    std::vector<double> ua, ub;
+    for (unsigned i = 0; i < ROUNDS; ++i) {
+      ta.push_back(time_list(e, ra, chunks, R, L, nop));
+      tb.push_back(time_list(e, rb, chunks, R, L, nop));
+      ua.push_back(time_list(e, va, R, 1, L, nop));
+      ub.push_back(time_list(e, vb, R, 1, L, nop));
+    }
+    std::printf("bench %s R%u readback: stage1 A %.2f us, B %.2f us; values A %.2f us, B %.2f us a launch\n",
+                v.c_str(), R, median(ta), median(tb), median(ua), median(ub));
   }
   {
     const std::string v = kd::select_variant(true);
@@ -1088,8 +1255,12 @@ int main(int argc, char** argv) {
   }
   for (unsigned C : {64u, 80u}) {
     check_candidates(e, C);
+    check_readback(e, kd::candidate_topk_variant(C), 248320, 248077, C);
     check_rerank(e, C);
   }
+  // a tp card's half (card 1's real ids end at 123917) and Kolibri-1's 128000-row head at C 128
+  check_readback(e, kd::candidate_half_variant(123917, 64), kd::kTpVocabHalf, 123917, 64);
+  check_readback(e, "df_candidate_R7_N128000_U127998_K128", 128000, 127998, 128);
   spine_attn(e, false);
   spine_rb2(e, false, kd::kQwen38Spine, kd::attn_dpas_rb2_variant(kd::kQwen38Spine));
   spine_rb2(e, false, kd::kQwen38SpineTp, kSpineRb2Tp);

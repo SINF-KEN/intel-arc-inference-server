@@ -372,6 +372,9 @@ class Engine {
   // `rows` fp32 [kVocab] logits rows of this card at `device` as candidates, the same layout: a plain step's row (the
   // decode replay's or the prompt pass's head row), a row draft's (rows_logits_device() row m). No proposer needed.
   void read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits);
+  // The candidate rows of the last verify_rows' rows [r0, r0 + n) (rows_logits_device()), one read; false (nothing
+  // read) where they do not fit the scratch - the caller reads each request's own.
+  bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model::Qwen35::kVocab);
   // A draft tree in the 16-row tap list, where the drafter holds its saved states (TapDrafter::tree_scratch: DSpine,
@@ -645,7 +648,7 @@ class Engine {
   // exists when the lists are captured (constructor body).
   std::unique_ptr<MtpBuffers> mtp_;
   std::string top_variant_;          // read_top_logits_into's binary ("": none built at the model's vocabulary)
-  std::unique_ptr<TopLogits> top_;   // its kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // its kernels (made and warmed at load)
   // the further sequence slots' state (null with one slot).
   std::unique_ptr<SlotBuffers> slot_bufs_;
   CapturedStep step_;   // slot 0's plain list (the other slots' are Seq::plain)

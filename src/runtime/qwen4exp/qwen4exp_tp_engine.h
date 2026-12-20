@@ -146,6 +146,17 @@ class Qwen4ExpTpEngine {
   // The bound / selected request's pages up to position `upto` (b70-serve's scheduler takes them before a prompt
   // chunk or a step writes there): false - nothing taken - when the free pages do not cover them.
   bool take_pages(uint32_t upto);
+  // The pool's growth into the expert cache (desc.pool_borrow segments of desc.pool_seg pages; Qwen4ExpPool's
+  // `elastic`) (each card's at once: both pools grow and shrink together): borrow_pages moves the expert tier out of the next segment (its rows back to the host mirrors)
+  // and adds its pages to the pool, zeroed - false at the ceiling; give_back_pages returns the last segment borrowed
+  // when none of its pages is held - false, nothing changed, otherwise - and starts its experts' copy in on the copy
+  // engine beside the next steps (their rows move once it has landed: Q4LendState::lend before a step, or
+  // settle_experts). Both wait for every step and prompt list first. pages_in_last(seq): request seq's pages in that segment.
+  bool borrow_pages();
+  bool give_back_pages();
+  uint32_t pages_borrowed() const;
+  uint32_t pool_ceiling() const;
+  uint32_t pages_in_last(uint32_t seq) const;
   std::vector<uint32_t> pool_pages_of(uint32_t seq) const;
   std::vector<uint32_t> read_page_table(uint32_t card, uint32_t seq);
 
@@ -290,7 +301,9 @@ class Qwen4ExpTpEngine {
     bool last = false;
     uint32_t snap = 0;
   };
-  void prefill_runs(std::span<const PrefillRunIn> runs);
+  // `pass_cap` (a call the stall budget cut, BatchEngineIface::set_pass_cap): every pass holds at most that many rows
+  // (one run: prefill() in chunks of that many), so a short call keeps two passes in flight.
+  void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   void snap_view(bool on);
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
@@ -345,6 +358,10 @@ class Qwen4ExpTpEngine {
   static constexpr uint32_t kTopLogits = runtime::kTopLogits;
   uint32_t top_logits_width(uint32_t vocab_used) const;
   void read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows);
+  // The candidate rows of the last verify_rows' step rows [r0, r0 + n) (rows_ids()' order), one read a group's list a
+  // card, every card's started before any is waited on; false (nothing read) where a request verified on its own
+  // lists or the rows do not fit the scratch - the caller reads each request's own.
+  bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
   // draft step i's head row (read_draft_logits_into's: card 0's half, then card 1's) as candidates, one row.
   void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
   float* host_rows(size_t floats);
@@ -409,7 +426,9 @@ class Qwen4ExpTpEngine {
   // n staged tap rows at `staging` (on card 0, [row][tap][hidden]) at positions pos .. pos + n - 1 into the
   // drafter's ring, 8 rows a replay of its projection list (the prefill calls it where the wide projection is not built).
   void drafter_project(const void* staging, uint32_t pos, uint32_t n);
-  void flush_projection();   // a deferred commit's projection, now (card 1)
+  // a deferred commit's projection, now (on card 0, the drafter's), and (`rows`) every request's commits of the row
+  // lists in one rows projection (a list a session group)
+  void flush_projection(bool rows = true);
   void flush_commit();       // a deferred commit's lists, now (both cards)
   void step_plain();    // one decode step: both cards' M = 1 lists
   void mtp_step1();     // the head's plain token: verify(0) + commit(0), or at pos 0 the plain list and R_0
@@ -531,11 +550,19 @@ class Qwen4ExpTpEngine {
     drafter_->select(q().index);
     return lock;
   }
+  // under run_mu_: Qwen4ExpEngine's rows commits - the requests' commits of verify_rows runs, projected from the row
+  // lists' taps on card 0 in one rows projection before the next row list rewrites them
+  std::vector<TapDrafter::RowsCommit> rows_commits_;
+  std::vector<ze_command_list_handle_t> take_rows_projection();
+  void drop_rows_commits();
   static constexpr uint32_t kNoGroup = 0xFFFFFFFFu;
   // Several requests: the selected request's buffers back from the expert tier, zeroed (before a call that uses them),
   // and lent to it again (after its reset), under run_mu_ (the table rows change under no step).
   void claim();
   void lend_idle();
+  // every request's and row group's last step and the prompt list waited for (`what` names the caller in the error)
+  // before the table rows and the pool's pages change, under run_mu_
+  void quiesce(const char* what);
   SideThread side_;   // card 1's executes
   size_t words_checked_ = 0;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0;

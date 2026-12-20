@@ -11,7 +11,16 @@
 //   attn_prep()     kol_attn_prep LFM3: the per-head norm of q and k, RoPE with one rounding from the layer kind's
 //                   table, v, the head gate rne(sigmoid(rne(x)))
 //
-// Not bit-exact between these and the device: `exp` (the gate's sigmoid: OpenCL's ulp bound).
+// d1-Omni-2B's audio encoder and downsampler (namespace audio; src/kernels/lfm3/lfm3_audio_conv.cl, vis_epi.cl's SiLU
+// form, kol_prep.cl's LFM2 build; short_conv() and attention() above take its shapes as arguments):
+//   audio::conv()           lfm3_audio_conv: the 3x3 stride-2 taps (mel outer, time inner, products rounded to fp32,
+//                           then added), + bias, one rounding, the SiLU when given its table
+//   audio::epi_bias_silu()  vis_epi EPI 5: rne(C + bias), then the SiLU
+//   audio::attn_prep()      kol_attn_prep LFM2: the per-head norm over 96 dims, RoPE with three roundings, v
+//
+// Not bit-exact between these and the device: `exp` (the gate's sigmoid: OpenCL's ulp bound). The audio twins take
+// the SiLU as the table the card writes itself (pf_gemm.cl's pf_silu_table: rne(h / (1 + exp(-h))) of every bf16 h),
+// so they are bit-exact.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -81,17 +90,18 @@ inline void post_add(const float* sumsq_a, const uint16_t* a, const float* w, ui
   }
 }
 
-// partials [C][3 K] (B | C | x), taps [K][7] -> y [C][K]
-inline void short_conv(const float* partials, const float* taps, uint16_t* y, uint32_t C, uint32_t K = kHidden) {
+// partials [C][3 K] (B | C | x), taps [K][T] -> y [C][K]
+inline void short_conv(const float* partials, const float* taps, uint16_t* y, uint32_t C, uint32_t K = kHidden,
+                       uint32_t T = kTaps) {
   const std::mdspan part(partials, C, size_t(3) * K);
-  const std::mdspan tp(taps, K, kTaps);
+  const std::mdspan tp(taps, K, T);
   const std::mdspan out(y, C, K);
   for (uint32_t t = 0; t < C; ++t)
     for (uint32_t c = 0; c < K; ++c) {
       float acc = 0.0f;
-      for (uint32_t k = 0; k < kTaps; ++k) {
-        if (t + k < kTaps - 1) continue;
-        const uint32_t row = t + k - (kTaps - 1);
+      for (uint32_t k = 0; k < T; ++k) {
+        if (t + k < T - 1) continue;
+        const uint32_t row = t + k - (T - 1);
         const float bx = rf(rf(part[row, c]) * rf(part[row, 2 * K + c]));
         const float p = bx * tp[c, k];
         acc = acc + p;
@@ -159,10 +169,12 @@ inline bool visible(uint32_t q, uint32_t k, bool sliding, uint32_t window, uint3
   if (sliding) return k <= q && k + window > q;
   return q < S || k < S || (k >= span[2 * q] && k < span[2 * q + 1]);
 }
-// One (row, head)'s attention in fp64 over the visible keys, times the head's gate - a tolerance reference.
+// One (row, head)'s attention in fp64 over the visible keys, times the head's gate - a tolerance reference. The
+// heads are LFM3's text model's unless given.
 inline std::vector<double> attention(const float* q, const uint16_t* kc, const uint16_t* vc, uint32_t C, uint32_t t,
                                      uint32_t h, bool sliding, uint32_t window, uint32_t S, const uint32_t* span,
-                                     float gate) {
+                                     float gate, uint32_t kQHeads = lfm3_ref::kQHeads,
+                                     uint32_t kKvHeads = lfm3_ref::kKvHeads, uint32_t kHd = lfm3_ref::kHd) {
   const uint32_t j = h / (kQHeads / kKvHeads);
   const std::mdspan qs(q, C, kQHeads, kHd);
   const std::mdspan ks(kc, C, kKvHeads, kHd);
@@ -187,5 +199,91 @@ inline std::vector<double> attention(const float* q, const uint16_t* kc, const u
   for (double& v : o) v = v / l * gate;
   return o;
 }
+
+namespace audio {
+
+constexpr uint32_t kHidden = 768, kHd = 96, kQHeads = 8, kKvHeads = 4, kTaps = 3, kWindow = 32;
+constexpr uint32_t kQkvN = (kQHeads + 2 * kKvHeads) * kHd;   // q||k||v, 1536
+
+// Output rows [t0, t0 + rows) of a clip of T input rows; `in` holds the clip's rows from in0: [..][F] (in_ch 1) or
+// [..][F][ch]; taps [9][ch], tap 3 i + j the mel tap i and time tap j; out [rows][F / 2][ch]. `silu` is the card's
+// table (bf16 [65536]) or null for no activation.
+inline void conv(const uint16_t* in, const float* taps, const float* bias, uint16_t* out, uint32_t rows, uint32_t t0,
+                 uint32_t in0, uint32_t T, uint32_t F, uint32_t in_ch, uint32_t ch, const uint16_t* silu) {
+  const std::mdspan x(in, T - in0, F, in_ch);
+  const std::mdspan w(taps, 9, ch);
+  const std::mdspan y(out, rows, F / 2, ch);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t fo = 0; fo < F / 2; ++fo)
+      for (uint32_t c = 0; c < ch; ++c) {
+        const uint32_t to = t0 + r;
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < 3; ++i) {
+          if (2 * fo + i < 1) continue;
+          for (uint32_t j = 0; j < 3; ++j) {
+            if (2 * to + j < 1 || 2 * to + j - 1 >= T) continue;
+            const float p = f32(x[2 * to + j - 1 - in0, 2 * fo + i - 1, in_ch == 1 ? 0 : c]) * w[3 * i + j, c];
+            acc = acc + p;
+          }
+        }
+        const uint16_t h = rne(acc + bias[c]);
+        y[r, fo, c] = silu ? silu[h] : h;
+      }
+}
+
+// C fp32 [rows][ldc], bias bf16 [ncols] -> y bf16 [rows][ldy]; `silu` the card's table
+inline void epi_bias_silu(const float* C, uint32_t ldc, const uint16_t* bias, uint16_t* y, uint32_t ldy,
+                          uint32_t ncols, uint32_t rows, const uint16_t* silu) {
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t c = 0; c < ncols; ++c)
+      y[size_t(r) * ldy + c] = silu[rne(C[size_t(r) * ldc + c] + f32(bias[c]))];
+}
+
+// One head: the RMSNorm with w (Σ²: d with d + 48, a lane's three sums in order, then a 16-lane tree), then RoPE from
+// the bf16-valued row `cs` [2][48], each product rounded, then the sum.
+inline void head_norm_rope(const float* xb, const float* w, const float* cs, uint16_t* out) {
+  float s[kHd], red[16];
+  for (uint32_t d = 0; d < kHd; ++d) s[d] = std::fma(xb[d], xb[d], 0.0f);
+  for (uint32_t d = 0; d < kHd / 2; ++d) s[d] += s[d + kHd / 2];
+  for (uint32_t l = 0; l < 16; ++l) red[l] = (s[l] + s[l + 16]) + s[l + 32];
+  for (uint32_t stride = 8; stride > 0; stride >>= 1)
+    for (uint32_t l = 0; l < stride; ++l) red[l] += red[l + stride];
+  const float rstd = 1.0f / std::sqrt(red[0] / float(kHd) + kEps);
+  float y[kHd];
+  for (uint32_t d = 0; d < kHd; ++d) y[d] = f32(norm_elem(xb[d], rstd, w[d]));
+  for (uint32_t d = 0; d < kHd; ++d) {
+    const uint32_t ii = d % (kHd / 2);
+    const float rot = d < kHd / 2 ? -y[d + kHd / 2] : y[d - kHd / 2];
+    const float yc = rf(y[d] * cs[ii]);
+    const float rs = rf(rot * cs[kHd / 2 + ii]);
+    out[d] = rne(yc + rs);
+  }
+}
+
+struct Prep {
+  std::vector<uint16_t> q;     // [q_heads][96]
+  std::vector<uint16_t> k, v;  // [kv_heads][96]
+};
+// Row m of q||k||v's fp32 partials [..][kQkvN]; `qkn` q_norm [96] then k_norm [96]; `cs` the row's RoPE.
+inline Prep attn_prep(const float* partials, uint32_t m, const float* qkn, const float* cs) {
+  auto col = [&](size_t c) { return rf(partials[size_t(m) * kQkvN + c]); };
+  Prep p;
+  p.q.resize(size_t(kQHeads) * kHd);
+  p.k.resize(size_t(kKvHeads) * kHd);
+  p.v.resize(size_t(kKvHeads) * kHd);
+  float xb[kHd];
+  for (uint32_t h = 0; h < kQHeads; ++h) {
+    for (uint32_t d = 0; d < kHd; ++d) xb[d] = col(size_t(h) * kHd + d);
+    head_norm_rope(xb, qkn, cs, &p.q[size_t(h) * kHd]);
+  }
+  for (uint32_t j = 0; j < kKvHeads; ++j) {
+    for (uint32_t d = 0; d < kHd; ++d) xb[d] = col(size_t(kQHeads + j) * kHd + d);
+    head_norm_rope(xb, qkn + kHd, cs, &p.k[size_t(j) * kHd]);
+    for (uint32_t d = 0; d < kHd; ++d) p.v[size_t(j) * kHd + d] = rne(col(size_t(kQHeads + kKvHeads + j) * kHd + d));
+  }
+  return p;
+}
+
+}  // namespace audio
 
 }  // namespace lfm3_ref

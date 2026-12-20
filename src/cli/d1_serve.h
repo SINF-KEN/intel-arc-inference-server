@@ -19,6 +19,7 @@
 #include "cli/d1.h"
 #include "loader/snapshot.h"
 #include "runtime/lfm3/decide.h"
+#include "server/api_key.h"
 #include "server/metrics.h"
 
 namespace cli::d1 {
@@ -107,14 +108,21 @@ class Meter {
 // is answered by an array in the same order. Prompts, packing, readouts and reading the values are the engine's
 // (runtime/lfm3/decide.h); a request it cannot answer (pictures, audio, past the limits) is refused with a 400 naming
 // why. `model` names the responses' model field.
-// `listening` runs once the model is loaded, before the port is taken; `server` is set while it listens.
+// GET /health answers 200 once the model is loaded; GET /ready too, and 503 {"status":"full"} while `max_queued`
+// requests already wait for the one pass running (--max-queued-requests): one more is refused with 429 and Retry-After.
+// A non-empty `api_key` (--api-key) refuses a request to the routes but /health, /ready and /metrics that sends another
+// key with 401 (server/api_key.h). `listening` runs once the model is loaded, before the port is taken; `server` is
+// set while it listens.
 inline int serve(const std::string& path, bool w8a8, const std::string& model, const std::string& host, int port,
-                 bool metrics, std::function_ref<void()> listening, std::atomic<httplib::Server*>& server) {
+                 bool metrics, std::optional<uint32_t> max_queued, const std::string& api_key,
+                 std::function_ref<void()> listening,
+                 std::atomic<httplib::Server*>& server) {
   l0::Context ctx(0);
   runtime::lfm3::Pass pass(ctx, path, w8a8);
   const runtime::lfm3::Decider decider(loader::resolve_snapshot(path));
   std::mutex one_pass;
   httplib::Server svr;
+  server::require_api_key(svr, api_key);
   const auto error = [](httplib::Response& r, int status, const std::string& message) {
     r.status = status;
     r.set_content(nlohmann::json{{"error", {{"message", message}, {"type", "invalid_request_error"}}}}.dump(),
@@ -123,6 +131,30 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
   svr.Get("/health", [](const httplib::Request&, httplib::Response& r) {
     r.set_content(R"({"status":"ok"})", "application/json");
   });
+  // the decision and slots requests received and not yet answered: one runs, the rest wait for its pass
+  std::atomic<uint32_t> in_flight{0};
+  const auto full = [&] { return max_queued && in_flight.load() > *max_queued; };
+  svr.Get("/ready", [&](const httplib::Request&, httplib::Response& r) {
+    if (full()) r.status = 503;
+    r.set_content(nlohmann::json{{"status", full() ? "full" : "ready"}}.dump(), "application/json");
+  });
+  // A route's handler counted in in_flight, refused with 429 when the queue is full.
+  const auto queued = [&](auto handler) {
+    return [&, handler](const httplib::Request& req, httplib::Response& r) {
+      if (++in_flight > (max_queued ? *max_queued + 1 : UINT32_MAX)) {
+        --in_flight;
+        r.set_header("Retry-After", "1");
+        r.status = 429;
+        r.set_content(nlohmann::json{{"error", {{"message", "server busy: " + std::to_string(*max_queued) +
+                                                                " requests queued"},
+                                                {"type", "rate_limit_exceeded"}}}}.dump(),
+                      "application/json");
+        return;
+      }
+      handler(req, r);
+      --in_flight;
+    };
+  };
   std::optional<Meter> meter;
   if (metrics) {
     meter.emplace(model);
@@ -179,9 +211,9 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
       error(r, 500, e.what());
     }
   };
-  svr.Post("/v1/decisions", decisions);
-  svr.Post("/v1/systemone", decisions);
-  svr.Post("/v1/d1/slots", [&](const httplib::Request& req, httplib::Response& r) {
+  svr.Post("/v1/decisions", queued(decisions));
+  svr.Post("/v1/systemone", queued(decisions));
+  svr.Post("/v1/d1/slots", queued([&](const httplib::Request& req, httplib::Response& r) {
     try {
       const nlohmann::json j = nlohmann::json::parse(req.body);
       runtime::lfm3::Sequence s;
@@ -202,7 +234,7 @@ inline int serve(const std::string& path, bool w8a8, const std::string& model, c
     } catch (const std::exception& e) {
       error(r, 400, e.what());
     }
-  });
+  }));
   listening();
   std::print(stderr, "{} on {}: http://{}:{}/v1/decisions (also /v1/systemone; one pass a sequence of up to {} "
              "questions), /v1/d1/slots ({}, {:.2f} GB of weights)\n", pass.desc().name, ctx.name(), host, port,

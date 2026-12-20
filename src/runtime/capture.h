@@ -54,7 +54,7 @@ struct ProfileEvents {
 // the closed list itself. Replay is `Queue::execute(step.list, &fence)`; the
 // host mutates nothing in it, ever.
 struct CapturedStep {
-  l0::CmdList list;                                            // closed, in-order
+  l0::CmdList list;                                            // closed; in order but for its groups (l0::CmdList::group)
   size_t kernel_count = 0;                                     // 774 at M = 1
   std::map<std::string, std::unique_ptr<l0::Module>> modules;  // by variant name
   std::vector<std::unique_ptr<l0::Kernel>> kernels;            // append order

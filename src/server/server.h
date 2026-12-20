@@ -13,6 +13,7 @@
 #include "server/adaptive_k.h"
 #include "server/chat_format.h"
 #include "server/deps.h"
+#include "server/grammar.h"
 #include "server/images.h"
 #include "server/loop_guard.h"
 #include "server/metrics.h"
@@ -65,7 +66,17 @@ struct Options {
   std::string host = "0.0.0.0";
   int port = 8000;
   std::string served_model = "b70";
+  // the requests that may wait for a turn beyond the ones running (a pair's, with several pairs); one more is refused
   size_t queue_depth = 4;
+  // --max-queued-requests N (queue_depth N): a request the full queue refuses gets 429 with Retry-After, OpenAI's
+  // error shape or the Messages API's rate_limit_error. false: the 503 server_overloaded (the Messages API's 529).
+  bool queue_full_429 = false;
+  // --request-timeout S: a request still running S seconds after it arrived (its wait in the queue counted) stops and
+  // answers with the output it has, finish_reason "timeout" (the Messages API's stop_reason max_tokens). 0: no limit.
+  double request_timeout_s = 0;
+  // --api-key / B70_API_KEY (server/api_key.h): a request that sends a key with another value gets 401; one that sends
+  // none is served. Empty: nothing checked. Never printed.
+  std::string api_key;
   bool tcp_nodelay = true;
   std::vector<uint32_t> eos_ids;
   // the model's chat format (template variables, reasoning tags, tool-call syntax);
@@ -176,14 +187,21 @@ struct Options {
   // ...); the server adds parallel_desc, and a reconfigure's applied change replaces its key's value. Empty: responses
   // carry no system_fingerprint.
   std::map<std::string, std::string> fingerprint_setup;
+  // The Messages API's thinking signatures (server/thinking_sign.h): the directory of this install's key and the
+  // signed blocks' ids (b70-serve: `thinking` in --prefix-cache-disk's DIR, else
+  // ${XDG_STATE_HOME:-~/.local/state}/b70/thinking). Empty: a key for this run only and no store (a block that comes
+  // back is restored from its text). thinking_key_file (--thinking-key-file): a key shared by several servers, in
+  // place of the directory's own; the constructor refuses one it cannot read.
+  std::string thinking_dir, thinking_key_file;
 };
 
 struct BatchEngineIface;
 class Scheduler;
 
 // The listener while the model loads: b70-serve starts it on Options' host and port before the load and stops it just
-// before Server::listen() binds the same port. GET /health answers 503 {"status":"loading"}, GET /version the version,
-// /v1/models and the completion routes 503 - a client polling /health (or /v1/models) gets 200 only from the Server.
+// before Server::listen() binds the same port. GET /health and GET /ready answer 503 {"status":"loading"}, GET /version
+// the version, /v1/models and the completion routes 503 - a client polling /health (or /v1/models) gets 200 only from
+// the Server, which answers GET /ready 200 while its queue takes another request and 503 {"status":"full"} while not.
 class LoadingListener {
  public:
   explicit LoadingListener(const Options& opts);
@@ -222,6 +240,10 @@ class Server {
     std::string text;      // the content text (completions: the raw text)
     ParsedOutput parsed;   // chat: reasoning, content and tool calls
     std::string raw_text;  // every generated piece, before any parsing or stop
+    std::string stop_sequence;   // the request's stop string that ended it (finish_reason "stop"); empty: none
+    // A Messages API request: the generated ids when the first output after the reasoning came (0: none came) - its
+    // thinking block is signed over them, streamed or not.
+    size_t reasoning_end = 0;
     double t_first_token = 0;
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
     // The serial path's host stages (steady seconds, 0 on the scheduler path): generate() entered, the template
@@ -253,6 +275,11 @@ class Server {
   struct Impl;
   struct TextRouter;
   struct ImagePlace;
+  // One request's reply in its route's shape (server.cc): the OpenAI objects and chunks, or the Messages API's.
+  struct Reply;
+  struct OpenAIReply;
+  struct MessagesReply;
+  std::unique_ptr<Reply> make_reply(const Request& r);   // with the request's id (chatcmpl-, cmpl-, msg_)
 
   // `gone` is the request's cancel signal - its client has hung up, or the server is stopping: checked before each of
   // its images and their tower runs and before the prefill (ClientGone), at every snapshot point of the prompt pass
@@ -302,15 +329,30 @@ class Server {
   void cancel_batched(BatchedRun& run);
   void handle_batched(const httplib::Request& request, httplib::Response& response, const Request& parsed,
                       double t_start);
+  // --request-timeout: the reply of a request whose time ran out before it started (in the queue, or reading its
+  // images): no output, finish_reason "timeout", streamed or not.
+  void late_reply(httplib::Response& response, const Request& parsed, double t_start);
   void generate_tail(const Request& r, const std::string& prompt, uint32_t max_tokens,
                      const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
                      std::function_ref<bool()> gone);
-  // `queue`: refused (false) when the queue is full; the reconfigure route waits its turn whatever the queue holds.
-  bool acquire(uint64_t& ticket, bool queue = true);
+  // `queue`: refused (Full) when the queue is full; the reconfigure route waits its turn whatever the queue holds.
+  // `until` (steady seconds; 0: none): a request still waiting then leaves the queue (Late), its ticket skipped.
+  enum class Turn { Taken, Full, Late };
+  Turn acquire(uint64_t& ticket, bool queue = true, double until = 0);
   void release();
   void wait_stored();   // the previous streamed request's request-end store, done
   bool bind();
-  void handle(const httplib::Request& request, httplib::Response& response, bool chat);
+  enum class Route { Completions, Chat, Messages };
+  void handle(const httplib::Request& request, httplib::Response& response, Route route);
+  // A Messages API body as the chat Request, its thinking blocks restored through the signer (one log line counts the
+  // ones left out). Throws BadRequest.
+  Request parse_messages_request(const std::string& body);
+  // The signature of a thinking block the server wrote: `out_ids` up to the model's close of its reasoning, and its text.
+  std::string sign_thinking(const std::vector<uint32_t>& out_ids, const std::string& text);
+  // POST /v1/messages/count_tokens: the prompt's ids counted as /v1/messages would prefill them.
+  void count_tokens(const httplib::Request& request, httplib::Response& response);
+  // The ids a request would prefill, each image's pad expanded from its header (/tokenize, count_tokens).
+  std::vector<uint32_t> prompt_ids(const Request& parsed);
   // POST /tokenize: text or a chat body -> the ids a request would prefill.
   void you_make_me_wanna_meow(const httplib::Request& request, httplib::Response& response);
   // POST /detokenize: ids -> their text, special tokens kept.
@@ -332,7 +374,7 @@ class Server {
   // The speculative state the options and the engine decide (the constructor's checks, lookup inside DFlash / MTP,
   // the per-step draft choice) - at construction and after a reconfigure.
   void configure_spec();
-  void log_request(bool chat, const std::string& body, double t_start, const Outcome& outcome);
+  void log_request(const Request& r, const std::string& body, double t_start, const Outcome& outcome);
   // --metrics: a finished request into the counters and histograms; meter_failed: one that failed with no outcome (an
   // engine error, or `gone`: cancelled before its prefill).
   void meter(const Request& r, double t_start, const Outcome& outcome);
@@ -350,6 +392,17 @@ class Server {
   Sampling request_sampling(const Request& r, const std::string& prompt, SeenIds& seen);
   // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
   std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
+  // tool_choice (Request::ToolChoice) on one chat request's text rules and sampling: none's call markers banned from
+  // the first id, required's or a named tool's ToolOpener set. Where a ban may apply, a greedy request on an engine
+  // that redraws banned ids (`redraws`) keeps `s` and gets TextRouter::masked; any other samples on the host.
+  void tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s, bool redraws);
+  // Structured output (server/structured_output.h): the request's grammar over its output (null: it asks for none),
+  // compiled once a spec and kept; `prompt` says whether the output opens in the reasoning. Throws BadRequest.
+  std::unique_ptr<grammar::Constraint> make_constraint(const Request& r, const std::string& prompt);
+  // Why the chat format refuses the request's structured output (a 400 before it runs); empty: it does not.
+  std::string structured_refusal(const Request& r) const;
+  // The ids of the call the request's ToolOpener writes now (it is due); its markers from the answer start on banned.
+  std::vector<uint32_t> tool_open_ids(TextRouter& text);
   // --session-record: the request's record on its own thread, after the response (beside log_request).
   void record_session(const Outcome& outcome);
   void finish_request();   // the request-end snapshot, after the last frame

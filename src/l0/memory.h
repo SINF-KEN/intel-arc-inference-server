@@ -4,7 +4,7 @@
 #include "l0/context.h"
 
 namespace l0 {
-enum class MemKind { Device, Host, Shared, HostLocked };
+enum class MemKind { Device, Host, Shared, HostLocked, Reserved };
 
 // One allocation. Device memory is not host-accessible; Host memory is
 // host-resident and device-visible; Shared migrates (used for the control block).
@@ -14,6 +14,9 @@ enum class MemKind { Device, Host, Shared, HostLocked };
 // pressure. So it is our own anonymous memory, mlock()ed, mapped for the devices with
 // zeMemAllocHost's external-system-memory extension (ze_external_memmap_sysmem_ext_desc_t).
 // When the limit does not cover it (lock_host_memory) it is a plain Host allocation, as before.
+// Reserved is an address range with nothing mapped (zeVirtualMemReserve, the size rounded up to the device's page for
+// it): runtime::ElasticKv maps the card's physical memory into it and out of it, and unmaps it all before the range
+// is freed.
 class Mem {
  public:
   Mem(Context& ctx, MemKind kind, size_t bytes, size_t align = 64);

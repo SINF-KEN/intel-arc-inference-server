@@ -12,6 +12,7 @@
 #include "model/model_desc.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/prefill/attn.h"
+#include "runtime/prefill/step.h"
 
 using runtime::PrefillBackend;
 using runtime::prefill::FlashSplit;
@@ -78,9 +79,14 @@ int main() {
 
   // The grid: l0 always, l0-int8 under --deterministic only; the flag leaves the split rule as it is.
   CHECK(pf::prefill_grid(PrefillBackend::L0) && !pf::prefill_grid(PrefillBackend::L0Int8));
+  // The stall budget's floor: l0-int8's passes stay past the bf16 switch (704 rows, on the grid), none elsewhere.
+  CHECK_EQ(pf::dense_pass_floor(PrefillBackend::L0Int8), 704u);
+  CHECK_EQ(pf::dense_pass_floor(PrefillBackend::L0), 0u);
+  CHECK(pf::dense_mlp_backend(PrefillBackend::L0Int8, 704) == PrefillBackend::L0Int8);
   pf::set_prefill_row_invariant(true);
   CHECK(pf::prefill_grid(PrefillBackend::L0) && pf::prefill_grid(PrefillBackend::L0Int8));
   CHECK_EQ(pf::flash_split_span(one, 32768, 16), kFoldSpan);
+  CHECK_EQ(pf::dense_pass_floor(PrefillBackend::L0Int8), 0u);
   pf::set_prefill_row_invariant(false);
   std::puts("flash_split_rule_test OK");
   return 0;

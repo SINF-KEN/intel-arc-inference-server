@@ -501,6 +501,60 @@ int main(int argc, char** argv) {
       }
     }
   }
+  // one card's 32-row list over five to eight requests beside the drafter (the rows form, _U_PLR): each row's sums
+  // bitwise the one-card 16-row rows form's over the same rows, its two halves one 16-row list each; with --time one
+  // 32-row block against the two 16-row blocks. Qwen4-35B-A3B's (Flash-Next's rows form is not built past 16 rows)
+  if (set == "q4m") {
+    std::mt19937 rng(1200);
+    std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+    std::vector<uint16_t> x32(size_t(32) * sh.hidden);
+    for (uint16_t& e : x32) e = common::f32_to_bf16(u(rng));
+    const size_t xh = size_t(16) * sh.hidden;
+    const l0::Mem x32b = d.up(x32), x_lo = d.up(std::vector<uint16_t>(x32.begin(), x32.begin() + xh)),
+                  x_hi = d.up(std::vector<uint16_t>(x32.begin() + xh, x32.end()));
+    for (bool same : {false, true}) {
+      const std::vector<uint32_t> r32 = routes(sh, 32, same, same ? 19 : 23);
+      const size_t rh = r32.size() / 2;
+      const l0::Mem rb32 = d.up(r32), rb_lo = d.up(std::vector<uint32_t>(r32.begin(), r32.begin() + rh)),
+                    rb_hi = d.up(std::vector<uint32_t>(r32.begin() + rh, r32.end()));
+      const char* rname = same ? "same experts" : "random routes";
+      for (bool tbl : {false, true}) {
+        const Form r16f{qk::rows_moe_variant(16, tbl, sh), 16, false, tbl, true};
+        const Form r32f{qk::rows_moe_variant(32, tbl, sh), 32, false, tbl, true};
+        const Out lo = run(d, dir, r16f, sh, one, rb_lo, x_lo), hi = run(d, dir, r16f, sh, one, rb_hi, x_hi);
+        const Out o = run(d, dir, r32f, sh, one, rb32, x32b);
+        std::vector<uint32_t> both = lo.sums;
+        both.insert(both.end(), hi.sums.begin(), hi.sums.end());
+        report(r32f.name + ", " + rname + ": each row's sums bitwise the 16-row list's",
+               written(o) && written(lo) && o.sums == both);
+        if (!timing) continue;
+        Block a_lo(d, dir, r16f, sh, one, rb_lo, x_lo), a_hi(d, dir, r16f, sh, one, rb_hi, x_hi),
+            b(d, dir, r32f, sh, one, rb32, x32b);
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        for (uint32_t i = 0; i < kBlocks; ++i) {
+          a_lo.append(la, r16f, sh);
+          a_hi.append(la, r16f, sh);
+          b.append(lb, r32f, sh);
+        }
+        la.close();
+        lb.close();
+        for (int w = 0; w < 3; ++w) time_list(d, la), time_list(d, lb);
+        std::vector<double> ra, rc;
+        for (int r = 0; r < 3; ++r) {
+          std::vector<double> ta, tb;
+          for (int i = 0; i < 20; ++i) ta.push_back(time_list(d, la)), tb.push_back(time_list(d, lb));
+          std::sort(ta.begin(), ta.end());
+          std::sort(tb.begin(), tb.end());
+          ra.push_back(ta[10]);
+          rc.push_back(tb[10]);
+        }
+        std::sort(ra.begin(), ra.end());
+        std::sort(rc.begin(), rc.end());
+        std::printf("  time %s, %s: two 16-row blocks %.2f us, one 32-row block %.2f us (x%.3f)\n", r32f.name.c_str(),
+                    rname, ra[1], rc[1], rc[1] / ra[1]);
+      }
+    }
+  }
   if (failures) {
     std::printf("qwen4exp_moe_plan_test: %d FAILED\n", failures);
     return 1;

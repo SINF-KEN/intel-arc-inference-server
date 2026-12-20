@@ -26,7 +26,7 @@ API built for long coding-agent sessions.
 - **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **17,431 t/s** on two cards, a 4k prompt at 11,537 t/s on one card.
 - **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
   1M tokens on two cards.
-- **Several requests at once.** A coding agent and its subagents share the cards, up to 4 requests a card.
+- **Several requests at once.** A coding agent and its subagents share the cards, up to 8 requests a card on Qwen4-35B-A3B and Qwen3.8-Flash-Next, 4 on the other models.
 - **One choice to make.** You pick how many requests run at once; the engine sizes context, cards and caches from
   that, and tells you at startup if something does not fit.
 
@@ -55,13 +55,14 @@ fast a prompt is read: 4k / 32k.
 <summary><b>Several requests at once</b></summary>
 <br>
 
-Total tokens per second across all requests, Qwen4-35B-A3B. One request is the same server alone, for scale.
+Total tokens per second across all requests, Qwen4-35B-A3B, greedy (BetterBench's concurrency sweep). One request is
+the same server alone, for scale.
 
 | Setup | 1 request | 2 requests | 4 requests | 8 requests |
 |---|---:|---:|---:|---:|
-| One card | 278 | 338 | 426 | |
-| Two cards, `tp` | 319 | 399 | 485 | 577 |
-| Two cards, `replica` (a model copy per card) | | 506 | | 750 |
+| One card | 289 (int8) | 380 (int8) | 456 (int8) | 555 (int8) |
+| Two cards, `tp` | 332 (int8) | 409 (int8) | 493 (int8) | 597 (int8) |
+| Two cards, `replica` (a model copy per card) | 277 | 506 | 643 | 802 |
 
 </details>
 
@@ -127,7 +128,7 @@ and the cards' GuC firmware 70.83.0 or newer: older versions hang a card now and
 ([how to check and update](docs/guc-firmware.md)).
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.10.0
+docker pull urakozz/intel-arc-inference-server:1.11.0
 ```
 
 The engine never downloads models. Fetch the one you want into the Hugging Face cache once:
@@ -158,6 +159,56 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound
 ```
 
 <details>
+<summary><b>Verify the image</b></summary>
+<br>
+
+Every image is signed with [cosign](https://docs.sigstore.dev/cosign/) by its digest, and carries an SBOM (the list
+of packages in it) and its build provenance. The public key is [cosign.pub](cosign.pub) at the root of this
+repository and on every GitHub release:
+
+```sh
+curl -LO https://raw.githubusercontent.com/urakozz/intel-arc-inference-server/main/cosign.pub
+cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.11.0
+```
+
+`cosign verify` lists the checks it made and exits non-zero when no valid signature matches the key. To read the SBOM
+or the provenance:
+
+```sh
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.11.0 --format '{{ json .SBOM.SPDX }}'
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.11.0 --format '{{ json .Provenance.SLSA }}'
+```
+
+</details>
+
+<details>
+<summary><b>Offline install: a USB stick</b></summary>
+<br>
+
+On a machine with internet access, pull and verify the image as above, fetch the models with `hf download`, then save
+both to a stick formatted exFAT or ext4 (FAT32 stops at 4 GB a file). A tar file keeps the Hugging Face cache's
+links, which exFAT cannot hold:
+
+```sh
+docker save urakozz/intel-arc-inference-server:1.11.0 | gzip > /media/usb/b70-serve-1.11.0.tar.gz
+tar -C ~/.cache/huggingface -cf /media/usb/hf-models.tar hub/models--urakozz--Qwen4-35B-A3B-*
+```
+
+On the offline machine:
+
+```sh
+docker load -i /media/usb/b70-serve-1.11.0.tar.gz
+mkdir -p ~/.cache/huggingface && tar -C ~/.cache/huggingface -xf /media/usb/hf-models.tar
+```
+
+The engine never downloads anything, so it starts from these as it would online. The tarball below travels the same
+way. Its GPU packages are fetched on a connected machine with the same Ubuntu release that does not have them yet:
+`apt-get install --download-only` puts each package and every dependency that machine lacks into its apt cache
+(`/var/cache/apt/archives`), and the stick's copy of those files is installed with `sudo apt install ./*.deb`
+
+</details>
+
+<details>
 <summary><b>Without Docker: the tarball</b></summary>
 <br>
 
@@ -174,8 +225,8 @@ sudo apt install libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.44.40734.11-1~26
 ```
 
 ```sh
-tar -xzf intel-inference-server-1.10.0-linux-x86_64.tar.gz
-./intel-inference-server-1.10.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+tar -xzf intel-inference-server-1.11.0-linux-x86_64.tar.gz
+./intel-inference-server-1.11.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 ```
 
 </details>
@@ -201,13 +252,15 @@ ctest --test-dir build
 
 ```sh
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.10.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.11.0"
 
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --prefix-split-last
 ```
 
-That serves an OpenAI-compatible API on port 8000. `GET /health` answers 503 while the model loads and 200 once it
-serves. The drafter, the prefix cache and the model's own sampling settings are on by default.
+That serves an OpenAI-compatible API on port 8000, and Anthropic's Messages API for Claude Code
+(docs/17-running-models.md). `GET /health` answers 503 while the model loads and 200 once it
+serves; `GET /ready` also answers 503 while the request queue is full. For Kubernetes there is a Helm chart
+([docs/kubernetes.md](docs/kubernetes.md)). The drafter, the prefix cache and the model's own sampling settings are on by default.
 `--prefix-split-last` is for coding agents such as opencode that drop the model's reasoning from the history: the next
 turn then hits the prefix cache exactly where it changed. Leave it off for benchmarks.
 

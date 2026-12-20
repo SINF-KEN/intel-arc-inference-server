@@ -26,9 +26,9 @@ A request's ids do not depend on:
 
 | Model | One card | Two cards, `tp` |
 |---|---|---|
-| Qwen4-35B-A3B | every case | every case (several prompts that arrive together are prefilled one after another, so each is its own prompt pass) |
+| Qwen4-35B-A3B | every case | every case |
 | Qwen3.8-Flash-Next | (two cards only) | every case |
-| Qwen3.8-27B | every case; with `--prefill-backend l0-int8`, prefix cache hits need `--deterministic` | the same |
+| Qwen3.8-27B | every case; with `--prefill-backend l0-int8`, prefix cache hits and prompts read beside other requests need `--deterministic` | the same |
 | Inkling 2 Mini | every case; a verify deep in the cache (past 16,384 positions) needs `--deterministic` | the same |
 
 `replica` runs one card's path on each card, so it holds as one card does. "Every case" means alone, again, beside
@@ -42,9 +42,12 @@ Follow-up turns over an earlier answer hold on every model with `--deterministic
 - **answers computed again.** A follow-up turn that resends an earlier answer runs that answer through the prompt
   pass: about 0.17 ms an answer id on Qwen4-35B-A3B one card, so a 377-id answer adds 48 ms to the next turn's first
   id.
-- **Qwen3.8-27B prefix cache hits on `--prefill-backend l0-int8`.** By default a short chunk's linears run in bf16
-  for speed. The flag keeps the int8 linears at every chunk size, so a hit's short chunks round as a cold run does.
-  On the default `--prefill-backend l0` the hits hold without the flag.
+- **Qwen3.8-27B on `--prefill-backend l0-int8`.** By default a prompt pass of 640 rows or fewer runs its linears in
+  bf16 for speed, a longer one in int8, so a row's bits depend on the width of the pass it falls in. A prefix cache
+  hit reads its tail in a shorter pass than a cold run; prompts that arrive together share one pass; a prompt read
+  while other requests decode is cut into passes of at least 704 rows (so a cut itself never takes the bf16 form),
+  which still end elsewhere than the prompt's chunks alone. The flag keeps the int8 linears at every pass width, so
+  each of these rounds as the prompt alone does. On the default `--prefill-backend l0` they hold without the flag.
 - **Inkling 2 Mini deep verify.** Past 16,384 positions, verify rows by default take a faster split attention. The
   flag keeps the row attention there.
 

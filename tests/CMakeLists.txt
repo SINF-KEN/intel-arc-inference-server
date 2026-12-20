@@ -324,6 +324,44 @@ target_include_directories(protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE
 target_link_libraries(protocol_test PRIVATE b70_server)
 add_test(NAME protocol_test COMMAND protocol_test)
 
+# GET /ready, --max-queued-requests' 429 and --request-timeout's finish_reason, serial and under the scheduler.
+add_executable(ready_limits_server_test server/ready_limits_server_test.cc)
+target_include_directories(ready_limits_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(ready_limits_server_test PRIVATE b70_server)
+add_test(NAME ready_limits_server_test COMMAND ready_limits_server_test)
+
+# --api-key: 401 on every API route for a wrong key (each API's error shape), served with the key or none; health, ready
+# and metrics open; the LoadingListener and d1's routes; the flag over B70_API_KEY.
+add_executable(api_key_server_test server/api_key_server_test.cc)
+target_include_directories(api_key_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(api_key_server_test PRIVATE b70_server)
+add_test(NAME api_key_server_test COMMAND api_key_server_test)
+
+add_executable(thinking_sign_test server/thinking_sign_test.cc)
+target_include_directories(thinking_sign_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(thinking_sign_test PRIVATE b70_server)
+add_test(NAME thinking_sign_test COMMAND thinking_sign_test)
+
+# The Messages API: the golden client requests of tests/golden/messages, the translation's rules and the routes over
+# the mock engine.
+add_executable(anthropic_test server/anthropic_test.cc)
+target_include_directories(anthropic_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(anthropic_test PRIVATE b70_server)
+add_test(NAME anthropic_test COMMAND anthropic_test ${CMAKE_SOURCE_DIR}/tests/golden/messages)
+
+# Structured output: JSON Schema to grammar, the mask, the output grammar, the constrained sampler and the 400s.
+add_executable(structured_output_test server/structured_output_test.cc)
+target_include_directories(structured_output_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(structured_output_test PRIVATE b70_server)
+add_test(NAME structured_output_test COMMAND structured_output_test)
+
+# tool_choice without a grammar: each format's forced call where the answer starts, the banned ids, both APIs' forms,
+# and the server's serial loop and scheduler over the mock engines.
+add_executable(tool_choice_test server/tool_choice_test.cc)
+target_include_directories(tool_choice_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(tool_choice_test PRIVATE b70_server)
+add_test(NAME tool_choice_test COMMAND tool_choice_test)
+
 # P3 is raw Level Zero/OpenCL C only: it requires a B70 and its kernels.
 add_executable(dequant_test prefill/dequant_test.cc)
 target_include_directories(dequant_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -1144,6 +1182,10 @@ add_executable(kv_pool_test runtime/kv_pool_test.cc)
 target_include_directories(kv_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(kv_pool_test PRIVATE b70_plan)
 add_test(NAME kv_pool_test COMMAND kv_pool_test)
+# the KV page pool's growth into the expert cache (runtime/kv_elastic.h) over a mock of the driver's virtual memory.
+add_executable(kv_elastic_test runtime/kv_elastic_test.cc)
+target_include_directories(kv_elastic_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME kv_elastic_test COMMAND kv_elastic_test)
 
 # The five checkpoint-labelled tests below (loader::load, argv[1] or [3])
 # default with no argument to the HF repo id
@@ -1824,6 +1866,11 @@ if(B70_TOKENIZER_ENABLED)
   target_include_directories(parity_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(parity_test PRIVATE b70_tokenizer)
   add_test(NAME parity_test COMMAND parity_test ${CMAKE_SOURCE_DIR}/tests/tokenizer)
+  add_executable(grammar_mask_test server/grammar_mask_test.cc)
+  target_include_directories(grammar_mask_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(grammar_mask_test PRIVATE b70_server b70_tokenizer b70_loader)
+  add_test(NAME grammar_mask_test COMMAND grammar_mask_test)
+  set_tests_properties(grammar_mask_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(template_test tokenizer/template_test.cc)
   target_include_directories(template_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(template_test PRIVATE b70_tokenizer b70_server)
@@ -2478,6 +2525,8 @@ fi
   # the d1 models' one-pass route reads no images (tests/model/d1: its model_type stub)
   b70_serve_reject(cli_reject_serve_d1_vision ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --vision on
     EXPECT "--vision: d1-Omni-2B and d1-2B answer on text ids and read no images")
+  b70_serve_reject(cli_reject_serve_d1_request_timeout ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --request-timeout 30
+    EXPECT "--request-timeout: d1-Omni-2B and d1-2B answer each request in one pass")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
@@ -3091,7 +3140,8 @@ set_tests_properties(qwen4exp_ple_test PROPERTIES LABELS qwen4exp)
 add_executable(qwen4exp_plan_test runtime/qwen4exp_plan_test.cc)
 target_include_directories(qwen4exp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 # b70_qwen4exp_runtime: cli::qwen4exp::settle, b70-serve's planner (sections 17 and 18)
-target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower b70_qwen4exp_runtime)
+target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower b70_qwen4exp_runtime
+                      b70_third_party_json)   # cli/qwen4exp_serve.h: this family's request limits
 add_test(NAME qwen4exp_plan_test COMMAND qwen4exp_plan_test)
 set_tests_properties(qwen4exp_plan_test PROPERTIES LABELS qwen4exp)
 # the loader on the card - the synthetic checkpoint (with the MTP head) and our export at 18 layers
@@ -4477,13 +4527,13 @@ if(TARGET b70-serve)
     EXPECT "Serve a snapshot that ships")
   b70_serve_reject(cli_reject_serve_layers_other ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_no_architecture --layers 4
     EXPECT "belongs to Qwen3.8-Flash-Next")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_replica ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --max-num-seqs 9
-    --parallel replica EXPECT "--parallel replica runs at most 8 Qwen4-35B-A3B requests (4 a card)")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 9 --parallel tp
-    EXPECT "runs at most 8 requests at once on two cards")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --max-num-seqs 5
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_replica ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --max-num-seqs 17
+    --parallel replica EXPECT "--parallel replica runs at most 16 Qwen4-35B-A3B requests (8 a card)")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 17 --parallel tp
+    EXPECT "runs at most 16 requests at once on two cards")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --max-num-seqs 9
     --parallel 1
-    EXPECT "runs at most 4 requests at once on one card")
+    EXPECT "runs at most 8 requests at once on one card")
   # Qwen3.8-Flash-Next runs on two cards only: one card and replica (the model on each card), and --layers auto (a
   # one-card plan), refused before any device
   b70_serve_reject(cli_reject_serve_flash_next_one ${_q4_cfg} --parallel 1
@@ -4678,8 +4728,15 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   target_link_libraries(dflash_head_kernels_test PRIVATE b70_l0)
   b70_target_kernel_dir(dflash_head_kernels_test)
   add_dependencies(dflash_head_kernels_test kernel_df_candidate_R7_N248320_U248077_K64
+                   kernel_df_candidate_R7_N248320_U248077_K80
                    kernel_df_rerank_R7_K5120_U248077_C64_Q4 kernel_df_attn_M16_Q32KV8_D128_R8192_W8192_P64_H1_B4_C
                    kernel_df_attn_M16_Q32KV8_D128_R8192_W8192_P64_H4_B4_C)
+  # its candidate readback check on a tp card's half and on Kolibri-1's head
+  foreach(_k df_candidate_R7_N124160_U123917_K64 df_candidate_R7_N128000_U127998_K128)
+    if(TARGET kernel_${_k})
+      add_dependencies(dflash_head_kernels_test kernel_${_k})
+    endif()
+  endforeach()
   # the rerank in today's n-major order, test-only twins - its output must be the production build's
   foreach(CC 64 80)
     add_ocloc_kernel(df_rerank_R7_K5120_U248077_C${CC}_Q4_NM SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_rerank.cl
@@ -4704,6 +4761,11 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
 endif()
 # the drafter's buffers through the planner (sizes, DrafterPlan, the memory line, max_len auto), the RoPE
 # table against the twin, the launch formulas. Host only.
+add_executable(dflash_rows_test runtime/dflash_rows_test.cc)
+target_include_directories(dflash_rows_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(dflash_rows_test PRIVATE b70_dflash_plan)
+add_test(NAME dflash_rows_test COMMAND dflash_rows_test)
+set_tests_properties(dflash_rows_test PROPERTIES LABELS dflash)
 add_executable(dflash_plan_test runtime/dflash_plan_test.cc)
 target_include_directories(dflash_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dflash_plan_test PRIVATE b70_dflash_plan b70_dflash_loader)
@@ -6162,7 +6224,7 @@ set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
 # (no device binary exists there). They carry the `host` label, and the `host_tests` target builds what they run:
 #   cmake -S . -B build -DB70_DEVICE_KERNELS=OFF && cmake --build build --target host_tests && ctest --test-dir build -L host
 set(B70_HOST_TESTS
-  ab_int4_test adaptive_k_test attn_verify_ref_test batch_rows_test cli_accept_flags_bench cli_accept_flags_ids
+  ab_int4_test adaptive_k_test api_key_server_test attn_verify_ref_test batch_rows_test cli_accept_flags_bench cli_accept_flags_ids
   cli_accept_flags_profile cli_accept_ids_and_bench cli_accept_prefill_length_list cli_accept_serve_flags_draft
   cli_decode_help cli_readme_flags cli_reject_decode_kolibri cli_reject_depth_with_ids cli_reject_depth_zero_bench
   cli_reject_depth_zero_profile cli_reject_dflash_bench cli_reject_dflash_no_draft_model cli_reject_dflash_spec_max
@@ -6194,7 +6256,7 @@ set(B70_HOST_TESTS
   contract_loop_lint contract_loop_test copy_chunks_test
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test
   dflash_engine_accept_oracle_test dflash_engine_host_test dflash_head_test dflash_loader_test
-  dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_scheduler_test
+  dflash_lookup_server_test dflash_plan_test dflash_prefix_test dflash_ref_test dflash_rows_test dflash_scheduler_test
   dflash_tp_split_test drafter_origin_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
   engine_adapter_test expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
   gemm_sm_ref_test gemv_kind_test gpu_state_test gpu_state_unannotated_test gpu_state_unplanned_test greedy_tie_test
@@ -6202,16 +6264,18 @@ set(B70_HOST_TESTS
   json_test
   kernel_dir_test kolibri1_repack_test kolibri1_rope_test kolibri1_test kolibri_pf_ref_test
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
-  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
+  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_elastic_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test qwen4exp_test
-  qwen4exp_variant_names_test readme_cells_test reconfigure_server_test replica_engine_test replica_lookup_server_test
+  qwen4exp_variant_names_test readme_cells_test ready_limits_server_test reconfigure_server_test replica_engine_test
+  replica_lookup_server_test
   replica_server_test safetensors_test sampling_test scheduler_test served_bench_test session_lookup_test
   session_record_test session_store_build_test session_store_test spec_accept_test spec_judge_test step_k_test
+  structured_output_test
   tap_mean_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
   toolcall_test trace_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
@@ -6220,7 +6284,8 @@ set(B70_HOST_TESTS
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
   image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
-  qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_qwen4_moe_vision_missing
+  qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_d1_request_timeout
+  cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
   cli_reject_serve_qwen4exp_vision_on_no_tower
   cli_reject_serve_vision_max_pixels_off cli_reject_serve_vision_max_pixels_off_inkling
@@ -6315,7 +6380,7 @@ if(B70_LFM3)
   target_include_directories(lfm3_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(lfm3_kernels_test PRIVATE b70_prefill_host b70_lfm3_model b70_l0)
   b70_target_kernel_dir(lfm3_kernels_test)
-  add_dependencies(lfm3_kernels_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS})
+  add_dependencies(lfm3_kernels_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS} kernel_vis_epi_bias_silu)
   add_test(NAME lfm3_kernels_test COMMAND lfm3_kernels_test)
   set_tests_properties(lfm3_kernels_test PROPERTIES LABELS "lfm3;prefill" TIMEOUT 1800)
 endif()

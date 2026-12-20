@@ -287,7 +287,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   return lead().ctrl_->out_token[0];
 }
 
-void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
+void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t pass_cap) {
   auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::TpEngine::prefill_runs: " + what); };
   if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
   if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
@@ -295,7 +295,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
   if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
     const Engine::PrefillRunIn& r = runs[0];
     select(r.slot);
-    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_);
+    const uint32_t first = prefill({r.ids, r.n}, pass_cap != 0 ? std::min(pass_cap, prefill_rows_) : prefill_rows_);
     pass_heads_[r.slot] = r.last ? PassHead{position(), 0, UINT32_MAX, first, true} : PassHead{};
     return;
   }
@@ -320,7 +320,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
     contract_assert(std::all_of(r.ids, r.ids + r.n, [](uint32_t id) { return id < D::vocab; }));
     base[k] = position();
     uint32_t pos = base[k], left = r.n;
-    uint32_t a = std::min(left, lane_cap - fill[0]);
+    uint32_t a = std::min(left, (pass_cap != 0 ? std::min(pass_cap, lane_cap) : lane_cap) - fill[0]);
     if (a < left) a = a / 64 * 64;
     if (a) {
       parts[0].push_back({k, pos, a, fill[0]});

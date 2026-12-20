@@ -47,6 +47,19 @@ matter (every .qzeros word, every .scales f16, every .g_idx):
            tap layers, no request of the held-out opencode-session-2), README.md the commit; README.md,
            dflash_recipe.json and config.json name no local path (/home/..., /Users/...).
 
+  nemochonk-gdn --nemochonk-gdn --source SNAPSHOT (tools/quantize/quantize_nemochonk.sh's sidecar of
+           Mistral 5 Nano's gated-delta projections): the packed set is exactly wq, wk, wv, wo_gate, w_decay,
+           w_beta, wo of every gated-delta sublayer of the release (the sublayers with attention.w_decay),
+           7 x 32, or 5 x 32 without w_decay / w_beta (bf16 as released); no other tensor; each linear
+           unpacked and rotated back (x R^T, R the block Hadamard of 128 of quantization_config's
+           input_rotation) within int4 g64 rounding of the release weight: in the rotated space every value
+           within 1.5 steps (its group's |scale|: AutoRound's learned rounding moves a value by up to one step,
+           its tuned scale stored in f16) of W R, or at an end code with W R beyond it (a clipped value); nemochonk_gdn_recipe.json complete (40-hex AutoRound
+           and fork commits, W4A16 g64 sym, 400 iterations, 960 samples, batch 8, seed 42, the rotation,
+           the calibration datasets with their licences, the snapshot); README.md, the recipe and
+           config.json name no local path. The last line is `NEMOCHONK GDN QUANT: OK <dir>` or
+           `NEMOCHONK GDN QUANT: FAIL <reason>`.
+
 numpy is the only dependency (no torch): any venv with numpy, or on the Mac
 `uv run --with numpy`. Exit 0 and one VERIFIED line, or exit 1 with every
 failure listed.
@@ -218,6 +231,105 @@ def check_dflash(d, src_dir, ts, group, fails):
     return len(packed), kept, commit
 
 
+GDN_LINEARS = ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta", "wo")
+LOCAL = re.compile(r"/home/|/Users/|/root/")
+
+
+def bf16_array(path, start, t):
+    u = np.frombuffer(tensor_bytes(path, start, t), dtype="<u2").astype(np.uint32) << 16
+    return u.view(np.float32).reshape(t["shape"])
+
+
+def hadamard_np(n):
+    h = np.ones((1, 1), dtype=np.float64)
+    while h.shape[0] < n:
+        h = np.block([[h, h], [h, -h]])
+    return h / np.sqrt(n)
+
+
+def check_nemochonk(d, src_dir, ts, qc, fails):
+    """The sidecar of the gated-delta projections: (packed linears, gates int4?, worst rel error, clipped values)."""
+    src = index_dir(src_dir)
+    subl = sorted({int(k.split(".")[1]) for k in src if k.endswith(".attention.w_decay.weight")})
+    packed = sorted({k.rsplit(".", 1)[0] for k in ts if k.endswith(".qweight")})
+    gates = any(p.endswith(".w_beta") for p in packed)
+    want = [f"layers.{i}.attention.{n}" for i in subl for n in GDN_LINEARS if gates or n not in ("w_decay", "w_beta")]
+    if packed != sorted(want):
+        fails.append(f"packed set: {len(packed)} linears, want {len(want)} ({len(subl)} sublayers x "
+                     f"{7 if gates else 5}); extra {sorted(set(packed) - set(want))[:3]}, missing "
+                     f"{sorted(set(want) - set(packed))[:3]}")
+    other = sorted(k for k in ts if not k.endswith((".qweight", ".scales", ".qzeros")))
+    if other:
+        fails.append(f"tensors other than the int4 triples: {other[:5]}")
+    rot = qc.get("input_rotation") or {}
+    if rot.get("kind") != "block_hadamard" or rot.get("block") != 128 or rot.get("normalised") is not True:
+        fails.append(f"config: input_rotation {rot!r}, need a normalised block_hadamard of 128")
+    H = hadamard_np(128)
+    worst, clipped, worst_step = 0.0, 0, 0.0
+    for p in packed:
+        if p + ".weight" not in src or p + ".scales" not in ts:
+            continue
+        qt, qf, qs = ts[p + ".qweight"]
+        st, sf, ss = ts[p + ".scales"]
+        W = bf16_array(*src[p + ".weight"][1:], src[p + ".weight"][0]).astype(np.float64)
+        N, K = W.shape
+        if qt["shape"] != [K // 8, N] or K % 128:
+            fails.append(f"{p}: qweight {qt['shape']} for a [{N}, {K}] weight (need [K/8, N], K a multiple of 128)")
+            continue
+        q = np.frombuffer(tensor_bytes(qf, qs, qt), dtype="<u4").reshape(K // 8, N)
+        codes = ((q[:, None, :] >> (4 * np.arange(8, dtype=np.uint32))[None, :, None]) & 0xF).reshape(K, N)
+        sc = np.frombuffer(tensor_bytes(sf, ss, st), dtype="<f2").astype(np.float64).reshape(K // 64, N)
+        s_full = np.repeat(sc, 64, 0)
+        Wq = (codes.astype(np.float64) - 8.0) * s_full                     # W' [K, N], rotated space
+        WR = (W.reshape(N, K // 128, 128) @ H).reshape(N, K).T             # W R, as [K, N]
+        err = np.abs(WR - Wq)
+        step = np.abs(s_full)                      # AutoRound's symmetric scale carries the sign of its group's max
+        ok = err <= step * 1.5 + 1e-3 * np.abs(WR).max()
+        clip = ((codes == 0) | (codes == 15)) & (np.sign(WR) == np.sign(Wq)) & (np.abs(WR) > np.abs(Wq))
+        bad = ~(ok | clip)
+        if bad.any():
+            i = np.argwhere(bad)[0]
+            fails.append(f"{p}: {int(bad.sum())} values beyond 1.5 steps of W R and not clipped (first k {i[0]} "
+                         f"n {i[1]}: W R {WR[i[0], i[1]]:.4g}, unpacked {Wq[i[0], i[1]]:.4g}, step "
+                         f"{step[i[0], i[1]]:.4g})")
+        clipped += int((clip & ~ok).sum())
+        worst_step = max(worst_step, float((err / step)[~clip].max()))
+        back = (Wq.T.reshape(N, K // 128, 128) @ H).reshape(N, K)           # W' R^T (H symmetric)
+        worst = max(worst, float(np.linalg.norm(back - W) / np.linalg.norm(W)))
+    rp = os.path.join(d, "nemochonk_gdn_recipe.json")
+    if not os.path.isfile(rp):
+        fails.append("nemochonk_gdn_recipe.json missing")
+        return len(packed), gates, worst, clipped, worst_step
+    r = json.load(open(rp))
+    s = r.get("settings", {})
+    need = {"scheme": "W4A16", "group_size": 64, "sym": True, "iters": 400, "nsamples": 960, "batch_size": 8,
+            "seed": 42, "format": PACKING}
+    for k, v in need.items():
+        if s.get(k) != v:
+            fails.append(f"recipe: settings.{k} = {s.get(k)!r}, need {v!r}")
+    for k in ("commit", "base"):
+        if not re.fullmatch(r"[0-9a-f]{40}", str(r.get("autoround", {}).get(k, ""))):
+            fails.append(f"recipe: autoround.{k} {r.get('autoround', {}).get(k)!r} is not a 40-hex commit")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(r.get("fork_commit", ""))):
+        fails.append(f"recipe: fork_commit {r.get('fork_commit')!r} is not a 40-hex commit")
+    if "@" not in str(r.get("snapshot", "")):
+        fails.append(f"recipe: snapshot {r.get('snapshot')!r} is not <repo>@<revision>")
+    if "block" not in json.dumps(r.get("rotation", {})):
+        fails.append("recipe: no rotation definition")
+    ds = (r.get("calibration", {}).get("manifest") or {}).get("datasets")
+    if not ds or not all("licen" in json.dumps(x).lower() for x in (ds.values() if isinstance(ds, dict) else ds)):
+        fails.append("recipe: calibration.manifest.datasets missing or without a licence per dataset")
+    if r.get("calibration", {}).get("samples") != 960:
+        fails.append(f"recipe: calibration.samples {r.get('calibration', {}).get('samples')!r}, need 960")
+    for fn in ("README.md", "nemochonk_gdn_recipe.json", "config.json"):
+        fp = os.path.join(d, fn)
+        if not os.path.isfile(fp):
+            fails.append(f"{fn} missing")
+        elif LOCAL.search(open(fp, encoding="utf-8").read()):
+            fails.append(f"{fn} names a local path")
+    return len(packed), gates, worst, clipped, worst_step
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("out", help="the export directory (config.json is searched recursively)")
@@ -231,7 +343,11 @@ def main():
                     help="coverage: ignore source tensors under this prefix (repeatable)")
     ap.add_argument("--dflash", action="store_true",
                     help="a DFlash drafter export (quantize_dflash.sh): needs --source, replaces --lm-head")
+    ap.add_argument("--nemochonk-gdn", action="store_true",
+                    help="Mistral 5 Nano's gated-delta sidecar (quantize_nemochonk.sh): needs --source (the release)")
     a = ap.parse_args()
+    if a.nemochonk_gdn and not a.source:
+        ap.error("--nemochonk-gdn needs --source (the release snapshot)")
     if a.dflash and not a.source:
         ap.error("--dflash needs --source (the unquantised drafter)")
 
@@ -321,7 +437,9 @@ def main():
 
     # --- lm_head ---
     lm_keys = sorted(k for k in ts if k.startswith("lm_head."))
-    if a.dflash:
+    if a.nemochonk_gdn:
+        n_packed, gates, worst, clipped, worst_step = check_nemochonk(d, a.source, ts, qc, fails)
+    elif a.dflash:
         n_packed, kept, commit = check_dflash(d, a.source, ts, a.group, fails)
     elif a.lm_head == "quant":
         if "lm_head.qweight" not in ts:
@@ -335,7 +453,7 @@ def main():
 
     # --- coverage against the source model ---
     covered = None
-    if a.source and not a.dflash:
+    if a.source and not a.dflash and not a.nemochonk_gdn:
         src = index_dir(a.source)
         covered = 0
         for k, (t, _, _) in sorted(src.items()):
@@ -356,7 +474,15 @@ def main():
         print(f"FAIL: {len(fails)} problem(s) in {d}:")
         for f in fails:
             print("  - " + f)
+        if a.nemochonk_gdn:
+            print(f"NEMOCHONK GDN QUANT: FAIL {fails[0]}")
         sys.exit(1)
+    if a.nemochonk_gdn:
+        print(f"{n_packed} packed linears ({'gates int4' if gates else 'gates bf16'}), {zeros_words} qzeros words "
+              f"all 0x77777777, unpacked x R^T within {worst:.4f} of the release (worst relative Frobenius), "
+              f"the largest unclipped error {worst_step:.2f} steps, {clipped} clipped values, recipe complete")
+        print(f"NEMOCHONK GDN QUANT: OK {d}")
+        return
     if a.dflash:
         print(f"VERIFIED DFLASH: int4 g{a.group} sym, {qc.get('quant_method')} / {qc.get('packing_format')}, "
               f"{n_packed} packed linears = every drafter linear, {len(kept)} tensors at source precision "

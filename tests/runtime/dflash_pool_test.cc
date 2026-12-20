@@ -33,7 +33,8 @@
 //       B7's bar (a slot's own lists against its row steps).
 //   B8  (a drafter with the batched pass at four blocks: the int4 drafter with the candidate head)
 //       four slots at different positions, K = 7 each: (a) every block of the 32-row pass bitwise the same slot's run
-//       through the 8-row batched list alone (ids, candidates, head logits, scores); (b) against each slot's own draft
+//       through the 8-row batched list alone (ids, candidates, head logits, scores), and at mixed K (3 3 1 1: 16 rows,
+//       3 1 5 2: 32, blocks packed into 8-row blocks) every block bitwise the same; (b) against each slot's own draft
 //       (KS 4): equal drafts, the candidates' score differences printed (the batched part's KS 1 sums against the lone
 //       KS 4: up to 0.11 measured, the 8-row list's own - (a) holds the 32-row pass to it); (c) the 32-row step
 //       (verify_rows 4 x K 7, the greedy commits, ONE rows projection at 32 rows) - each slot's ring rows against the
@@ -46,6 +47,7 @@
 // usage: dflash_pool_test <target snapshot> <drafter> [--pool]   (cwd = the source tree; --pool: pool_main below)
 // SKIP (77) when either checkpoint is missing.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -436,9 +438,9 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
     return out;
   };
   using Out = runtime::dflash::DFlashDraftOut;
-  const auto same_rows = [&](const Out& a, const Out& b) {
+  const auto same_rows = [&](const Out& a, const Out& b, uint32_t kk) {
     if (a.k != b.k || a.anchor != b.anchor || a.pos != b.pos) return false;
-    for (uint32_t j = 0; j < K; ++j)
+    for (uint32_t j = 0; j < kk; ++j)
       if (a.ids[j] != b.ids[j] || std::memcmp(a.cand[j], b.cand[j], sizeof a.cand[j]) ||
           std::memcmp(a.unary[j], b.unary[j], sizeof a.unary[j]) || std::memcmp(a.scores[j], b.scores[j], sizeof a.scores[j]))
         return false;
@@ -468,7 +470,7 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
   bool a = true, b = true;
   for (uint32_t q = 0; q < Q; ++q) {
     const Out& o = r.d->readback(q);
-    const bool bit = same_rows(o, one[q]);
+    const bool bit = same_rows(o, one[q], K);
     float worst = 0;
     uint32_t unmatched = 0;
     for (uint32_t j = 0; j < K; ++j)
@@ -487,6 +489,22 @@ bool b8(Rig& r, const std::vector<uint32_t>& prompt, const Record& ref) {
                 q, pos[q], bit ? "bitwise" : "DIFFERS from", drafts ? "equal" : "differ from", worst, unmatched);
     a &= bit;
     b &= drafts;
+  }
+  // (a') mixed K, the blocks packed into 8-row blocks (16 rows: 4 + 4 | 2 + 2; 32 rows: 4 + 2 | 6 | 3, a block's
+  // first row inside an 8-row block): every slot's block bitwise its run through the 8-row list alone
+  for (const std::array<uint32_t, Q>& ks : {std::array<uint32_t, Q>{3, 3, 1, 1}, std::array<uint32_t, Q>{3, 1, 5, 2}}) {
+    Out alone[Q];
+    for (uint32_t q = 0; q < Q; ++q) {
+      r.d->draft_rows(*r.e, {{q, ks[q], 0.0f, 0}});
+      alone[q] = r.d->readback(q);
+    }
+    r.d->draft_rows(*r.e, {{0, ks[0], 0.0f, 0}, {1, ks[1], 0.0f, 0}, {2, ks[2], 0.0f, 0}, {3, ks[3], 0.0f, 0}});
+    for (uint32_t q = 0; q < Q; ++q) {
+      const bool bit = same_rows(r.d->readback(q), alone[q], ks[q]);
+      std::printf("B8 K %u %u %u %u, slot %u: the packed pass %s the 8-row list alone\n", ks[0], ks[1], ks[2], ks[3], q,
+                  bit ? "bitwise" : "DIFFERS from");
+      a &= bit;
+    }
   }
   // (c) the 32-row step and its rows projection
   r.e->verify_rows({{0, K}, {1, K}, {2, K}, {3, K}});

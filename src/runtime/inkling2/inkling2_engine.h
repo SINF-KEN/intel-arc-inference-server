@@ -186,6 +186,9 @@ class Engine {
   // 0.98 / 5.9 / 24.0, 8 rows 2.3 / 15.1 / 61.1. Not bitwise the plain step's attention (q rounded to bf16 for the
   // DPAS, the spans merged): the f32 judge. `b70-serve --deterministic` turns them off (set_deep_lists): a request's
   // rows beside other requests take kol_attn's rows, so alone its verify keeps them too and holds the plain step's bits.
+  // On the page pool its full visits then take the row step's form (lone_rows): the same bits as the one-request
+  // build, at 8 rows, 4 full visits, int8 cache, 16k / 128k / 512k keys 1.43 / 9.16 / 36.0 ms against 2.47 / 16.4 /
+  // 65.1.
   static constexpr uint32_t kVerifySpans = 32, kDeepVerify = 16384;
   static void set_deep_lists(bool on) { deep_lists_ = on; }
   static inline bool deep_lists_ = true;
@@ -308,6 +311,11 @@ class Engine {
                           const void* x, void* table);
   // The last row step's commit, every run's count set (or its request reset): before anything else reads or writes.
   void flush_rows();
+  // Under `--deterministic` (no deep lists) on the page pool, a request's own verify of 2+ rows runs its full visits'
+  // attention on the row step's form (attn_rows) over a one-run row table, which its list copies from rows_host_ -
+  // lone_rows writes that table for the selected request's `m` rows from `pos`, after flush_rows, before the replay.
+  bool lone_rows_attn(uint32_t m) const { return pool_ && !deep_lists_ && m > 1; }
+  void lone_rows(uint32_t pos, uint32_t m);
   // A row step's checks, pages, row table and pending runs, and its list (recorded once a row count, ended by
   // `close`): verify_rows submits it; TpEngine both cards' together.
   l0::CmdList& rows_step(std::span<const RowRun> runs, std::function_ref<void(l0::CmdList&)> close);
@@ -430,7 +438,7 @@ class Engine {
   void rotate_int8_linears();
   void make_s4_experts();
   void copy_logits(uint32_t row, std::span<float> out);
-  std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made and warmed at load)
   void report_profile(const std::string& what, double wall);
   void profile_list(const std::string& what, std::function_ref<void(l0::CmdList&)> record);
   void linear(l0::CmdList& list, const std::string& name, uint32_t rows, const void* input, void* output);

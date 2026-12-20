@@ -230,6 +230,10 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   if (slots() > 1 && mtp_)
     for (uint32_t M = 2; M <= std::min(slots(), kMaxDraftRows); ++M)
       draft_rows_steps_.push_back(build_draft_rows(ctx, model_, buffers_, *mtp_, draft_bind_, M));
+  if (!top_variant_.empty()) {   // the candidate kernels built and launched once here (TopLogits::warm)
+    top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(model::Qwen35::kVocab));
+    top_->warm(imm_, buffers_.logits.ptr(), buffers_.attn_part.ptr(), buffers_.attn_part.size());
+  }
   for (uint32_t q = slots(); q-- > 0;) {
     select(q);
     reset();
@@ -974,7 +978,9 @@ void Engine::flush_projection() const {
     s.pending = nullptr;
   }
   if (!rows_commits_.empty()) {   // every committed run of the row steps, one replay
-    queue_.execute(drafter_->rows_projection(rows_commits_), &fence_);
+    std::vector<ze_command_list_handle_t> h;
+    for (l0::CmdList* l : drafter_->rows_projection(rows_commits_)) h.push_back(l->handle());
+    queue_.execute(uint32_t(h.size()), h.data(), &fence_);
     fence_.wait();
     rows_commits_.clear();
   }
@@ -1018,12 +1024,20 @@ void Engine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i
   read_top_logits_at(mtp_->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, ids, logits);
 }
 
+bool Engine::read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n) {
+  constexpr size_t V = model::Qwen35::kVocab;
+  if (top_variant_.empty() || n == 0 || TopLogits::scratch_bytes(V, n) > buffers_.attn_part.size()) return false;
+  if ((r0 + n) * V * 4 > buffers_.logits.size())
+    throw std::out_of_range("read_rows_top_logits_into: rows " + std::to_string(r0) + " + " + std::to_string(n));
+  read_top_logits_at(rows_logits_device() + size_t(r0) * V, n, ids, logits);
+  return true;
+}
+
 void Engine::read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits) {
   if (top_variant_.empty()) throw std::logic_error("read_top_logits_at: no candidate binary at this vocabulary");
   constexpr size_t V = model::Qwen35::kVocab;
   if (rows == 0 || TopLogits::scratch_bytes(V, rows) > buffers_.attn_part.size())
     throw std::out_of_range("read_top_logits_at: " + std::to_string(rows) + " rows");
-  if (!top_) top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(V));
   top_->read(imm_, device, rows, buffers_.attn_part.ptr(), 0, ids, logits, kTopLogits);
 }
 

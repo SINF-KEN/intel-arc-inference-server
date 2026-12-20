@@ -159,6 +159,11 @@ struct Qwen4ExpDesc {
   // pool_sizes) and the pool's pages (0: one request's context, shared - runtime::qwen4exp::pool_pages).
   uint32_t seqs = 1;
   uint32_t pool_pages = 0;
+  // Not the checkpoint's either: the pool's growth into the expert cache (runtime::qwen4exp::elastic_plan) - the
+  // pages of one segment it borrows (the pool's pages a whole number of them; 0: the pool never grows) and the
+  // segments it may borrow (the expert cache down to its floor, at most every request's KV at the cap).
+  uint32_t pool_seg = 0;
+  uint32_t pool_borrow = 0;
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;

@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -58,6 +61,21 @@ void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::qwen4exp::prefill_chunk: " + what);
 }
 uint8_t* at(const l0::Mem& m, size_t off) { return static_cast<uint8_t*>(m.ptr()) + off; }
+
+// B70_MOE_COUNTS=<file> (a diagnostic): every MoE block's routed experts' row counts, card 0's (one card's), as the
+// sort left them in its header - each a record of u32 {layer, the walk's first position, its rows, experts} and the
+// counts - appended to <file> once the call's lists have drained (moe_counts_flush). tools/probe/moe_routing.py reads it.
+struct MoeCounts {
+  const char* path = std::getenv("B70_MOE_COUNTS");
+  ze_context_handle_t ctx = nullptr;
+  uint32_t* buf = nullptr;   // host memory: the records the lists write
+  size_t cap = size_t(1) << 22, used = 0;   // u32 words
+};
+MoeCounts& moe_counts() {
+  static MoeCounts m;
+  return m;
+}
+constexpr uint32_t kHdrCount = 4;   // pf_moe_sort_mw.cl's H_COUNT: expert e's rows at hdr[4 + e]
 
 class Walk {
  public:
@@ -1319,6 +1337,24 @@ class Walk {
       launch(kc_(sv, "pf_moe_scatter"), nblk, 1, 1,
              {PtrArg(rt), PtrArg(s_.cnt.ptr()), PtrArg(s_.row_tok.ptr()), PtrArg(s_.pair_row.ptr()), arg_val(C_)});
     }
+    if (MoeCounts& mc = moe_counts(); mc.path && (!tp_ || tp_->rank == 0)) {
+      if (!mc.buf) {
+        const ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+        mc.ctx = cx_.ze_context();
+        void* p = nullptr;
+        ZE_CHECK(zeMemAllocHost(mc.ctx, &hd, mc.cap * 4, 64, &p));
+        mc.buf = static_cast<uint32_t*>(p);
+      }
+      if (mc.used + 4 + d_.experts <= mc.cap) {
+        uint32_t* r = mc.buf + mc.used;
+        r[0] = l;
+        r[1] = pos_;
+        r[2] = C_;
+        r[3] = d_.experts;
+        cx_.copy(r + 4, static_cast<const uint32_t*>(s_.hdr.ptr()) + kHdrCount, size_t(d_.experts) * 4);
+        mc.used += 4 + d_.experts;
+      }
+    }
     prefill::profile_wait(cx_, Phase::kMoeSort);
     // the _AIX gate||up (pf_moe_aix: q4m's and Flash-Next's widths, from kQ4AixMinRows rows; a tp card at q4m's half):
     // every row read from x through row_tok, no gather.
@@ -2287,7 +2323,8 @@ std::unique_ptr<Q4PfRingState> make_pf_ring(l0::Context& ctx, const loader::Q4De
 }
 
 Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card,
-                         const ExpertTier& tier, const std::vector<Region>& regions, ze_command_list_handle_t l)
+                         const ExpertTier& tier, const std::vector<Region>& regions, ze_command_list_handle_t l,
+                         const std::vector<std::vector<std::pair<void*, size_t>>>& segments, uint32_t borrowed)
     : ctx(c), list(l) {
   const uint32_t n = part.end - part.first, E = card.experts;
   table = part.layers[0].expert_row;
@@ -2298,6 +2335,7 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2);
   for (auto& t : at) t = orig;
   cur_ = orig;
+  host_ = orig;
   tier_ = &tier;
   first_ = part.first;
   layers_ = n;
@@ -2308,6 +2346,28 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   const size_t gu = loader::q4_gate_up_block_bytes(card), dn = loader::q4_down_block_bytes(card);
   gu_ = gu;
   dn_ = dn;
+  // the pool's segments first, each in its arena, copied in now (the borrowed ones when they come back)
+  if (!segments.empty()) {
+    seg_ev_ = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2);
+    seg_ops_.list = list;
+    seg_ops_.ev = seg_ev_.get();
+    ret_ = std::make_unique<SegmentReturns>(seg_ops_, kLendBatchBytes);
+    seg_t0_.resize(segments.size());
+  }
+  for (size_t j = 0; j < segments.size(); ++j) {
+    std::vector<Region> rg;
+    for (const auto& [ptr, bytes] : segments[j]) rg.push_back({ptr, bytes});
+    segs_.push_back(place(rg));
+    if (j + borrowed >= segments.size()) continue;
+    for (const Copy& cp : segs_.back().copies)
+      ZE_CHECK(zeCommandListAppendMemoryCopy(list, cp.dst, cp.src, cp.bytes, nullptr, 0, nullptr));
+    set_rows(segs_.back(), true);
+    segs_.back().lent = true;
+  }
+  if (!segs_.empty()) {   // the copies landed: the table at them
+    ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+    write_table();
+  }
   size_t r = 0, off = 0;   // the region and the offset in it the next block goes to
   uint8_t cls = 3;         // the expert's class so far: the lowest of its blocks' regions
   const auto place = [&](size_t bytes) -> void* {
@@ -2326,7 +2386,8 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     any = false;
     for (uint32_t i = 0; i < n; ++i) {
       const uint16_t* rk = tier.rank.data() + size_t(part.first + i) * E;
-      while (next[i] < E && tier.resident(part.first + i, rk[next[i]])) ++next[i];
+      while (next[i] < E && (tier.resident(part.first + i, rk[next[i]]) || placed_[size_t(i) * E + rk[next[i]]]))
+        ++next[i];
       if (next[i] == E) continue;
       const uint32_t e = rk[next[i]++];
       const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
@@ -2380,48 +2441,107 @@ void Q4LendState::write_table() {
       for (const auto& [i, v] : g.rows) cur_[i] = v;
   l0::CmdList::immediate(ctx).copy(table, cur_.data(), cur_.size() * 8);
 }
-uint32_t Q4LendState::add_request(const std::vector<Region>& regions) {
+Q4LendState::Group Q4LendState::place(const std::vector<Region>& regions) {
   Group g;
-  if (!tier_->rank.empty()) {
-    size_t r = 0, off = 0;
-    const auto place = [&](size_t bytes) -> void* {
-      while (r < regions.size() && off + bytes > regions[r].bytes) {
-        ++r;
-        off = 0;
-      }
-      if (r == regions.size()) return nullptr;
-      void* p = static_cast<uint8_t*>(regions[r].ptr) + off;
-      off += (bytes + 255) / 256 * 256;
-      return p;
-    };
-    std::vector<uint32_t> next(layers_, 0);   // each layer's position in its rank, layers in turn (the scratch's walk)
-    for (bool any = true; any;) {
-      any = false;
-      for (uint32_t i = 0; i < layers_; ++i) {
-        const uint16_t* rk = tier_->rank.data() + size_t(first_ + i) * E_;
-        while (next[i] < E_ && (tier_->resident(first_ + i, rk[next[i]]) || placed_[size_t(i) * E_ + rk[next[i]]]))
-          ++next[i];
-        if (next[i] == E_) continue;
-        const uint32_t e = rk[next[i]];
-        void* pg = place(gu_);
-        void* pd = pg ? place(dn_) : nullptr;
-        if (!pd) {   // the request's buffers are full
-          any = false;
-          break;
-        }
-        const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
-        g.copies.push_back({pg, reinterpret_cast<const void*>(at[0][a]), gu_, 0, a});
-        g.copies.push_back({pd, reinterpret_cast<const void*>(at[0][b]), dn_, 0, b});
-        g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
-        g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
-        placed_[size_t(i) * E_ + e] = 1;
+  if (tier_->rank.empty()) return g;
+  size_t r = 0, off = 0;
+  const auto place = [&](size_t bytes) -> void* {
+    while (r < regions.size() && off + bytes > regions[r].bytes) {
+      ++r;
+      off = 0;
+    }
+    if (r == regions.size()) return nullptr;
+    void* p = static_cast<uint8_t*>(regions[r].ptr) + off;
+    off += (bytes + 255) / 256 * 256;
+    return p;
+  };
+  std::vector<uint32_t> next(layers_, 0);   // each layer's position in its rank, layers in turn (the scratch's walk)
+  for (bool any = true; any;) {
+    any = false;
+    for (uint32_t i = 0; i < layers_; ++i) {
+      const uint16_t* rk = tier_->rank.data() + size_t(first_ + i) * E_;
+      while (next[i] < E_ && (tier_->resident(first_ + i, rk[next[i]]) || placed_[size_t(i) * E_ + rk[next[i]]]))
         ++next[i];
-        any = true;
+      if (next[i] == E_) continue;
+      const uint32_t e = rk[next[i]];
+      void* pg = place(gu_);
+      void* pd = pg ? place(dn_) : nullptr;
+      if (!pd) {   // the regions are full
+        any = false;
+        break;
       }
+      const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
+      g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_, 0, a});
+      g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_, 0, b});
+      g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
+      g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
+      placed_[size_t(i) * E_ + e] = 1;
+      ++next[i];
+      any = true;
     }
   }
-  reqs_.push_back(std::move(g));
+  return g;
+}
+uint32_t Q4LendState::add_request(const std::vector<Region>& regions) {
+  reqs_.push_back(place(regions));
   return uint32_t(reqs_.size() - 1);
+}
+void Q4LendState::set_rows(const Group& g, bool in) {
+  for (const auto& [i, v] : g.rows)
+    for (auto& t : at) t[i] = in ? v : host_[i];
+}
+Q4LendState::~Q4LendState() {
+  if (segments_copying()) zeCommandListHostSynchronize(list, UINT64_MAX);
+}
+void Q4LendState::SegOps::copy(void* dst, const void* src, size_t bytes) {
+  ZE_CHECK(zeCommandListAppendMemoryCopy(list, dst, src, bytes, nullptr, 0, nullptr));
+}
+void Q4LendState::SegOps::fence(uint32_t slot) {
+  ev->host_reset(slot);
+  ZE_CHECK(zeCommandListAppendBarrier(list, ev->handle(slot), 0, nullptr));
+}
+bool Q4LendState::SegOps::landed(uint32_t slot) { return ev->signalled(slot); }
+void Q4LendState::SegOps::wait(uint32_t slot) {
+  if (!ev->host_wait(slot, UINT64_MAX))
+    throw std::runtime_error("runtime::qwen4exp::Q4LendState: a segment's expert copy did not land");
+}
+bool Q4LendState::land(const std::vector<uint32_t>& done) {
+  for (const uint32_t j : done) {
+    segs_[j].lent = true;
+    set_rows(segs_[j], true);
+    std::fprintf(stderr, "experts: segment %u's %zu experts landed %.1f ms after it went back (copied beside the "
+                 "steps), their rows at them\n", j, segs_[j].copies.size() / 2,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seg_t0_[j]).count());
+  }
+  if (done.empty()) return false;
+  replan = true;
+  write_table();
+  return true;
+}
+void Q4LendState::unlend_segment(uint32_t j) {
+  if (j >= segs_.size()) return;   // nothing placed (a tier without a rank, int3 experts)
+  if (ret_ && ret_->copying(j)) land(ret_->cancel(j));   // its copy in waited for or dropped: the arena unmaps next
+  Group& g = segs_[j];
+  if (!g.lent) return;
+  g.lent = false;
+  set_rows(g, false);
+  replan = true;
+  write_table();
+}
+void Q4LendState::lend_segment(uint32_t j) {
+  if (j >= segs_.size() || segs_[j].lent || ret_->copying(j)) return;
+  Group& g = segs_[j];
+  if (g.copies.empty()) return;
+  std::vector<SegmentReturns::Copy> copies;
+  for (const Copy& c : g.copies) copies.push_back({c.dst, c.src, c.bytes});
+  ret_->begin(j, std::move(copies));
+  seg_t0_[j] = std::chrono::steady_clock::now();
+}
+uint32_t Q4LendState::segment_experts() const {
+  size_t n = 0;
+  for (const Group& g : segs_)
+    if (g.lent) n += g.copies.size() / 2;
+  return uint32_t(n);
 }
 void Q4LendState::lend_request(uint32_t g) {
   Group& q = reqs_.at(g);
@@ -2452,10 +2572,13 @@ void Q4LendState::fill_now() {
   ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
   set_level(4);
 }
-bool Q4LendState::ready() const { return filling_ && inflight_ > 0 && ev->signalled(head_); }
+bool Q4LendState::ready() const {
+  return (filling_ && inflight_ > 0 && ev->signalled(head_)) || (ret_ && ret_->due());
+}
 bool Q4LendState::lend() {
+  const bool landed = ret_ && land(ret_->poll());   // the segments whose copies have all landed: their rows in
   const size_t was = pub_;
-  while (ready()) {   // each landed batch: its rows in, the next on the list
+  while (filling_ && inflight_ > 0 && ev->signalled(head_)) {   // each landed batch: its rows in, the next on the list
     pub_ = end_[head_];
     head_ = (head_ + 1) % 2;
     --inflight_;
@@ -2466,7 +2589,7 @@ bool Q4LendState::lend() {
     set_level(4);
     return true;
   }
-  if (pub_ == was) return false;
+  if (pub_ == was) return landed;
   write_table();
   return true;
 }
@@ -2490,7 +2613,7 @@ bool Q4LendState::reclaim(bool staged, uint32_t walk) {
   return true;
 }
 bool Q4LendState::finish() {
-  bool moved = false;
+  bool moved = ret_ && land(ret_->finish());
   while (filling_) {
     ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
     moved = lend() || moved;
@@ -2537,6 +2660,16 @@ bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& 
                         TapDrafter::WideScratch{s.partials.ptr(), z.partials, s.x.ptr(), z.x, s.slab.ptr(), z.slab,
                                                 prefill::pad256(n)},
                         taps, pos, n);
+}
+
+void moe_counts_flush() {
+  MoeCounts& mc = moe_counts();
+  if (!mc.path || mc.used == 0) return;
+  if (std::FILE* f = std::fopen(mc.path, "ab")) {
+    std::fwrite(mc.buf, 4, mc.used, f);
+    std::fclose(f);
+  }
+  mc.used = 0;
 }
 
 }  // namespace runtime::qwen4exp

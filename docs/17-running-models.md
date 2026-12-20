@@ -28,10 +28,10 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | flag | default | what it does |
 |---|---|---|
 | `<snapshot-or-repo>` | required | a Hugging Face repo id in the local cache, or a snapshot directory; never downloads |
-| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. `--parallel tp`: up to 8 (4 with `--spec dflash`) on one model copy and one KV cache split over both cards. Qwen3.8-Flash-Next: 2 to 4, on `tp`. Qwen4-35B-A3B: up to 4 on one card, 8 on two cards (`tp` or `replica`), 16 on four (`replica-tp`). Inkling 2 Mini: up to 4 a card; `tp` 8 (4 with its DFlash 2 drafter); `replica-tp` 3 to 16; with that drafter or none |
+| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. `--parallel tp`: up to 8 (4 with `--spec dflash`) on one model copy and one KV cache split over both cards. Qwen3.8-Flash-Next: 2 to 16, on `tp`. Qwen4-35B-A3B: up to 8 on one card, 16 on two cards (`tp` or `replica`), 32 on four (`replica-tp`); on one card past 4 requests, a `--max-len` at which the bf16 KV cache would move experts off the card needs `--kv-cache int8`. Inkling 2 Mini: up to 4 a card; `tp` 8 (4 with its DFlash 2 drafter); `replica-tp` 3 to 16; with that drafter or none |
 | `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
 | `--parallel auto\|1\|tp\|replica\|replica-tp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `replica-tp` (four cards): two pairs of cards behind one server, each pair `tp`. `1`: one card. `auto`: Qwen3.8 on two cards runs `tp` at one request and `replica` above one; Qwen3.8-Flash-Next and Qwen4-35B-A3B on two cards run `tp` (on four cards `replica-tp` above one request); Qwen3.8-Flash-Next runs on two cards only (`tp`, or `replica-tp` on four): one card, `1` and `replica` are refused at start; otherwise a model that fits one card with the asked context runs on one, else `tp` |
-| `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card), for Qwen3.8-Flash-Next its DFlash 2 drafter on `--parallel tp`, for Qwen4-35B-A3B its DFlash 2 drafter in every mode, also with several requests (up to 4 a card, 8 on two cards) - the startup line says which. `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
+| `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card), for Qwen3.8-Flash-Next its DFlash 2 drafter on `--parallel tp`, for Qwen4-35B-A3B its DFlash 2 drafter in every mode, also with several requests (up to 4 a card, 8 on two cards); above the drafter's 4 requests a card (Flash-Next `tp`: 4 in all) `auto` keeps MTP, which serves them - the startup line says which. `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
 | `--spec-max K` | the most | the proposer's cap on guesses per step: 1 to 3 with `mtp`; with `dflash` up to the drafter's block less one (7 for DFlash 2, 15 for a block of 16) |
 | `--draft-model PATH` | none; required with `--spec dflash` for Qwen3.8 (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory), or `urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound` ([DSpine](#the-dspine-draft-model), up to 15 drafts a step). Qwen3.8-Flash-Next and Qwen4-35B-A3B take their drafter from the Hugging Face cache when it is not named: `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound`, `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound` (our int4 exports), else the bf16 release each was made from (int8 at load) |
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
@@ -39,6 +39,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
+| `--thinking-key-file F` | off | sign `/v1/messages` thinking blocks with the key in `F` (32 bytes or more), shared by several servers behind one load balancer so a block one signed verifies on another; refused at start when `F` cannot be read. Off, each server makes and keeps its own key; see [Claude Code and other Anthropic API clients](#claude-code-and-other-anthropic-api-clients) |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
 | `--override-generation-config JSON` | none | vLLM's flag: sampling defaults over the model's `generation_config.json`, e.g. `'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'`; also `min_p`, `repetition_penalty`, `frequency_penalty`, each checked as a request's field. A temperature above 0 samples, `0` is greedy. A request's own fields win. Any penalty, or a `top_k` above 64, reads each token's whole vocabulary row back (slower decode, below). Its `presence_penalty` replaces the built-in loop default (below; `0` turns it off) |
@@ -47,6 +48,9 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--metrics` | off | `GET /metrics`: Prometheus text under vLLM's metric names, so vLLM's Grafana dashboard reads it as is; see [Metrics](#metrics) |
 | `--otlp-traces-endpoint URL` | off | with `--metrics`: one OpenTelemetry trace a request, sent as OTLP/HTTP JSON to `URL` (vLLM's flag); refused without `--metrics`; see [Traces](#traces) |
+| `--max-queued-requests N` | 4 may wait, then 503 | the most requests that may wait for a turn beyond the ones running (with `--parallel replica-tp`, a pair's each); one more gets 429 with `Retry-After: 1`, an OpenAI error (`rate_limit_exceeded`) on the OpenAI routes and a `rate_limit_error` on `/v1/messages`, and `GET /ready` answers 503 while the queue is full; see [Health, readiness and limits](#health-readiness-and-limits) |
+| `--request-timeout S` | no limit | a request still running `S` seconds after it arrived, its wait in the queue counted, ends with the output it has and `finish_reason` `"timeout"`, streamed or not; on `/v1/messages` its `stop_reason` is `max_tokens`. d1-Omni-2B and d1-2B refuse it |
+| `--api-key KEY` | off | a request that sends a key must send this one: `Authorization: Bearer KEY`, or on `/v1/messages` also `x-api-key: KEY`. A request with a wrong key is refused with 401; one without a key is served. `GET /health`, `/ready` and `/metrics` are never checked. Without the flag, `B70_API_KEY` from the environment when it is set; see [API key](#api-key) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
 | `--layers N` | - | Qwen3.8-Flash-Next only: serve its first N layers (on `tp`) |
@@ -123,7 +127,7 @@ which legitimately repeats its keys and names; a penalty the request sends appli
 line `loop default:` prints the value and where it came from.
 
 A chat request without tools (none named, `null` or an empty list) gets any tool-call text the model writes back as
-content, with `finish_reason` `stop`, as vLLM does.
+content, with `finish_reason` `stop` (a text block and `end_turn` on `/v1/messages`), as vLLM does.
 
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
 vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), or any repetition,
@@ -133,7 +137,10 @@ on Inkling 2 Mini. Every model's default top-k qualifies.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
-until then every other route but `GET /version` answers 503. Once the server listens, it asks GitHub for the latest
+until then every other route but `GET /version` answers 503. `GET /ready` adds the queue; see
+[Health, readiness and limits](#health-readiness-and-limits). `GET /v1/status` gives the requests running and
+waiting and the KV page pool (`kv_pool`: its `pages`, those `free`, those `borrowed` from the expert cache, the
+`ceiling` it may grow to and the `page_positions` a page holds; zeros without a pool). Once the server listens, it asks GitHub for the latest
 release in the background and prints one line when a newer one is out; offline, or on any failure, it prints nothing
 (there is no flag). `POST /tokenize` (a `prompt`, or chat `messages`
 rendered as a chat request's) and `POST /detokenize` (`tokens`) follow vLLM's.
@@ -143,6 +150,134 @@ at its next decode step, or in the prompt pass at its next chunk end once that c
 so a retry of the same prompt resumes there. The work already sent to the card finishes first. With the prefix cache
 off (`--prefix-cache-gb 0`) and one request at a time, the prompt pass has no such stop and runs to its end. A second
 Ctrl-C ends the server at once.
+
+### Health, readiness and limits
+
+What a load balancer or Kubernetes reads (the chart that sets it up: [kubernetes.md](kubernetes.md)):
+
+- `GET /health` is liveness: 503 `{"status":"loading"}` while the model loads, then 200 for as long as the process
+  answers, whatever its queue holds.
+- `GET /ready` is readiness: 503 `{"status":"loading"}` while the model loads, then 200 `{"status":"ready"}` while a
+  new request would be taken, and 503 `{"status":"full"}` while the queue would refuse it. Once loaded its answers
+  carry `waiting`, the requests queued.
+- A full queue refuses a request before it runs. Without `--max-queued-requests` four requests may wait beyond the
+  running ones and the next gets 503 (`server_overloaded`; `overloaded_error` with status 529 on `/v1/messages`). With
+  `--max-queued-requests N`, `N` may wait (`0`: none) and the next gets 429 with `Retry-After: 1`:
+  `{"error": {"message": "server busy: N requests queued", "type": "rate_limit_exceeded", ...}}` on the OpenAI
+  routes, `{"type": "error", "error": {"type": "rate_limit_error", ...}}` on `/v1/messages`. One second is the shortest
+  wait that can help, a place frees as soon as one running request ends; the client's own back-off grows from there.
+- `--request-timeout S` counts from the request's arrival, so its wait in the queue is part of it. When the time is
+  up the request stops at its next decode step (in the prompt pass at its next chunk end, as a hang-up does) and
+  answers with what it has written: `finish_reason` `"timeout"` on the OpenAI routes, in the last chunk of a stream or
+  the response body. A request whose time runs out while it still waits answers at once with no output and the same
+  finish reason. The Messages API has no such reason; it gets `stop_reason` `max_tokens`, the reason clients already
+  handle as output cut short by a server limit. `pause_turn` reads closer, but clients send a paused turn back
+  unchanged at once, which would run the request on past its limit.
+
+### API key
+
+`--api-key KEY` makes the server check the key a client sends. A request with a wrong key is refused; one without a key
+is served. So the key keeps out clients set up with another server's key, and it is not access control: anyone who
+reaches the port can still send requests without one. The routes that serve the model (`/v1/chat/completions`,
+`/v1/completions`, `/v1/models`, `/v1/messages` and its `count_tokens`, `/tokenize`, `/detokenize`, the control and
+status routes, and d1's routes) read `Authorization: Bearer KEY`; `/v1/messages` and `count_tokens` also read
+`x-api-key: KEY`, the header Anthropic clients send. A wrong key gets 401 with OpenAI's error,
+`{"error": {"message": "Incorrect API key provided.", "type": "invalid_request_error", "param": null, "code":
+"invalid_api_key"}}`, or on the Messages routes `{"type": "error", "error": {"type": "authentication_error", ...}}`.
+`GET /health`, `/ready` and `/metrics` are never checked, so probes and scrapers need no key.
+
+The server compares keys in constant time and never prints the key. To keep it out of the process list, set
+`B70_API_KEY` in the environment instead of the flag; when both are given the flag wins. Without either, every request
+is served whatever it sends, so clients that always send a token keep working:
+
+```bash
+B70_API_KEY=$(cat /run/secrets/b70-key) b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+```
+
+### Claude Code and other Anthropic API clients
+
+The server also speaks Anthropic's Messages API, the protocol Claude Code and the Anthropic SDKs use: `POST
+/v1/messages`, plain and streamed, and `POST /v1/messages/count_tokens`. Point the client at the server with its base
+URL. Claude Code wants a key or token to be set; without `--api-key` the server checks none, so any value works (with
+it, set the server's key: `ANTHROPIC_AUTH_TOKEN` is sent as a Bearer token, `ANTHROPIC_API_KEY` as `x-api-key`):
+
+```bash
+export ANTHROPIC_BASE_URL=http://<host>:8000
+export ANTHROPIC_AUTH_TOKEN=local
+claude
+```
+
+Every model name a client sends reaches the one model the server holds, Claude Code's background requests included.
+A Messages request runs the same path as a chat completion: the model's chat template, its tool-call parser, images,
+the prefix cache and the sampling defaults above. Text, base64 images, `tool_use` and `tool_result` blocks, `tools`
+with `input_schema`, `stop_sequences`, `max_tokens`, `temperature`, `top_p` and `top_k` are read as Anthropic
+documents them. `tool_choice` is honoured, and so is the OpenAI `tool_choice` on chat completions (`required` and a
+named function are `any` and `tool`). With `any` or `tool` the server writes the model's tool-call opener itself where
+the answer starts, after the reasoning when there is one, followed by the tool's name for `tool`, and the model goes on
+with the arguments. With `none` the tools stay in the prompt, so the prefix cache still hits, and the opener's token
+is masked, so the model cannot open a call. The arguments follow `input_schema` only for a tool declared `strict`
+(below, Structured output). A greedy request
+with `none` keeps the device's greedy path and its drafter where the engine redraws a masked token from its own logits
+row: on Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8 and Qwen3.8-Flash-Next, in every mode, alone or beside other
+requests. Elsewhere it picks its
+tokens on the host with the mask, as a request with a penalty does; so does `any` on Inkling 2 Mini, where a call
+block starts with a header that every block shares and the other blocks' markers are masked after it. Fields the server has no use for, such as `cache_control`, `metadata` and beta headers, are
+ignored rather than refused. The prefix cache needs no hints: in the reply's `usage`, `cache_read_input_tokens` is
+the part of the prompt it restored and `input_tokens` the rest.
+
+`thinking` `disabled` turns the model's reasoning off, `enabled` sets `budget_tokens` as the reasoning budget, and
+`adaptive` or no `thinking` field keep the model's default. The reasoning comes back as a thinking block with a
+signature, an HMAC (a keyed hash) the server computes with a key it creates on first start. When the client sends
+the block back in the next turn, the server checks the signature and puts the reasoning back into the prompt. On
+Qwen4 it writes the exact token ids the model generated rather than re-encoding the text, so the prompt matches the
+previous turn id for id and the prefix cache hits through it. A block whose signature does not check out, such as
+one from another server, another model or a hosted Claude session, is left out of the prompt. With
+`"thinking": {"display": "omitted"}` the reply carries the signature without the text, and the server restores the
+text itself. Whether earlier turns keep their reasoning is the chat template's choice, as for OpenAI clients.
+
+The key and the token ids of the signed blocks live in the server's state: `thinking` in the `--prefix-cache-disk`
+directory when there is one, else `${XDG_STATE_HOME:-~/.local/state}/b70/thinking` (at most 256 MiB of ids, the
+oldest dropped first). After the ids of a block are dropped, the block still comes back from its text as long as the
+text is unchanged.
+
+In Docker, keep that directory on a volume (`-v b70-state:/root/.local/state/b70`, or the `--prefix-cache-disk`
+volume), or each restart makes a new key and every earlier thinking block is left out of the prompt.
+
+Several servers behind one load balancer (replicas, Kubernetes pods) share one key with `--thinking-key-file F`
+(`head -c 32 /dev/urandom > F`, mounted into each): a block one server signed verifies on every other, which restores
+it from its text, since each server keeps only the ids it generated itself.
+
+### Structured output
+
+A chat completion with `response_format` gets an answer that parses as JSON: `{"type": "json_object"}` for any JSON
+object, `{"type": "json_schema", "json_schema": {"name": ..., "schema": {...}, "strict": true}}` for one that follows
+the schema. A tool with `"strict": true` in its `function` gets arguments that follow its `parameters`. The Messages
+API has the same two: `output_config.format` (`{"type": "json_schema", "schema": {...}}`; the earlier `output_format`
+is read too) and `"strict": true` on a tool. Text completions take `response_format` as well.
+
+The server enforces it with a grammar on the logits, on the host: before a token is drawn, every token the grammar
+cannot take next is masked, for greedy and sampled requests alike. The reasoning stays free; the grammar starts where
+the answer starts, and the answer is the JSON value, then the end of the reply. Where the request may call tools the
+answer may be calls instead; a call is left alone unless its tool is strict, and then its function name is one of the
+tools' and its arguments follow the schema in the model's own call syntax. Speculative decoding stays on: every
+drafted token is checked against the same grammar, a draft it refuses ends the drafts kept there, and the token in its
+place is drawn from the masked distribution. A greedy request picks its tokens on the host with the mask (the best
+token the grammar allows), as a request with a penalty does. The token table is read once per server and each grammar
+is compiled once per schema; a token's check is a table walk, about 0.5 us for the 64 candidates a row reads, and a
+whole row's mask on Qwen4-35B-A3B's 248,077 tokens takes 0.2 to 0.7 ms where a few tokens are allowed and 7 ms inside
+a string, once per grammar state of a request.
+
+The schema keywords enforced are `type` (one or a list), `properties` (written in the schema's order), `required`,
+`additionalProperties`, `items`, `prefixItems`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`, `const`,
+`anyOf`, `allOf` of one schema, `$ref` into the schema with `$defs` (recursion too) and `nullable`; annotations such as
+`title`, `description` and `default` are read past. An object without `additionalProperties` takes no members beside
+its properties. A strict schema that uses anything else that constrains a value (`pattern`, `format`, `minimum`,
+`maximum`, `multipleOf`, `oneOf`, `not`, `uniqueItems`, ...) is refused with a 400 that names the keyword and where it
+is; a schema that is not strict is enforced without it. Whitespace between JSON tokens is a space or a newline with
+up to 40 characters of indent, and numbers have at most 20 digits before and after the point, so a model cannot loop
+inside the JSON on blanks or digits. A reply cut by `max_tokens` or a stop string is cut JSON. On Inkling 2 Mini a
+`response_format` is refused and a strict tool's arguments are not checked: its answers and calls are blocks the
+grammar does not model.
 
 ### Metrics
 
@@ -172,7 +307,7 @@ model picker reads) and `engine="0"`. Without the flag there is no route and not
 - `b70:info{mode, parallel, version} 1`: the mode as resolved (`1 card`, `tp`, `replica`, `replica-tp`) and the
   engine's version.
 
-A request refused before it runs (a 400, or a 503 for a full queue) is not counted, as vLLM counts only the requests
+A request refused before it runs (a 400, or a 503 or 429 for a full queue) is not counted, as vLLM counts only the requests
 its engine took. d1-Omni-2B and d1-2B serve `/metrics` too: see [d1-Omni-2B](#d1-omni-2b).
 
 ### Traces
@@ -442,16 +577,34 @@ How several requests share a card with `--max-num-seqs N`:
 - A finished conversation keeps its pages until a new request needs them. Then the one idle longest gives them back
   first; its next turn comes back from the prefix cache (a 123,000-token session in about 1 s) instead of being read
   again.
-- With every request running and no page left, the newest request pauses: its state goes to the prefix cache, its
-  pages back to the pool, and it resumes from there when pages free (the log says `kv pool full with no idle
-  session - ... paused`). Without the prefix cache the request that needs one more finishes with `length`, and the
+- On Qwen3.8-Flash-Next and Qwen4-35B-A3B the pool can grow into the expert cache (the routed experts held in VRAM).
+  With every request running and no page left, the pool borrows a segment of 16 pages from it before anyone pauses
+  (the log says `kv pool full with no idle session - it grew into the expert cache`). The experts that segment held
+  are read from host memory meanwhile. The segment goes back when a request ends and none waits; an idle session
+  holding one of its pages leaves the card for it, and its next turn comes back from the prefix cache. Its experts
+  are copied in again while the other requests decode, and read from VRAM once the copy has landed. The cache
+  keeps at least its floor, the two buffers a prompt streams one layer's experts through (where every expert fits
+  beside the rest, the pool takes only the VRAM left over). Startup prints how far the pool may grow (the `kv pool: ...
+  growing into the expert cache by up to N segments of 16 pages` line), and `GET /v1/status` gives the pool's pages now, those free, those borrowed and the most it may grow to.
+- With every request running, no page left and the pool at its most, the newest request pauses: its state goes to
+  the prefix cache, its pages back to the pool, and it resumes from there when pages free (the log says `kv pool full
+  with no idle session - ... paused`). Without the prefix cache the request that needs one more finishes with `length`, and the
   log says `kv pool full: ... --kv-cache int8 or a smaller --max-num-seqs gives a request more`.
 - Requests that start with the same tokens read the same pages for that start (the prefix cache's blocks) instead of
   copying them; a request that writes into such a page gets its own copy first.
 - On two cards each card has its own pool, card 0 taking the odd request. A request goes to the card holding its
   conversation, else to the card with the most free pages. Under `--parallel tp` there is one pool for both cards:
-  every page holds the same positions on each card, each card its half of the KV heads, and a prompt being read
-  stalls every running request for its chunk.
+  every page holds the same positions on each card, each card its half of the KV heads.
+- A prompt read while other requests decode runs in calls of about 200 ms between their steps, so a long prompt slows
+  the running requests instead of stopping them; the engine measures its own prompt calls to size them. A call also
+  costs a fixed time whatever its rows (about 130 ms on Qwen4-35B-A3B under `--parallel tp`), so a call is at least
+  four times that long: the fixed time stays at or under a quarter of each call, where 200 ms calls on tp spent half
+  their time on it and halved the prompt's speed. Under `--parallel tp` a call runs as two passes in
+  flight, one on each card's half of the pipeline at a time, as a whole prompt does. On Qwen3.8-27B with
+  `--prefill-backend l0-int8` every pass keeps at least 704 rows, past the 640 rows up to which that pass runs its
+  linears in bf16. A prompt with nothing else running takes the whole prompt pass. The
+  ids are the same either way; on Qwen3.8-27B with `--prefill-backend l0-int8` that needs `--deterministic`, as a
+  prefix cache hit does.
 - Beside the DFlash drafter (`--spec dflash`) the requests share the pool the same way; every request has its own
   drafter session of a fixed size, whatever its length.
 - An explicit `--max-len` that does not fit is refused at startup, with the numbers.
@@ -717,7 +870,7 @@ validation (golden sets, serving, prefix cache, speculative decoding) runs on `m
 | checkpoint | published (ours, int4 g64) | published (ours, int4 g64) | ours (int4 g64, not published) | published (ours, int4 g64) |
 | `b70-serve` | yes | not served | the whole model on two cards (`--parallel auto` = tp), experts partly in pinned host memory | one card, `tp`, `replica` (`--parallel auto` on two cards: `tp`; four cards above one request: `replica-tp`) |
 | `--parallel tp` | yes | refused | its default for the whole model | yes |
-| `replica`, `--max-num-seqs` | yes | refused | up to 4 requests on `tp` sharing a KV page pool (below); `replica` refused | up to 4 requests on one card; up to 8 on two cards under `tp` or `replica` (4 a card) |
+| `replica`, `--max-num-seqs` | yes | refused | up to 16 requests on `tp` sharing a KV page pool (below); `replica` refused | up to 8 requests on one card; up to 16 on two cards under `tp` or `replica` (8 a card) |
 | `b70-decode` | yes | not served | decode and prefill, the whole model or `--layers N` | decode and prefill, no MTP |
 | MTP head (`--spec mtp`; `--spec auto` = adaptive MTP) | yes | none (`auto` = off) | `b70-serve`: adaptive MTP by default, `--spec-max` 1 to 3; `b70-decode` decodes plain | as Qwen3.8-Flash-Next |
 | `--spec dflash` | yes: one card (with prompt lookup inside), up to 4 requests per card, `replica` or `tp`, bf16 or int8 KV; `b70-serve --spec auto` takes it when the drafter is downloaded | `b70-serve`: the DSpark drafter (below); `b70-decode` refuses | the DFlash 2 drafter on `tp`; `--spec auto` takes it there when downloaded | the DFlash 2 drafter on one card, `replica` and `tp`; `--spec auto` takes it on one card and `replica`, and with one request on `tp` |
@@ -1053,9 +1206,13 @@ Q4=urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 
 | `--parallel` | requests (`--max-num-seqs`) | context at `--max-len auto` |
 |---|---|---|
-| `1` | 1 to 4, sharing the card's KV page pool | 262,144 (bf16 cache), 524,288 (`--kv-cache int8`) |
-| `tp` (`auto` on two cards at one request) | 1, or 2 to 4 | up to the trained 1,048,576 |
-| `replica` | 2 to 8: a model copy a card, each with its own pool and engine | as one card |
+| `1` | 1 to 8, sharing the card's KV page pool | 262,144 (bf16 cache), 524,288 (`--kv-cache int8`); at 8 requests 131,072 / 262,144 |
+| `tp` (`auto` on two cards at one request) | 1, or 2 to 16 | up to the trained 1,048,576; at 16 requests 524,288 (bf16 cache) |
+| `replica` | 2 to 16: a model copy a card, each with its own pool and engine | as one card |
+
+On one card past 4 requests, a `--max-len` at which the bf16 KV cache leaves the card short of every routed expert
+(the trained 1,048,576, with the MTP head or the drafter) starts only with `--kv-cache int8`; with the bf16 cache
+`b70-serve` refuses it at startup and names the flag.
 
 With `--max-num-seqs` above 1 on one card, name `--parallel 1`. The prefix cache works in every mode, to the full
 1,048,576 positions. A hit on a prompt the prompt pass read answers as the cold run does; a hit inside an earlier
@@ -1064,9 +1221,9 @@ reply reuses the state decode wrote and can word its answer differently.
 ### Speculative decoding
 
 `--spec auto` takes the DFlash 2 drafter when it is in the Hugging Face cache, and the MTP head otherwise (the startup
-line says which): in every mode, also with several requests (up to 4 on one card, 8 on two cards under `tp` or
-`replica`). Past 4 requests on `tp` a step drafts and verifies in two groups of up to 4 requests, a batched
-draft and a 16-row verify each. The drafter drafts up to 7
+line says which): in every mode, also with several requests (up to 8 on one card, 16 on two cards under `tp` or
+`replica`). Past 4 requests on one card or `tp` a step drafts and verifies in two groups of up to 4 requests, a
+batched draft and a 16-row verify each. Past 8 requests on `tp` each request drafts and verifies on its own. The drafter drafts up to 7
 ids a round (`--spec-max` 1 to 7; MTP 1 to 3); `tp` checks up to 7 drafts too. Several requests share one batched
 draft a step and one verify, and the step's rows go where drafts are likeliest to be kept: two requests verify 4 rows
 each in an 8-row list of their own (or 8 each in the 16-row list when their drafts are good enough to pay for it),
@@ -1098,7 +1255,7 @@ were measured: [benchmarks.md](benchmarks.md#qwen4-35b-a3b).
 
 ### Limits
 
-- Up to 4 requests on one card or `tp`; up to 8 under `replica` (4 a card).
+- Up to 8 requests on one card, 16 under `tp` or `replica` (8 a card).
 - `b70-decode` runs the model without MTP (`--spec mtp` is refused there); the MTP head and the drafter are
   `b70-serve`'s.
 - The model's own n-gram table needs a fast drive under `--n-gram-location ssd`, or host memory for the table under
@@ -1344,8 +1501,9 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
   `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
   pass on the card, for a client that runs d1's own host code (prompts, packing, pointer reads, calibration).
-  `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served, and `--vision` is
-  refused.
+  `GET /health` answers 503 while the model loads and 200 after, `GET /ready` the same and 503 while
+  `--max-queued-requests` requests already wait for the pass running (one more gets 429 with `Retry-After: 1`); the
+  chat routes are not served, and `--vision` and `--request-timeout` are refused.
 - `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
   row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
   embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a

@@ -717,6 +717,13 @@ if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   b70_target_kernel_dir(probe_kv_paged_attn)
   add_dependencies(probe_kv_paged_attn ${BS_KERNELS})
 endif()
+# --- probe_df_attn_pack: the batched draft's attention with blocks packed into 8-row DPAS blocks, each bitwise alone ---
+if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
+  add_executable(probe_df_attn_pack probe_df_attn_pack.cc)
+  target_include_directories(probe_df_attn_pack PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(probe_df_attn_pack PRIVATE b70_l0 b70_dflash_plan)
+  b70_target_kernel_dir(probe_df_attn_pack)
+endif()
 # --- probe_df_attn_seqs: the drafter's attention as blocks of several slots over their own rings ---
 if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   add_executable(probe_df_attn_seqs probe_df_attn_seqs.cc)
@@ -1948,10 +1955,12 @@ foreach(name IN LISTS B70_INKLING_PREFILL_KERNELS)
     add_dependencies(probe_ink_attn_depth kernel_${name})
   endif()
 endforeach()
-# a row step's attention (rows<R>x<N>): kol_attn's row form at 4 / 8 / 16 rows (one fma chain a head and row: a row's
-# one-request bits) beside the DPAS row forms.
+# a row step's attention (rows<R>x<N>): kol_attn's row form at 2 / 4 / 8 / 16 rows (one fma chain a head and row: a
+# row's one-request bits) beside the DPAS row forms and a request's own paged builds at 2 / 3 / 4 / 8 rows, one card's
+# heads and a tp card's half.
 foreach(name IN LISTS B70_INKLING_KERNELS)
-  if(name MATCHES "^kol_attn_M(4|8|16)_T32_Q24KV8_.*_ROWS$")
+  if(name MATCHES "^kol_attn_M(2|3|4|8|16)_T32_Q(24KV8|12KV4)_.*_ROWS$" OR
+     name MATCHES "^kol_attn_M(2|3|4|8)_T32_Q(24KV8|12KV4)_.*_PAGED$")
     add_dependencies(probe_ink_attn_depth kernel_${name})
   endif()
 endforeach()

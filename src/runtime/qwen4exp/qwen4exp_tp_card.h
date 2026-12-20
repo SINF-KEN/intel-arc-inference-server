@@ -103,7 +103,16 @@ struct Qwen4ExpTpEngine::Card {
   std::optional<CapturedStep> step_cpu;
   std::vector<CapturedStep> verify_cpu;
   std::optional<CapturedStep> flush;   // the GDN flush list (the committed rows into the state)
-  std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (make_top, at load)
+  // the verify rows' candidate reads, asynchronous: both cards' started before either is waited on
+  std::optional<l0::CmdList> top_list;
+  // the candidate kernels for logits rows of `n` built and launched once on each list they run on (TopLogits::warm)
+  void make_top(const std::string& variant, uint32_t n) {
+    top = std::make_unique<TopLogits>(ctx, variant, n);
+    top_list.emplace(l0::CmdList::immediate_async(ctx));
+    top->warm(imm, buffers.logits.ptr(), buffers.attn_part.ptr(), buffers.attn_part.size());
+    top->warm(*top_list, buffers.logits.ptr(), buffers.attn_part.ptr(), buffers.attn_part.size());
+  }
   std::unique_ptr<l0::Mem> dctl;   // runtime::Control, shared: the card without the head's draft winner
   // the 16-row list, the 8-row ones (M = 5..8: eight[M - 5]) and their commit list, and the host Controls the commit
   // list reads (the main model's; the head's on its card)

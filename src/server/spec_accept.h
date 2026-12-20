@@ -3,6 +3,8 @@
 // Pure functions over logits rows: no device, no Engine, unit-tested by
 // tests/server/spec_accept_test.cc.
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -38,7 +40,9 @@ struct FilteredProbs {
 // With Sampling::repetition_penalty != 1, presence_penalty or frequency_penalty != 0 the penalties (apply_repetition_penalty,
 // then apply_additive_penalties below) go onto a copy of the row first, over `s.seen` and `tail` - the ids consumed
 // after the ones `s.seen` holds, i.e. the pending id and the drafts before this row in a speculative iteration. No
-// penalty: the row as given, nothing copied. Sampling::min_p then drops the candidates under min_p x the top
+// penalty: the row as given, nothing copied. Sampling::banned ids go to -inf on the same copy, before the penalties.
+// With Sampling::grammar the ids it refuses after `tail` are never candidates (the top-k is the best k it allows).
+// Sampling::min_p then drops the candidates under min_p x the top
 // probability, after temperature and before top-p (vLLM's order).
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail = {});
@@ -53,13 +57,35 @@ struct TopRows {
   uint32_t c, cover;
 };
 // Whether the filtered p of a row is exactly filter_probs' from its `cover` best ids: top-k set and at most `cover`,
-// no penalty (one can demote a leader and bring in an id from past the candidates). Temperature, min_p, top-p and the
-// logit transform read the top-k only.
+// no penalty (one can demote a leader and bring in an id from past the candidates), no banned ids and no grammar. Temperature,
+// min_p, top-p and the logit transform read the top-k only.
 bool top_rows_exact(const Sampling& s, uint32_t cover);
+// Whether a sampled request's rows are read as candidates: top_rows_exact, or penalties that only lower logits
+// (presence and frequency >= 0, repetition >= 1) with the top-k set and at most `cover` and no banned ids. Under such
+// a penalty a row is decided on its candidates where filter_top_penalised says so, and that row alone is read whole
+// where it does not. A penalty that can raise a logit (a negative one, repetition below 1) or banned ids: the whole
+// rows.
+bool top_rows_usable(const Sampling& s, uint32_t cover);
+// filter_probs over row i of the candidate rows with the request's penalties over `tail` (filter_probs' tail), put on
+// the candidates by the same fp32 operations (filter_top with a tail): the same ids, probabilities and mass as
+// filter_probs over the penalised whole row wherever the row's top-k penalised candidates all sit above its cover-th
+// best raw logit - an id past the candidates has a raw logit at most that and a penalty only lowers it (strictly
+// above: an equal logit with a lower id would sort first). With a grammar (Sampling::grammar) the candidates it refuses
+// after `tail` are dropped first, and the bound must hold for top-k of the ones it allows - or the candidates hold every
+// id it allows (fewer than top-k: those). std::nullopt where neither holds: the whole row decides. top_rows_usable
+// must hold.
+std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, uint32_t vocab_used,
+                                                  const Sampling& s, std::span<const uint32_t> tail);
+// Row i of the rows the candidates stand for, whole on the host ([vocab] logits): a row filter_top_penalised cannot
+// decide.
+using WholeRow = std::function_ref<const float*(uint32_t i)>;
 // filter_probs over one row's `c` candidates: the same ids, probabilities and mass as filter_probs over the whole row,
 // bit for bit, whenever top_rows_exact holds for the candidates' cover (the top-k chosen by the same order, the same
-// fp32 logits into the same softmax). Throws std::logic_error when fewer than top-k candidates are below vocab_used.
-FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used, const Sampling& s);
+// fp32 logits into the same softmax), or the request's penalties over s.seen and `tail` where filter_top_penalised's
+// bound holds (the same operations on the candidates' logits). Throws std::logic_error when fewer than top-k candidates
+// are below vocab_used.
+FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used, const Sampling& s,
+                         std::span<const uint32_t> tail = {});
 
 // Hugging Face's repetition penalty (logits_process.py, RepetitionPenaltyLogitsProcessor) on the host
 // logits row, applied BEFORE filter_probs - before temperature, top-k and top-p, HF's order, so the penalty can demote a
@@ -104,6 +130,10 @@ uint32_t draw(const FilteredProbs& f, Noise n);
 // The draw from row i of the candidate rows, at n.at(i): the id draw(filter_probs(row)) gives over the whole row
 // (top_rows_exact must hold; filter_top throws otherwise).
 uint32_t draw(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n);
+// ... under top_rows_usable: row i's penalty over `tail`, the row read whole through `whole` where its candidates
+// cannot decide it - the id draw(filter_probs(row, tail)) gives.
+uint32_t draw(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n,
+              std::span<const uint32_t> tail, WholeRow whole);
 
 // j drafts kept, then one id from p (the target's draw at the first draft it did not keep, or past the last). The
 // iteration emits the pending id, d_1 .. d_j, and `next_token` becomes the pending id.
@@ -126,6 +156,10 @@ AcceptResult accept_sampled(const float* p_rows /*[k+1][row_stride]*/, const uin
 // std::logic_error otherwise).
 AcceptResult accept_sampled(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                             const Sampling& s, Noise n);
+// ... under top_rows_usable: row i's penalty over history[0 .. i] (the whole rows' form below), a row its candidates
+// cannot decide read whole through `whole` (that row only) - the same result as over the whole rows.
+AcceptResult accept_sampled(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
+                            const Sampling& s, Noise n, std::span<const uint32_t> history, WholeRow whole);
 
 // With a penalty, `history` is {x, d_1 .. d_k} (the pending id, then the drafts): row i's penalty covers
 // s.seen and history[0 .. i], the ids consumed before the row's own - what a plain step at that position would use.
@@ -137,6 +171,10 @@ uint32_t sample_draft(const float* q_row, uint32_t vocab_used, const Sampling& s
                       std::span<const uint32_t> tail = {});
 // The same draw from row i of the head's candidate rows, at n.at(i) (top_rows_exact must hold).
 uint32_t sample_draft(const TopRows& q, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n);
+// ... under top_rows_usable: the penalty over `tail`, the head's row read whole through `whole` where its candidates
+// cannot decide it.
+uint32_t sample_draft(const TopRows& q, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n,
+                      std::span<const uint32_t> tail, WholeRow whole);
 
 // --- the DFlash drafter's sparse q --------------
 //
@@ -177,5 +215,9 @@ TreeAcceptResult accept_sampled_tree(const float* p_rows /*[rows][row_stride]*/,
                                      Noise n, uint32_t x);
 TreeAcceptResult accept_sampled_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
                                      uint32_t vocab_used, const Sampling& s, Noise n);
+// ... under top_rows_usable: row r's penalty as the whole rows' form puts it (x, then its path), a row its candidates
+// cannot decide read whole through `whole`.
+TreeAcceptResult accept_sampled_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
+                                     uint32_t vocab_used, const Sampling& s, Noise n, uint32_t x, WholeRow whole);
 
 }  // namespace server

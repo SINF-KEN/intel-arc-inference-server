@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -158,6 +159,18 @@ struct MockEngine : server::EngineIface {
       at = 0;
     }
     extra += ids.size();
+  }
+  // redraws_banned: a banned pending id (the script's next) becomes `masked_alt`, the masked argmax the test names;
+  // `redrawn` counts the ids replaced
+  bool redraws = false;
+  uint32_t masked_alt = 0;
+  size_t redrawn = 0;
+  bool redraws_banned() override { return redraws; }
+  void redraw_banned(const server::Sampling& m) override {
+    if (!m.banning() || at >= script.size() || std::find(m.banned->begin(), m.banned->end(), script[at]) == m.banned->end())
+      return;
+    script[at] = masked_alt;
+    ++redrawn;
   }
   // the pending id is the script's next id; `peek` false is an engine that cannot say (the server's older
   // path: the first id comes back from the first decode call).
@@ -507,7 +520,7 @@ struct DrafterMockEngine : StateMockEngine {
 // wrong restore or a row mixed up with another slot's generates different ids. Sampled rows
 // draw from the row's own generator only. `clock` counts cost in mock ticks: a decode step
 // costs `step_cost` whatever its row count (decode is bandwidth-bound), a
-// prefill call costs its ids / `prefill_rate`. `events` logs the calls for ordering checks.
+// prefill call costs `prefill_fixed` + its ids / `prefill_rate`. `events` logs the calls for ordering checks.
 //
 // with `spec` > 0 it is a speculative batched engine with a DFlash-like drafter: one ring per slot
 // (`window` slots, filled as runtime::Engine fills its drafter's: a prefill chunk projects the positions inside the
@@ -567,6 +580,7 @@ struct MockBatchEngine : server::BatchEngineIface {
   std::map<uint32_t, std::vector<uint32_t>> scripts;
   uint32_t bad_id = 0xFFFFFFFFu;   // prefill throws when it meets it
   double clock = 0, step_cost = 1, prefill_rate = 32;
+  double prefill_fixed = 0;        // a prefill call's own cost beside its ids' (a pass's launches)
   int step_us = 0;                 // wall-clock sleep per step (threaded tests)
   std::vector<std::string> events;
   std::atomic<uint64_t> steps{0};
@@ -678,6 +692,11 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t pass = 0, n_passes = 1;
   uint32_t pass_rows() override { return pass; }
   uint32_t passes() override { return n_passes; }
+  uint32_t min_pass = 0;   // min_pass_rows
+  uint32_t min_pass_rows() override { return min_pass; }
+  uint32_t next_cap = 0;            // set_pass_cap's, for the next prefill
+  std::vector<uint32_t> pass_caps;  // each pass engine prefill call's
+  void set_pass_cap(uint32_t, uint32_t rows) override { next_cap = rows; }
   // The overlap mode's card: prefill_begin writes each chunk at once ("begin", then its "prefill s:n") but the slot
   // stays busy for `prefill_polls` prefill_ready() calls, as a card still running it; prefill_end(slot) ("end s")
   // throws what that chunk threw. Steps of other slots run meanwhile.
@@ -721,11 +740,16 @@ struct MockBatchEngine : server::BatchEngineIface {
   std::map<uint32_t, uint32_t> refs;
   uint32_t next_page = 0, shares = 0;
   std::vector<uint32_t> spare;
-  uint32_t kv_pool_pages() override { return pool; }
+  // growth into the expert cache: up to `segments` segments of `seg` pages past the `pool` pages, numbered on from
+  // there; a borrowed page is taken only when no page of the first `pool` is free, the lowest first (runtime::KvPool's
+  // rule), so the last segment empties first.
+  uint32_t seg = 0, segments = 0, borrowed = 0, borrows = 0, give_backs = 0;
+  std::set<uint32_t> grown;   // the borrowed pages free
+  uint32_t kv_pool_pages() override { return pool + borrowed * seg; }
   uint32_t pages_free() override {
     uint32_t used = 0;
     for (const auto& [p, n] : refs) used += n != 0;
-    return pool - used;
+    return kv_pool_pages() - used;
   }
   uint32_t pages_held(uint32_t i) override { return pool != 0 ? uint32_t(tab[i].size()) : 0; }
   uint32_t fresh() {
@@ -734,7 +758,35 @@ struct MockBatchEngine : server::BatchEngineIface {
       spare.pop_back();
       return p;
     }
-    return next_page++;
+    if (next_page < pool) return next_page++;
+    const uint32_t p = *grown.begin();
+    grown.erase(grown.begin());
+    return p;
+  }
+  bool borrow_pages(uint32_t) override {
+    if (borrowed == segments) return false;
+    for (uint32_t p = kv_pool_pages(); p < kv_pool_pages() + seg; ++p) grown.insert(p);
+    ++borrowed;
+    ++borrows;
+    return true;
+  }
+  bool give_back_pages(uint32_t) override {
+    if (borrowed == 0) return false;
+    const uint32_t top = kv_pool_pages();
+    for (uint32_t p = top - seg; p < top; ++p)
+      if (!grown.contains(p)) return false;
+    for (uint32_t p = top - seg; p < top; ++p) grown.erase(p);
+    --borrowed;
+    ++give_backs;
+    return true;
+  }
+  uint32_t pages_borrowed(uint32_t) override { return borrowed * seg; }
+  uint32_t kv_pool_ceiling(uint32_t) override { return pool + segments * seg; }
+  uint32_t pages_in_last(uint32_t i) override {
+    uint32_t n = 0;
+    if (borrowed != 0)
+      for (uint32_t p : tab[i]) n += p >= kv_pool_pages() - seg;
+    return n;
   }
   // The pages a step writes from the slot's position on: taken, and a shared one replaced by a private copy.
   bool take_pages(uint32_t i, uint32_t upto) override {
@@ -770,7 +822,11 @@ struct MockBatchEngine : server::BatchEngineIface {
   }
   void release(uint32_t i) {
     for (uint32_t p : tab[i])
-      if (--refs[p] == 0) spare.push_back(p);
+      if (--refs[p] == 0) {
+        refs.erase(p);
+        if (p < pool) spare.push_back(p);
+        else grown.insert(p);
+      }
     tab[i].clear();
   }
 
@@ -797,6 +853,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     events.push_back(ev("reset", i, 0));
   }
   void prefill(const std::vector<Chunk>& chunks) override {
+    if (pass != 0) pass_caps.push_back(std::exchange(next_cap, 0u));
     std::string e = chunks.size() == 1 && chunks[0].replay ? "replay" : "prefill";
     uint32_t total = 0;
     std::vector<std::string> errors(chunks.size());
@@ -804,6 +861,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
       const Chunk& c = chunks[ci];
       if (c.n == 0) throw std::runtime_error("mock: empty chunk");
+      if (c.last && c.masked != nullptr && c.masked->banning()) ++masked_last;
       if (fail_prefill && fails(c.slot)) {
         errors[ci] = "mock: slot " + std::to_string(c.slot) + "'s card failed";
         any_failed = true;
@@ -835,7 +893,7 @@ struct MockBatchEngine : server::BatchEngineIface {
         if (sample_first && c.sampling != nullptr && !c.sampling->greedy && s.cur != eos) s.cur = first_draw(*c.sampling);
       }
     }
-    clock += total / prefill_rate;
+    clock += prefill_fixed + total / prefill_rate;
     events.push_back(e);
     if (any_failed) throw server::SlotsFailed(errors, {});
   }
@@ -948,6 +1006,18 @@ struct MockBatchEngine : server::BatchEngineIface {
                            "'s last run");
   }
   uint64_t drafter_key() override { return spec ? dkey : 0; }
+  // redraws_banned: a slot's banned pending id becomes `masked_alt` (the masked argmax the test names);
+  // `masked_last` counts the prompts' last chunks that carried the request's mask (Chunk::masked)
+  bool redraws = false;
+  uint32_t masked_alt = 0;
+  size_t redrawn = 0, masked_last = 0;
+  bool redraws_banned() override { return redraws; }
+  void redraw_banned(uint32_t i, const server::Sampling& m) override {
+    Slot& s = slot.at(i);
+    if (!m.banning() || !s.pending || std::find(m.banned->begin(), m.banned->end(), s.cur) == m.banned->end()) return;
+    s.cur = masked_alt;
+    ++redrawn;
+  }
 
   uint32_t block() override { return blk; }
   size_t state_bytes() override {

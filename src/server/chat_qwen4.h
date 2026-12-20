@@ -20,6 +20,7 @@
 //                      pad an image, expanded to the image's tokens after the encode (server/images.h).
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,8 +43,12 @@ Qwen4Controls qwen4_controls(const nlohmann::json& kwargs, const nlohmann::json&
 // The prompt's pieces for `messages` and `tools` (the request's, in their own key order), ending with the generation
 // prompt. Throws std::invalid_argument where the release's encoder raises. `images`: the URLs of the image parts in
 // the order their pads appear in the prompt (the tool results reordered, as the release's processor harvests them).
+// `reasoning_ids`: an assistant message's reasoning as the ids the model wrote, by its index in `messages` (the
+// Messages API's signed thinking blocks): written as they are in place of its reasoning text, unless
+// preserve_thinking false drops that reasoning.
 std::vector<PromptPiece> qwen4_prompt(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
-                                      const Qwen4Controls& controls, std::vector<std::string>* images = nullptr);
+                                      const Qwen4Controls& controls, std::vector<std::string>* images = nullptr,
+                                      const std::map<size_t, std::vector<uint32_t>>* reasoning_ids = nullptr);
 
 // The ids of a prompt in pieces: each special piece through tok.encode(text, false) (the added tokens matched), each
 // other through tok.encode_plain(text), joined. With `memo` (the serial server's prompts, one at a time), the ids of the
@@ -63,7 +68,9 @@ std::vector<uint32_t> encode_pieces(const Tok& tok, const std::vector<PromptPiec
     memo->pieces.resize(kept);
   }
   for (size_t i = kept; i < pieces.size(); ++i) {
-    std::vector<uint32_t> piece = pieces[i].special ? tok.encode(pieces[i].text, false) : tok.encode_plain(pieces[i].text);
+    std::vector<uint32_t> piece = !pieces[i].ids.empty() ? pieces[i].ids
+                                  : pieces[i].special    ? tok.encode(pieces[i].text, false)
+                                                         : tok.encode_plain(pieces[i].text);
     ids.insert(ids.end(), piece.begin(), piece.end());
     if (memo) memo->pieces.emplace_back(pieces[i], std::move(piece));
   }

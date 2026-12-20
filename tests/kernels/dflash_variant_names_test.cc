@@ -49,9 +49,8 @@ int main(int argc, char** argv) {
     CHECK_EQ(kd::int4_slices(K, N), S);
     const auto* t = kernels::small_m_tuning(K, N, S, 1);
     CHECK(t && kernels::gemm_sm_out_s(*t) == S);
-    // the batched pass's 32; DSpine's block of 16 on the shapes it shares (all but the conv and selector projections)
-    const bool spine = N != 1280 && N != 256;
-    CHECK((kernels::gemm_sm_built_m(*t) == (spine ? std::vector<unsigned>{8, 16, 32} : std::vector<unsigned>{8, 32})));
+    // the batched passes' 16 and 32 (DSpine's block of 16 shares the 16)
+    CHECK((kernels::gemm_sm_built_m(*t) == std::vector<unsigned>{8, 16, 32}));
     CHECK_EQ(kd::linear_variant(2u, 8, K, N), kernels::gemm_sm_variant(8, *t));
   }
   for (const auto& [K, N, S] : {std::array<unsigned, 3>{2304, 6144, 4}, {4096, 2304, 4}, {2304, 13824, 4},
@@ -91,8 +90,10 @@ int main(int argc, char** argv) {
     const auto names = kd::seqs_variants(kd::kM, split);
     bound.insert(names.begin(), names.end());
   }
-  const auto wide = kd::seqs_variants(kd::kSeqsRows, true);
-  bound.insert(wide.begin(), wide.end());
+  for (unsigned M : {kd::kSeqsRowsHalf, kd::kSeqsRows}) {   // the int4 drafter's packed lists
+    const auto wide = kd::seqs_variants(M, true);
+    bound.insert(wide.begin(), wide.end());
+  }
   const auto spine = kd::spine_draft_variants();   // DSpine's 16-row draft and projection lists
   bound.insert(spine.begin(), spine.end());
   int bad = 0;
@@ -108,18 +109,22 @@ int main(int argc, char** argv) {
     for (unsigned rank : {0u, 1u})
       for (unsigned c : {64u, 80u})
         for (const auto& v : kd::tp_draft_variants(fmt, rank, 2, c)) all.insert(v);
-  for (unsigned rank : {0u, 1u})   // the batched draft under tp
-    for (const auto& v : kd::tp_seqs_variants(rank)) all.insert(v);
+  for (unsigned rank : {0u, 1u})   // the batched draft under tp, at 16 and 32 rows
+    for (unsigned M : {kd::kSeqsRowsHalf, kd::kSeqsRows})
+      for (const auto& v : kd::tp_seqs_variants(rank, M)) all.insert(v);
   for (unsigned rank : {0u, 1u})   // DSpine's halves under tp
     for (const auto& v : kd::tp_spine_draft_variants(rank)) all.insert(v);
   for (bool int8 : {false, true})
     for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
   for (const auto& v : kd::qwen4_moe_draft_variants()) all.insert(v);
-  // its batched draft (several requests): one block, four, or eight (kSeqsRowsWide, DFlashCapture::draft_seqs beside
-  // the split head)
-  for (unsigned M : {kd::kM, kd::kSeqsRows, kd::kSeqsRowsWide})
+  // its batched draft (several requests): the blocks packed into 8, 16 or 32 rows, or eight blocks in 32 or 64 rows
+  // (DFlashCapture::draft_seqs beside the split head)
+  for (unsigned M : {kd::kM, kd::kSeqsRowsHalf, kd::kSeqsRows, kd::kSeqsRowsWide})
     for (const auto& v : kd::qwen4_moe_seqs_variants(M)) all.insert(v);
+  for (const auto& v : kd::seqs_variants(kd::kSeqsRows, false, kd::kQwen4Moe, kd::kSeqsWide)) all.insert(v);
+  for (unsigned M : {kd::kM, kd::kSeqsRows})   // its rows projection over eight requests' rings
+    all.insert(kd::prep_seqs_wide_variant(M, false, kd::kQwen4Moe.NH, kd::kQwen4Moe.H));
   // the head split by the cards' vocabulary halves under tp (Flash-Next's and Qwen4-35B-A3B's drafters): each half's
   // rerank and the merge of the two halves' lists
   for (unsigned H : {kd::kFlashNext.H, kd::kQwen4Moe.H})

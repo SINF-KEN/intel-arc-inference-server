@@ -220,7 +220,7 @@ class KolibriEngine {
   uint32_t verify_k_ = kNoVerify, verify_pos_ = 0;
   uint32_t verify_ids_[kVerifyRows] = {};
   int logits_row_ = -1;   // -1 the decode scratch's row, j the verify scratch's row j (the last commit's)
-  std::unique_ptr<TopLogits> top_;   // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // read_top_logits_into's kernels (made and warmed at load)
   // set by prepare_prefill (b70_kolibri_prefill) - waits (bounded) for the prefill list to go idle; reset() calls it.
   std::function<bool()> pf_settle_;
   // the prefill state, lazy; declared LAST so it (its Context, kernels and recordings) is

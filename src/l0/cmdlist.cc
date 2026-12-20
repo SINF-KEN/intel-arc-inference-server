@@ -44,16 +44,29 @@ CmdList CmdList::regular(Context& ctx, uint32_t ordinal) {
   return CmdList(l, false);
 }
 
+CmdList CmdList::regular_grouped(Context& ctx, uint32_t ordinal) {
+  ze_command_list_desc_t d{};
+  d.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+  d.commandQueueGroupOrdinal = ordinal;
+  ze_command_list_handle_t l = nullptr;
+  ZE_CHECK(zeCommandListCreate(ctx.handle(), ctx.device(), &d, &l));
+  return CmdList(l, false, true);
+}
+
 CmdList::~CmdList() {
   if (l_) zeCommandListDestroy(l_);
 }
-CmdList::CmdList(CmdList&& o) noexcept : l_(o.l_), immediate_(o.immediate_) { o.l_ = nullptr; }
+CmdList::CmdList(CmdList&& o) noexcept
+    : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), pending_(o.pending_) {
+  o.l_ = nullptr;
+}
 
 // Fix round A: a copy larger than common::kMaxCopyChunk goes to the driver as in-order
 // pieces of at most 256 MiB (common/copy_chunks.h has why: NEO maps a >= 512 MB plain host
 // source directly, and the userptr re-pin can time out under host memory pressure). Every
 // upload - lm_head, the embed from the mmap, the int4 staging - comes through here.
 void CmdList::copy(void* dst, const void* src, size_t bytes) {
+  order();
   if (bytes <= common::kMaxCopyChunk) {
     ZE_CHECK(zeCommandListAppendMemoryCopy(l_, dst, src, bytes, nullptr, 0, nullptr));
     return;
@@ -64,21 +77,35 @@ void CmdList::copy(void* dst, const void* src, size_t bytes) {
   });
 }
 void CmdList::fill(void* dst, uint32_t pattern, size_t bytes) {
+  order();
   ZE_CHECK(zeCommandListAppendMemoryFill(l_, dst, &pattern, sizeof pattern, bytes, nullptr, 0, nullptr));
 }
 void CmdList::launch(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, Event* signal) {
+  order();
   ze_group_count_t gc{gx, gy, gz};
   ZE_CHECK(zeCommandListAppendLaunchKernel(l_, k.handle(), &gc,
                                            signal ? signal->handle() : nullptr, 0, nullptr));
 }
 void CmdList::barrier_signal(ze_event_handle_t e) {
   ZE_CHECK(zeCommandListAppendBarrier(l_, e, 0, nullptr));
+  pending_ = false;   // it waits for every earlier command
 }
 void CmdList::wait_event(ze_event_handle_t e) {
+  order();
   ZE_CHECK(zeCommandListAppendWaitOnEvents(l_, 1, &e));
 }
-void CmdList::reset_event(ze_event_handle_t e) { ZE_CHECK(zeCommandListAppendEventReset(l_, e)); }
-void CmdList::close() { ZE_CHECK(zeCommandListClose(l_)); }
+void CmdList::reset_event(ze_event_handle_t e) {
+  order();
+  ZE_CHECK(zeCommandListAppendEventReset(l_, e));
+}
+void CmdList::barrier() {
+  ZE_CHECK(zeCommandListAppendBarrier(l_, nullptr, 0, nullptr));
+  pending_ = false;
+}
+void CmdList::close() {
+  if (grouped_ && pending_) barrier();
+  ZE_CHECK(zeCommandListClose(l_));
+}
 void CmdList::host_synchronize() { ZE_CHECK(zeCommandListHostSynchronize(l_, UINT64_MAX)); }
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
   const ze_result_t r = zeCommandListHostSynchronize(l_, timeout_ns);

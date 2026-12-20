@@ -16,6 +16,11 @@
 #include "runtime/prompt_media.h"
 #include "server/lookup_in_dflash.h"   // LookupInDFlashOptions (lookup_policy)
 
+namespace server::grammar {
+class Constraint;
+struct TokenTable;
+}  // namespace server::grammar
+
 namespace server {
 
 struct StreamerIface {
@@ -29,6 +34,8 @@ struct StreamerIface {
 struct PromptPiece {
   std::string text;
   bool special = false;
+  // Not empty: the piece's ids as they are, not encoded (a thinking block restored from the ids the model wrote).
+  std::vector<uint32_t> ids{};
   bool operator==(const PromptPiece&) const = default;
 };
 
@@ -48,6 +55,9 @@ struct TokIface {
   virtual std::string decode(const std::vector<uint32_t>& ids) = 0;
   virtual std::unique_ptr<StreamerIface> streamer() = 0;
   virtual uint32_t vocab_used() = 0;
+  // Every id's bytes and which ids are added tokens (structured output's grammar, server/grammar.h). Null (the
+  // default): the server reads each id's text through decode().
+  virtual std::shared_ptr<const grammar::TokenTable> token_table() { return nullptr; }
 };
 
 struct TemplateIface {
@@ -159,6 +169,36 @@ struct Sampling {
   bool presence_exempt = false, frequency_exempt = false;
   const SeenIds* seen = nullptr;
   bool penalised() const { return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f; }
+  // Ids the sampler never picks: their logits are -inf in server::filter_probs, so greedy and seeded requests stay
+  // reproducible. The server points it at the request's own list (tool_choice none's call opener, and Inkling's
+  // non-call block markers from the answer start of a forced call: server/chat_format.h ToolOpener) and makes a greedy
+  // request the same choice taken on the host (top-k 1), as penalise() does - unless the engine redraws a banned
+  // pending id itself (EngineIface::redraws_banned), when the greedy request keeps the device path and this masked copy
+  // serves the redraw. The list grows only where the server
+  // writes ids itself, so every row of one speculative step sees the same list.
+  const std::vector<uint32_t>* banned = nullptr;
+  bool banning() const { return banned && !banned->empty(); }
+  void ban(const std::vector<uint32_t>& ids) {
+    banned = &ids;
+    if (greedy) {
+      greedy = false;
+      top_k = 1;
+    }
+  }
+  // Structured output (server/grammar.h): a row's ids outside the grammar's next ones are masked in
+  // server::filter_probs and the candidate filters, the row's grammar state read after the request's consumed ids and
+  // the row's tail (the pending id and the drafts before it), so the acceptance checks every draft against it. Null:
+  // none.
+  const grammar::Constraint* grammar = nullptr;
+  // A request with a grammar: a greedy one becomes the same choice taken on the host (top-k 1 over the masked row), as
+  // penalise() does.
+  void constrain(const grammar::Constraint& c) {
+    grammar = &c;
+    if (greedy) {
+      greedy = false;
+      top_k = 1;
+    }
+  }
   // A request with a penalty: `ids` are its seen ids, and a greedy one becomes the same choice taken on the host - top-k
   // 1 over the penalised row - since the device argmax knows nothing of the penalty.
   void penalise(const SeenIds& ids) {
@@ -240,6 +280,14 @@ struct EngineIface {
     return {step(s)};
   }
   virtual void truncate_to(uint32_t pos) { (void)pos; }
+  // tool_choice's masked ids on a greedy request, decoded on the device path: before each step the server asks the
+  // engine to redraw the pending id - what that step returns first - when it is one of `masked.banned`, from its own
+  // logits row on the host with `masked` (top-k 1 over the masked row: the masked argmax). The server cuts a
+  // speculative run just before a banned id (truncate_to), so that id is the pending one at the next call, and drafting
+  // goes on. redraws_banned() false (the default): the server takes the request's every id on the host instead
+  // (Sampling::ban).
+  virtual bool redraws_banned() { return false; }
+  virtual void redraw_banned(const Sampling& masked) { (void)masked; }
   // The drafts the last step_many(s, k) verified: k, or fewer when the engine's drafter stopped at a draft it was
   // unsure of (Inkling's DFlash 2: the walk's confidence). The policy learns from the drafts that were verified.
   virtual uint32_t drafted(uint32_t k) { return k; }

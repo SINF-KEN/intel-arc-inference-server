@@ -92,7 +92,8 @@ inline std::string attn(unsigned m, bool local) { return name("attn", {m, local,
 // is attn_rows below.
 inline std::string moe_rows(unsigned m, common::ExpertFpFormat format) { return name("moe_rows", {m, wfmt(format)}); }
 // A row step's decode attention over the row table (kol_attn.cl BATCH_ROWS, M 2..16; kv8: the full visits' int8
-// cache): each row's bits the one-request attn(m, local) gives it.
+// cache): each row's bits the one-request attn(m, local) gives it. Under --deterministic a request's own verify takes
+// the full visits' form too (runtime::inkling2::Engine::lone_rows_attn).
 inline std::string attn_rows(unsigned m, bool local, bool kv8) { return name("attn_rows", {m, local, kv8}); }
 // The 16-row step's embedding (ink_embed_norm): its ids in Control::wide_cur (argmax(16) writes wide_out).
 inline constexpr std::string_view kWideGlue = variant(kVariants, "wide_glue");

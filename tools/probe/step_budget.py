@@ -589,7 +589,10 @@ def draft_bytes(entry, v):
     """(group, bytes) of one drafter launch."""
     M = num(r"_M(\d+)", v) or num(r"_R(\d+)", v, 8)
     H = num(r"_H(\d+)", v, 2048)
-    if entry == "gemm_sm":
+    if entry == "gemm_sm_rowsum":   # the 2-bit head past 8 rows: its rows' sums a 64-k group, read before the pass
+        k = num(r"_K(\d+)", v)
+        return "candidate pass (2-bit head)", M * k * 2 + M * k // 64 * 4
+    if entry in ("gemm_sm", "gemm_sm_wide"):
         k, n, lay = num(r"_K(\d+)", v), num(r"_N(\d+)", v), num(r"_L(\d+)", v, 1)
         w = k * n * 288 / (16 * 64) if lay == 3 else k * n / 2 + k / 64 * n * 2
         b = w + M * k * 2 + M * n * 4

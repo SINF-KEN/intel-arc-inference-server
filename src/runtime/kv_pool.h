@@ -12,8 +12,14 @@
 //
 // The free list is a stack: a fresh pool hands out pages 0, 1, 2, ... in order, and a released page is the next one
 // taken. Device-free and header-only.
+//
+// The pool can grow past the pages it was made with (grow: the engine borrowed a segment of the expert cache for
+// them) and shrink back (shrink: the segment goes back). Those pages are taken only when no page of the first
+// `total` is free, the lowest first, and a released one is never preferred to a free page of the first `total`: so
+// the last segment empties first and goes back at a request's end.
 #include <algorithm>
 #include <cstdint>
+#include <set>
 #include <vector>
 #include "runtime/buffer_sizes.h"
 
@@ -24,7 +30,7 @@ class KvPool {
   // `max_pages`: the longest table a sequence may hold (the per-request cap in pages).
   KvPool(uint32_t total, uint32_t seqs, uint32_t max_pages)
     pre(total != 0 && seqs != 0 && max_pages != 0)
-      : refs_(total, 0), whole_(total, false), tables_(seqs), max_pages_(max_pages) {
+      : refs_(total, 0), whole_(total, false), tables_(seqs), max_pages_(max_pages), base_(total) {
     free_.reserve(total);
     for (uint32_t p = total; p-- > 0;) free_.push_back(p);
   }
@@ -37,10 +43,9 @@ class KvPool {
     const uint32_t want = kv_pages(upto_pos);
     if (want <= t.size()) return true;
     const size_t more = want - t.size();
-    if (more > free_.size()) return false;
+    if (more > pages_free()) return false;
     for (size_t i = 0; i < more; ++i) {
-      const uint32_t p = free_.back();
-      free_.pop_back();
+      const uint32_t p = pop_free();
       refs_[p] = 1;
       t.push_back(p);
     }
@@ -61,7 +66,7 @@ class KvPool {
     std::vector<Zero> zero;
     for (size_t i = t.size(); i-- > 0;) {
       if (--refs_[t[i]] != 0) continue;
-      free_.push_back(t[i]);
+      push_free(t[i]);
       const uint64_t first = uint64_t(i) * kKvPage;
       if (whole_[t[i]])   // a page that was shared: its every row was written (by its first holder)
         zero.push_back({t[i], kKvPage});
@@ -93,17 +98,44 @@ class KvPool {
     std::vector<uint32_t>& t = tables_.at(seq);
     *old = *fresh = t.at(index);
     if (refs_[*old] == 1) return true;
-    if (free_.empty()) return false;
-    *fresh = free_.back();
-    free_.pop_back();
+    if (pages_free() == 0) return false;
+    *fresh = pop_free();
     refs_[*fresh] = 1;
     --refs_[*old];
     t[index] = *fresh;
     return true;
   }
 
-  uint32_t pages_free() const { return static_cast<uint32_t>(free_.size()); }
+  // `n` more pages, numbered from pages_total() on, all free.
+  void grow(uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+      grown_.insert(pages_total());
+      refs_.push_back(0);
+      whole_.push_back(false);
+    }
+  }
+  // The last `n` pages leave the pool, when every one of them is free and past the first `total` (false - nothing
+  // changed - otherwise).
+  bool shrink(uint32_t n) {
+    const uint32_t total = pages_total();
+    if (n > total - base_) return false;
+    for (uint32_t p = total - n; p < total; ++p)
+      if (!grown_.contains(p)) return false;
+    for (uint32_t p = total - n; p < total; ++p) grown_.erase(p);
+    refs_.resize(total - n);
+    whole_.resize(total - n);
+    return true;
+  }
+  // `seq`'s pages at `first` or above (the pages the next shrink from there would take).
+  uint32_t held_from(uint32_t seq, uint32_t first) const {
+    uint32_t n = 0;
+    for (uint32_t p : tables_.at(seq)) n += p >= first;
+    return n;
+  }
+
+  uint32_t pages_free() const { return static_cast<uint32_t>(free_.size() + grown_.size()); }
   uint32_t pages_total() const { return static_cast<uint32_t>(refs_.size()); }
+  uint32_t pages_base() const { return base_; }   // the pages the pool was made with
   uint32_t max_pages() const { return max_pages_; }
   uint32_t seqs() const { return static_cast<uint32_t>(tables_.size()); }
   // `seq`'s table: entry i is the page holding its positions [i kKvPage, (i + 1) kKvPage).
@@ -111,11 +143,29 @@ class KvPool {
   uint32_t refs(uint32_t page) const { return refs_.at(page); }
 
  private:
+  // a free page of the first `total` (the stack's back), else the lowest grown one
+  uint32_t pop_free() {
+    if (!free_.empty()) {
+      const uint32_t p = free_.back();
+      free_.pop_back();
+      return p;
+    }
+    const uint32_t p = *grown_.begin();
+    grown_.erase(grown_.begin());
+    return p;
+  }
+  void push_free(uint32_t p) {
+    if (p < base_) free_.push_back(p);
+    else grown_.insert(p);
+  }
+
   std::vector<uint32_t> refs_;                 // per page
   std::vector<bool> whole_;                    // per page: shared once, so all its rows were written
-  std::vector<uint32_t> free_;                 // a stack; back() is taken next
+  std::vector<uint32_t> free_;                 // the first `total` pages free: a stack, back() taken next
+  std::set<uint32_t> grown_;                   // the grown pages free
   std::vector<std::vector<uint32_t>> tables_;  // per sequence
   uint32_t max_pages_;
+  uint32_t base_;
 };
 
 }  // namespace runtime
