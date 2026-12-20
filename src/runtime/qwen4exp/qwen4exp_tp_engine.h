@@ -306,7 +306,7 @@ class Qwen4ExpTpEngine {
   void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   void snap_view(bool on);
   bool layer_sliced() const;
-  void set_prefill_yield(std::function<void()> fn) { pf_yield_ = std::move(fn); }
+  void set_prefill_yield(std::function<bool()> fn) { pf_yield_ = std::move(fn); }
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);
@@ -624,7 +624,8 @@ class Qwen4ExpTpEngine {
   // prefill scratch once that copy has finished (Q4LendState::lend; with `wait` after waiting for it); submit() calls
   // it before each step.
   std::function<void(bool wait)> pf_lend_;
-  std::function<void()> pf_yield_;
+  std::function<bool()> pf_yield_;
+  bool in_prefill_yield_ = false;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};

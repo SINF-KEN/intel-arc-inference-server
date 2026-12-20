@@ -268,7 +268,7 @@ class Qwen4ExpEngine {
   void prefill_runs(std::span<const PrefillRunIn> runs);
   void snap_view(bool on);
   bool layer_sliced() const;
-  void set_prefill_yield(std::function<void()> fn) { pf_yield_ = std::move(fn); }
+  void set_prefill_yield(std::function<bool()> fn) { pf_yield_ = std::move(fn); }
   // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
   // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
   void prefill_head(uint32_t slot);
@@ -762,7 +762,8 @@ class Qwen4ExpEngine {
   // whether the copy waits for that.
   // submit() calls it before each step.
   std::function<bool(bool apply, bool wait)> pf_lend_;
-  std::function<void()> pf_yield_;
+  std::function<bool()> pf_yield_;
+  bool in_prefill_yield_ = false;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
   // Inside a mid-prompt block hook: the state at the hook's point, save_state's image with the drafter's ring (host;

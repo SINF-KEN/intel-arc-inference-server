@@ -218,6 +218,7 @@ void Qwen4ExpEngine::prepare_prefill() {
       if (r->cpu) r->cpu->set_rows(0, D.lend->rows());
   }
   pf_lend_ = [this, ps](bool apply, bool wait) {
+    if (in_prefill_yield_) return false;
     Q4LendState* L = ps->dev->lend.get();
     if (!L) return false;
     const bool due = L->ready();
@@ -634,19 +635,25 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     const Q4PfRing ring = D.ring ? D.ring->view(true, true) : Q4PfRing{};
     const uint32_t ys = (pf_yield_ && !inj) ? prefill_layer_slice() : 0u;
     std::function<void()> on_yield;
+    bool yield_more = true;
     if (ys > 0) {
       on_yield = [&] {
-        if (!D.cx.wait_for(tmo))
+        if (!yield_more || !pf_yield_) return;
+        if (!D.cx.wait_for(tmo)) {
+          if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
           fail("a prefill slice did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
+        }
         const uint64_t s_ser = bound_serial_;
         const uint32_t s_seq = bound_seq_;
         const uint32_t s_cur = seq_;
         bound_serial_ = 0;
         prefilling_ = nullptr;
+        in_prefill_yield_ = true;
         alone.unlock();
         struct Relock {
           std::unique_lock<std::shared_mutex>& lk;
           Qwen4ExpEngine* self;
+          bool& yielding;
           uint64_t& ser;
           uint32_t& bseq;
           uint32_t& cur;
@@ -655,13 +662,19 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           uint32_t oc;
           ~Relock() {
             lk.lock();
+            yielding = false;
             prefilling_ = self;
             ser = os;
             bseq = ob;
             cur = oc;
           }
-        } guard{alone, this, bound_serial_, bound_seq_, seq_, s_ser, s_seq, s_cur};
-        pf_yield_();
+        } guard{alone, this, in_prefill_yield_, bound_serial_, bound_seq_, seq_, s_ser, s_seq, s_cur};
+        try {
+          yield_more = pf_yield_();
+        } catch (...) {
+          if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
+          throw;
+        }
       };
     }
     if (m == 1) {
@@ -1037,31 +1050,47 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   };
   const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
   std::function<void()> on_yield;
+  bool yield_more = true;
   if (ys > 0) {
     on_yield = [&] {
-      if (!D.cx.wait_for(tmo))
+      if (!yield_more || !pf_yield_) return;
+      if (!D.cx.wait_for(tmo)) {
+        if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
         fail("a prefill slice of " + std::to_string(K) + " runs did not finish within " +
              std::to_string(opt_.prefill_timeout_ms) + " ms");
+      }
       const uint64_t s_ser = bound_serial_;
       const uint32_t s_seq = bound_seq_;
+      const uint32_t s_cur = seq_;
       bound_serial_ = 0;
       prefilling_ = nullptr;
+      in_prefill_yield_ = true;
       alone.unlock();
       struct Relock {
         std::unique_lock<std::shared_mutex>& lk;
         Qwen4ExpEngine* self;
+        bool& yielding;
         uint64_t& ser;
-        uint32_t& seq;
+        uint32_t& bseq;
+        uint32_t& cur;
         uint64_t os;
-        uint32_t oq;
+        uint32_t ob;
+        uint32_t oc;
         ~Relock() {
           lk.lock();
+          yielding = false;
           prefilling_ = self;
           ser = os;
-          seq = oq;
+          bseq = ob;
+          cur = oc;
         }
-      } guard{alone, this, bound_serial_, bound_seq_, s_ser, s_seq};
-      pf_yield_();
+      } guard{alone, this, in_prefill_yield_, bound_serial_, bound_seq_, seq_, s_ser, s_seq, s_cur};
+      try {
+        yield_more = pf_yield_();
+      } catch (...) {
+        if (D.ring) zeCommandListHostSynchronize(D.ring->list, tmo);
+        throw;
+      }
     };
   }
   prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,

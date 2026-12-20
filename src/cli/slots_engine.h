@@ -419,7 +419,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     if constexpr (requires { e_.layer_sliced(); }) return e_.layer_sliced();
     return false;
   }
-  void set_prefill_yield(std::function<void()> fn) override {
+  void set_prefill_yield(std::function<bool()> fn) override {
     if constexpr (requires { e_.set_prefill_yield(std::move(fn)); }) e_.set_prefill_yield(std::move(fn));
   }
   uint32_t pass_rows() override {

@@ -497,13 +497,13 @@ struct Q4PfRun {
 // Optional layer-sliced prefill stride (B70_PREFILL_LAYER_SLICE, default 0 = off).
 // When > 0, a prefill pass beside active decode steps drains and yields to decode every N layers.
 inline uint32_t prefill_layer_slice() {
-  static const uint32_t n = []() -> uint32_t {
-    const char* v = std::getenv("B70_PREFILL_LAYER_SLICE");
-    if (!v || !*v) return 0;
-    const unsigned long x = std::strtoul(v, nullptr, 10);
-    return (x > 0 && x < 256) ? uint32_t(x) : 0;
-  }();
-  return n;
+  const char* v = std::getenv("B70_PREFILL_LAYER_SLICE");
+  if (!v || !*v) return 0;
+  char* endp = nullptr;
+  const unsigned long x = std::strtoul(v, &endp, 10);
+  if (endp == v || *endp != '\0' || x >= 256)
+    throw std::invalid_argument("B70_PREFILL_LAYER_SLICE must be an integer in 0..255, got '" + std::string(v) + "'");
+  return uint32_t(x);
 }
 void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                   const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs,

@@ -374,6 +374,7 @@ void Qwen4ExpTpEngine::prepare_prefill() {
       if (sq->cpu) sq->cpu->set_rows(r, D.lend->rows());
   }
   pf_lend_ = [this, ps](bool wait) {
+    if (in_prefill_yield_) return;
     for (uint32_t r = 0; r < 2; ++r)
       if (Q4LendState* L = ps->dev[r]->lend.get()) {
         if (wait ? L->finish() : L->lend()) {
@@ -574,7 +575,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   require(chunk <= model_.pf_rows, "chunk " + std::to_string(chunk) + " exceeds the prefill scratch's " +
                                        std::to_string(model_.pf_rows) + " rows");
   for (uint32_t id : ids) require(id < d.vocab, "id " + std::to_string(id) + " is outside the vocabulary");
-  const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
+  std::unique_lock running(run_mu_);   // another request's lists are not on the cards
   claim();
   const uint32_t base = q().cards[0]->ctl->pos;
   require(size_t(base) + ids.size() <= max_len_,
@@ -871,8 +872,10 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     // was fed at each block's start and the PLE, indexer and router rows were split; they pay now (Qwen3.8-Flash-Next
     // l0-int8 int8 KV: 6000 ids in 2048-row chunks 1153.9 -> 1067.9 ms, 12000 ids in 4096-row chunks 1912.0 -> 1837.7;
     // profiled at 6000, each card's idle before the gated residuals' combine 91 -> 28 ms).
-    bool rsplit[kTpPfChunks] = {};   // a walk of two runs is not split (prefill_pair_tp)
-    for (uint32_t h = 0; h < nw; ++h) rsplit[h] = !q().mtp && !(two_runs && h + 1 == nw) && tp_rsplit_rows(wC[h]);
+    const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
+    bool rsplit[kTpPfChunks] = {};   // a walk of two runs (or a layer-sliced walk) is not split (prefill_pair_tp)
+    for (uint32_t h = 0; h < nw; ++h)
+      rsplit[h] = ys == 0 && !q().mtp && !(two_runs && h + 1 == nw) && tp_rsplit_rows(wC[h]);
     // the layer copies in pieces on the crossing lists on the 8192-row walk and on a split set (Q4PfRing::defer;
     // measured there: Qwen3.8-Flash-Next l0-int8, 4100 ids split 1047.6 ms with the copies whole, 867.2 in pieces)
     const bool defer = P.dev[0]->bcs && P.dev[1]->bcs && (wC[0] >= kPfCLong || std::count(rsplit, rsplit + nw, true));
@@ -985,10 +988,50 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
           for (const ShadowCopy& c : m.sc)
             if (c.card == r && c.unit == u && c.ple == ple) P.dev[r]->cx.copy(m.sh + c.at, c.dev, c.bytes);
     };
+    std::function<void()> on_yield;
+    bool yield_more = true;
+    if (ys > 0) {
+      on_yield = [&] {
+        if (!yield_more || !pf_yield_) return;
+        for (uint32_t r = 0; r < 2; ++r)
+          if (!P.dev[r]->cx.wait_for(tmo)) {
+            P.release();
+            P.dev[1 - r]->cx.wait_for(tmo);
+            P.dev[r]->cx.wait_for(tmo);
+            fail("card " + std::to_string(r) + "'s prefill slice did not finish within " +
+                 std::to_string(opt_.timeout_ms) + " ms");
+          }
+        const uint64_t s_ser = bound_serial_;
+        const uint32_t s_seq = bound_seq_;
+        const uint32_t s_cur = seq_;
+        bound_serial_ = 0;
+        in_prefill_yield_ = true;
+        running.unlock();
+        struct Relock {
+          std::unique_lock<std::recursive_mutex>& lk;
+          bool& yielding;
+          uint64_t& ser;
+          uint32_t& bseq;
+          uint32_t& cur;
+          uint64_t os;
+          uint32_t ob;
+          uint32_t oc;
+          ~Relock() {
+            lk.lock();
+            yielding = false;
+            ser = os;
+            bseq = ob;
+            cur = oc;
+          }
+        } guard{running, in_prefill_yield_, bound_serial_, bound_seq_, seq_, s_ser, s_seq, s_cur};
+        yield_more = pf_yield_();
+      };
+    }
     try {
       prefill_pair_tp(model_, k, pos, wC, nw,
                       inside ? std::optional<std::function_ref<void(uint32_t, uint32_t, uint32_t, bool)>>(before)
-                             : std::nullopt);
+                             : std::nullopt,
+                      ys, on_yield);
     } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
       P.release();
       for (auto& d : P.dev) d->cx.wait_for(tmo);
@@ -1355,8 +1398,10 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   const bool at_start = std::any_of(snaps.begin(), snaps.end(), [](const Snap& m) { return m.i == 0; });
   const uint32_t ys = pf_yield_ ? prefill_layer_slice() : 0u;
   std::function<void()> on_yield;
+  bool yield_more = true;
   if (ys > 0) {
     on_yield = [&] {
+      if (!yield_more || !pf_yield_) return;
       for (uint32_t r = 0; r < 2; ++r)
         if (!P.dev[r]->cx.wait_for(tmo)) {
           P.release();
@@ -1367,21 +1412,28 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
         }
       const uint64_t s_ser = bound_serial_;
       const uint32_t s_seq = bound_seq_;
+      const uint32_t s_cur = seq_;
       bound_serial_ = 0;
+      in_prefill_yield_ = true;
       running.unlock();
       struct Relock {
         std::unique_lock<std::recursive_mutex>& lk;
+        bool& yielding;
         uint64_t& ser;
-        uint32_t& seq;
+        uint32_t& bseq;
+        uint32_t& cur;
         uint64_t os;
-        uint32_t oq;
+        uint32_t ob;
+        uint32_t oc;
         ~Relock() {
           lk.lock();
+          yielding = false;
           ser = os;
-          seq = oq;
+          bseq = ob;
+          cur = oc;
         }
-      } guard{running, bound_serial_, bound_seq_, s_ser, s_seq};
-      pf_yield_();
+      } guard{running, in_prefill_yield_, bound_serial_, bound_seq_, seq_, s_ser, s_seq, s_cur};
+      yield_more = pf_yield_();
     };
   }
   try {

@@ -103,7 +103,7 @@ struct BatchEngineIface {
   virtual bool pass_snaps() { return false; }
   virtual void snap_view(uint32_t /*slot*/, bool /*on*/) {}
   virtual bool layer_sliced() { return false; }
-  virtual void set_prefill_yield(std::function<void()> /*fn*/) {}
+  virtual void set_prefill_yield(std::function<bool()> /*fn*/) {}
   // An engine that runs one call's chunks as ONE prompt pass (runtime::Engine::prefill_runs: the linears once over
   // every chunk's rows): the rows a pass carries, and the passes one call runs. 0 (the default): no pass - the
   // scheduler's Interleave, one chunk of the oldest prefilling request a call. With a pass the scheduler shares a

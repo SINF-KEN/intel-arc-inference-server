@@ -1357,7 +1357,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
             break;
           }
         }
-        forced = j->req.force_due && j->req.force_due();   // the rest of the run is dropped, the close takes its place
+        forced = !impl_->in_prefill_yield && j->req.force_due && j->req.force_due();   // the rest of the run is dropped, the close takes its place
       }
       j->fin.spec_accepted += static_cast<uint32_t>(used - 1);
       if (!ended && !forced) continue;
@@ -1511,7 +1511,7 @@ bool Scheduler::decode_round() {
       if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
         if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
         if (j->first_ends) finish(j, *j->first_ends);
-        else if (j->req.force_due && j->req.force_due()) forces.push_back(j);
+        else if (!impl_->in_prefill_yield && j->req.force_due && j->req.force_due()) forces.push_back(j);
         continue;
       }
       const bool is_eos = impl_->eos.contains(id);
@@ -1526,7 +1526,7 @@ bool Scheduler::decode_round() {
         continue;
       }
       if (j->steps >= j->max_tokens) finish(j, Finish::Length);
-      else if (j->req.force_due && j->req.force_due()) forces.push_back(j);
+      else if (!impl_->in_prefill_yield && j->req.force_due && j->req.force_due()) forces.push_back(j);
     } catch (const std::exception& error) {
       finish(j, Finish::Error, error.what());
     }
@@ -1810,6 +1810,7 @@ bool Scheduler::make_room(uint32_t slot, uint32_t upto, uint32_t extra) {
 }
 
 bool Scheduler::borrow(uint32_t slot) {
+  if (impl_->in_prefill_yield) return false;
   const uint32_t card = impl_->slot_card[slot];
   const auto t0 = std::chrono::steady_clock::now();
   if (!engine_.borrow_pages(card)) return false;
@@ -1864,6 +1865,9 @@ bool Scheduler::grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end) {
   const uint32_t slot = static_cast<uint32_t>(job->slot);
   upto = std::min(upto, impl_->slot_len[slot]);   // near the cap the engine drafts fewer
   while (!engine_.take_pages(slot, upto)) {
+    // Mid-prefill yield must not borrow segments (replanning the active walk's ring), evict, pause, or end slots:
+    // defer this slot's step until the prefill pass completes.
+    if (impl_->in_prefill_yield) return false;
     const int idle = oldest_idle(slot);
     if (idle < 0) {
       if (!end) return false;      // drafts past the free pages: fewer of them, nothing borrowed for them
@@ -2046,7 +2050,7 @@ bool Scheduler::tick() {
       const bool sliced = has_decoding && engine_.layer_sliced();
       double yield_ms = 0;
       if (sliced) {
-        engine_.set_prefill_yield([&] {
+        engine_.set_prefill_yield([&]() -> bool {
           const double yt0 = now();
           impl_->in_prefill_yield = true;
           struct ClearFlag {
@@ -2055,6 +2059,8 @@ bool Scheduler::tick() {
           } clr{impl_->in_prefill_yield};
           decode_round();
           yield_ms += (now() - yt0) * 1e3;
+          return std::any_of(impl_->slots.begin(), impl_->slots.end(),
+                             [](const auto& j) { return j && j->state == Job::State::Decoding; });
         });
       }
       struct ClearYield {
