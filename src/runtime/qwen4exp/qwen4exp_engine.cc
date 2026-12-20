@@ -675,6 +675,7 @@ void Qwen4ExpEngine::submit(CapturedStep& list, bool wide) {
   s.fence.wait();
   if (ple_err) std::rethrow_exception(ple_err);
   s.trace_routes(model_.parts[0], model_.desc, uint32_t(n));
+  if (pf_decode_route_) pf_decode_route_(s.imm, s.buffers, uint32_t(n));
 }
 
 void Qwen4ExpEngine::set_token(uint32_t id) {
@@ -1697,6 +1698,7 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
   }
   G.fence.wait();
   G.trace_routes(model_.parts[0], model_.desc, G.ctl->n_active);
+  if (pf_decode_route_) pf_decode_route_(G.imm, G.buffers, G.ctl->n_active);
   restore();
   for (size_t i = 0; i < runs.size(); ++i) {
     const Run& r = runs[i];

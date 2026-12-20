@@ -2342,8 +2342,30 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   layers_ = n;
   E_ = E;
   placed_.assign(size_t(n) * E, 0);
+  pinned_.assign(size_t(n) * E, 0);
+  perm_.assign(size_t(n) * E, 0);
+  eligible_.assign(size_t(n) * E, 0);
+  dyn_score_.assign(size_t(n) * E, 0.0f);
+  dec_counts_.assign(size_t(n) * E, 0);
+  if (const char* dv = std::getenv("B70_Q4_DYNAMIC_LEND"); dv && *dv && std::strcmp(dv, "0") != 0) dynamic_ = true;
+  dynamic_lru_ = dynamic_;
+  if (const char* lv = std::getenv("B70_Q4_DYNAMIC_LRU"); lv && *lv && std::strcmp(lv, "0") == 0) dynamic_lru_ = false;
   // int3 experts are all resident at decode (the planner's rule): nothing to lend to, and no int3-sized slots
   if (tier.rank.empty() || card.forms.any_int3()) return;
+  for (uint32_t i = 0; i < n; ++i)
+    for (uint32_t rpos = 0; rpos < E; ++rpos) {
+      const uint32_t e = tier.rank[size_t(part.first + i) * E + rpos];
+      const size_t idx = size_t(i) * E + e;
+      if (tier.resident(part.first + i, e)) {
+        perm_[idx] = 1;
+        // Startup prior in selection-rate % (2.0..6.0) preserves the profile when traffic matches,
+        // while live routing rates immediately win on domain shift regardless of prompt length.
+        dyn_score_[idx] = 2.0f + 4.0f * (float(E - rpos) / float(E));
+      } else {
+        eligible_[idx] = 1;
+        dyn_score_[idx] = 0.05f + 1.90f * (float(E - rpos) / float(E));
+      }
+    }
   const size_t gu = loader::q4_gate_up_block_bytes(card), dn = loader::q4_down_block_bytes(card);
   gu_ = gu;
   dn_ = dn;
@@ -2456,6 +2478,7 @@ Q4LendState::Group Q4LendState::place(const std::vector<Region>& regions) {
     g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
     g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
     placed_[j] = 1;
+    pinned_[j] = 1;
   }
   return g;
 }
@@ -2588,6 +2611,195 @@ bool Q4LendState::reclaim(bool staged, uint32_t walk) {
   if (level == level_ && !landed) return false;
   set_level(level);
   return true;
+}
+void Q4LendState::observe_decode(std::span<const uint32_t> counts, uint32_t rows) {
+  if (!dynamic_ || rows == 0 || counts.size() < dec_counts_.size()) return;
+  for (size_t j = 0; j < dec_counts_.size(); ++j) dec_counts_[j] += counts[j];
+  dec_rows_ += rows;
+}
+bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_rows, uint32_t max_swaps) {
+  if (!dynamic_ || copies.empty() || filling_ || counts.size() < size_t(layers_) * E_) return false;
+  const size_t total_e = size_t(layers_) * E_;
+  // Fold accumulated decode-time routing statistics into L2 heat first so active generation domains stay hot.
+  if (dec_rows_ > 0) {
+    constexpr float kDecDecay = 0.70f;
+    const float dec_scale = 75.0f / float(dec_rows_);
+    for (size_t j = 0; j < total_e; ++j)
+      dyn_score_[j] = dyn_score_[j] * kDecDecay + float(dec_counts_[j]) * dec_scale;
+    std::fill(dec_counts_.begin(), dec_counts_.end(), 0u);
+    dec_rows_ = 0;
+  }
+  // Short single-turn prompts (< 128 rows) update L2 gently so rapid domain ping-pong does not evict permanent
+  // experts, while the L1 scratch score below reacts immediately to the current prompt.
+  const bool short_prompt = sample_rows < 128u;
+  const float decay = short_prompt ? 0.78f : 0.55f;
+  const float weight = short_prompt ? 0.45f : 1.00f;
+  const float scale = (100.0f * weight) / float(std::max<uint32_t>(1u, sample_rows));
+  uint32_t active_host = 0;
+  for (size_t j = 0; j < total_e; ++j) {
+    dyn_score_[j] = dyn_score_[j] * decay + float(counts[j]) * scale;
+    if (eligible_[j] && counts[j] > 0) ++active_host;
+  }
+  if (active_host == 0) return false;
+  bool table_changed = false;
+  if (level_ > 0) {
+    const uint32_t kept_cls = 4 - level_;
+    uint32_t kept_hits = 0, total_host_hits = 0;
+    for (size_t j = 0; j < size_t(layers_) * E_; ++j)
+      if (eligible_[j]) total_host_hits += counts[j];
+    for (size_t k = 0; k < copies.size(); k += 2) {
+      if (copies[k].cls >= kept_cls) {
+        const size_t i = copies[k].row / (2 * E_), e = copies[k].row % E_;
+        kept_hits += counts[i * E_ + e];
+      }
+    }
+    // If kept scratch slots cover less than 25% of this prompt's host expert traffic, drop to level 0
+    // so every scratch slot retargets to the active prompt's hottest experts and refills via BCS.
+    if (total_host_hits > 0 && kept_hits * 4 < total_host_hits) {
+      set_level(0);
+      table_changed = true;
+    }
+  }
+  const uint32_t cut_cls = 4 - level_;
+  // Release every reclaimed scratch slot (cls < cut_cls) first so those host experts can also compete for permanent VRAM.
+  std::vector<size_t> free_slots;
+  for (size_t k = 0; k < copies.size(); k += 2) {
+    const uint8_t cls = copies[k].cls;
+    if (cls >= cut_cls) continue;
+    const size_t a = copies[k].row, b = copies[k + 1].row;
+    const size_t i = a / (2 * E_), e = a % E_;
+    placed_[i * E_ + e] = 0;
+    for (uint32_t L = 4 - cls; L < 5; ++L) {
+      at[L][a] = host_[a];
+      at[L][b] = host_[b];
+    }
+    free_slots.push_back(k);
+  }
+  // In-place per-layer permanent VRAM <-> host mirror swaps: preserves every layer's mirror bounds so
+  // Q4PfRingState and CpuExperts require zero extra VRAM or host RAM.
+  if (dynamic_lru_ && max_swaps > 0 && gu_ > 0 && dn_ > 0 && !(ret_ && ret_->busy())) {
+    struct SwapPair {
+      float gain;
+      uint32_t vc, hh;
+    };
+    std::vector<SwapPair> all_swaps;
+    std::vector<uint32_t> cold_vram, hot_host;
+    cold_vram.reserve(E_);
+    hot_host.reserve(E_);
+    for (uint32_t i = 0; i < layers_; ++i) {
+      cold_vram.clear();
+      hot_host.clear();
+      for (uint32_t e = 0; e < E_; ++e) {
+        const uint32_t j = i * E_ + e;
+        if (perm_[j]) cold_vram.push_back(j);
+        else if (eligible_[j] && !pinned_[j] && !placed_[j]) hot_host.push_back(j);
+      }
+      if (cold_vram.empty() || hot_host.empty()) continue;
+      std::sort(cold_vram.begin(), cold_vram.end(),
+                [&](uint32_t x, uint32_t y) { return dyn_score_[x] < dyn_score_[y]; });
+      std::sort(hot_host.begin(), hot_host.end(),
+                [&](uint32_t x, uint32_t y) { return dyn_score_[x] > dyn_score_[y]; });
+      const float mult = short_prompt ? 1.65f : 1.25f;
+      const float margin = short_prompt ? 4.5f : 1.5f;
+      const size_t m = std::min(cold_vram.size(), hot_host.size());
+      for (size_t p = 0; p < m; ++p) {
+        const uint32_t vc = cold_vram[p], hh = hot_host[p];
+        if (dyn_score_[hh] <= dyn_score_[vc] * mult + margin) break;
+        all_swaps.push_back({dyn_score_[hh] - dyn_score_[vc], vc, hh});
+      }
+    }
+    if (!all_swaps.empty()) {
+      const uint32_t swap_cap = short_prompt ? std::min<uint32_t>(max_swaps, 48u) : max_swaps;
+      const size_t nswap = std::min<size_t>(swap_cap, all_swaps.size());
+      if (all_swaps.size() > nswap)
+        std::partial_sort(all_swaps.begin(), all_swaps.begin() + nswap, all_swaps.end(),
+                          [](const SwapPair& a, const SwapPair& b) { return a.gain > b.gain; });
+      constexpr size_t kSwapBatch = 16;
+      const size_t slot_bytes = gu_ + dn_;
+      if (!swap_stage_)
+        swap_stage_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, kSwapBatch * slot_bytes);
+      uint8_t* const st_base = swap_stage_->as<uint8_t>();
+      for (size_t off = 0; off < nswap; off += kSwapBatch) {
+        const size_t nb = std::min(kSwapBatch, nswap - off);
+        for (size_t b = 0; b < nb; ++b) {
+          const uint32_t vc = all_swaps[off + b].vc;
+          const size_t vc_a = size_t(vc / E_) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
+          uint8_t* const st = st_base + b * slot_bytes;
+          ZE_CHECK(zeCommandListAppendMemoryCopy(list, st, reinterpret_cast<const void*>(at[0][vc_a]), gu_, nullptr, 0, nullptr));
+          ZE_CHECK(zeCommandListAppendMemoryCopy(list, st + gu_, reinterpret_cast<const void*>(at[0][vc_b]), dn_, nullptr, 0, nullptr));
+        }
+        ZE_CHECK(zeCommandListAppendBarrier(list, nullptr, 0, nullptr));
+        for (size_t b = 0; b < nb; ++b) {
+          const uint32_t vc = all_swaps[off + b].vc, hh = all_swaps[off + b].hh;
+          const size_t vc_a = size_t(vc / E_) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
+          const size_t hh_a = size_t(hh / E_) * 2 * E_ + (hh % E_), hh_b = hh_a + E_;
+          ZE_CHECK(zeCommandListAppendMemoryCopy(list, reinterpret_cast<void*>(at[0][vc_a]),
+                                                 reinterpret_cast<const void*>(host_[hh_a]), gu_, nullptr, 0, nullptr));
+          ZE_CHECK(zeCommandListAppendMemoryCopy(list, reinterpret_cast<void*>(at[0][vc_b]),
+                                                 reinterpret_cast<const void*>(host_[hh_b]), dn_, nullptr, 0, nullptr));
+        }
+        ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+        for (size_t b = 0; b < nb; ++b) {
+          const uint32_t vc = all_swaps[off + b].vc, hh = all_swaps[off + b].hh;
+          const size_t vc_a = size_t(vc / E_) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
+          const size_t hh_a = size_t(hh / E_) * 2 * E_ + (hh % E_), hh_b = hh_a + E_;
+          const uint64_t v_gu = at[0][vc_a], v_dn = at[0][vc_b];
+          const uint64_t h_gu = host_[hh_a], h_dn = host_[hh_b];
+          const uint8_t* const st = st_base + b * slot_bytes;
+          std::memcpy(reinterpret_cast<void*>(h_gu), st, gu_);
+          std::memcpy(reinterpret_cast<void*>(h_dn), st + gu_, dn_);
+          perm_[vc] = 0;
+          eligible_[vc] = 1;
+          perm_[hh] = 1;
+          eligible_[hh] = 0;
+          host_[vc_a] = h_gu;
+          host_[vc_b] = h_dn;
+          host_[hh_a] = v_gu;
+          host_[hh_b] = v_dn;
+          for (uint32_t L = 0; L < 5; ++L) {
+            at[L][vc_a] = h_gu;
+            at[L][vc_b] = h_dn;
+            at[L][hh_a] = v_gu;
+            at[L][hh_b] = v_dn;
+          }
+        }
+      }
+      replan = true;
+      write_table();
+      table_changed = true;
+    }
+  }
+  if (free_slots.empty()) return table_changed;
+  // Rank remaining unplaced host experts globally across layers for the fast L1 scratch slots:
+  // combine current-prompt routing rate strongly with L2 heat so short prompts adapt immediately.
+  const float l1_scale = 100.0f / float(std::max<uint32_t>(1u, sample_rows));
+  auto l1_score = [&](uint32_t j) -> float { return dyn_score_[j] * 0.25f + float(counts[j]) * l1_scale; };
+  std::vector<uint32_t> cand;
+  cand.reserve(size_t(layers_) * E_);
+  for (uint32_t j = 0; j < layers_ * E_; ++j)
+    if (eligible_[j] && !placed_[j]) cand.push_back(j);
+  const size_t take = std::min(free_slots.size(), cand.size());
+  std::partial_sort(cand.begin(), cand.begin() + take, cand.end(),
+                    [&](uint32_t x, uint32_t y) { return l1_score(x) > l1_score(y); });
+  // Assign highest-scoring experts to the earliest free slots (highest cls first -> landed in earliest fill batch).
+  for (size_t s = 0; s < take; ++s) {
+    const size_t k = free_slots[s];
+    const uint8_t cls = copies[k].cls;
+    const uint32_t j = cand[s];
+    const uint32_t i = j / E_, e = j % E_;
+    const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
+    copies[k].src = reinterpret_cast<const void*>(host_[a]);
+    copies[k].row = a;
+    copies[k + 1].src = reinterpret_cast<const void*>(host_[b]);
+    copies[k + 1].row = b;
+    placed_[j] = 1;
+    for (uint32_t L = 4 - cls; L < 5; ++L) {
+      at[L][a] = reinterpret_cast<uint64_t>(copies[k].dst);
+      at[L][b] = reinterpret_cast<uint64_t>(copies[k + 1].dst);
+    }
+  }
+  replan = true;
+  return table_changed;
 }
 bool Q4LendState::finish() {
   bool moved = ret_ && land(ret_->finish());

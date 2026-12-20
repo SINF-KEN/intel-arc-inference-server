@@ -321,6 +321,12 @@ struct Q4LendState {
   // before a prefill: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
   // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); true when the table's rows changed
   bool reclaim(bool staged, uint32_t walk = kPfC);
+  // Update decayed routing heat from the last prefill pass, swap cold permanent VRAM experts with hotter
+  // same-layer host experts in-place (bounded by max_swaps), and retarget reclaimed scratch slots globally
+  // when B70_Q4_DYNAMIC_LEND=1. Returns true if level_ or table rows changed.
+  bool dynamic_on() const { return dynamic_; }
+  void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
+  bool retarget(std::span<const uint32_t> counts, uint32_t sample_rows = 1, uint32_t max_swaps = 0);
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
   // Several requests: an idle request's own buffers lent too - add_request places the next-ranked missed experts past
   // every expert already placed (the scratch's, earlier requests') into `regions` and returns the group;
@@ -393,6 +399,15 @@ struct Q4LendState {
   Group place(const std::vector<Region>& regions);   // the next-ranked experts no region holds yet, into `regions`
   void set_rows(const Group& g, bool in);              // g's rows in every level: at its copies, or at home
   std::vector<uint8_t> placed_;   // [layer][expert]: copied into some region (the scratch's or a group's)
+  std::vector<uint8_t> pinned_;   // [layer][expert]: held by a KV segment or idle-request group (never swapped)
+  std::vector<uint8_t> perm_;     // [layer][expert]: currently resident in a permanent VRAM slot
+  std::vector<uint8_t> eligible_; // [layer][expert]: currently in host RAM (eligible for swap or lending)
+  std::vector<float> dyn_score_;     // [layer][expert]: decayed L2 routing rate (%) + startup prior
+  std::vector<uint32_t> dec_counts_; // [layer][expert]: accumulated decode-step routing hits since last retarget
+  uint32_t dec_rows_ = 0;            // decode rows sampled into dec_counts_
+  std::unique_ptr<l0::Mem> swap_stage_;   // lazy pinned host staging buffer for in-place VRAM <-> host swaps
+  bool dynamic_ = false;
+  bool dynamic_lru_ = false;
   const ExpertTier* tier_ = nullptr;
   uint32_t first_ = 0, layers_ = 0, E_ = 0;
   size_t gu_ = 0, dn_ = 0;

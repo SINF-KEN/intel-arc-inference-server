@@ -587,6 +587,9 @@ void Qwen4ExpTpEngine::submit(CapturedStep* l0p, CapturedStep* l1p, bool wide) {
     if (std::memcmp(got.data(), q().ple->staged_ids(0), got.size() * 8) != 0) ++ple_mismatched_;
   }
   merge_heads();
+  if (pf_decode_route_)
+    for (uint32_t r = 0; r < 2; ++r)
+      pf_decode_route_(r, q().cards[r]->imm, q().cards[r]->buffers, ple_rows);
 }
 
 void Qwen4ExpTpEngine::execute_pair(l0::CmdList& l0, l0::CmdList& l1) {

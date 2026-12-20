@@ -107,6 +107,31 @@ void destroy_prefill(Qwen4ExpPrefillState* p) { delete p; }
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::prefill: " + what);
 }
+void retarget_lend_from_routes(l0::CmdList& imm, const Qwen4ExpPrefillScratch& s, Q4LendState& L,
+                               Q4PfRingState* ring, const model::Qwen4ExpDesc& d, uint32_t wrows, uint32_t nrows,
+                               uint32_t max_swaps, const std::function<void()>& sync_cpu) {
+  if (!L.dynamic_on() || nrows == 0) return;
+  const uint32_t take = std::min(nrows, std::min(wrows, 512u));
+  const uint32_t r0 = nrows > take ? nrows - take : 0;
+  std::vector<uint32_t> buf(size_t(take) * kRouteWords);
+  std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    const size_t off = pf_route_at(l, wrows) + size_t(r0) * kRouteWords * 4;
+    imm.copy(buf.data(), static_cast<const uint8_t*>(s.routes.ptr()) + off, buf.size() * 4);
+    uint32_t* lc = counts.data() + size_t(l) * d.experts;
+    for (uint32_t r = 0; r < take; ++r) {
+      const uint32_t* row = buf.data() + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
+      for (uint32_t k = 0; k < d.top_k; ++k) {
+        const uint32_t e = row[k];
+        if (e < d.experts) ++lc[e];
+      }
+    }
+  }
+  const uint32_t eff_swaps = std::min(max_swaps, std::max<uint32_t>(64u, take * 3u));
+  const bool changed = L.retarget(counts, take, eff_swaps);
+  if (ring) replan_levels(L, *ring);
+  if (changed && sync_cpu) sync_cpu();
+}
 }  // namespace
 
 void Qwen4ExpEngine::prepare_prefill() {
@@ -226,6 +251,26 @@ void Qwen4ExpEngine::prepare_prefill() {
     }
     return due;
   };
+  if (ps->dev->lend && ps->dev->lend->dynamic_on()) {
+    pf_decode_route_ = [this, ps, step = uint32_t{0}](l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows) mutable {
+      Q4LendState* const L = ps->dev->lend.get();
+      if (!L || rows == 0 || model_.desc.dense()) return;
+      if (rows == 1 && (++step & 3u) != 0) return;   // sample every 4th single-row step (~0.004 ms amortized)
+      const model::Qwen4ExpDesc& d = model_.desc;
+      std::vector<uint32_t> buf(size_t(rows) * kRouteWords);
+      std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);
+      for (uint32_t l = 0; l < d.layers; ++l) {
+        imm.copy(buf.data(), static_cast<const uint8_t*>(bufs.routes.ptr()) + bufs.route_off(l), buf.size() * 4);
+        uint32_t* lc = counts.data() + size_t(l) * d.experts;
+        for (uint32_t r = 0; r < rows; ++r) {
+          const uint32_t* rw = buf.data() + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
+          for (uint32_t k = 0; k < d.top_k; ++k)
+            if (rw[k] < d.experts) ++lc[rw[k]];
+        }
+      }
+      L->observe_decode(counts, rows);
+    };
+  }
   pf_unlend_ = [this, ps] {   // as the load left them: every lent expert's row back, then the fill the load ran
     if (Q4LendState* L = ps->dev->lend.get()) {
       L->reclaim(true, kPfCMax);
@@ -783,7 +828,13 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     block_hook_(end, end % kBlock == 0);
   }
   moe_counts_flush();
-  if (D.lend) D.lend->fill();   // the scratch is idle until the next prefill: lend it to the tier
+  if (D.lend) {
+    retarget_lend_from_routes(stage_imm(), D.s, *D.lend, D.ring.get(), d, wrows, last_row + 1, 384u, [&] {
+      for (const std::unique_ptr<Seq>& r : seqs_)
+        if (r->cpu) r->cpu->set_rows(0, D.lend->rows());
+    });
+    D.lend->fill();   // the scratch is idle until the next prefill: lend it to the tier
+  }
 }
 
 
@@ -1006,6 +1057,13 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     fail("the prefill pass of " + std::to_string(K) + " runs (" + std::to_string(total) +
          " rows) did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
   moe_counts_flush();
+  if (D.lend) {
+    const bool any_last = std::any_of(runs.begin(), runs.end(), [](const PrefillRunIn& r) { return r.last; });
+    retarget_lend_from_routes(stage_imm(), D.s, *D.lend, D.ring.get(), d, wrows, fill, any_last ? 384u : 128u, [&] {
+      for (const std::unique_ptr<Seq>& r : seqs_)
+        if (r->cpu) r->cpu->set_rows(0, D.lend->rows());
+    });
+  }
   P.last = 0;
   // each run's tapped rows into its drafter session's ring: at prefill width in the finished pass scratch (the rows
   // the heads read are not touched), else 8 rows a replay; a run with a snapshot point up to it, the ring into the
