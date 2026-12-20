@@ -189,45 +189,6 @@ void destroy_tp_prefill(Q4TpPrefillState* p) { delete p; }
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill: " + what);
 }
-void retarget_tp_lend_from_routes(l0::CmdList& imm, const Qwen4ExpPrefillScratch& s, Q4LendState& L,
-                                  Q4PfRingState* ring, const model::Qwen4ExpDesc& d, uint32_t wrows, uint32_t nrows,
-                                  uint32_t max_swaps, const std::function<void()>& sync_cpu) {
-  if (!L.dynamic_on() || nrows == 0) return;
-  const uint32_t take = std::min(nrows, std::min(wrows, 512u));
-  const uint32_t r0 = nrows > take ? nrows - take : 0;
-  thread_local std::vector<uint32_t> buf;
-  thread_local std::vector<uint32_t> counts;
-  counts.assign(size_t(d.layers) * d.experts, 0);
-  if (r0 == 0 && take == wrows) {
-    buf.resize(size_t(d.layers) * wrows * kRouteWords);
-    imm.copy(buf.data(), s.routes.ptr(), buf.size() * 4);
-    for (uint32_t l = 0; l < d.layers; ++l) {
-      uint32_t* lc = counts.data() + size_t(l) * d.experts;
-      const uint32_t* lb = buf.data() + size_t(l) * wrows * kRouteWords;
-      for (uint32_t r = 0; r < take; ++r) {
-        const uint32_t* row = lb + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
-        for (uint32_t k = 0; k < d.top_k; ++k)
-          if (row[k] < d.experts) ++lc[row[k]];
-      }
-    }
-  } else {
-    buf.resize(size_t(take) * kRouteWords);
-    for (uint32_t l = 0; l < d.layers; ++l) {
-      const size_t off = pf_route_at(l, wrows) + size_t(r0) * kRouteWords * 4;
-      imm.copy(buf.data(), static_cast<const uint8_t*>(s.routes.ptr()) + off, buf.size() * 4);
-      uint32_t* lc = counts.data() + size_t(l) * d.experts;
-      for (uint32_t r = 0; r < take; ++r) {
-        const uint32_t* row = buf.data() + size_t(r) * kRouteWords + kernels::qwen4exp::route::kIds;
-        for (uint32_t k = 0; k < d.top_k; ++k)
-          if (row[k] < d.experts) ++lc[row[k]];
-      }
-    }
-  }
-  const uint32_t eff_swaps = std::min(max_swaps, std::max<uint32_t>(64u, take * 3u));
-  const bool changed = L.retarget(counts, take, eff_swaps);
-  if (ring) replan_levels(L, *ring);
-  if (changed && sync_cpu) sync_cpu();
-}
 }  // namespace
 
 void Qwen4ExpTpEngine::prepare_prefill() {
@@ -1144,11 +1105,12 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   for (uint32_t r = 0; r < 2; ++r) {   // the scratch is idle until the next prefill: lend it to the tier
     auto& D = P.dev[r];
     if (D->lend) {
-      retarget_tp_lend_from_routes(q().cards[r]->imm, D->s, *D->lend, D->ring.get(), q().cards[r]->desc,
-                                   D->tp[wide][last_h].rows, last_C, 384u, [&] {
-                                     for (const std::unique_ptr<Seq>& sq : seqs_)
-                                       if (sq->cpu) sq->cpu->set_rows(r, D->lend->rows());
-                                   });
+      const bool changed = D->lend->retarget_routes(D->s, q().cards[r]->desc, D->tp[wide][last_h].rows, last_C, 384u);
+      if (D->ring) replan_levels(*D->lend, *D->ring);
+      if (changed) {
+        for (const std::unique_ptr<Seq>& sq : seqs_)
+          if (sq->cpu) sq->cpu->set_rows(r, D->lend->rows());
+      }
       D->lend->fill();
     }
   }
@@ -1453,11 +1415,12 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     auto& D = P.dev[r];
     if (D->lend) {
       const bool any_last = std::any_of(runs.begin(), runs.end(), [](const PrefillRunIn& x) { return x.last; });
-      retarget_tp_lend_from_routes(q().cards[r]->imm, D->s, *D->lend, D->ring.get(), q().cards[r]->desc,
-                                   D->tp[wide][n - 1].rows, C[n - 1], any_last ? 384u : 128u, [&] {
-                                     for (const std::unique_ptr<Seq>& sq : seqs_)
-                                       if (sq->cpu) sq->cpu->set_rows(r, D->lend->rows());
-                                   });
+      const bool changed = D->lend->retarget_routes(D->s, q().cards[r]->desc, D->tp[wide][n - 1].rows, C[n - 1], any_last ? 384u : 128u);
+      if (D->ring) replan_levels(*D->lend, *D->ring);
+      if (changed) {
+        for (const std::unique_ptr<Seq>& sq : seqs_)
+          if (sq->cpu) sq->cpu->set_rows(r, D->lend->rows());
+      }
     }
   }
   // each run's tapped rows into its session's ring: card 1's staged rows into card 0's finished pass scratch by card

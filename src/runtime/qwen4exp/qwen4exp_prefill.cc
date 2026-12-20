@@ -2434,6 +2434,8 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   }
   if (dynamic_) {
     orig_perm_ = perm_;
+    slot_.resize(perm_.size());
+    for (uint32_t j = 0; j < slot_.size(); ++j) slot_[j] = j;
     orig_dyn_score_ = dyn_score_;
     orig_copies_ = copies;
   }
@@ -2639,6 +2641,31 @@ void Q4LendState::observe_decode(std::span<const uint32_t> counts, uint32_t rows
   for (size_t j = 0; j < dec_counts_.size(); ++j) dec_counts_[j] += counts[j];
   dec_rows_ += rows;
 }
+bool Q4LendState::retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
+                                  uint32_t wrows, uint32_t nrows, uint32_t max_swaps) {
+  if (!dynamic_ || !nrows) return false;
+  const uint32_t take = std::min({nrows, wrows, 512u});
+  const size_t words = size_t(take) * kRouteWords;
+  thread_local std::vector<uint32_t> buf, counts;
+  buf.resize(size_t(d.layers) * words);
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    const size_t off = pf_route_at(l, wrows) + size_t(nrows - take) * kRouteWords * 4;
+    ZE_CHECK(zeCommandListAppendMemoryCopy(list, buf.data() + l * words,
+                                           static_cast<const uint8_t*>(s.routes.ptr()) + off,
+                                           words * 4, nullptr, 0, nullptr));
+  }
+  counts.assign(size_t(d.layers) * d.experts, 0);
+  ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    uint32_t* lc = counts.data() + size_t(l) * d.experts;
+    for (uint32_t r = 0; r < take; ++r) {
+      const uint32_t* row = buf.data() + l * words + size_t(r) * kRouteWords + kq::route::kIds;
+      for (uint32_t k = 0; k < d.top_k; ++k)
+        if (row[k] < d.experts) ++lc[row[k]];
+    }
+  }
+  return retarget(counts, take, std::min(max_swaps, std::max(64u, take * 3u)));
+}
 bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_rows, uint32_t max_swaps) {
   if (!dynamic_ || copies.empty() || filling_ || counts.size() < size_t(layers_) * E_) return false;
   const size_t total_e = size_t(layers_) * E_;
@@ -2832,6 +2859,7 @@ void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap
       const uint8_t* const st = st_base + b * slot_bytes;
       std::memcpy(reinterpret_cast<void*>(h_gu), st, gu_);
       std::memcpy(reinterpret_cast<void*>(h_dn), st + gu_, dn_);
+      std::swap(slot_[vc], slot_[hh]);
       perm_[vc] = 0;
       eligible_[vc] = 1;
       perm_[hh] = 1;
@@ -2883,6 +2911,29 @@ void Q4LendState::reset_to_load() {
       for (size_t p = 0; p < m; ++p) undo.push_back({0.0f, moved_in[p], moved_out[p]});
     }
     if (!undo.empty()) execute_swaps(undo, undo.size());
+    // Each remaining cycle lies within one tier. Exchange two slots through a
+    // temporary slot on the other tier, returning the temporary to its owner.
+    for (uint32_t i = 0; i < layers_; ++i) {
+      const uint32_t end = (i + 1) * E_;
+      uint32_t v = end, h = end;
+      for (uint32_t j = i * E_; j < end; ++j) {
+        if (perm_[j]) v = j;
+        else if (eligible_[j] && !pinned_[j]) h = j;
+      }
+      for (uint32_t j = i * E_; j < end; ++j) {
+        while (slot_[j] != j) {
+          const uint32_t k = slot_[j], tmp = perm_[j] ? h : v;
+          contract_assert(tmp < end);
+          auto exchange = [&](uint32_t a, uint32_t b) {
+            if (!perm_[a]) std::swap(a, b);
+            execute_swaps({{0.0f, a, b}}, 1);
+          };
+          exchange(j, tmp);
+          exchange(k, j);
+          exchange(tmp, k);
+        }
+      }
+    }
   }
   // Restore original L1 scratch assignments, levels, heat, and decode feedback.
   for (size_t k = 0; k < copies.size(); k += 2) {

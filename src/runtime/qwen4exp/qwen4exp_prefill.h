@@ -328,6 +328,8 @@ struct Q4LendState {
   bool dynamic_on() const { return dynamic_; }
   bool sample_decode_step(uint32_t rows);
   void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
+  bool retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
+                       uint32_t wrows, uint32_t nrows, uint32_t max_swaps);
   bool retarget(std::span<const uint32_t> counts, uint32_t sample_rows = 1, uint32_t max_swaps = 0);
   void reset_to_load();
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
@@ -419,6 +421,7 @@ struct Q4LendState {
   std::array<std::unique_ptr<l0::Mem>, 2> swap_stage_;   // double-buffered lazy pinned host staging for BCS swaps
   const loader::Q4DevicePart* part_ = nullptr;
   std::vector<uint8_t> orig_perm_;
+  std::vector<uint32_t> slot_;   // load-time owner of each expert's current physical slot
   std::vector<float> orig_dyn_score_;
   std::vector<Copy> orig_copies_;
   bool shared_warned_ = false;
