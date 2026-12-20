@@ -46,6 +46,37 @@ of another die refuses them at the first module load, with the build target in t
 for its ocloc device. Grid sizes and kernel variants keep the 32-core tuning on every card; memory plans use the memory
 the device reports.
 
+## Arc Pro B60
+
+The Intel Arc Pro B60 (`0xE211`, `bmg-g21`, 20 Xe-cores / 160 EUs, 24 GB GDDR6, 25.2 GB reported by Level Zero) runs
+under `ALLOW_B60_EXPERIMENT=1` when the kernels are compiled for `bmg-g21`:
+
+```sh
+docker build --target runtime --build-arg B70_OCLOC_DEVICE=bmg-g21 -t b70-serve:bmg-g21 .
+```
+
+On a single B60 (24 GB VRAM), Qwen4-35B-A3B (`urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ`) with its DFlash 2
+drafter fits all 10,240 routed experts in VRAM at 128k context (`131,072`) with `--prefill-chunk 2048 --kv-cache int8`:
+
+```sh
+docker run --rm --device /dev/dri -e ALLOW_B60_EXPERIMENT=1 \
+    -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
+    b70-serve:bmg-g21 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ \
+    --parallel 1 --n-gram-location ram --prefill-chunk 2048 --kv-cache int8 \
+    --prefill-backend l0-int8 --prefix-split-last --metrics
+```
+
+On 64 GB hosts, pinning the 20.8 GB n-gram table (`--n-gram-location ram`) beside other workloads may need a smaller
+host-memory margin (e.g. `B70_HOST_MARGIN_GB=4`; default `16`).
+
+Measured on one Arc Pro B60 (64 GB host, `--n-gram-location ram`, `--prefill-backend l0-int8`, DFlash 2 `K <= 7`,
+`131,072` `int8` KV, thinking off):
+- Decode: **126–160 t/s** prose, **266–280 t/s** code, **112–175 t/s** at 64k context (`116 t/s` plain M=1).
+- Prefill: **6.3k t/s** at 4k (`b70-decode`, `0.65 s`, +17% over `l0`), **5.5k t/s** at 16k (`2.9 s`), **5.2k t/s**
+  at 64k (`12.3 s`), **4.5k t/s** at 110k (`24 s`, `l0`); short-prompt TTFT `0.07–0.12 s`.
+- VRAM: `21.05 / 23.91 GiB` (`10,240 / 10,240` experts resident, `0 GB` host-expert spill; `l0-int8` keeps resident
+  `int8` mixer slabs at `1.28 GB`).
+
 ## Memory bandwidth
 
 Bandwidth matters more than anything else here, because generating one token means reading every weight once

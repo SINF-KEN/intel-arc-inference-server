@@ -234,14 +234,26 @@ void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h) {
                                " rows, head " + std::to_string(i) + "'s vocabulary is " + std::to_string(sizes[i]));
 }
 
+size_t q4_host_margin_bytes() {
+  const char* v = std::getenv("B70_HOST_MARGIN_GB");
+  if (v == nullptr || *v == '\0') return kQ4PleHostMargin;
+  char* end = nullptr;
+  const long long gb = std::strtoll(v, &end, 10);
+  if (end == v || *end != '\0' || gb < 1 || gb > 64)
+    throw std::runtime_error("B70_HOST_MARGIN_GB=" + std::string(v) + ": integer 1..64 (GiB) or unset");
+  return size_t(gb) << 30;
+}
+
 void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available) {
   if (mem_available == 0) return;
-  if (table_bytes + kQ4PleHostMargin > mem_available)
+  const size_t margin = q4_host_margin_bytes();
+  if (table_bytes + margin > mem_available)
     throw std::runtime_error("the n-gram table is " + std::to_string(table_bytes) + " B (" +
                              std::to_string(table_bytes / 1000000000.0).substr(0, 6) + " GB) of pinned host memory, "
                              "but MemAvailable is " + std::to_string(mem_available) + " B (" +
                              std::to_string(mem_available / 1000000000.0).substr(0, 6) +
-                             " GB) and the rule keeps a 16 GiB margin (the measured pinned cap) - free host memory first");
+                             " GB) and the rule keeps a " + std::to_string(margin >> 30) +
+                             " GiB margin (the measured pinned cap) - free host memory first");
 }
 
 size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd) {
@@ -249,17 +261,19 @@ size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd) {
 }
 
 bool q4_host_fits(size_t pinned_bytes, size_t mem_available) {
-  return mem_available == 0 || pinned_bytes + kQ4PleHostMargin <= mem_available;
+  return mem_available == 0 || pinned_bytes + q4_host_margin_bytes() <= mem_available;
 }
 
 void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_bytes, size_t mem_available) {
   const size_t sum = ple_bytes + mirror_bytes + prefix_bytes;
-  if (q4_host_fits(sum, mem_available)) return;
+  const size_t margin = q4_host_margin_bytes();
+  if (mem_available == 0 || sum + margin <= mem_available) return;
   const auto gb = [](size_t b) { return std::to_string(b) + " B (" + std::to_string(b / 1000000000.0).substr(0, 6) + " GB)"; };
   throw std::runtime_error("pinned host memory does not fit: the n-gram table " + gb(ple_bytes) +
                            " + the experts that do not fit the cards " + gb(mirror_bytes) + " + the prefix cache " +
                            gb(prefix_bytes) + " = " + gb(sum) + ", but MemAvailable is " + gb(mem_available) +
-                           " and a 16 GiB margin is kept - free host memory first (other jobs), or ask for a smaller "
+                           " and a " + std::to_string(margin >> 30) +
+                           " GiB margin is kept - free host memory first (other jobs), or ask for a smaller "
                            "--prefix-cache-gb or a shorter --max-len (a shorter context leaves more VRAM for experts)");
 }
 

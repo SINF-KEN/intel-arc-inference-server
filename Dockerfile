@@ -79,6 +79,7 @@ ENV PATH=/root/.cargo/bin:${PATH}
 
 # ---- Builder -------------------------------------------------------------------------------------------------------
 FROM toolchain AS builder
+ARG B70_OCLOC_DEVICE=bmg-g31
 WORKDIR /opt/b70
 COPY . .
 # The kernel directory's path is compiled into the binaries, so the runtime stage keeps /opt/b70/build/kernels.
@@ -86,6 +87,7 @@ COPY . .
 ENV B70_OCLOC_CACHE=0 CCACHE_DIR=/root/.cache/ccache
 RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DB70_OCLOC_DEVICE=${B70_OCLOC_DEVICE} \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     && cmake --build build -j"$(nproc)" \
     && find build/kernels -name '*.spv' -delete   # the SPIR-V is a build step; the engine loads only the .bin files

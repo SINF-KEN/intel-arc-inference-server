@@ -218,10 +218,21 @@ int main() {
 
   // --- 4. the host-memory rule and the directory --------------------------------------------------------------
   const size_t gib = size_t(1) << 30;
+  ::unsetenv("B70_HOST_MARGIN_GB");
+  CHECK_EQ(loader::q4_host_margin_bytes(), size_t(16) * gib);
   loader::check_q4_ple_host_fit(size_t(52) * gib, size_t(70) * gib);
   loader::check_q4_ple_host_fit(size_t(52) * gib, 0);   // unknown MemAvailable: passes
   throws_naming(std::to_string(size_t(64) * gib) + " B", [&] { loader::check_q4_ple_host_fit(size_t(52) * gib, size_t(64) * gib); });
   throws_naming(std::to_string(size_t(52) * gib) + " B", [&] { loader::check_q4_ple_host_fit(size_t(52) * gib, size_t(64) * gib); });
+  ::setenv("B70_HOST_MARGIN_GB", "4", 1);
+  CHECK_EQ(loader::q4_host_margin_bytes(), size_t(4) * gib);
+  loader::check_q4_ple_host_fit(size_t(52) * gib, size_t(56) * gib);
+  throws_naming("4 GiB", [&] { loader::check_q4_ple_host_fit(size_t(52) * gib, size_t(55) * gib); });
+  ::setenv("B70_HOST_MARGIN_GB", "0", 1);
+  throws_naming("B70_HOST_MARGIN_GB", [&] { (void)loader::q4_host_margin_bytes(); });
+  ::setenv("B70_HOST_MARGIN_GB", "abc", 1);
+  throws_naming("B70_HOST_MARGIN_GB", [&] { (void)loader::q4_host_margin_bytes(); });
+  ::unsetenv("B70_HOST_MARGIN_GB");
   {
     const fs::path snap = tmpdir("snap");
     fs::create_directories(snap);
