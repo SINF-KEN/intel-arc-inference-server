@@ -396,10 +396,10 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     }
     loader::check_q4_host_fit(ple, mirror + embed, a.prefix_bytes, avail);
     std::print(stderr, "host: pinned {:.3f} GB (the n-gram table {:.3f}{} + experts {:.3f}{}{} + the prefix cache {:.3f}) of "
-               "MemAvailable {:.3f} GB, 16 GiB kept{}\n", (ple + mirror + embed + a.prefix_bytes) / 1e9, ple / 1e9,
+               "MemAvailable {:.3f} GB, {} GiB kept{}\n", (ple + mirror + embed + a.prefix_bytes) / 1e9, ple / 1e9,
                s.ple_ssd ? ": its scales and the row cache, the rows on the drive" : "", mirror / 1e9, note,
                embed ? std::format(" + the embedding {:.3f}", embed / 1e9) : std::string(), a.prefix_bytes / 1e9,
-               avail / 1e9, why);
+               avail / 1e9, loader::q4_host_margin_bytes() >> 30, why);
   };
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
