@@ -412,6 +412,9 @@ void test_stop(bool replica, bool in_prompt) {
 void test_pairs() {
   {
     Fixture rep(true, size_t(1) << 20, false, "", 4, /*pairs=*/2);
+    // Steps that take time, so the two requests overlap on a slow runner instead of the first ending before the second
+    // arrives and both landing on one pair.
+    rep.c0.step_us = rep.c1.step_us = 2000;
     Fixture serial(false, 0, false);
     const json ja = json::array({msg("user", words("alpha", 30))}), jb = json::array({msg("user", words("beta", 30))});
     // MockTok numbers a word at its first sight: both fixtures see the prompts in one order before the two threads race.
