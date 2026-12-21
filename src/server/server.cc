@@ -728,10 +728,13 @@ struct Server::ImagePlace {
   Impl& impl;
 };
 
-std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images) {
+std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images,
+                                  size_t* prefix_piece_end, size_t* prefix_char_end) {
   std::string prompt;
   pieces.clear();
   images.clear();
+  if (prefix_piece_end) *prefix_piece_end = 0;
+  if (prefix_char_end) *prefix_char_end = 0;
   // only the Qwen4 format writes its pads
   const bool has_images = has_image_parts(r);
   if (has_images && !opts_.vision)
@@ -742,7 +745,7 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     } else if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4) {
       // the release's encoder, in pieces: message data stays plain text (server/chat_qwen4.h)
       pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images,
-                            &r.reasoning_ids);
+                            &r.reasoning_ids, prefix_piece_end);
       for (const PromptPiece& p : pieces) prompt += p.text;
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
@@ -758,6 +761,12 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
       prompt += inkling_prompt_end(opts_.chat_format, kwargs, thinking);
     } else {
       prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
+    }
+    if (prefix_char_end && r.chat && pieces.empty() && r.messages.size() >= 2 &&
+        r.messages[0].is_object() && r.messages[0].value("role", std::string()) == "system") {
+      constexpr std::string_view kImEnd = "<|im_end|>\n";
+      const size_t pos = prompt.find(kImEnd);
+      if (pos != std::string::npos && pos + kImEnd.size() < prompt.size()) *prefix_char_end = pos + kImEnd.size();
     }
     // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
     // Qwen4's encoder returned its own above)
@@ -2634,11 +2643,31 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   std::string prompt;
   std::vector<std::string> images;
   std::vector<uint32_t> ids;
+  uint32_t prefix_hint = 0;
   {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
     std::vector<PromptPiece> pieces;
-    prompt = render_prompt(r, pieces, images);
-    ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
+    size_t prefix_piece_end = 0, prefix_char_end = 0;
+    prompt = render_prompt(r, pieces, images, &prefix_piece_end, &prefix_char_end);
+    if (!pieces.empty()) {
+      if (images.empty() && prefix_piece_end > 0 && prefix_piece_end < pieces.size()) {
+        std::vector<PromptPiece> head(pieces.begin(), pieces.begin() + ptrdiff_t(prefix_piece_end));
+        std::vector<PromptPiece> tail(pieces.begin() + ptrdiff_t(prefix_piece_end), pieces.end());
+        ids = deps_.tok.encode_pieces(head, /*reuse=*/false);
+        prefix_hint = static_cast<uint32_t>(ids.size());
+        const std::vector<uint32_t> rest = deps_.tok.encode_pieces(tail, /*reuse=*/false);
+        ids.insert(ids.end(), rest.begin(), rest.end());
+      } else {
+        ids = deps_.tok.encode_pieces(pieces, /*reuse=*/false);
+      }
+    } else {
+      ids = deps_.tok.encode(prompt);
+      if (images.empty() && prefix_char_end > 0 && prefix_char_end < prompt.size()) {
+        const std::vector<uint32_t> pfx = deps_.tok.encode(std::string_view(prompt).substr(0, prefix_char_end));
+        if (!pfx.empty() && pfx.size() < ids.size() && std::equal(pfx.begin(), pfx.end(), ids.begin()))
+          prefix_hint = static_cast<uint32_t>(pfx.size());
+      }
+    }
   }
   // the images' headers are read outside the prompt lock: another request's prompt is not held behind them
   const uint32_t max_len = impl_->batch->max_len();
@@ -2679,6 +2708,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   sr.min_tokens = r.min_tokens;
   sr.ignore_eos = r.ignore_eos;
   sr.split_last = r.chat && opts_.prefix_split_last;
+  sr.prefix_hint = images.empty() ? prefix_hint : 0;
   sr.sampling = request_sampling(r, prompt, run->seen);
   if (store_request) sr.session_store = store_request->store();
   const bool penalised = sr.sampling.penalised();
