@@ -475,6 +475,7 @@ void Server::configure_spec() {
     LookupInDFlashOptions o;
     o.window = deps_.engine.dflash_window();
     o.max_k = deps_.engine.mtp_k();
+    o.in_window_cascade = true;
     impl_->lookup_in_dflash.emplace(o);
   }
   if (!opts_.spec_dflash_lookup && !opts_.spec_mtp_lookup) impl_->lookup_in_dflash.reset();
@@ -1416,16 +1417,20 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         guard_step(proposed, kept);
       } else if (step_k) {
         step_k->observe(kept);
-        if (mtp_lookup) lid.observe_head(step_k->verified(), kept);
+        lid.observe_head(step_k->verified(), kept);
         guard_step(step_k->verified(), kept);
       } else if (policy) {
         const uint32_t made = deps_.engine.drafted(k);
         policy->observe(made, std::min(made, kept));
-        if (mtp_lookup) lid.observe_head(made, kept);
+        lid.observe_head(made, kept);
         guard_step(made, kept);
-      } else if (metrics) {   // a fixed K: no policy learns, the drafts are still counted
-        metrics->spec_step(deps_.engine.drafted(k), kept);
-        outcome.spec_step(deps_.engine.drafted(k), kept);
+      } else {   // a fixed K: no policy learns, the drafts are still counted
+        const uint32_t made = deps_.engine.drafted(k);
+        lid.observe_head(made, kept);
+        if (metrics) {
+          metrics->spec_step(made, kept);
+          outcome.spec_step(made, kept);
+        }
       }
     }
     cut_banned();
