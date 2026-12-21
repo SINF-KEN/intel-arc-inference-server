@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common/copy_chunks.h"
@@ -123,6 +124,8 @@ struct Context::Impl {
   // timestamp()'s clock, read on first use (0 = not yet).
   mutable double ts_hz = 0;
   mutable uint64_t ts_mask = 0;
+  // Kernels whose reqd_work_group_size has already been validated and applied via zeKernelSetGroupSize.
+  std::unordered_set<ze_kernel_handle_t> group_set = {};
 };
 
 Context::Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev) {
@@ -179,14 +182,18 @@ void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz
   }
   // The group size comes from the kernel's own reqd_work_group_size (every prefill kernel
   // declares one); a kernel without one is rejected by name, never launched at a guess.
-  ze_kernel_properties_t kp{};
-  kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
-  zc(zeKernelGetProperties(k, &kp), "zeKernelGetProperties");
-  if (kp.requiredGroupSizeX == 0)
-    throw std::runtime_error("prefill::Context::launch: " + kernel_name(k) +
-                             " has no reqd_work_group_size");
-  zc(zeKernelSetGroupSize(k, kp.requiredGroupSizeX, kp.requiredGroupSizeY, kp.requiredGroupSizeZ),
-     "zeKernelSetGroupSize");
+  // Group size is sticky on ze_kernel_handle_t, so validate and set it once per handle.
+  if (!p_->group_set.contains(k)) {
+    ze_kernel_properties_t kp{};
+    kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    zc(zeKernelGetProperties(k, &kp), "zeKernelGetProperties");
+    if (kp.requiredGroupSizeX == 0)
+      throw std::runtime_error("prefill::Context::launch: " + kernel_name(k) +
+                               " has no reqd_work_group_size");
+    zc(zeKernelSetGroupSize(k, kp.requiredGroupSizeX, kp.requiredGroupSizeY, kp.requiredGroupSizeZ),
+       "zeKernelSetGroupSize");
+    p_->group_set.insert(k);
+  }
   ze_group_count_t g{gx, gy, gz};
   ze_event_handle_t event = p_->profiler ? p_->profiler->next()
                                        : signal ? signal->handle() : nullptr;
