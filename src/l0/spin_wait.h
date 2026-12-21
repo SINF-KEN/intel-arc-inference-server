@@ -42,11 +42,10 @@ inline void cpu_pause() noexcept {
 template <class Clock = std::chrono::steady_clock, class R, class Query, class Block>
 R spin_then_block(R busy, uint64_t timeout_ns, uint64_t spin_ns, uint64_t yield_ns, Query&& query,
                   Block&& block) {
-  const R r0 = query();
-  if (r0 != busy || timeout_ns == 0) return r0;
+  if (timeout_ns == 0) return query();
+  const auto t0 = Clock::now();
   const uint64_t spin_end = std::min(timeout_ns, spin_ns);
   const uint64_t yield_end = std::min(timeout_ns, yield_ns);
-  const auto t0 = Clock::now();
   for (;;) {
     const R r = query();
     if (r != busy) return r;
@@ -57,7 +56,7 @@ R spin_then_block(R busy, uint64_t timeout_ns, uint64_t spin_ns, uint64_t yield_
             : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed_dur).count());
     if (elapsed_ns >= yield_end) {
       if (timeout_ns == UINT64_MAX) return block(UINT64_MAX);
-      if (elapsed_ns >= timeout_ns) return query();
+      if (elapsed_ns >= timeout_ns) return busy;
       return block(timeout_ns - elapsed_ns);
     }
     if (elapsed_ns >= spin_end) {

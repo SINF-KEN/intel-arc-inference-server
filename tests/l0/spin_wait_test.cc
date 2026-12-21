@@ -98,14 +98,16 @@ int main() {
     CHECK_EQ(block_arg, UINT64_MAX);
   }
 
-  // Bounded timeout passes remaining nanoseconds to block() after yield_ns.
+  // Bounded timeout passes exact remaining nanoseconds to block() after yield_ns, including time spent
+  // inside the initial query().
   {
     FakeClock::now_ns = 0;
-    int blocks = 0;
+    int polls = 0, blocks = 0;
     uint64_t block_arg = 0;
     const int r = l0::spin_then_block<FakeClock>(
         /*busy=*/1, /*timeout_ns=*/5'000'000, 200'000, 1'000'000,
         [&] {
+          ++polls;
           FakeClock::now_ns += 600'000;
           return 1;
         },
@@ -115,17 +117,62 @@ int main() {
           return 0;
         });
     CHECK_EQ(r, 0);
+    CHECK_EQ(polls, 2);
     CHECK_EQ(blocks, 1);
-    CHECK(block_arg > 0 && block_arg < 5'000'000);
+    CHECK_EQ(block_arg, uint64_t{3'800'000});
+  }
+
+  // A slow initial query that exceeds yield_ns accounts for its own duration in block()'s remaining timeout.
+  {
+    FakeClock::now_ns = 0;
+    int polls = 0, blocks = 0;
+    uint64_t block_arg = 0;
+    const int r = l0::spin_then_block<FakeClock>(
+        /*busy=*/1, /*timeout_ns=*/5'000'000, 200'000, 1'000'000,
+        [&] {
+          ++polls;
+          FakeClock::now_ns += 1'400'000;
+          return 1;
+        },
+        [&](uint64_t rem) {
+          ++blocks;
+          block_arg = rem;
+          return 0;
+        });
+    CHECK_EQ(r, 0);
+    CHECK_EQ(polls, 1);
+    CHECK_EQ(blocks, 1);
+    CHECK_EQ(block_arg, uint64_t{3'600'000});
+  }
+
+  // A slow initial query that already exhausts timeout_ns returns busy immediately without blocking.
+  {
+    FakeClock::now_ns = 0;
+    int polls = 0, blocks = 0;
+    const int r = l0::spin_then_block<FakeClock>(
+        /*busy=*/1, /*timeout_ns=*/500'000, 200'000, 1'000'000,
+        [&] {
+          ++polls;
+          FakeClock::now_ns += 600'000;
+          return 1;
+        },
+        [&](uint64_t) {
+          ++blocks;
+          return 0;
+        });
+    CHECK_EQ(r, 1);
+    CHECK_EQ(polls, 1);
+    CHECK_EQ(blocks, 0);
   }
 
   // Bounded timeout <= yield_ns never blocks after expiring.
   {
     FakeClock::now_ns = 0;
-    int blocks = 0;
+    int polls = 0, blocks = 0;
     const int r = l0::spin_then_block<FakeClock>(
         /*busy=*/1, /*timeout_ns=*/500'000, 200'000, 20'000'000,
         [&] {
+          ++polls;
           FakeClock::now_ns += 300'000;
           return 1;
         },
@@ -134,6 +181,7 @@ int main() {
           return 0;
         });
     CHECK_EQ(r, 1);
+    CHECK_EQ(polls, 2);
     CHECK_EQ(blocks, 0);
   }
 
