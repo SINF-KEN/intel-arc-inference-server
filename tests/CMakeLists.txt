@@ -3,6 +3,10 @@
 # `b70_cli_reject` block at the bottom, which has no source file of its own: it
 # drives the shipped `b70-decode` binary and asserts its exit code.
 
+add_executable(spin_wait_test l0/spin_wait_test.cc)
+target_include_directories(spin_wait_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME spin_wait_test COMMAND spin_wait_test)
+
 add_executable(copy_test l0/copy_test.cc)
 target_include_directories(copy_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(copy_test PRIVATE b70_l0)
