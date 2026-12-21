@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -563,6 +564,36 @@ inline constexpr RowsPrice kRowsPriceOneCard{{17.33, 17.37, 18.69}, 18.60, 12.95
 inline constexpr RowsPrice kRowsPriceTp{
     {14.74, 14.85, 15.54}, 15.46, 10.04, 1.34, {5.37, 6.75, 8.10, 8.68, 8.04, 8.56, 8.98, 9.40},
     {16.37, 17.46, 18.02, 19.43, 20.16, 20.82, 21.16}, 2.32, 1.84};
+
+// Expected distinct routed experts per layer for `rows` tokens relative to 1 token: E * (1 - (1 - K / E)^rows) / K.
+inline double expected_distinct_expert_scale(uint32_t rows, uint32_t experts, uint32_t top_k) {
+  if (rows <= 1 || experts == 0 || top_k == 0 || top_k >= experts) return 1.0;
+  const double keep = 1.0 - double(top_k) / double(experts);
+  return double(experts) * (1.0 - std::pow(keep, double(rows))) / double(top_k);
+}
+
+// Adjust a VRAM-resident RowsPrice table for a card that holds `host_fraction` (0..1) of routed experts in host RAM.
+// When all experts fit in VRAM (host_fraction <= 0), returns `base` unchanged. Otherwise adds the per-width PCIe
+// expert-read cost proportional to expected distinct experts per layer; drafter passes stay in VRAM unchanged.
+inline RowsPrice rows_price_for_tier(const RowsPrice& base, double host_fraction, uint32_t experts, uint32_t top_k) {
+  if (!(host_fraction > 0.0) || experts == 0 || top_k == 0) return base;
+  const double h = std::clamp(host_fraction, 0.0, 1.0);
+  // Measured on 12 GB Arc B580 (h ~ 0.60): 1-row plain ~15 ms vs 7.04 ms VRAM-resident, 8-row verify ~75 ms vs 11.74 ms.
+  constexpr double kPcieWeight = 2.0;
+  const double pcie1 = base.own[0] * h * kPcieWeight;
+  const auto add = [&](double ms, uint32_t rows) {
+    return ms + pcie1 * expected_distinct_expert_scale(rows, experts, top_k);
+  };
+  RowsPrice p = base;
+  for (uint32_t i = 0; i < kDfRows; ++i) p.own[i] = add(base.own[i], i + 1);
+  p.list8 = add(base.list8, 8);
+  p.list16[0] = add(base.list16[0], 16);
+  p.list16[1] = add(base.list16[1], 12);
+  p.list16[2] = add(base.list16[2], 16);
+  p.list84 = add(base.list84, 16);
+  for (uint32_t i = 0; i < p.list32.size(); ++i) p.list32[i] = add(base.list32[i], (i + 2) * kVerifyRows);
+  return p;
+}
 // the drafter's batched passes over the runs that draft, packed in call order while their rows fit `cap` (as
 // draft_tap_rows packs them), each priced by the 8-row blocks its runs' blocks pack into (first fit, as
 // runtime::dflash::pack_rows packs them: one block the 8-row pass, two pass16, more pass32)
