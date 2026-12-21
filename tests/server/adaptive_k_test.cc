@@ -691,6 +691,47 @@ void test_dspine_block16() {
              "to 15 at high acceptance and inside the 8-row lists at low and at a prose request's 0.6\n");
 }
 
+void test_host_expert_cost_scaling() {
+  const MtpCost base = MtpCost::qwen4_35b_dflash_one_card();
+  // Zero host experts leaves the VRAM-resident table bit-for-bit unchanged.
+  const MtpCost vram = base.with_host_experts(0.0, 256, 8);
+  CHECK_EQ(vram.verify.size(), base.verify.size());
+  for (size_t i = 0; i < base.verify.size(); ++i) CHECK_EQ(vram.verify[i], base.verify[i]);
+  for (size_t i = 0; i < base.draft.size(); ++i) CHECK_EQ(vram.draft[i], base.draft[i]);
+
+  // At 60% host experts (12 GB card), wider verify rows grow steeply while the VRAM-resident draft shrinks in ratio.
+  const MtpCost host = base.with_host_experts(0.60, 256, 8);
+  CHECK_EQ(host.verify[0], 1.0);
+  CHECK(host.verify[3] > 2.4 && host.verify[3] < 3.2);
+  CHECK(host.verify[7] > 4.2 && host.verify[7] < 5.4);
+  CHECK(host.draft[0] < base.draft[0]);
+  // Under moderate acceptance (alpha ~ 0.50), the host-expert table chooses a shallower K than the VRAM table.
+  AdaptiveKOptions ov;
+  ov.max_k = 7;
+  ov.cost = base;
+  AdaptiveKOptions oh = ov;
+  oh.cost = host;
+  AdaptiveK kv(ov), kh(oh);
+  for (uint32_t i = 0; i < 40; ++i) {
+    const uint32_t a = kv.next(4096);
+    kv.observe(a, std::min(a, 1u));
+    const uint32_t b = kh.next(4096);
+    kh.observe(b, std::min(b, 1u));
+  }
+  CHECK(kh.current() < kv.current());
+
+  // LiveCost preserves observed width ratios when verify[0] (plain step) has not been timed.
+  LiveCost lc({{4096, base}});
+  for (int i = 0; i < 8; ++i) {
+    lc.verify(4096, 2, 25.0);
+    lc.verify(4096, 8, 75.0);
+  }
+  const MtpCost live = lc.at(4096);
+  const double ratio = live.verify[7] / live.verify[1];
+  CHECK(ratio > 2.9 && ratio < 3.1);
+  std::print("host expert cost scaling: VRAM unchanged, 60%% host tier scales verify slope and trims K on low acceptance\n");
+}
+
 int main() {
   test_dspine_block16();
   test_deal_by_cost();
@@ -710,6 +751,7 @@ int main() {
   test_hysteresis();
   test_deterministic();
   test_default_calib_unchanged();
+  test_host_expert_cost_scaling();
   std::print("adaptive_k_test: all cases passed\n");
   return 0;
 }
