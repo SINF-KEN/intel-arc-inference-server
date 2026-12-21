@@ -2670,5 +2670,75 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  {
+    // Non-uniform per-layer permanent expert quotas (B70_Q4_NONUNIFORM=1) fit every 1-card and tp mode
+    // (l0 / l0-int8, bf16 / int8 KV) at default and max context while shifting permanent slots to skewed layers.
+    struct EnvGuard {
+      bool had = false;
+      std::string prev;
+      EnvGuard() {
+        if (const char* v = std::getenv("B70_Q4_NONUNIFORM")) {
+          had = true;
+          prev = v;
+        }
+      }
+      ~EnvGuard() {
+        if (had) setenv("B70_Q4_NONUNIFORM", prev.c_str(), 1);
+        else unsetenv("B70_Q4_NONUNIFORM");
+      }
+    } guard;
+    // Skewed profile: even layers concentrate on top 32 experts; odd layers are flat across top 180.
+    std::vector<uint32_t> skewed(size_t(ours.layers) * ours.experts, 1u);
+    for (uint32_t l = 0; l < ours.layers; ++l) {
+      for (uint32_t e = 0; e < ours.experts; ++e) {
+        if ((l & 1u) == 0) skewed[size_t(l) * ours.experts + e] = e < 32 ? 1000u : 1u;
+        else skewed[size_t(l) * ours.experts + e] = e < 480 ? 200u : 1u;
+      }
+    }
+    setenv("B70_Q4_NONUNIFORM", "2", 1);
+    bool threw = false;
+    try {
+      const rq::ExpertBudget b = rq::expert_budget(ours, Q4Placement::one(ours), 16384, true, false, true, caps, kReserve);
+      (void)rq::fill_tier(ours, b, &skewed);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    setenv("B70_Q4_NONUNIFORM", "1", 1);
+    for (const bool pf_int8 : {false, true}) {
+      for (const bool kv8 : {false, true}) {
+        Qwen4ExpDesc d = ours;
+        d.pf_int8 = pf_int8;
+        d.kv8 = kv8;
+        for (const uint32_t L : {16384u, 65536u}) {
+          // One card
+          {
+            const Q4Placement pl = Q4Placement::one(d);
+            const rq::ExpertBudget b = rq::expert_budget(d, pl, L, true, false, true, caps, kReserve);
+            const rq::ExpertTier t = rq::fill_tier(d, b, &skewed);
+            std::vector<rq::DevicePlan> dp = rq::plan(d, pl, L, true, false, false, true);
+            rq::apply_tier(dp, d, t);
+            CHECK(rq::fits(dp, caps, kReserve));
+            CHECK(t.n_vram(1) > t.n_vram(0));
+          }
+          // Tensor parallel
+          {
+            const Q4Placement tp = Q4Placement::tp2(d, model::Q4TpEnds::Split);
+            const rq::ExpertBudget b = rq::tp_expert_budget(d, tp, L, true, false, true, caps, kReserve);
+            std::vector<rq::DevicePlan> dp = rq::tp_plan(d, tp, L, true, false, false, true);
+            for (uint32_t r = 0; r < 2; ++r) {
+              const rq::ExpertTier t = rq::tp_fill_tier(d, b, r, &skewed);
+              std::vector<rq::DevicePlan> one_dp = {dp[r]};
+              rq::apply_tier(one_dp, model::q4_tp_card(d, r), t);
+              CHECK(one_dp[0].total() + kReserve <= caps[r]);
+              CHECK(t.n_vram(1) > t.n_vram(0));
+            }
+          }
+        }
+      }
+    }
+    unsetenv("B70_Q4_NONUNIFORM");
+    std::printf("non-uniform permanent quotas: one card and tp fit l0/l0-int8 x bf16/int8 at 16k and 64k OK\n");
+  }
   return 0;
 }
