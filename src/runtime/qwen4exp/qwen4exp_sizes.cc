@@ -877,15 +877,103 @@ ExpertTier fill_tier(const model::Qwen4ExpDesc& d, const ExpertBudget& b, const 
   const bool lend_frequency = lend_env && *lend_env;
   if (lend_frequency && std::string_view(lend_env) != "frequency")
     throw std::invalid_argument("B70_Q4_LEND expects frequency");
+  bool nonuniform = false;
+  if (const char* nu_env = std::getenv("B70_Q4_NONUNIFORM"); nu_env && *nu_env) {
+    if (std::string_view(nu_env) == "1") nonuniform = true;
+    else if (std::string_view(nu_env) != "0")
+      throw std::invalid_argument("B70_Q4_NONUNIFORM must be '0' or '1', got '" + std::string(nu_env) + "'");
+  }
   if (forced.empty()) {
     t.rank.reserve(size_t(d.layers) * d.experts);
+    std::vector<std::vector<uint32_t>> orders(d.layers);
     for (uint32_t l = 0; l < d.layers; ++l) {
-      const std::vector<uint32_t> o = ranked(l);
-      take(l, o, budget_n(l));
-      t.rank.insert(t.rank.end(), o.begin(), o.end());
+      orders[l] = ranked(l);
+      t.rank.insert(t.rank.end(), orders[l].begin(), orders[l].end());
     }
-    t.source = counts ? "the routing profile's most-routed experts, the same count a layer"
-                      : "id order (no routing profile in or beside the snapshot)";
+    bool used_nonuniform = false;
+    uint32_t nu_min = d.experts, nu_max = 0;
+    if (nonuniform && counts && d.experts > 0 && b.expert_bytes > 0) {
+      std::vector<uint32_t> per_layer(d.layers, 0);
+      for (uint32_t dev = 0; dev < b.devices; ++dev) {
+        const size_t avail_total = b.cache[dev] + (b.prefill ? 2 * b.ring[dev] : 0);
+        const size_t all3 = size_t(d.experts) * b.per_count3[dev];
+        const bool keep3 = all3 > 0 && avail_total >= all3;
+        std::vector<uint32_t> int4_layers;
+        for (uint32_t l = b.first[dev]; l < b.end[dev]; ++l) {
+          if (keep3 && d.forms.int3(l)) {
+            per_layer[l] = d.experts;
+          } else {
+            int4_layers.push_back(l);
+          }
+        }
+        if (int4_layers.empty()) continue;
+        const uint32_t n_uni = budget_n(int4_layers[0]);
+        for (uint32_t l : int4_layers) per_layer[l] = n_uni;
+        if (int4_layers.size() <= 1 || n_uni == 0 || n_uni >= d.experts) continue;
+        const size_t avail4 = keep3 ? (avail_total - all3) : avail_total;
+        const size_t eb = b.expert_bytes;
+        // Precompute descending normalized per-layer probabilities for exact constrained allocation.
+        std::vector<std::vector<double>> probs(int4_layers.size(), std::vector<double>(d.experts, 0.0));
+        for (size_t idx = 0; idx < int4_layers.size(); ++idx) {
+          const uint32_t l = int4_layers[idx];
+          const uint32_t* c = counts->data() + size_t(l) * d.experts;
+          double sum = 0.0;
+          for (uint32_t e = 0; e < d.experts; ++e) sum += double(c[e]);
+          if (sum <= 0.0) sum = 1.0;
+          for (uint32_t r = 0; r < d.experts; ++r) probs[idx][r] = double(c[orders[l][r]]) / sum;
+        }
+        const uint32_t min_lo = b.prefill ? std::max<uint32_t>(1u, n_uni / 2) : 1u;
+        double best_hit = -1.0;
+        std::vector<uint32_t> best_n(int4_layers.size(), n_uni);
+        std::vector<std::pair<double, uint32_t>> rem;
+        rem.reserve(int4_layers.size() * d.experts);
+        for (uint32_t lo = n_uni; lo >= min_lo; --lo) {
+          const size_t ring_bytes = b.prefill ? 2 * size_t(d.experts - lo) * eb : 0;
+          if (ring_bytes > avail4) continue;
+          const size_t perm_slots = std::min<size_t>(int4_layers.size() * d.experts, (avail4 - ring_bytes) / eb);
+          if (perm_slots < int4_layers.size() * lo) continue;
+          rem.clear();
+          double hit = 0.0;
+          std::vector<uint32_t> cand(int4_layers.size(), lo);
+          for (size_t idx = 0; idx < int4_layers.size(); ++idx) {
+            for (uint32_t r = 0; r < lo; ++r) hit += probs[idx][r];
+            for (uint32_t r = lo; r < d.experts; ++r) rem.push_back({probs[idx][r], uint32_t(idx)});
+          }
+          const size_t extra = perm_slots - int4_layers.size() * lo;
+          if (extra > 0 && extra < rem.size()) {
+            std::partial_sort(rem.begin(), rem.begin() + extra, rem.end(), [](const auto& a, const auto& b) {
+              if (a.first != b.first) return a.first > b.first;
+              return a.second < b.second;
+            });
+          }
+          for (size_t k = 0; k < extra && k < rem.size(); ++k) {
+            hit += rem[k].first;
+            ++cand[rem[k].second];
+          }
+          if (hit > best_hit + 1e-12) {
+            best_hit = hit;
+            best_n = std::move(cand);
+          }
+          if (lo == min_lo) break;
+        }
+        for (size_t idx = 0; idx < int4_layers.size(); ++idx) per_layer[int4_layers[idx]] = best_n[idx];
+      }
+      for (uint32_t l = 0; l < d.layers; ++l) {
+        take(l, orders[l], per_layer[l]);
+        nu_min = std::min(nu_min, per_layer[l]);
+        nu_max = std::max(nu_max, per_layer[l]);
+      }
+      used_nonuniform = nu_min < nu_max;
+    } else {
+      for (uint32_t l = 0; l < d.layers; ++l) take(l, orders[l], budget_n(l));
+    }
+    if (used_nonuniform) {
+      t.source = "the routing profile's most-routed experts, non-uniform across layers (" + std::to_string(nu_min) +
+                 ".." + std::to_string(nu_max) + ")";
+    } else {
+      t.source = counts ? "the routing profile's most-routed experts, the same count a layer"
+                        : "id order (no routing profile in or beside the snapshot)";
+    }
     if (lend_frequency && counts) {
       t.lend_counts = *counts;
       t.source += ", spare slots by frequency across layers";
@@ -1188,6 +1276,7 @@ ExpertTier tp_fill_tier(const model::Qwen4ExpDesc& one, const ExpertBudget& b, u
   ExpertBudget card = b;
   card.devices = 1;
   card.cache[0] = b.cache[rank];
+  card.ring[0] = b.ring[rank];
   card.first[0] = 0;
   card.end[0] = one.layers;
   card.per_count[0] = b.per_count[rank];
