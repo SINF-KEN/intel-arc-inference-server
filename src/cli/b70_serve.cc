@@ -1634,8 +1634,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       q4_mtp_lookup(options, slots.adapter(0).mtp_lookup(), a.mtp_k);
       std::optional<server::LiveCost> live;   // the round costs: the table, not timed
       if (a.mtp_k > 0 || a.dflash.on) {
-        fixed_round_costs(live, slots.adapter(0), options, options.mtp_adaptive.cost,
-                          server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
+        q4_round_costs(fixed_costs, live, slots.adapter(0), options, server::MtpCost::qwen4_35b_tp(),
+                       server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
         slots.set_live_costs(&*live);
       }
       cli::InPlace in = g_in_place;
