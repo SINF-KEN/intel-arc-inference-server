@@ -622,11 +622,21 @@ void fixed_round_costs(std::optional<server::LiveCost>& live, Adapter& adapter, 
 }
 
 // Qwen4-35B-A3B with the MTP head (`fixed`): its mode's table `c`; every other model or a DFlash drafter
-// options.mtp_adaptive.cost.
+// options.mtp_adaptive.cost. For Qwen4-35B-A3B (whose baseline table was measured at 100% VRAM residency), scale
+// verify row costs when routed experts reside in host RAM.
 template <class Adapter>
 void q4_round_costs(bool fixed, std::optional<server::LiveCost>& live, Adapter& adapter, server::Options& options,
                     const server::MtpCost& c, server::RowCost row_prior) {
-  fixed_round_costs(live, adapter, options, fixed ? c : options.mtp_adaptive.cost, row_prior);
+  server::MtpCost mc = fixed ? c : options.mtp_adaptive.cost;
+  const auto& d = adapter.eng.model().desc;
+  if (d.name == "qwen4-35b-a3b") {
+    const double hf = adapter.eng.host_expert_fraction();
+    if (hf > 0.0) {
+      mc = mc.with_host_experts(hf, d.experts, d.top_k);
+      row_prior = row_prior.with_host_experts(hf, d.experts, d.top_k);
+    }
+  }
+  fixed_round_costs(live, adapter, options, mc, row_prior);
 }
 
 // Drops options.vision when it ends. The tower's device memory is its card context's, and `options` (a serve path's
