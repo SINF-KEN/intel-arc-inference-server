@@ -11,6 +11,9 @@
 #include <numeric>
 #include <set>
 
+#include "audio/decode.h"
+#include "audio/log_mel.h"
+#include "audio/resample.h"
 #include "runtime/lfm3/written.h"
 
 namespace runtime::lfm3 {
@@ -25,6 +28,7 @@ constexpr const char* kImEnd = "<|im_end|>";
 // every LFM3 family; the other families' leads never reach this engine)
 constexpr const char* kLead = "<think></think>";
 constexpr const char* kQuestionHeader = "QUESTION:\n";
+constexpr wchar_t kSpoken = 0xE000;   // a spoken question's place in its block until its clip's markup (media.SPOKEN)
 constexpr wchar_t kBreak = 0x200B;   // after a special token's first character: it reads the same, no longer the token
 
 nlohmann::json read_json(const std::string& path) {   // unordered: tokenizer.json's vocabulary is 128k keys
@@ -336,6 +340,12 @@ Decider::Decider(const std::string& snapshot) : tok_(snapshot + "/tokenizer.json
   if (attention != "set")
     throw std::runtime_error("d1: d1_attention '" + attention + "': the engine's pass reads `set` only");
   set_size_ = config.value("d1_set_size", 4u);
+  audio_ = config.contains("audio_encoder_config");
+  if (audio_) {
+    for (const char* t : {"<|vision_start|>", "<|audio|>", "<|vision_end|>"})
+      if (!tok_.token_to_id(t)) throw std::runtime_error(std::string("d1: the tokenizer has no ") + t);
+    audio_id_ = *tok_.token_to_id("<|audio|>");
+  }
   if (set_size_ < 2 || set_size_ > 128) throw std::runtime_error("d1: d1_set_size must be between 2 and 128");
   const nlohmann::json cal = read_json(snapshot + "/calibration.json");
   temperature_ = cal.value("default", 1.0);
@@ -466,9 +476,8 @@ Question Decider::question(const std::string& name, const json& q) const {
     throw refuse(R"("type" is one of noul, choice, score, text, number, date, not )" + kind.dump());
   if (said.is_null() || (said.is_string() && strip(widen(said.get<std::string>())).empty()))
     throw refuse(R"("instructions" is the question as text)");
-  if (said.is_object() && said.contains("type") && said["type"].is_string() &&
-      std::set<std::string>{"image", "audio", "video"}.contains(said["type"].get<std::string>()))
-    throw refuse("spoken instructions (a media item) need the audio tower, which this server does not run");
+  const bool spoken = said.is_object() && said.contains("type") && said["type"].is_string() &&
+                      std::set<std::string>{"image", "audio", "video", "input_audio"}.contains(said["type"].get<std::string>());
   if (type == "choice" && !(criteria.is_object() && !criteria.empty()))
     throw refuse(std::string(R"(a choice's "criteria" names the options: {"billing": "Charges and refunds", )"
                              R"("shipping": "Delivery"})") +
@@ -493,6 +502,7 @@ Question Decider::question(const std::string& name, const json& q) const {
 
   Question out;
   out.name = name, out.type = type, out.instructions = said, out.criteria = criteria, out.unit = unit;
+  if (spoken) out.spoken = 0;   // its clip's place, set by plan
   if (type == "number" && q.contains("range")) {
     const double low = q["range"][0].get<double>(), high = q["range"][1].get<double>();
     const json step = q.contains("step") ? q["step"] : json(nullptr);
@@ -573,7 +583,7 @@ Question Decider::question(const std::string& name, const json& q) const {
 
 // prompt.question_block
 std::wstring Decider::block(const Question& q) const {
-  const std::string said = py_str(q.instructions);
+  const std::string said = q.spoken ? narrow(std::wstring(1, kSpoken)) : py_str(q.instructions);
   const std::string unit = q.unit.is_null() ? "" : " " + py_str(q.unit);
   switch (q.kind) {
     case Question::Estimate: {
@@ -666,14 +676,85 @@ std::pair<std::wstring, std::vector<int>> Decider::suffix(const Question& q) con
 }
 
 // ---------------------------------------------------------------------------------------------------------------- //
+// audio
+
+// One media item as a clip at 16 kHz (media.Reader._decoded: read, channels averaged, resampled) and its encoder rows
+Plan::Clip Decider::clip(const json& item, const std::string& what) const {
+  const auto refuse = [&](const std::string& why) { return Refused(what + ": " + why); };
+  const std::string type = item.is_object() && item.contains("type") && item["type"].is_string()
+                               ? item["type"].get<std::string>() : "";
+  if (type == "image" || type == "image_url" || type == "video" || type == "video_url")
+    throw refuse("pictures and video need the model's vision tower, which this server does not run: a media item "
+                 "here is an audio clip");
+  if (type != "audio" && type != "input_audio")
+    throw refuse(R"(a media item is an audio clip: {"type": "input_audio", "input_audio": {"data": <base64>, )"
+                 R"("format": "wav"}})");
+  if (!audio_) throw refuse("audio needs the model's audio encoder, and this checkpoint has none (d1-Omni-2B has)");
+  audio::Clip decoded;
+  try {
+    if (type == "input_audio") {
+      const json& in = item.contains("input_audio") ? item["input_audio"] : json(nullptr);
+      if (!in.is_object() || !in.contains("data") || !in["data"].is_string() || !in.contains("format") ||
+          !in["format"].is_string())
+        throw refuse(R"("input_audio" is {"data": <base64 of the file>, "format": "wav" | "mp3" | "flac"})");
+      const std::string name = in["format"].get<std::string>();
+      const std::optional<audio::Format> format = audio::format_named(name);
+      if (!format) throw refuse("the format " + json(name).dump() + ": this server reads wav, mp3 and flac");
+      decoded = audio::decode(audio::from_base64(in["data"].get<std::string>()), *format);
+    } else {
+      if (item.contains("path"))
+        throw refuse(R"(this server reads no files: send the clip's bytes, {"type": "input_audio", "input_audio": )"
+                     R"({"data": <base64>, "format": "wav"}})");
+      const json& wave = item.contains("audio") ? item["audio"] : json(nullptr);
+      const json& rate = item.contains("sampling_rate") ? item["sampling_rate"] : json(nullptr);
+      if (!rate.is_number_integer() || rate.get<int64_t>() <= 0 || rate.get<int64_t>() > int64_t(audio::kMaxRate))
+        throw refuse("a waveform needs its sampling_rate (a whole number of Hz)");
+      if (!wave.is_array() || wave.empty())
+        throw refuse(R"("audio" is the waveform: [samples], or [[channel samples], ...])");
+      const auto number = [&](const json& v) {
+        if (!v.is_number()) throw refuse("a waveform holds numbers only");
+        return v.get<float>();   // np.asarray(wave, dtype=np.float32)
+      };
+      decoded.rate = uint32_t(rate.get<int64_t>());
+      if (!wave[0].is_array()) {
+        decoded.channels = 1;
+        for (const json& v : wave) decoded.samples.push_back(number(v));
+      } else {   // (channels, samples) or (samples, channels): a clip never has more channels than samples
+        const size_t rows = wave.size(), cols = wave[0].size();
+        for (const json& r : wave)
+          if (!r.is_array() || r.size() != cols) throw refuse("a waveform's rows hold the same count of samples");
+        const bool by_channel = rows <= cols;
+        decoded.channels = uint32_t(by_channel ? rows : cols);
+        if (decoded.channels > audio::kMaxChannels || cols == 0) audio::check(decoded);   // refused before a copy
+        decoded.samples.resize(rows * cols);
+        for (size_t r = 0; r < rows; ++r)
+          for (size_t c = 0; c < cols; ++c)
+            decoded.samples[by_channel ? c * rows + r : r * cols + c] = number(wave[r][c]);
+      }
+      audio::check(decoded);
+    }
+    Plan::Clip out;
+    out.samples = audio::to_16k(decoded);
+    out.rows = uint32_t(audio::tokens(out.samples.size()));
+    return out;
+  } catch (const audio::Refused& e) {
+    throw refuse(e.what());
+  }
+}
+
+// One clip's markup as the processor expands it (media.Reader._encode): the span pair around its <|audio|> run
+std::wstring Decider::markup(const Plan::Clip& clip) const {
+  std::wstring run;
+  for (uint32_t i = 0; i < clip.rows; ++i) run += L"<|audio|>";
+  return L"<|vision_start|>" + run + L"<|vision_end|>";
+}
+
+// ---------------------------------------------------------------------------------------------------------------- //
 // a request
 
 Plan Decider::plan(const json& request) const {
   if (!request.is_object()) throw Refused(R"(a request is an object: {"state": ..., "questions": {...}})");
   if (!request.contains("state")) throw Refused(R"("state" is required: a string, any JSON value, or null)");
-  if (request.contains("media") && truthy(request["media"]))
-    throw Refused("media (pictures, audio, video) need the model's vision and audio towers, which this server does "
-                  "not run: the state is text or JSON");
   Plan plan;
   uint32_t set_size = set_size_;
   if (request.contains("read_kwargs") && !request["read_kwargs"].is_null()) {
@@ -707,6 +788,31 @@ Plan Decider::plan(const json& request) const {
                   std::to_string(questions.size()));
   for (const auto& [name, q] : questions.items()) plan.questions.push_back(question(name, q));
 
+  // the clips: the request's media, then each spoken question's (d1's order: they head the state, then sit in their
+  // questions' blocks)
+  const json& media = request.contains("media") ? request["media"] : json(nullptr);
+  if (!media.is_null() && !media.is_array())
+    throw Refused(R"("media" is a list of audio clips: [{"type": "input_audio", "input_audio": {"data": <base64>, )"
+                  R"("format": "wav"}}])");
+  double seconds = 0;
+  const auto add = [&](const json& item, const std::string& what) {
+    plan.clips.push_back(clip(item, what));
+    seconds += double(plan.clips.back().samples.size()) / audio::kTargetRate;
+    if (seconds > kMaxRequestAudioSeconds)
+      throw Refused(what + ": past the " + std::to_string(int(kMaxRequestAudioSeconds)) +
+                    " s of audio one request holds");
+  };
+  if (media.is_array())
+    for (size_t i = 0; i < media.size(); ++i) add(media[i], "media item " + std::to_string(i));
+  const size_t state_clips = plan.clips.size();
+  for (Question& q : plan.questions)
+    if (q.spoken) {
+      q.spoken = uint32_t(plan.clips.size());
+      add(q.instructions, "question '" + q.name + "' (spoken)");
+    }
+  std::wstring heads;
+  for (size_t c = 0; c < state_clips; ++c) heads += markup(plan.clips[c]);
+
   const json& state = request["state"];
   const bool has_state = !state.is_null();
   const std::wstring block = state_block(state);
@@ -720,9 +826,18 @@ Plan Decider::plan(const json& request) const {
   const std::wstring escaped = has_state ? plain(block, &boundaries) : L"";
   const std::wstring header = has_state ? widen(kQuestionHeader) : L"";
   const std::wstring prefix =
-      widen(bos_ + kImStart + "user\n") + (has_state ? escaped + L"\n" + header : L"");
+      widen(bos_ + kImStart + "user\n") + heads + (has_state ? escaped + L"\n" + header : L"");
   std::vector<std::pair<std::wstring, std::vector<int>>> suffixes;
-  for (const Question& q : plan.questions) suffixes.push_back(suffix(q));
+  for (const Question& q : plan.questions) {
+    suffixes.push_back(suffix(q));
+    if (q.spoken) {   // Reader.place: the clip's markup where its text would be; the slots' offsets stand
+      std::wstring& text = suffixes.back().first;
+      const size_t at = text.find(kSpoken);
+      if (at == std::wstring::npos || text.find(kSpoken, at + 1) != std::wstring::npos)
+        throw std::runtime_error("d1: a spoken question's block holds its place once");
+      text.replace(at, 1, markup(plan.clips[*q.spoken]));
+    }
+  }
 
   for (size_t k = 0; k < plan.questions.size(); k += set_size) {
     const size_t end = std::min(plan.questions.size(), k + set_size);
@@ -783,6 +898,24 @@ Plan Decider::plan(const json& request) const {
         if (group.offsets[i]) group.width = uint32_t(i + 1);
       group.width = std::max(group.width, 1u);
       seq.state_rows = group.width;
+    }
+    if (!plan.clips.empty()) {   // each <|audio|> run's clip: the state's, then the packed questions' spoken ones
+      std::vector<uint32_t> order;
+      for (size_t c = 0; c < state_clips; ++c) order.push_back(uint32_t(c));
+      for (size_t qi = k; qi < end; ++qi)
+        if (plan.questions[qi].spoken) order.push_back(*plan.questions[qi].spoken);
+      for (size_t i = 0; i < seq.ids.size(); ++i)
+        if (seq.ids[i] == audio_id_ && (i == 0 || seq.ids[i - 1] != audio_id_)) {
+          if (group.runs.size() == order.size()) throw std::runtime_error("d1: more <|audio|> runs than clips");
+          const uint32_t c = order[group.runs.size()];
+          if (i + plan.clips[c].rows > seq.ids.size() ||
+              std::any_of(seq.ids.begin() + long(i), seq.ids.begin() + long(i + plan.clips[c].rows),
+                          [&](uint32_t id) { return id != audio_id_; }) ||
+              (i + plan.clips[c].rows < seq.ids.size() && seq.ids[i + plan.clips[c].rows] == audio_id_))
+            throw std::runtime_error("d1: an <|audio|> run is not its clip's length");
+          group.runs.push_back({c, uint32_t(i)});
+        }
+      if (group.runs.size() != order.size()) throw std::runtime_error("d1: fewer <|audio|> runs than clips");
     }
     for (const Plan::Slot& s : group.slots) {
       if (s.read) {

@@ -266,13 +266,12 @@ bool q4_host_fits(size_t pinned_bytes, size_t mem_available) {
 
 void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_bytes, size_t mem_available) {
   const size_t sum = ple_bytes + mirror_bytes + prefix_bytes;
-  const size_t margin = q4_host_margin_bytes();
-  if (mem_available == 0 || sum + margin <= mem_available) return;
+  if (q4_host_fits(sum, mem_available)) return;
   const auto gb = [](size_t b) { return std::to_string(b) + " B (" + std::to_string(b / 1000000000.0).substr(0, 6) + " GB)"; };
   throw std::runtime_error("pinned host memory does not fit: the n-gram table " + gb(ple_bytes) +
                            " + the experts that do not fit the cards " + gb(mirror_bytes) + " + the prefix cache " +
                            gb(prefix_bytes) + " = " + gb(sum) + ", but MemAvailable is " + gb(mem_available) +
-                           " and a " + std::to_string(margin >> 30) +
+                           " and a " + std::to_string(q4_host_margin_bytes() >> 30) +
                            " GiB margin is kept - free host memory first (other jobs), or ask for a smaller "
                            "--prefix-cache-gb or a shorter --max-len (a shorter context leaves more VRAM for experts)");
 }
@@ -296,8 +295,8 @@ std::string q4_ple_dir(const std::string& snapshot_dir) {
   const std::string dir = s + "-ple-int8/";
   if (::stat((dir + "model.safetensors.index.json").c_str(), &st) != 0)
     throw std::runtime_error("no int8 n-gram table at " + inside + " or " + dir + ": the engine reads the n-gram "
-                             "table as int8 rows - it ships as ple-int8/ in "
-                             "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (download that folder too), or make it "
+                             "table as int8 rows - it ships as ple-int8/ in urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ "
+                             "and urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (download that folder too), or make it "
                              "from a checkpoint's bf16 table with: python3 tools/quantize/qwen4exp/ple_int8.py " +
                              snapshot_dir + " " + dir);
   return dir;

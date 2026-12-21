@@ -102,14 +102,14 @@ inline uint32_t dflash_slots(const std::string& model, Parallel mode, uint32_t s
 }
 
 // b70-serve's --spec auto: the DFlash 2 drafter (`drafter`, what cached_drafter(model) found; empty: none) where it
-// serves faster than the head - Qwen3.8-Flash-Next's on --parallel tp with one request (and with
-// --max-num-seqs, a drafter session a request); Qwen4-35B-A3B's with one request a card on one card, tp and
+// serves faster than the head - Qwen3.8-Flash-Next's on --parallel tp (with --max-num-seqs a drafter session a
+// request, up to 8 requests their steps one batched draft and one verify); Qwen4-35B-A3B's with one request a card on one card, tp and
 // replica (served against MTP, same text - one card: golden code x1.54, tool calls x1.05, prose x0.98; tp: code x1.98, tool calls x1.16, prose x0.97; replica: code x1.71, tool calls x1.02,
 // prose x1.03), and with several requests in every mode (up to 16 on two cards), their steps one batched draft and one
 // verify (one card, 4 requests: code x1.36, prose x1.11, tool calls x1.03; 2: code x1.85, prose x1.17, tool calls
 // x0.99; tp, 4 requests: tool calls x1.46, code x1.91; 2: tool calls x1.09, code x1.67). `mode` the parallel mode the
-// server runs (--parallel auto resolved), `per_card` the requests a card serves at once (Qwen4-35B-A3B's tp: half the
-// requests, its two groups of drafter sessions), `slots` what a card serves with the drafter (dflash_slots): more keep
+// server runs (--parallel auto resolved), `per_card` the requests a card serves at once (tp: half the requests, the
+// two groups of drafter sessions), `slots` what a card serves with the drafter (dflash_slots): more keep
 // the head, which serves them, where --spec dflash would refuse to start. "" when auto takes the drafter, else why it
 // keeps the head.
 inline std::string auto_keeps_head(const std::string& drafter, Parallel mode, uint32_t per_card, uint32_t slots,

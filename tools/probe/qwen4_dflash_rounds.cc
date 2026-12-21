@@ -394,7 +394,10 @@ void run_rows(E& e, const Ids& prompt, uint32_t rounds, uint32_t seqs) {
   for (uint32_t n = 3; n <= seqs; ++n) {
     fill(n);
     rows_steps(e, std::vector<uint32_t>(n, rq::kMaxDraft), rounds);
-    if (n == 4 || n == 6 || n == 8) {   // n requests' list at 4 rows each (on tp past four the 32-row list)
+    std::vector<uint32_t> slots(n);
+    std::iota(slots.begin(), slots.end(), 0u);
+    // n requests' list at 4 rows each (past four the 32-row list, where it is built)
+    if ((n == 4 || n == 6 || n == 8) && (n <= 4 || e.spans(slots))) {
       fill(n);
       std::vector<typename E::Run> runs;
       for (uint32_t r = 0; r < n; ++r) runs.push_back({r, rq::kMaxDraft});

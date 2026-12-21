@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include "runtime/prompt_media.h"
+
 // What d1's one pass (runtime::lfm3::Pass) takes and gives back, apart from the pass itself: the host side of the
 // decision routes (runtime/lfm3/decide.h) builds the one and reads the other without a card.
 namespace runtime::lfm3 {
@@ -19,6 +21,7 @@ struct Sequence {
   std::vector<uint32_t> head_rows;    // rows projected through the head (bf16 logits over the vocabulary)
   std::vector<std::vector<uint32_t>> head_ids;   // each head row's asked ids (only their logits), or none: the vocabulary
   uint32_t state_rows = 0;            // rows [0, state_rows) returned as well (pointer reads)
+  std::vector<runtime::PromptMedia::Rows> media;   // each <|audio|> run's encoder rows in place of the table's
 };
 
 struct Answer {

@@ -103,9 +103,15 @@
 //   --bench-hc-tail [flash-next]  the wide lists' MoE finish with the next combine and norm (_HCT) against finish +
 //                      combine _Y at 5, 8 and 16 rows (--shapes, default q4m): bitwise and timed (hc_tail_test)
 //   --bench-hc-rows32  q4m's 32-row list's down and up-mix: each half's rows bitwise the 16-row binaries', the loaded
-//                      binaries bitwise the variants' own and timed against them (hc_rows32_test)
-//   --bench-moe [flash-next]  q4m's (or Flash-Next's) one-row MoE block at the other in-work-group K splits built,
-//                      timed against the lists' (bench_moe)
+//                      binaries bitwise the variants' own and timed against them (hc_rows_test)
+//   --bench-hc-rows-at M  the same for q4m's M-row list (5..8, 16 or 32): the loaded binaries bitwise the variants' own
+//                      and timed against them (hc_rows_test)
+//   --bench-moe [flash-next] [--moe-b-dir DIR]  q4m's (or Flash-Next's) one-row MoE block at the other in-work-group
+//                      K splits built, timed against the lists', and the union-read binaries one card's one-row lists
+//                      bind (q4m: _U, _TBL_U); with --moe-b-dir the lists' split and the union-read binaries also from
+//                      DIR/<variant>.bin where it is there (a probe arm: timed, not checked) (bench_moe)
+//   --bench-moe-rows DIR  q4m's union-read MoE block at 1..4 rows (_U, _TBL_U): the variant's own binary against
+//                      DIR/<variant>.bin, every entry's h and y bitwise, gate||up and down timed in pairs (bench_moe_rows)
 //   --ple-rate [GB]    16 + 16 host-USM ranges per rule (head sizes the real primes
 //                      q4_ple_primes(20000000, 16, 0) scaled so int8 rows + bf16 scales total GB; default 16, 51.8
 //                      the real table), refused by host-fit rule (exit 77); q4_ple_gather_M1_BF16 alone in
@@ -3708,8 +3714,12 @@ struct PleRig {
 // then lists of 40 launch pairs over 40 route rows of distinct experts (the weights come from memory, as decode's 40
 // layers), 3 warm-up replays, 3 rounds of 5 replays A / B interleaved; the median round in us a pair, gate||up and down
 // timed apart in lists of their own. Flash-Next's also times the int3 row (_X3 over the same codes as int3 tiles, the x
-// rotation outside the timed lists; int3_moe_tests checks it).
-int bench_moe(Dev& d, const qk::Q4Shapes& sh) {
+// rotation outside the timed lists; int3_moe_tests checks it). The union-read one-row binaries (_U and the expert
+// tier's _TBL_U over a table of the same blocks' addresses: what q4m's one-card plain step binds) are timed, not checked
+// here (their gate||up is the DPAS's sum order; qwen4exp_moe_union_test checks them); b_dir: the lists' split and the
+// union-read binaries also from b_dir where a file of the variant's name is there - a probe arm on the same buffers,
+// grids and routes, timed after its A, not checked.
+int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
   const uint32_t D = sh.hidden, I = sh.inter, K = sh.top_k, SL = sh.slots(), L = 40, NR = 5, ROUNDS = 3;
   const qr::Shape z = ref_shape(sh);
   const size_t gub = qr::gate_up_block_words(z), dnb = qr::down_block_words(z);
@@ -3717,6 +3727,13 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh) {
   const std::vector<uint32_t> sgu4 = random_blocks(gub, 702), sdn4 = random_blocks(dnb, 703);
   const std::vector<uint16_t> x = random_bf16(D, -0.5f, 0.5f, 706);
   l0::Mem gb = d.upload(gu), db = d.upload(dn), xb = d.upload(x), sgu = d.upload(sgu4), sdn = d.upload(sdn4);
+  // the _TBL binaries' table rows: each expert's gate||up block address, and its down block's (the down binds row + 512)
+  std::vector<uint64_t> tgu(sh.experts), tdn(sh.experts);
+  for (uint32_t e = 0; e < sh.experts; ++e) {
+    tgu[e] = uint64_t(reinterpret_cast<uintptr_t>(gb.ptr())) + uint64_t(e) * gub * 4;
+    tdn[e] = uint64_t(reinterpret_cast<uintptr_t>(db.ptr())) + uint64_t(e) * dnb * 4;
+  }
+  l0::Mem tgb = d.upload(tgu), tdb = d.upload(tdn);
   const bool x3 = built(qk::moe_variant(1, false, false, false, false, sh) + "_X3");
   std::vector<uint32_t> gu3, dn3;
   if (x3) {   // every expert's tiles as int3 (the int4 words' codes cut to 0 .. 7: the timing reads only the bytes)
@@ -3746,8 +3763,10 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh) {
   std::printf("bench-moe (%s): %u launch pairs a list over %u route rows of distinct experts, the median of %u rounds of "
               "%u replays\n", sh.name, L, L, ROUNDS, NR);
   struct Ks { uint32_t up, dn; };
-  const auto time_variant = [&](const std::string& name, Ks ks, bool i3 = false) -> std::array<double, 2> {
-    l0::Module m(d.ctx, kernels::path(name));
+  // file: the binary (default the variant's own); check: against q4ref at this split; tbl: w through the table rows
+  const auto time_variant = [&](const std::string& name, Ks ks, bool i3 = false, const std::string& file = "",
+                                bool check = true, bool tbl = false) -> std::array<double, 2> {
+    l0::Module m(d.ctx, file.empty() ? kernels::path(name) : file);
     l0::Mem hb = d.zeros(size_t(SL) * I * 2), yb = d.zeros(size_t(D) * 2);
     const uint32_t uwg = 64 * ks.up, dwg = 16 * SL * ks.dn;
     std::vector<l0::Kernel> ku, kd;
@@ -3756,11 +3775,11 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh) {
         ku.push_back(bind(m, "q4_moe_gate_up", uwg, {rows[l], xb, gb3, sgu, hb, xrb}));
         kd.push_back(bind(m, "q4_moe_down", dwg, {rows[l], hb, db3, sdn, yb}));
       } else {
-        ku.push_back(bind(m, "q4_moe_gate_up", uwg, {rows[l], xb, gb, sgu, hb}));
-        kd.push_back(bind(m, "q4_moe_down", dwg, {rows[l], hb, db, sdn, yb}));
+        ku.push_back(bind(m, "q4_moe_gate_up", uwg, {rows[l], xb, tbl ? tgb : gb, sgu, hb}));
+        kd.push_back(bind(m, "q4_moe_down", dwg, {rows[l], hb, tbl ? tdb : db, sdn, yb}));
       }
     }
-    if (!i3) {
+    if (!i3 && check) {
     // correctness on route row 0 against q4ref at this split
     launch(d, m, "q4_moe_gate_up", uwg, {qk::moe_gate_up_groups(sh), 1, 1}, {rows[0], xb, gb, sgu, hb});
     launch(d, m, "q4_moe_down", dwg, {D / 16, 1, 1}, {rows[0], hb, db, sdn, yb});
@@ -3803,19 +3822,140 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh) {
     std::printf("bench-moe: %-40s gate||up %6.2f us (%4.0f GB/s)  down %6.2f us (%4.0f GB/s)  pair %6.2f us\n", name.c_str(),
                 t[0], gu_b / t[0] * 1e-3, t[1], dn_b / t[1] * 1e-3, t[0] + t[1]);
   };
+  // variant v's binary from b_dir, timed after the A just timed, and B / A
+  const auto arm_b = [&](const std::string& v, std::array<double, 2> ta, bool tbl) {
+    const std::string bf = b_dir + "/" + v + ".bin";
+    if (b_dir.empty() || !std::ifstream(bf).good()) return;
+    const std::array<double, 2> tb = time_variant(v, {sh.moe_up_ks, sh.moe_dn_ks}, false, bf, false, tbl);
+    line(v + " (B)", tb);
+    std::printf("bench-moe: %-40s B / A gate||up %.3f  down %.3f  pair %.3f\n", v.c_str(), tb[0] / ta[0], tb[1] / ta[1],
+                (tb[0] + tb[1]) / (ta[0] + ta[1]));
+  };
   const std::array<double, 2> t0 = time_variant(base, {sh.moe_up_ks, sh.moe_dn_ks});
   line(base, t0);
+  arm_b(base, t0, false);
   for (const Ks ks : {Ks{4, 2}, Ks{2, 1}, Ks{2, 2}, Ks{8, 2}, Ks{16, 2}, Ks{4, 1}, Ks{4, 4}, Ks{8, 4}, Ks{8, 1}, Ks{1, 1}, Ks{1, 2}}) {
     const std::string v = base + "_UK" + std::to_string(ks.up) + "_DK" + std::to_string(ks.dn);
     if (!built(v)) continue;
     line(v, time_variant(v, ks));
   }
   line(base + " (again)", time_variant(base, {sh.moe_up_ks, sh.moe_dn_ks}));
+  // the union read's down work-group is 16 x slots at any DN_KS (moe_down_union_wg): the per-row binary's only at DN_KS 1
+  for (const bool tbl : {false, true}) {
+    const std::string u = qk::moe_variant(1, false, tbl, true, false, sh);
+    if (!built(u) || sh.moe_dn_ks != 1) continue;
+    const std::array<double, 2> ta = time_variant(u, {sh.moe_up_ks, sh.moe_dn_ks}, false, "", false, tbl);
+    line(u, ta);
+    arm_b(u, ta, tbl);
+  }
   if (x3) {   // the int3 row: its bytes a pair (the routed slots' int3 tiles, the shared slot's int4 block)
     const std::array<double, 2> t = time_variant(base + "_X3", {sh.moe_up_ks, sh.moe_dn_ks}, true);
     const double g3 = double(K) * (gub / 136 * 104) * 4 + double(gub) * 4, d3 = double(K) * (dnb / 136 * 104) * 4 + double(dnb) * 4;
     std::printf("bench-moe: %-40s gate||up %6.2f us (%4.0f GB/s)  down %6.2f us (%4.0f GB/s)  pair %6.2f us\n",
                 (base + "_X3").c_str(), t[0], g3 / t[0] * 1e-3, t[1], d3 / t[1] * 1e-3, t[0] + t[1]);
+  }
+  return failures ? 1 : 0;
+}
+
+// --bench-moe-rows DIR (--shapes q4m): the union-read MoE block of one card's 1..4-row lists (_U and the expert tier's
+// _TBL_U over a table of the same blocks' addresses), the variant's own binary (A) against DIR/<variant>.bin (B, where
+// it is there): on 40 list entries of M route rows each (distinct experts a row, every row the same experts in half of
+// them), each entry's h and y bitwise A's; then a list of the 40 downs alone (each over its own A gate||up's h) and one
+// of the 40 gate||ups, 3 warm-up replays each, 15 pairs A B / B A, the median us a launch. The first line times A
+// against A (the identical-binary row).
+int bench_moe_rows(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
+  const uint32_t D = sh.hidden, I = sh.inter, K = sh.top_k, SL = sh.slots(), L = 40, PAIRS = 15;
+  const qr::Shape z = ref_shape(sh);
+  const size_t gub = qr::gate_up_block_words(z), dnb = qr::down_block_words(z);
+  const std::vector<uint32_t> gu = random_blocks(gub * sh.experts, 700), dn = random_blocks(dnb * sh.experts, 701);
+  const std::vector<uint32_t> sgu4 = random_blocks(gub, 702), sdn4 = random_blocks(dnb, 703);
+  l0::Mem gb = d.upload(gu), db = d.upload(dn), sgu = d.upload(sgu4), sdn = d.upload(sdn4);
+  std::vector<uint64_t> tgu(sh.experts), tdn(sh.experts);
+  for (uint32_t e = 0; e < sh.experts; ++e) {
+    tgu[e] = uint64_t(reinterpret_cast<uintptr_t>(gb.ptr())) + uint64_t(e) * gub * 4;
+    tdn[e] = uint64_t(reinterpret_cast<uintptr_t>(db.ptr())) + uint64_t(e) * dnb * 4;
+  }
+  l0::Mem tgb = d.upload(tgu), tdb = d.upload(tdn);
+  std::printf("bench-moe-rows (%s): A the variant's own binary, B %s/<variant>.bin; %u list entries, %u pairs\n", sh.name,
+              b_dir.c_str(), L, PAIRS);
+  const auto ab = [&](l0::CmdList& la, l0::CmdList& lb) -> std::array<double, 2> {
+    const auto replay = [&](l0::CmdList& c) {
+      const auto t0 = std::chrono::steady_clock::now();
+      d.q.execute(c, &d.f);
+      d.f.wait();
+      return seconds_since(t0) / L * 1e6;
+    };
+    for (int i = 0; i < 3; ++i) replay(la), replay(lb);
+    std::vector<double> ta, tb;
+    for (uint32_t p = 0; p < PAIRS; ++p) {
+      if (p % 2 == 0) ta.push_back(replay(la)), tb.push_back(replay(lb));
+      else tb.push_back(replay(lb)), ta.push_back(replay(la));
+    }
+    return {median(ta), median(tb)};
+  };
+  for (uint32_t M = 1; M <= 4; ++M) {
+    std::vector<l0::Mem> rows, xs;
+    for (uint32_t l = 0; l < L; ++l) {
+      std::vector<uint32_t> r(size_t(M) * qk::route::kWords, 0);
+      for (uint32_t m = 0; m < M; ++m)
+        for (uint32_t k = 0; k < K; ++k) {
+          uint32_t* row = r.data() + size_t(m) * qk::route::kWords;
+          row[qk::route::kIds + k] = (l * 61 + (l % 2 ? 0 : m * 7) + k * 29) % sh.experts;
+          row[qk::route::kWeights + k] = qr::as_u32(rf(0.25f - 0.015625f * float(k + m)));
+          row[qk::route::kSharedGate] = qr::as_u32(rf(0.40625f - 0.03125f * float(m)));
+        }
+      rows.push_back(d.upload(r));
+      xs.push_back(d.upload(random_bf16(size_t(M) * D, -0.5f, 0.5f, 800 + l)));
+    }
+    for (const bool tbl : {false, true}) {
+      const std::string v = qk::moe_variant(M, false, tbl, true, false, sh);
+      const std::string fa = kernels::kernel_dir() + "/" + v + ".bin", fb = b_dir + "/" + v + ".bin";
+      if (!std::ifstream(fa).good()) continue;
+      const bool same = M == 1 && !tbl;   // the identical-binary row first
+      for (int pass = same ? 0 : 1; pass < 2; ++pass) {
+        const std::string fbb = pass == 0 ? fa : fb;
+        if (!std::ifstream(fbb).good()) continue;
+        l0::Module ma(d.ctx, fa), mb(d.ctx, fbb);
+        const uint32_t uwg = qk::moe_gate_up_wg(sh), dwg = qk::moe_down_union_wg(sh);
+        std::vector<l0::Mem> ha, hb, ya, yb;
+        std::vector<l0::Kernel> ua, ub, da, dbk;
+        for (uint32_t l = 0; l < L; ++l) {
+          ha.push_back(d.zeros(size_t(M) * SL * I * 2));
+          hb.push_back(d.zeros(size_t(M) * SL * I * 2));
+          ya.push_back(d.zeros(size_t(M) * D * 2));
+          yb.push_back(d.zeros(size_t(M) * D * 2));
+          ua.push_back(bind(ma, "q4_moe_gate_up", uwg, {rows[l], xs[l], tbl ? tgb : gb, sgu, ha[l]}));
+          ub.push_back(bind(mb, "q4_moe_gate_up", uwg, {rows[l], xs[l], tbl ? tgb : gb, sgu, hb[l]}));
+          da.push_back(bind(ma, "q4_moe_down", dwg, {rows[l], ha[l], tbl ? tdb : db, sdn, ya[l]}));
+          dbk.push_back(bind(mb, "q4_moe_down", dwg, {rows[l], hb[l], tbl ? tdb : db, sdn, yb[l]}));
+        }
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        l0::CmdList pa = l0::CmdList::regular(d.ctx), pb = l0::CmdList::regular(d.ctx);
+        for (uint32_t l = 0; l < L; ++l) {
+          la.launch(da[l], D / 16, M, 1);
+          lb.launch(dbk[l], D / 16, M, 1);
+          pa.launch(ua[l], qk::moe_gate_up_groups(sh), M, 1);
+          pb.launch(ub[l], qk::moe_gate_up_groups(sh), M, 1);
+        }
+        for (l0::CmdList* c : {&la, &lb, &pa, &pb}) c->close();
+        // the bytes: every entry's gate||up then down, A's and B's
+        for (l0::CmdList* c : {&pa, &pb, &la, &lb}) {
+          d.q.execute(*c, &d.f);
+          d.f.wait();
+        }
+        std::string bad;
+        for (uint32_t l = 0; l < L; ++l)
+          if (d.read<uint16_t>(ha[l], size_t(M) * SL * I) != d.read<uint16_t>(hb[l], size_t(M) * SL * I) ||
+              d.read<uint16_t>(ya[l], size_t(M) * D) != d.read<uint16_t>(yb[l], size_t(M) * D))
+            bad += " " + std::to_string(l);
+        report_bool(v + (pass == 0 ? " (A against A)" : " B") + ": every entry's h and y bitwise A's", bad.empty(),
+                    bad.empty() ? "" : " - differ at entries" + bad);
+        const std::array<double, 2> tg = ab(pa, pb), td = ab(la, lb);
+        std::printf("bench-moe-rows: %-40s %s M %u  gate||up A %6.2f B %6.2f us (B / A %.3f)  down A %6.2f B %6.2f us "
+                    "(B / A %.3f)\n",
+                    v.c_str(), pass == 0 ? "A/A" : "B/A", M, tg[0], tg[1], tg[1] / tg[0], td[0], td[1], td[1] / td[0]);
+      }
+    }
   }
   return failures ? 1 : 0;
 }
@@ -4335,16 +4475,19 @@ int hc_tail_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
   return failures ? 1 : 0;
 }
 
-// ---- the 32-row list's down + up-mix -------------------------------------------------------------------------------
-// q4m's 32-row list binds the 16-row list's down (_R8) and up-mix (_KR16_A) at 32 rows. From one x, one down and one up
-// linear (the down||inject pair and the final mixer's): each half's rows bitwise the 16-row binaries' over that half -
-// the down's activations, the up-mix's x and inject weights - at n_active 32 and 29; and the binaries the lists load
-// (kernels::path) bitwise the variants' own (the same files unless an extra form is built: src/kernels/kernels.h).
-// `timed` (--bench-hc-rows32): lists of 96 launches over 48 weight copies, the variant's own binary against the loaded
-// one as ab_us - the down, the up-mix and the pair, in us a launch (with B70_EXTRA_KERNELS=0 both arms are one binary).
-int hc_rows32_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
-  const uint32_t M = qk::kTpRows, W = qk::kWideRows, D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low, R = 96, NC = 48;
-  const uint32_t gd = M / qk::hc_down_i8_mr(M), gu = qk::up_mix_groups(M), wgu = qk::up_mix_wg(M, sh);
+// ---- the verify lists' down + up-mix (5..8, 16 and 32 rows) --------------------------------------------------------
+// q4m's M-row list's down (_A, its rows split by hc_down_i8_mr) and up-mix (_KR8_A / _KR16_A). From one x, one down and
+// one up linear (the down||inject pair and the final mixer's): the binaries the lists load (kernels::path) bitwise the
+// variants' own (the same files unless an extra form is built: src/kernels/kernels.h) - the down's activations, the
+// up-mix's x and inject weights - at n_active M and M - 3. At 32 rows (the 16-row list's down and up-mix twice) each
+// half's rows bitwise the 16-row binaries' over that half too.
+// `timed` (--bench-hc-rows32, --bench-hc-rows-at M): lists of 96 launches over 48 weight copies, the variant's own
+// binary against the loaded one as ab_us - the down, the up-mix and the pair, in us a launch (with
+// B70_EXTRA_KERNELS=0 both arms are one binary).
+int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
+  const uint32_t W = qk::kWideRows, D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low, R = 96, NC = 48;
+  const uint32_t gd = qk::hc_down_i8_mr(M) ? M / qk::hc_down_i8_mr(M) : 1, gu = qk::up_mix_groups(M),
+                 wgu = qk::up_mix_wg(M, sh);
   const uint32_t gd16 = W / qk::hc_down_i8_mr(W), gu16 = qk::up_mix_groups(W);
   const auto own = [](const std::string& v) { return kernels::kernel_dir() + "/" + v + ".bin"; };
   for (bool inject : {true, false}) {
@@ -4354,10 +4497,10 @@ int hc_rows32_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
                       dv16 = qk::hc_down_i8_variant(W, inject, true, sh, qk::hc_down_i8_mr(W)),
                       uv16 = qk::hc_up_mix_variant(W, inject, true, sh);
     if (!built(dv) || !built(uv) || !built(dv16) || !built(uv16)) {
-      std::printf("hc rows32 %s N %u: not built, skipped\n", sh.name, DN);
+      std::printf("hc rows %u %s N %u: not built, skipped\n", M, sh.name, DN);
       continue;
     }
-    std::printf("hc rows32 %s: %s + %s\n", sh.name, dv.c_str(), uv.c_str());
+    std::printf("hc rows %u %s: %s + %s\n", M, sh.name, dv.c_str(), uv.c_str());
     const I8Lin ld = quantise(random_bf16(size_t(DN) * HCN, -0.05f, 0.05f, 1100 + inject), HCN, DN);
     const I8Lin lu = quantise(random_bf16(size_t(HCN) * LOW, -0.15f, 0.15f, 1110 + inject), LOW, HCN);
     const std::vector<uint16_t> xn = random_bf16(size_t(M) * HCN, -2.f, 2.f, 1120 + inject);
@@ -4387,7 +4530,7 @@ int hc_rows32_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
       di.all(d.read<float>(ib, size_t(M) * 4), d.read<float>(ia, size_t(M) * 4));
       report(uv + " x, the loaded binary against the variant's own" + at, dx);
       report(uv + " inj, the loaded binary against the variant's own" + at, di);
-      for (uint32_t half = 0; half < M / W; ++half) {   // a row's bits whichever list holds it
+      for (uint32_t half = 0; M > W && half < M / W; ++half) {   // a row's bits whichever list holds it
         const size_t r0 = size_t(half) * W;
         const uint32_t n16 = n > r0 ? std::min<uint32_t>(W, n - uint32_t(r0)) : 0;
         if (!n16) continue;
@@ -4429,8 +4572,8 @@ int hc_rows32_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
       la.close();
       lb.close();
       const auto [ta, tb] = ab_us(d, la, lb, R);
-      std::printf("bench-hc-rows32 (%s) N %u: %s: the variant's own %.2f us, the loaded binary %.2f us a launch (%.3fx)\n",
-                  sh.name, DN, what == 0 ? "down" : what == 1 ? "up-mix" : "down + up-mix", ta, tb, ta / tb);
+      std::printf("bench-hc-rows %u (%s) N %u: %s: the variant's own %.2f us, the loaded binary %.2f us a launch (%.3fx)\n",
+                  M, sh.name, DN, what == 0 ? "down" : what == 1 ? "up-mix" : "down + up-mix", ta, tb, ta / tb);
     }
   }
   return failures ? 1 : 0;
@@ -4439,7 +4582,10 @@ int hc_rows32_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool bench_dp = false, bench_abr = false, bench_r1 = false, bench = false, rate = false, bench8 = false, bench_hd = false, bench_hr = false, bench_gr = false, bench_ar = false, bench_pr = false, bench_sr = false, bench_gc = false, bench_bx = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, bench_sync = false, deep_i4 = false, bench_ht = false, bench_nt = false, bench_hk = false, bench_h32 = false, long_pos = false;
+  bool bench_dp = false, bench_abr = false, bench_r1 = false, bench = false, rate = false, bench8 = false, bench_hd = false, bench_hr = false, bench_gr = false, bench_ar = false, bench_pr = false, bench_sr = false, bench_gc = false, bench_bx = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, bench_sync = false, deep_i4 = false, bench_ht = false, bench_nt = false, bench_hk = false, long_pos = false;
+  uint32_t bench_hrows = 0;   // --bench-hc-rows32 / --bench-hc-rows-at M: the list's rows
+  std::string moe_b_dir;   // --moe-b-dir: --bench-moe's probe arm directory
+  std::string moe_rows_dir;   // --bench-moe-rows DIR: the B arm's directory
   const qk::Q4Shapes* set = nullptr;   // --shapes q4d | q4m: that shape set's family kernels alone
   double gb = 16.0;
   for (int i = 1; i < argc; ++i) {
@@ -4502,10 +4648,20 @@ int main(int argc, char** argv) {
       bench_ht = true;
       if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
     } else if (a == "--bench-hc-rows32") {
-      bench_h32 = true;
+      bench_hrows = qk::kTpRows;
+    } else if (a == "--bench-hc-rows-at" && i + 1 < argc) {
+      bench_hrows = uint32_t(std::atoi(argv[++i]));
+      if (!qk::up_mix_kr(bench_hrows)) {
+        std::fprintf(stderr, "--bench-hc-rows-at %s: not a list's rows (5..8, 16, 32)\n", argv[i]);
+        return 2;
+      }
     } else if (a == "--bench-moe") {
       bench_moe_ = true;
       if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+    } else if (a == "--bench-moe-rows" && i + 1 < argc) {
+      moe_rows_dir = argv[++i];
+    } else if (a == "--moe-b-dir" && i + 1 < argc) {
+      moe_b_dir = argv[++i];
     } else if (a == "--shapes" && i + 1 < argc) {
       for (const qk::Q4Shapes* s : qk::kShapeSets)
         if (s != &qk::kFlashNext && argv[i + 1] == std::string(s->name)) set = s;
@@ -4518,7 +4674,7 @@ int main(int argc, char** argv) {
       rate = true;
       if (i + 1 < argc && argv[i + 1][0] != '-') gb = std::atof(argv[++i]);
     } else {
-      std::fprintf(stderr, "usage: qwen4exp_kernels_test [--long-pos | --bench-attn | --bench-hc8 | --bench-qsa-i4 | --bench-hc-norm | --bench-hc-rows | --bench-gdn-runs | --bench-attn-runs [flash-next] | --bench-ple-rows [flash-next] | --bench-head-rows [flash-next] | --bench-select-runs [flash-next] | --bench-gdn-cols | --bench-qsa-dpas [flash-next] | --bench-gdn-row1 | --bench-ab-rows | --bench-bf16-xreg | --bench-hc-dpas | --bench-hc-norm-tree | --bench-moe | --bench-qsa-tgt | --bench-qsa-sync [flash-next] | --bench-hc-tail [flash-next] | --bench-hc-rows32 | "
+      std::fprintf(stderr, "usage: qwen4exp_kernels_test [--long-pos | --bench-attn | --bench-hc8 | --bench-qsa-i4 | --bench-hc-norm | --bench-hc-rows | --bench-gdn-runs | --bench-attn-runs [flash-next] | --bench-ple-rows [flash-next] | --bench-head-rows [flash-next] | --bench-select-runs [flash-next] | --bench-gdn-cols | --bench-qsa-dpas [flash-next] | --bench-gdn-row1 | --bench-ab-rows | --bench-bf16-xreg | --bench-hc-dpas | --bench-hc-norm-tree | --bench-moe [--moe-b-dir DIR] | --bench-qsa-tgt | --bench-qsa-sync [flash-next] | --bench-hc-tail [flash-next] | --bench-hc-rows32 | --bench-hc-rows-at M | "
                            "--ple-rate [GB] | --shapes q4d|q4m]\n");
       return 2;
     }
@@ -4552,11 +4708,12 @@ int main(int argc, char** argv) {
   if (bench_bx) return bench_bf16_xreg(d, qk::kQwen4Moe);
   if (bench_hd) return bench_hc_dpas(d, set ? *set : qk::kQwen4Moe);
   if (bench_nt) return bench_hc_norm_tree(d, set ? *set : qk::kQwen4Moe);
-  if (bench_moe_) return bench_moe(d, set ? *set : qk::kQwen4Moe);
+  if (bench_moe_) return bench_moe(d, set ? *set : qk::kQwen4Moe, moe_b_dir);
+  if (!moe_rows_dir.empty()) return bench_moe_rows(d, set ? *set : qk::kQwen4Moe, moe_rows_dir);
   if (bench_tgt) return bench_qsa_tgt(d);
   if (bench_sync) return bench_qsa_sync(d, set ? *set : qk::kQwen4Moe);
   if (bench_ht) return hc_tail_test(d, set ? *set : qk::kQwen4Moe, true);
-  if (bench_h32) return hc_rows32_test(d, qk::kQwen4Moe, true);
+  if (bench_hrows) return hc_rows_test(d, qk::kQwen4Moe, bench_hrows, true);
   std::printf("qwen4exp_kernels_test on %s\n", d.ctx.name().c_str());
   if (set) {   // the set's family kernels: HC, PLE, the indexer (when not Flash-Next's), the route and MoE, the sigmoid gated
                // head, the attention, the MTP head's fusion
@@ -4571,7 +4728,8 @@ int main(int argc, char** argv) {
       moe_tests(d, *set);
       hc_moe_fold_test(d, *set);
       hc_tail_test(d, *set, false);
-      if (qk::is_set(*set, qk::kQwen4Moe)) hc_rows32_test(d, *set, false);
+      if (qk::is_set(*set, qk::kQwen4Moe))
+        for (uint32_t m : {5u, 6u, 7u, 8u, 16u, qk::kTpRows}) hc_rows_test(d, *set, m, false);
     }
     if (!set->gate_silu) gated_tests(d, *set);
     flash_tests(d, *set);

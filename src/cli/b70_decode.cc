@@ -151,7 +151,7 @@ struct Flags {
               "output), auto: ram when host memory holds it, else ssd.")]]
   Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
   [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout). The\n"
+  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (53 GB int3, 68 GB int4). The\n"
                  "first load writes them; a later load of the same checkpoint and layout reads\n"
                  "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
   std::string weights_cache;
@@ -166,6 +166,10 @@ struct Flags {
                "each length on one load, in that order, from the loaded state. One untimed\n"
                "pass of the first and its --tg ids run before them.")]]
   Arg<std::string> prefill_length;
+  [[=Help("S", "d1-Omni-2B, --bench only: a seeded noise clip of S seconds (a comma list:\n"
+               "10,60,600), its encode on the card, then the pass with the clip heading the\n"
+               "state at 1 and 16 questions.")]]
+  Arg<std::string> audio_seconds;
   [[=Help("auto|4k|8k|16k|N", "--prefill-length / --prefill: positions per chunk. auto is the planner's pick for\n"
                               "the model, context and prompt pass; a width (4k, 8k, 16k, or rows) plans that\n"
                               "scratch and is refused when the model's prompt-pass binaries are not built that\n"
@@ -849,13 +853,13 @@ int dump_inkling_taps(runtime::inkling2::Engine& engine, const Flags& f, const s
   return 0;
 }
 
-// --prefill-length N or a,b,...: the lengths, each above 0 (0: not given).
-std::vector<uint32_t> prefill_lengths(const Arg<std::string>& arg) {
+// --prefill-length N or a,b,...: the lengths, each above 0 (0: not given); `name` the flag (--audio-seconds' list too).
+std::vector<uint32_t> prefill_lengths(const Arg<std::string>& arg, const char* name = "--prefill-length") {
   std::vector<uint32_t> v;
   if (!arg.given) return v;
   for (size_t at = 0; at <= arg.value.size();) {
     const size_t comma = std::min(arg.value.find(',', at), arg.value.size());
-    v.push_back(cli::flags::parse_u32("--prefill-length", arg.value.substr(at, comma - at)));
+    v.push_back(cli::flags::parse_u32(name, arg.value.substr(at, comma - at)));
     at = comma + 1;
   }
   return v;
@@ -1199,10 +1203,15 @@ int run(int argc, char** argv) {
   if (!f.weights_cache.empty() && !cli::qwen4exp::is_qwen4exp(path))   // the others load in 10-20 s, little of it repack
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
+  if (f.audio_seconds.given && !cli::d1::is_d1(path))
+    throw std::runtime_error("--audio-seconds times d1-Omni-2B's audio encoder; this model has none");
   if (inkling) return run_inkling(path, f);
   if (cli::d1::is_d1(path)) {
     if (!f.bench) throw std::runtime_error("d1-Omni-2B answers through b70-serve's POST /v1/d1/slots; b70-decode runs "
-                                           "its --bench (--prefill-length a,b,...)");
+                                           "its --bench (--prefill-length a,b,... or --audio-seconds a,b,...)");
+    if (f.audio_seconds.given)
+      return cli::d1::bench_audio(path, prefill_lengths(f.audio_seconds, "--audio-seconds"),
+                                  cli::d1::w8a8(f.prefill_backend.given, f.prefill_backend.value));
     return cli::d1::bench(path, prefill_lengths(f.prefill_length),
                           cli::d1::w8a8(f.prefill_backend.given, f.prefill_backend.value));
   }

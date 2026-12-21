@@ -1,7 +1,9 @@
 #!/bin/sh
 # Assembles the Linux release tarball beside the Docker image:
 # intel-inference-server-<version>-linux-x86_64.tar.gz, extracting to intel-inference-server-<version>/.
-# <version> is the project's version in CMakeLists.txt.
+# <version> is the project's version in CMakeLists.txt. A build whose kernels target another die than the default
+# bmg-g31 (B70_OCLOC_DEVICE in the build's CMake cache) carries it in both names: the Arc Pro B60's build is
+# intel-inference-server-<version>-bmg-g21-linux-x86_64.tar.gz.
 #
 #   tools/release/make_tarball.sh <build dir> <output dir>
 #
@@ -10,6 +12,8 @@
 #   docker build --target tarball -t urakozz/intel-arc-inference-server:tarball .
 #   docker create --name tarball urakozz/intel-arc-inference-server:tarball
 #   docker cp tarball:/out/. <output dir>/ && docker rm tarball
+#
+# The B60's tarball: the same with --build-arg B70_OCLOC_DEVICE=bmg-g21 on the docker build.
 set -eu
 
 build=${1:?usage: make_tarball.sh <build dir> <output dir>}
@@ -18,7 +22,10 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 
 version=$(sed -n 's/^project(b70_inference_server VERSION \([0-9][0-9.]*\).*/\1/p' "$root/CMakeLists.txt")
 [ -n "$version" ] || { echo "make_tarball.sh: no project version in $root/CMakeLists.txt" >&2; exit 1; }
+device=$(sed -n 's/^B70_OCLOC_DEVICE:[A-Z]*=//p' "$build/CMakeCache.txt")
+[ -n "$device" ] || { echo "make_tarball.sh: no B70_OCLOC_DEVICE in $build/CMakeCache.txt" >&2; exit 1; }
 name="intel-inference-server-$version"
+[ "$device" = bmg-g31 ] || name="$name-$device"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

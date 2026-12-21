@@ -55,7 +55,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
 | `--layers N` | - | Qwen3.8-Flash-Next only: serve its first N layers (on `tp`) |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
-| `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive). The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
+| `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (52.5 GB for the int3 export under `--parallel tp`, 67.6 GB for the int4 one), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive). The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). Each checkpoint keeps its own entry, so switching between the int3 and int4 exports reads both; a new engine version whose repacking changed writes a new entry in place of that checkpoint's old one. Other models load in 10-20 s and ignore it |
 | `--vision off\|on\|P` | `off` | image input: the model's vision tower on card 0 (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini has its own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
 | `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). The tower's scratch on card 0 grows with it |
 | `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `--mm-processor-kwargs '{"min_pixels": 524288}'`: a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`, so the tower's scratch and the plan do not change. Inkling 2 Mini's processor never rescales, so it refuses the flag |
@@ -94,11 +94,10 @@ Both take either a repo id, looked up under `$HF_HOME` (default `~/.cache/huggin
 
 ### Hardware
 
-The engine runs on one or two Intel Arc Pro B70 cards (PCI id 0xE223); an Arc Pro B65 runs with a note that it is
-untested. Before reading any weight, a hardware check confirms the vendor, the device id, the Xe-core count and, with
+The engine runs on one or two Intel Arc Pro B70 cards (PCI id 0xE223); an Arc Pro B65 or B60 runs with a note that
+it is untested. The B60 is another die and takes its own build, the `-bmg-g21` image or tarball (docs/01-hardware.md). Before reading any weight, a hardware check confirms the vendor, the device id, the Xe-core count and, with
 two cards, that they are the same model with peer access. Peer access means one card can write straight into the
-other's memory; tensor parallel depends on it. An Arc Pro B60 runs only under `ALLOW_B60_EXPERIMENT=1`, with a startup disclaimer: experimental, not yet properly
-tested, no guarantees. Mixed card models are refused.
+other's memory; tensor parallel depends on it. Mixed card models are refused.
 
 One card is device 0, and two cards are devices 0 and 1 of what `ZE_AFFINITY_MASK` exposes. So
 `ZE_AFFINITY_MASK=1` runs on the second card alone.
@@ -890,13 +889,17 @@ Qwen's `Qwen3.8-Flash-Next` (`model_type qwen4_exp`) is a large MoE model:
 - 4-stream hyper-connections in place of a single residual stream;
 - a per-layer n-gram embedding (PLE) whose 51.8 GB int8 table lives in host memory and is read by the card directly.
 
-Two checkpoints load. Our own g64 export (`tools/quantize/quantize_qwen4exp.sh`) is the one served whole. The engine
-reads its n-gram table from `ple-int8/` only, so the download can leave out 96 GB of the bf16 table (files 4-23, kept in
-the repo for other engines), about 133 GB in all:
+Two checkpoints load. Our own g64 exports are served whole: `urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ`, the
+one to download, has every routed expert in int3 (GPTQ on inputs rotated by a 128-wide Hadamard transform,
+`tools/quantize/qwen4exp/gptq_experts.py`) and every other tensor of the int4 export
+`urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ` (`tools/quantize/quantize_qwen4exp.sh`), which still loads. The
+int3 experts fit both cards whole at the default context, run under `--parallel tp` only, and score within a few
+percent of the int4 export against the bf16 original (KL 0.295 against 0.271, the same top token 88.1 % against
+87.4 %). The repo carries only what the engine reads: the n-gram table as int8 rows in `ple-int8/`, without the
+original bf16 copy, about 112 GB in all:
 
 ```sh
-hf download urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
-  --exclude "model-0000[4-9]-*" --exclude "model-0001?-*" --exclude "model-0002[0-3]-*"
+hf download urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ
 ```
 
 ### Preparing a snapshot
@@ -1444,9 +1447,10 @@ it returns with a tensor-parallel engine. `b70-serve` and `b70-decode` refuse it
 
 LiquidAI's d1-Omni-2B (`model_type lfm3_omni`) and d1-2B (`lfm3_vl`) answer questions about a text at slot rows in
 one pass, with no decode. Both carry the same LFM3 text model (other trained weights; d1-2B adds a vision tower where
-d1-Omni-2B has audio), and the engine runs only that: 24 layers of short convolutions, full attention and sliding-window
-attention (256 keys), hidden size 2048, the embedding tied to the head. The vision, audio and decoder parts are not
-read.
+d1-Omni-2B has audio): 24 layers of short convolutions, full attention and sliding-window attention (256 keys), hidden
+size 2048, the embedding tied to the head. d1-Omni-2B also reads audio: its audio encoder and projector (a
+convolution downsampler, 17 LFM2 layers of width 768 and a two-layer projector, 0.23 GB) run on the card, and a
+clip's rows take its placeholders' places in the same pass. The vision tower and the audio decoder are not read.
 
 ```sh
 hf download LiquidAI/d1-Omni-2B
@@ -1455,6 +1459,7 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
 ./build/src/cli/b70-serve LiquidAI/d1-Omni-2B                                  # bf16, 3.54 GB of weights
 ./build/src/cli/b70-serve LiquidAI/d1-Omni-2B --prefill-backend l0-int8        # W8A8, 2.11 GB
 ./build/src/cli/b70-decode LiquidAI/d1-Omni-2B --bench --prefill-length 200,1024,4096
+./build/src/cli/b70-decode LiquidAI/d1-Omni-2B --bench --audio-seconds 10,60,600     # the audio encoder and pass
 ./build/src/cli/b70-serve LiquidAI/d1-2B                                       # bf16
 ```
 
@@ -1492,15 +1497,43 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
   `set_size` (questions in one sequence after the state, the checkpoint's `d1_set_size`, 16, by default),
   `score_readout` and `abstain_below` (a choice falls back to its "I don't know" option below that share). A JSON
   array of requests is answered by an array in the same order.
-- Refused with a 400 naming why: `box` and `boxes` questions and `media` (the engine runs no vision or audio
-  tower), spoken instructions, more than 512 questions a request or 256 options a choice, a sequence past 65,536
-  tokens (a shorter state or a smaller `set_size`), an unknown `read_kwargs` key, and every question d1 itself
+- d1-Omni-2B takes audio. A request's `media` (a list of clips) heads the state, and a question's `instructions` may
+  be a clip (a spoken question). A clip is an OpenAI `input_audio` part, `{"type": "input_audio", "input_audio":
+  {"data": <base64 of the file>, "format": "wav" | "mp3" | "flac"}}`, or d1's decoded waveform, `{"type": "audio",
+  "audio": [samples] or [[channel samples], ...], "sampling_rate": N}`. WAV is read as PCM 8, 16, 24 or 32-bit or
+  32-bit float, MP3 with its encoder delay and padding trimmed as ffmpeg trims them, FLAC 16 or 24-bit; the channels
+  are averaged and the clip resampled to 16 kHz with d1's own filter, and its 128-bin log-mel features made on the
+  host. Each clip is encoded once a request, on its own, about 12.5 rows a second of audio (a 10 s clip is 125 rows),
+  and every sequence that reads it shares its rows. `usage.input_tokens` counts a clip's rows and its two markers.
+
+  ```sh
+  curl http://localhost:8000/v1/decisions -H 'Content-Type: application/json' -d '{
+    "state": null,
+    "media": [{"type": "input_audio", "input_audio": {"data": "'"$(base64 < call.wav | tr -d '\n')"'", "format": "wav"}}],
+    "questions": {
+      "refund": {"type": "noul", "instructions": "Does the caller ask for a refund?"},
+      "beeps":  {"type": "number", "instructions": "How many beeps are there?", "range": [0, 10], "step": 1}
+    }
+  }'
+  ```
+
+  Audio limits: 600 s a clip, 30 minutes of audio a request, a request body of 256 MiB, and 2 GiB of decoded audio
+  (16 kHz fp32 samples) held by the requests being answered together; a request past that budget is answered 503
+  with `Retry-After`. Refused with a 400 naming why: a clip given as a `path` (the server reads no files), pictures
+  and video, a format other than WAV, MP3 and FLAC (Ogg, Opus, AAC, M4A), bytes that do not decode as their format,
+  bad base64, an empty clip, a rate outside 8,000 to 192,000 Hz, more than 8 channels, a NaN or infinite sample, and
+  any audio on d1-2B (it has no audio encoder).
+- Refused with a 400 naming why: `box` and `boxes` questions, more than 512 questions a request or 256 options a
+  choice, a sequence past 65,536 tokens (a shorter state or a smaller `set_size`), an unknown `read_kwargs` key, and every question d1 itself
   refuses (a choice without `criteria`, a `step` without a `range`, a range its step does not divide, ...). In a
   batch the first refused request names its index and none is run.
 - `POST /v1/d1/slots` takes `ids`, `state_len` (the state's tokens come first), `question` (each token's question,
   `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
   pass on the card, for a client that runs d1's own host code (prompts, packing, pointer reads, calibration).
+  On d1-Omni-2B it also takes `media`: the clips, in the order of the ids' `<|audio|>` runs, each as above. Each run
+  must be as long as its clip's rows and there must be one run a clip (d1's placeholder check), or the request is
+  refused with a 400 naming the run; the answer adds `audio_ms`, the encodes on the card.
   `GET /health` answers 503 while the model loads and 200 after, `GET /ready` the same and 503 while
   `--max-queued-requests` requests already wait for the pass running (one more gets 429 with `Retry-After: 1`); the
   chat routes are not served, and `--vision` and `--request-timeout` are refused.
@@ -1522,5 +1555,8 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
 - `--metrics` serves `GET /metrics` as the chat server does ([Metrics](#metrics)): the decision requests'
   `vllm:e2e_request_latency_seconds`, `vllm:prompt_tokens_total` (the tokens read) and
   `vllm:request_success_total` (`stop` when answered, `error` when the card failed), `b70:d1_questions_total`, and
-  `b70:d1_requests_total{route, status}` for each of the three routes (a refused request is counted there only).
-- `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes.
+  `b70:d1_requests_total{route, status}` for each of the three routes (a refused request is counted there only),
+  and on d1-Omni-2B `b70:d1_audio_clips_total` and `b70:d1_audio_seconds_total`.
+- `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes. With
+  `--audio-seconds 10,60,600` (d1-Omni-2B) it times a seeded noise clip of each length instead: the host's log-mel
+  features, the encode on the card and the pass with the clip's rows heading the state.

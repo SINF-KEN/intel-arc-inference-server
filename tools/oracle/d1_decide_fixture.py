@@ -7,14 +7,21 @@ d1's own host code at the pinned revision over a synthetic backbone.
 Every request of CASES (every text question type: noul with and without criteria, choice by letters, by name, past
 26 options and with an "I don't know" option, multiple, score, the three estimate grids, text / number / date reads
 over text and JSON states, more questions than a pass packs, a null state, states holding special tokens, the
-read_kwargs) is answered by d1's `system_one` (runner.SystemOne: prompts, `set` packing, readouts, pointer reads,
+read_kwargs; for a checkpoint with an audio encoder, clips heading a text state, a null state with clips, two clips,
+spoken questions inside a 16-question `set` and a decoded waveform) is answered by d1's `system_one` (runner.SystemOne: prompts, `set` packing, readouts, pointer reads,
 calibration, answers) whose `_slot_logits` is synthetic: each sequence alone (one pass a sequence, as the engine runs
 them), each code slot's logits at its readout ids drawn and rounded to bf16, every other id -inf (the logsumexp is
 then over the asked ids, which an option's softmax never reads), each read's query and the state rows bf16 vectors
 of HIDDEN values built so the read lands on a chosen span (or on nothing). OUT holds, per request, the request, each
 sequence's ids, state length, each token's question and its slots (question, slot index, row, code or read, the
-asked ids and their logits or the query), the state rows a read scores, and d1's answers and usage:
+asked ids and their logits or the query), the state rows a read scores, its clips (each `<|audio|>` run's clip - the
+request's media in order, then its spoken questions' in question order - first row and length), and d1's answers and
+usage:
 tests/runtime/d1_decide_test.cc holds the engine's host side (runtime/lfm3/decide.h) to it.
+
+The audio cases' clips are synthetic tones written beside OUT (AUDIO_CLIPS: numpy, seeded; 16-bit PCM WAV at 16 kHz,
+one at 44.1 kHz stereo), named in the requests by file name; d1 reads them itself (`media.read_audio`, `resampled`)
+and its processor expands each clip's markup (`<|vision_start|>`, `<|audio|>` x n, `<|vision_end|>`).
 
 The model is the snapshot's (d1_ref.model_of); d1's code, tokenizer and calibration come from the Hugging Face
 cache at the pinned revision (d1_ref.d1_code, no weights). Needs transformers 5.19.0 for the tokenizer; torch only
@@ -74,6 +81,8 @@ def d1_host(model):
         sys.modules[model.package] = package
     names = ("prompt", "attention", "pointer", "runner", "calibration", "parsing")
     host = types.SimpleNamespace(code=code, **{n: importlib.import_module(f"{model.package}.{n}") for n in names})
+    if "audio_encoder_config" in json.loads((code / "config.json").read_text()):   # its processor's registration
+        importlib.import_module(f"{model.package}.{model.native}")
     try:
         importlib.import_module(f"{model.package}.lfm3")
     except ImportError:   # its lead is then read off the chat template (prompt.template_lead): the same "<think></think>"
@@ -102,6 +111,10 @@ def fake_reader(host):
             self._serve(types.SimpleNamespace(**config))
             self.token_budget, self.processor, self.revision = 65536, None, None
             self.rng, self.targets, self.names, self.sequences = random.Random(0), {}, [], []
+            self.spoken = []   # each question's clip index (the request's clip order), or None
+
+        def _load_processor(self):
+            return host.runner.auto_processor(str(host.code))
 
         def _batches(self, seqs):
             return [[j] for j in range(len(seqs))]   # one sequence a pass, as the engine runs them
@@ -123,6 +136,13 @@ def fake_reader(host):
             vocab = len(self.tokenizer)
             codes = torch.full((len(code_slots), vocab), -math.inf)
             record = {"ids": list(ids), "state_len": state_len, "question": list(question), "slots": []}
+            runs = audio_runs(ids)
+            if runs:
+                packed = range(first, first + max(question))
+                order = self.state_clips + [self.spoken[k] for k in packed if self.spoken[k] is not None]
+                if len(order) != len(runs):
+                    raise ValueError(f"{len(runs)} <|audio|> runs for {len(order)} clips")
+                record["clips"] = [[c, at, n] for c, (at, n) in zip(order, runs)]
             reads = [j for j in range(len(slots)) if j not in code_slots]
             width = pointer["width"] if pointer is not None else 0
             valid = pointer["valid"][0].tolist() if pointer is not None else []
@@ -169,6 +189,65 @@ def fake_reader(host):
             return codes - lse, positions
 
     return Fake
+
+
+AUDIO_TOKEN = 125031
+
+
+def audio_runs(ids):
+    """Each run of `<|audio|>` in `ids`: (first row, length)."""
+    runs, at = [], None
+    for i, t in enumerate(list(ids) + [-1]):
+        if t == AUDIO_TOKEN and at is None:
+            at = i
+        elif t != AUDIO_TOKEN and at is not None:
+            runs.append((at, i - at))
+            at = None
+    return runs
+
+
+AUDIO_CLIPS = {  # file name -> (seconds, rate, channels, seed): seeded tones and noise
+    "d1_tone_0.5s_44100_stereo.wav": (0.5, 44100, 2, 1),
+    "d1_tone_3.2s.wav": (3.2, 16000, 1, 2),
+    "d1_tone_10.03s.wav": (10.03, 16000, 1, 3),
+}
+
+
+def tone_samples(seconds, rate, channels, seed):
+    """Interleaved fp32 samples: a seeded tone in each channel, a little noise."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    t = np.arange(round(seconds * rate)) / rate
+    out = [0.25 * np.sin(2 * np.pi * rng.uniform(180, 1200) * t) + 0.02 * rng.standard_normal(t.size)
+           for _ in range(channels)]
+    return np.stack(out, axis=1).reshape(-1)
+
+
+def write_clips(folder):
+    """AUDIO_CLIPS as 16-bit PCM WAV in `folder`."""
+    import numpy as np
+    import wave
+
+    for name, (seconds, rate, channels, seed) in AUDIO_CLIPS.items():
+        pcm = np.clip(np.round(tone_samples(seconds, rate, channels, seed) * 32767), -32768, 32767).astype("<i2")
+        with wave.open(str(folder / name), "wb") as f:
+            f.setnchannels(channels)
+            f.setsampwidth(2)
+            f.setframerate(rate)
+            f.writeframes(pcm.tobytes())
+
+
+def clip(name):
+    return {"type": "audio", "path": name}
+
+
+def waveform():
+    """d1's decoded-waveform item: [channels][samples] at 8 kHz (0.15 s), every value a float32."""
+    import numpy as np
+
+    samples = tone_samples(0.15, 8000, 2, 4).astype(np.float32).reshape(-1, 2)
+    return {"type": "audio", "audio": samples.T.tolist(), "sampling_rate": 8000}
 
 
 FILLER = ("The parcel left the Leipzig depot on Monday and was scanned twice in Dresden. The customer wrote again on "
@@ -273,6 +352,30 @@ CASES = [  # (name, request, read targets)
                               "spam_flag": ""}},
     }}, {}),
 ]
+AUDIO_CASES = [  # a checkpoint with an audio encoder only
+    ("audio-state", {"state": "Caller: order A-58213, delivered broken.", "media": [clip("d1_tone_3.2s.wav")],
+                     "questions": {
+                         "refund": {"type": "noul", "instructions": "Does the caller ask for a refund?"},
+                         "team": TEAM,
+                         "order": {"type": "text", "instructions": "What is the order number?"},
+                     }}, {"order": "A-58213"}),
+    ("audio-null-state", {"state": None, "media": [clip("d1_tone_10.03s.wav")], "questions": {
+        "beeps": {"type": "number", "instructions": "How many beeps are there?", "range": [0, 10], "step": 1},
+        "speech": {"type": "noul", "instructions": "Is anyone speaking?"},
+    }}, {}),
+    ("two-clips", {"state": None, "media": [clip("d1_tone_0.5s_44100_stereo.wav"), clip("d1_tone_3.2s.wav")],
+                   "questions": {"same": {"type": "noul", "instructions": "Are the two clips the same sound?"}}}, {}),
+    ("spoken-set", {"state": {"message": FILLER}, "media": [clip("d1_tone_3.2s.wav")], "questions": {
+        **{f"q{i}": {"type": "noul", "instructions": f"Is statement {i} about the parcel true?"} for i in range(3)},
+        "said": {"type": "noul", "instructions": clip("d1_tone_0.5s_44100_stereo.wav")},
+        **{f"q{i}": {"type": "noul", "instructions": f"Is statement {i} about the parcel true?"} for i in range(3, 15)},
+        "said-late": {"type": "score", "instructions": clip("d1_tone_3.2s.wav"),
+                      "criteria": ["Can wait", "Today", "Now"]},
+        "q15": {"type": "noul", "instructions": "Is statement 15 about the parcel true?"},
+    }}, {}),
+    ("audio-waveform", {"state": None, "media": [waveform()], "questions": {
+        "tone": {"type": "noul", "instructions": "Is it a pure tone?"}}}, {}),
+]
 
 
 READINGS = [  # (kind, text, context, unit): d1's parsing.py on each, beside the requests' own reads
@@ -325,12 +428,25 @@ def main():
     config = json.loads((host.code / "config.json").read_text())
     fake = fake_reader(host)(config)
     cases = []
+    audio = "audio_encoder_config" in config
+    if audio:
+        write_clips(args.out.parent)
+
+    def resolved(item):   # a clip named by file name, read by d1 from OUT's folder
+        return {**item, "path": str(args.out.parent / item["path"])} if "path" in item else item
+
     with torch.inference_mode():
-        for name, request, targets in CASES:
+        for name, request, targets in CASES + (AUDIO_CASES if audio else []):
             fake.sequences, fake.targets = [], targets
             fake.names = [list(request["questions"])]
             kwargs = request.get("read_kwargs", {})
-            out = fake.system_one(request["state"], request["questions"], **kwargs)
+            media = [resolved(m) for m in request.get("media", [])]
+            questions = {k: {**q, "instructions": resolved(q["instructions"])} if isinstance(q["instructions"], dict)
+                         else q for k, q in request["questions"].items()}
+            fake.state_clips = list(range(len(media)))
+            spoken = iter(range(len(media), len(media) + len(questions)))
+            fake.spoken = [next(spoken) if isinstance(q["instructions"], dict) else None for q in questions.values()]
+            out = fake.system_one(request["state"], questions, media or None, **kwargs)
             cases.append({"name": name, "request": request, "sequences": fake.sequences, **out})
             print(f"{name}: {len(fake.sequences)} sequences, {out['usage']['input_tokens']} tokens", flush=True)
     readings = [{"kind": k, "text": t, "context": c, "unit": u, "result": reading(host, k, t, c, u)}

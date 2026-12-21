@@ -541,8 +541,12 @@ inline constexpr uint32_t kTpRows = 32;   // kernels::qwen4exp::kTpRows
 //     list of four (18.69) times tp's list32[n] / list16 of four (15.54).
 // tp past 4 requests verifies one group's list after the other's where no 32-row list is built: 5 / 6 / 7 / 8 requests
 // at K 3 measured 24.13 / 25.53 / 30.51 / 31.14 ms against the groups' 24.22 / 25.58 / 30.39 / 31.08 here.
-// Qwen3.8-Flash-Next runs on the same engines; its several requests step a request a thread (its drafter has no batched
-// draft), so this table prices no step of it.
+// Qwen3.8-Flash-Next under tp (the int3-experts export, 4k, int8 KV; qwen4_dflash_rounds rows, the verify medians of 32
+// steps): list16 two at 8 rows / three / four at 4 - 23.28 / 22.57 / 24.03, list84 24.00, list8 16.12; own the one
+// request's verify by rows 8.89 .. 15.49; the passes the steps' draft medians - one 8-row block (two at K 3) 2.08, two
+// (two at K 7) 2.44, three over every session (five at K 3) 3.41; list32 five .. eight at K 3 36.11 / 37.33 / 38.59 /
+// 39.45 (the groups in turn took 36.17 / 40.14 at five / six), two .. four (a step of few requests across both groups)
+// extended down at the measured 1.11 ms a request.
 struct RowsPrice {
   std::array<double, 3> list16;   // two, three, four requests
   double list84, list8, pass;
@@ -556,6 +560,13 @@ inline constexpr RowsPrice kRowsPriceOneCard{{17.33, 17.37, 18.69}, 18.60, 12.95
 inline constexpr RowsPrice kRowsPriceTp{
     {14.74, 14.85, 15.54}, 15.46, 10.04, 1.34, {5.37, 6.75, 8.10, 8.68, 8.04, 8.56, 8.98, 9.40},
     {16.37, 17.46, 18.02, 19.43, 20.16, 20.82, 21.16}, 2.32, 1.84};
+inline constexpr RowsPrice kRowsPriceFlashNextTp{
+    {23.28, 22.57, 24.03}, 24.00, 16.12, 2.08, {8.89, 10.07, 11.10, 12.28, 13.07, 13.96, 14.78, 15.49},
+    {32.76, 33.88, 34.99, 36.11, 37.33, 38.59, 39.45}, 3.41, 2.44};
+// a tp engine's table: the model's own where measured
+inline const RowsPrice& rows_price_tp(const model::Qwen4ExpDesc& d) {
+  return d.name == "qwen3.8-flash-next" ? kRowsPriceFlashNextTp : kRowsPriceTp;
+}
 // the drafter's batched passes over the runs that draft, packed in call order while their rows fit `cap` (as
 // draft_tap_rows packs them), each priced by the 8-row blocks its runs' blocks pack into (first fit, as
 // runtime::dflash::pack_rows packs them: one block the 8-row pass, two pass16, more pass32)
@@ -887,12 +898,11 @@ size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f,
                          uint32_t rows = kernels::dflash::kM);   // its weights + buffers, the scratch at `rows`
-// Whether several requests' steps draft in the drafter's batched pass: Qwen4-35B-A3B's drafter (Qwen3.8-Flash-Next's
-// requests each draft their own block, a request a thread).
+// Whether several requests' steps draft in the drafter's batched pass: Qwen4-35B-A3B's drafter and Qwen3.8-Flash-Next's.
 // Up to 8 requests an engine: the batched draft's session groups take at most 4 sessions each (its rows projection's
-// table), so tp past 8 requests drafts and verifies a request at a time, as Qwen3.8-Flash-Next's requests do.
+// table), so tp past 8 requests drafts and verifies a request at a time.
 inline bool rows_drafter(const model::Qwen4ExpDesc& d) {
-  return d.name == "qwen4-35b-a3b" && d.seqs <= kTpRows / kVerifyRows;
+  return (d.name == "qwen4-35b-a3b" || d.name == "qwen3.8-flash-next") && d.seqs <= kTpRows / kVerifyRows;
 }
 // The draft scratch's rows: beside several requests of the batched pass its widest list (runtime::dflash::seqs_rows -
 // the int4 drafter's four blocks of 8, 32; eight blocks, 64, beside more than four requests), else the block's 8.

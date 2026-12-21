@@ -72,5 +72,5 @@ helm install qwen4 charts/b70-serve --set apiKeySecret.name=b70-key
 Two cards:
 
 ```sh
-helm install flash-next charts/b70-serve --set model=urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --set cards=2
+helm install flash-next charts/b70-serve --set model=urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ --set cards=2
 ```

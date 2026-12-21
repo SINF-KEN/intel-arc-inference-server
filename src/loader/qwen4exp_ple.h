@@ -71,14 +71,14 @@ struct Q4PleHost {
 // its size. Throws naming the tensor and both values.
 void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h);
 
-// The host-memory rule (the measured pinned cap's): the table must fit in MemAvailable less a 16 GiB
-// margin (overridable via B70_HOST_MARGIN_GB, integer 1..64 GiB). Throws naming both numbers;
-// `mem_available` 0 = unknown (no /proc/meminfo): passes.
+// The host-memory rule (the measured pinned cap's): the table must fit in MemAvailable less a margin,
+// q4_host_margin_bytes(): 16 GiB, or B70_HOST_MARGIN_GB (an integer 1..64, GiB; any other value throws). Throws naming
+// both numbers; `mem_available` 0 = unknown (no /proc/meminfo): passes.
 inline constexpr size_t kQ4PleHostMargin = size_t(16) << 30;
 size_t q4_host_margin_bytes();
 void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available);
 // Everything pinned beside the cards: the PLE table, the experts' host mirrors and an explicit
-// prefix cache, together within MemAvailable less the same 16 GiB margin. q4_host_fits is the rule (`mem_available`
+// prefix cache, together within MemAvailable less the same margin. q4_host_fits is the rule (`mem_available`
 // 0 = unknown: fits); check_q4_host_fit throws naming each part, the sum and MemAvailable.
 bool q4_host_fits(size_t pinned_bytes, size_t mem_available);
 // The PLE table's pinned host bytes: the whole table, or under --n-gram-location ssd its scales and the reader's row cache.

@@ -408,6 +408,16 @@ void test_qwen4_rows_price() {
   namespace rq = runtime::qwen4exp;
   const rq::RowsPrice& one = rq::kRowsPriceOneCard;
   const rq::RowsPrice& tp = rq::kRowsPriceTp;
+  // Qwen3.8-Flash-Next's tp engine prices by its own table
+  model::Qwen4ExpDesc named{};
+  named.name = "qwen3.8-flash-next";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceFlashNextTp);
+  // its 32-row list priced at two .. eight requests (a step over both groups), rising with the requests
+  const rq::RowsPrice& fn = rq::kRowsPriceFlashNextTp;
+  CHECK(fn.list32[0] > fn.list16[2] && std::ranges::is_sorted(fn.list32));
+  CHECK_NEAR(rq::rows_list32_price(fn, {3, 3, 3, 3, 3}, 32), fn.list32[3] + fn.pass32, 1e-12);
+  named.name = "qwen4-35b-a3b";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceTp);
   constexpr uint32_t cap = rq::kDfRows;   // the drafter's 8-row passes
   constexpr double inf = std::numeric_limits<double>::infinity();
   // the static depth by a row group's requests, every list built: alone K 7 (its own 8-row lists), two 7 each, three

@@ -1,11 +1,10 @@
 #pragma once
-// The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65 cards (with 3 visible, the best P2P pair is used).
+// The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65/B60 cards (with 3 visible, the best P2P pair is used).
 // Multi-card modes require same card model and bidirectional peer access per pair. All cards use the B70's
-// kernels and grid shapes.
+// kernels and grid shapes (the B60's compiled for its own die, bmg-g21).
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -16,7 +15,7 @@
 
 namespace cli {
 
-enum class CardSupport { Tested, Untested, Unsupported };
+enum class CardSupport { Tested, Untested };
 
 struct CardModel {
   uint32_t device_id;
@@ -24,20 +23,10 @@ struct CardModel {
   CardSupport support;
 };
 inline constexpr uint32_t kIntelVendor = 0x8086;
-inline constexpr uint32_t kB60 = 0xE211;
-
-// ALLOW_B60_EXPERIMENT=1 runs the Intel Arc Pro B60 as experimental: the same kernels as the B65, not yet properly tested on
-// it. Unset it is refused; any other value too.
-inline bool b60_allowed() {
-  const char* v = std::getenv("ALLOW_B60_EXPERIMENT");
-  if (v == nullptr || *v == 0) return false;
-  if (std::string(v) != "1") throw std::runtime_error("ALLOW_B60_EXPERIMENT=" + std::string(v) + ": 1 or unset");
-  return true;
-}
 inline constexpr CardModel kCardModels[] = {
     {0xE223, "Intel Arc Pro B70", CardSupport::Tested},
     {0xE222, "Intel Arc Pro B65", CardSupport::Untested},
-    {0xE211, "Intel Arc Pro B60", CardSupport::Unsupported},
+    {0xE211, "Intel Arc Pro B60", CardSupport::Untested},
 };
 
 using CardPair = std::array<uint32_t, 2>;
@@ -50,7 +39,6 @@ struct Hardware {
   uint32_t visible = 0;     // visible supported cards before 2-of-3 reduction
   size_t card_bytes = 0;    // smallest active card's memory (zeDeviceGetMemoryProperties)
   bool untested = false;
-  bool experimental = false;   // a B60 run under ALLOW_B60_EXPERIMENT=1
   std::vector<l0::GpuInfo> gpus;
   std::vector<CardPair> pairs;      // {} for 1 card; {{a,b}} for 2 or 3 cards; {{a,b},{c,d}} for 4 cards
   std::vector<double> pair_bw_gbps; // measured min bidirectional bandwidth per selected pair (3 or 4 cards)
@@ -78,26 +66,22 @@ inline std::string card_line(const l0::GpuInfo& gpu, uint32_t index) {
                      v ? std::format(", GuC interface {}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff) : "");
 }
 
-inline void validate_visible_gpus(const std::vector<l0::GpuInfo>& gpus, bool allow_b60 = b60_allowed()) {
+inline void validate_visible_gpus(const std::vector<l0::GpuInfo>& gpus) {
   if (gpus.empty())
     throw std::runtime_error("no GPU: Level Zero shows none (is ZE_AFFINITY_MASK hiding the cards?) - b70 supports "
-                             "the Intel Arc Pro B70 and B65");
+                             "the Intel Arc Pro B70, B65 and B60");
   if (gpus.size() > 4)
-    throw std::runtime_error(std::to_string(gpus.size()) + " GPUs visible: b70 supports 1, 2 or 4 Intel Arc Pro B70 "
-                             "or B65 cards - pick them with ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0,1,2,3)");
+    throw std::runtime_error(std::to_string(gpus.size()) + " GPUs visible: b70 supports 1, 2 or 4 Intel Arc Pro B70, "
+                             "B65 or B60 cards - pick them with ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0,1,2,3)");
   for (size_t i = 0; i < gpus.size(); ++i) {
     const l0::GpuInfo& g = gpus[i];
     const std::string which = "GPU " + std::to_string(i) + " (" + g.name + ", device id " + hex4(g.device_id) + ")";
     if (g.vendor_id != kIntelVendor)
       throw std::runtime_error(which + " is not an Intel GPU (vendor " + hex4(g.vendor_id) +
-                               "): b70 supports the Intel Arc Pro B70 and B65");
+                               "): b70 supports the Intel Arc Pro B70, B65 and B60");
     const CardModel* m = card_model(g.device_id);
     if (m == nullptr)
-      throw std::runtime_error(which + " is not a supported card: b70 supports the Intel Arc Pro B70 and B65");
-    if (m->support == CardSupport::Unsupported && !(allow_b60 && g.device_id == kB60))
-      throw std::runtime_error(which + " is an " + m->name + ": not yet tested on this machine - b70 supports "
-                               "the Intel Arc Pro B70 and B65" +
-                               (g.device_id == kB60 ? std::string("; ALLOW_B60_EXPERIMENT=1 runs it as experimental") : ""));
+      throw std::runtime_error(which + " is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60");
     if (i != 0 && g.device_id != gpus[0].device_id)
       throw std::runtime_error(std::string("cannot use an ") + card_model(gpus[0].device_id)->name + " with an " +
                                m->name + ": use one visible card (ZE_AFFINITY_MASK=0 or 1) or matching cards");
@@ -198,8 +182,8 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
 }
 
 inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, const std::vector<std::vector<bool>>& peer,
-                               const std::vector<std::vector<double>>& bw, bool allow_b60 = b60_allowed()) {
-  validate_visible_gpus(gpus, allow_b60);
+                               const std::vector<std::vector<double>>& bw) {
+  validate_visible_gpus(gpus);
   Hardware hw;
   hw.visible = uint32_t(gpus.size());
   hw.gpus = gpus;
@@ -207,7 +191,6 @@ inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, const std::
   hw.cards = hw.visible == 1 ? 1u : (hw.visible == 4 ? 4u : 2u);
   for (size_t i = 0; i < gpus.size(); ++i)
     hw.untested |= card_model(gpus[i].device_id)->support == CardSupport::Untested;
-  for (const l0::GpuInfo& g : gpus) hw.experimental |= g.device_id == kB60;
   auto min_mem = [&](uint32_t idx) {
     const size_t m = gpus[idx].memory_bytes;
     if (hw.card_bytes == 0 || m < hw.card_bytes) hw.card_bytes = m;
@@ -260,12 +243,12 @@ inline std::string driver_warning(uint32_t build) {
 }
 
 // Convenience overload for single-bool 2-card/uniform tests: off-diagonal P2P entries share `peer`, 0 bandwidth.
-inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, bool peer, bool allow_b60 = b60_allowed()) {
+inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, bool peer) {
   const size_t n = gpus.size();
   std::vector<std::vector<bool>> pm(n, std::vector<bool>(n, peer));
   for (size_t i = 0; i < n; ++i) pm[i][i] = false;
   const std::vector<std::vector<double>> bw(n, std::vector<double>(n, 0.0));
-  return check_hardware(gpus, pm, bw, allow_b60);
+  return check_hardware(gpus, pm, bw);
 }
 
 }  // namespace cli

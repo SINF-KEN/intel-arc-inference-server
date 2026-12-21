@@ -41,41 +41,42 @@ The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This en
 on a B65. Two visible cards must be the same model and have peer access in both directions. To use a single
 card in a mixed system, select it with `ZE_AFFINITY_MASK`.
 
-Other Xe2 cards may load but are untested. The kernels are compiled for `bmg-g31` (CMake's `B70_OCLOC_DEVICE`); a card
-of another die refuses them at the first module load, with the build target in the message, until the kernels are built
-for its ocloc device. Grid sizes and kernel variants keep the 32-core tuning on every card; memory plans use the memory
-the device reports.
+Other Xe2 cards may load but are untested. The kernels are compiled for one die, `bmg-g31` by default (CMake's
+`B70_OCLOC_DEVICE`); a card of another die refuses them at the first module load, with the build target in the message
+and, for a B60, the build it takes. Grid sizes and kernel variants keep the 32-core tuning on every card; memory plans
+use the memory the device reports.
 
 ## Arc Pro B60
 
-The Intel Arc Pro B60 (`0xE211`, `bmg-g21`, 20 Xe-cores / 160 EUs, 24 GB GDDR6, 25.2 GB reported by Level Zero) runs
-under `ALLOW_B60_EXPERIMENT=1` when the kernels are compiled for `bmg-g21`:
+The Intel Arc Pro B60 (device id `0xE211`) is a smaller die, `bmg-g21`: 20 Xe-cores, 160 EUs and 24 GB of GDDR6, of
+which Level Zero reports 25.2 GB. It runs the same kernel sources compiled for its die, so it takes its own build:
+the release's image `urakozz/intel-arc-inference-server:<version>-bmg-g21` or its tarball
+`intel-inference-server-<version>-bmg-g21-linux-x86_64.tar.gz`. Like the B65 it starts with a note that it is
+untested. To build the image yourself:
 
 ```sh
 docker build --target runtime --build-arg B70_OCLOC_DEVICE=bmg-g21 -t b70-serve:bmg-g21 .
 ```
 
-On a single B60 (24 GB VRAM), Qwen4-35B-A3B (`urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ`) with its DFlash 2
-drafter fits all 10,240 routed experts in VRAM at 128k context (`131,072`) with `--prefill-chunk 2048 --kv-cache int8`:
+On one B60, Qwen4-35B-A3B with its DFlash 2 drafter keeps all 10,240 routed experts in VRAM at a 128k context with
+2048-row prompt chunks and the int8 KV cache:
 
 ```sh
-docker run --rm --device /dev/dri -e ALLOW_B60_EXPERIMENT=1 \
+docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
     -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
     b70-serve:bmg-g21 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ \
-    --parallel 1 --n-gram-location ram --prefill-chunk 2048 --kv-cache int8 \
-    --prefill-backend l0-int8 --prefix-split-last --metrics
+    --parallel 1 --n-gram-location ram --prefill-chunk 2048 --kv-cache int8 --prefix-split-last
 ```
 
-On 64 GB hosts, pinning the 20.8 GB n-gram table (`--n-gram-location ram`) beside other workloads may need a smaller
-host-memory margin (e.g. `B70_HOST_MARGIN_GB=4`; default `16`).
+Adding `--prefill-backend l0-int8` reads prompts faster, 17 % at 4k: it is the opt-in int8 prompt pass, which is
+lossy by design.
 
-Measured on one Arc Pro B60 (64 GB host, `--n-gram-location ram`, `--prefill-backend l0-int8`, DFlash 2 `K <= 7`,
-`131,072` `int8` KV, thinking off):
-- Decode: **126–160 t/s** prose, **266–280 t/s** code, **112–175 t/s** at 64k context (`116 t/s` plain M=1).
-- Prefill: **6.3k t/s** at 4k (`b70-decode`, `0.65 s`, +17% over `l0`), **5.5k t/s** at 16k (`2.9 s`), **5.2k t/s**
-  at 64k (`12.3 s`), **4.5k t/s** at 110k (`24 s`, `l0`); short-prompt TTFT `0.07–0.12 s`.
-- VRAM: `21.05 / 23.91 GiB` (`10,240 / 10,240` experts resident, `0 GB` host-expert spill; `l0-int8` keeps resident
-  `int8` mixer slabs at `1.28 GB`).
+The n-gram table pinned in host memory (`--n-gram-location ram`) is 20.8 GB. On a 64 GB host that runs other work
+beside it, the pin can need a margin below the default 16 GiB kept free, e.g. `B70_HOST_MARGIN_GB=4`
+
+Measured by a contributor on their B60 with that setup: code at 266 t/s (128k, int8), a 4k prompt read at 6,300 t/s
+with `l0-int8` (4k, int8), and 21.05 of 23.91 GiB of VRAM in use. The spreads, longer prompts and the rest are in
+[benchmarks.md](benchmarks.md#arc-pro-b60).
 
 ## Memory bandwidth
 

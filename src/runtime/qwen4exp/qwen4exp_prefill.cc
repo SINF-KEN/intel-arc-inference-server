@@ -2341,11 +2341,11 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   layers_ = n;
   E_ = E;
   placed_.assign(size_t(n) * E, 0);
-  // int3 experts are all resident at decode (the planner's rule): nothing to lend to, and no int3-sized slots
-  if (tier.rank.empty() || card.forms.any_int3()) return;
-  const size_t gu = loader::q4_gate_up_block_bytes(card), dn = loader::q4_down_block_bytes(card);
-  gu_ = gu;
-  dn_ = dn;
+  if (tier.rank.empty()) return;
+  for (uint32_t i = 0; i < n; ++i) {   // each layer's blocks in its form (int4, or int3's smaller tiles)
+    gu_.push_back(loader::q4_gate_up_block_bytes(card, part.first + i));
+    dn_.push_back(loader::q4_down_block_bytes(card, part.first + i));
+  }
   // the pool's segments first, each in its arena, copied in now (the borrowed ones when they come back)
   if (!segments.empty()) {
     seg_ev_ = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2);
@@ -2392,14 +2392,14 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
       const uint32_t e = rk[next[i]++];
       const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
       cls = 3;
-      void* pg = place(gu);
-      void* pd = pg ? place(dn) : nullptr;
+      void* pg = place(gu_[i]);
+      void* pd = pg ? place(dn_[i]) : nullptr;
       if (!pd) {   // the scratch is full
         any = false;
         break;
       }
-      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu, cls, a});
-      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn, cls, b});
+      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu_[i], cls, a});
+      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn_[i], cls, b});
       placed_[size_t(i) * E + e] = 1;
       for (uint32_t L = 4 - cls; L < 5; ++L) {   // the levels that hold this class
         at[L][a] = reinterpret_cast<uint64_t>(pg);
@@ -2464,15 +2464,15 @@ Q4LendState::Group Q4LendState::place(const std::vector<Region>& regions) {
         ++next[i];
       if (next[i] == E_) continue;
       const uint32_t e = rk[next[i]];
-      void* pg = place(gu_);
-      void* pd = pg ? place(dn_) : nullptr;
+      void* pg = place(gu_[i]);
+      void* pd = pg ? place(dn_[i]) : nullptr;
       if (!pd) {   // the regions are full
         any = false;
         break;
       }
       const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
-      g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_, 0, a});
-      g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_, 0, b});
+      g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_[i], 0, a});
+      g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_[i], 0, b});
       g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
       g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
       placed_[size_t(i) * E_ + e] = 1;

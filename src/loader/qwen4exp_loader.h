@@ -23,9 +23,11 @@
 // are untouched; the public pieces are reused - resolve_snapshot, QuantConfig::parse, SafetensorsSet,
 // assert_quant_invariants, check_quant_scan, LinearSrc::classify, the int8 lm_head quantiser, rtn_int4_g64.
 //
-// **The checkpoint the engine accepts:** urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (our AutoRound int4
-// g64 sym - the routed experts, the dense projections and the shared experts; the MTP head's layer bf16 dense and
-// shared). The forms are read from the names (loader::q4_forms).
+// **The checkpoints the engine accepts:** urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ (every routed expert int3
+// g64, GPTQ on Hadamard-128-rotated inputs; every other tensor the int4 export's) and
+// urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (our AutoRound int4 g64 sym - the routed experts, the dense
+// projections and the shared experts; the MTP head's layer bf16 dense and shared). The forms are read from the names
+// and the quantization_config (loader::q4_forms).
 //
 // **Placement at load.** Each layer is repacked from the shards and uploaded straight onto its device (no
 // load-then-place). The last device holds the final mixer, lm_head and (mtp) the MTP head, every device with a QSA
@@ -127,7 +129,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // device plus one for the host table.
 // `tier` (null: every expert resident): the plan less the experts in host memory, each layer's
 // VRAM arena of its resident experts, its pinned host mirror of the rest (refused before the PLE table's pin when the
-// table, the mirrors and a 16 GiB margin exceed MemAvailable, naming the bytes: check_q4_host_fit), each device's
+// table, the mirrors and the host margin exceed MemAvailable, naming the bytes: check_q4_host_fit), each device's
 // table of block addresses read back equal, and the load check's samples (Q4DevicePart::check_*; the engine reads
 // them through the table). The layers always bind the table form. `pf_rows`: the prefill scratch's chunk rows the caller planned (runtime::qwen4exp::kPfC or kPfCWide:
 // pf_chunk_choice), kept for the engine; a B70_Q4_RESIDENT tier is filled from the budget at those rows.

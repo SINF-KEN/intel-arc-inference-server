@@ -11,9 +11,11 @@
 //
 // An entry is a folder `<DIR>/<name>-<16 hex digits>`: `key.txt` (every input that decides the bytes, as text - the
 // hex digits are its hash), one file a piece (`<piece>.bin`, e.g. one layer's half for one card) and `complete`,
-// written last. A load whose key has a complete entry with the same key.txt reads it; anything else - no folder, no
-// `complete`, another key.txt - loads as without the cache and writes the entry, after removing the entries of the
-// same `<name>` (one entry a model and layout on the disk).
+// written last. `<name>` is the caller's name and the checkpoint's (the hub repo `org--name` of a snapshot in the
+// Hugging Face cache, else the snapshot folder's own name). A load whose key has a complete entry with the same key.txt
+// reads it; anything else - no folder, no `complete`, another key.txt - loads as without the cache and writes the
+// entry, after removing the entries of the same `<name>` (one entry a checkpoint and layout on the disk: two exports
+// of one model, e.g. its int4 and int3 experts, keep one each).
 //
 // The key: the format version, the repacked bytes' version (`source`: the caller's, bumped by hand in the change that
 // alters the bytes - a source hash keyed a new entry on every edit, ~67 GB rewritten on an upgrade's first load), the

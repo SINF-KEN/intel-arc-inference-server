@@ -729,7 +729,7 @@ void test_prune_and_read() {
   const size_t cap = size_t(one * 6.5);   // 8 files and the other namespace's held: down to 90 % of 6.5 files, so five stay
   server::DiskConfig cfg = dir.config(cap);
   server::PrefixDisk d(cfg, id);
-  wait_for("the prune", [&] { return dir.bytes() <= cap; });
+  wait_for("the prune", [&] { return dir.bytes() <= cap / 10 * 9; });   // the prune's goal: under the cap alone a sixth file can still be on its way out
   std::set<std::string> left;
   for (const auto& f : dir.files()) left.insert(f.filename().string());
   CHECK(!fs::exists(other_ns / "x.kv"));

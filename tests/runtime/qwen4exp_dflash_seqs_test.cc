@@ -8,8 +8,8 @@
 // request 0 decodes. A round of request 0 held across request 1's calls (b70-serve's lone round, its commit deferred to
 // the request's next call: request 0 drafts and verifies, request 1 prefills its prompt and replays its last id, the
 // split-last one-row verify, then request 0 commits and goes on) is its rounds alone too: its commit's inputs (the
-// pending GDN rows, the wide form's commit list, the drafter session's taps) are its own. The drafter's sessions take the plan's bytes (dflash_seqs_bytes). One card (and tp beside
-// Qwen4-35B-A3B's drafter: a list a card over row cards of their own) also runs b70-serve's step of several requests (Qwen4ExpEngine / Qwen4ExpTpEngine::build_rows): both requests' blocks in one batched draft
+// pending GDN rows, the wide form's commit list, the drafter session's taps) are its own. The drafter's sessions take the plan's bytes (dflash_seqs_bytes). One card (and tp up to 8
+// requests: a list a card over row cards of their own) also runs b70-serve's step of several requests (Qwen4ExpEngine / Qwen4ExpTpEngine::build_rows): both requests' blocks in one batched draft
 // (draft_tap_rows), one verify over their rows (verify_rows), each commit, at K 3 (4 rows each, their 8-row list) and at two requests'
 // deepest K 7 (8 rows each); each request's ids are its ids alone at that K (the drafts may differ: the batched
 // draft's attention sums in another order), and its state saved after the row steps (the flush of its pending rows)
@@ -810,7 +810,7 @@ int main(int argc, char** argv) {
   if (mode == "tp") {
     rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts, &drafter.d);
     drafter.attach(e, ctx, s.max_len);
-    if (full.name == "qwen4-35b-a3b") {   // b70-serve's several requests on tp beside Qwen4-35B-A3B's drafter
+    if (rq::rows_drafter(e.model().desc)) {   // b70-serve's several requests on tp beside the batched drafter
       e.build_rows();
       CHECK(e.rows_built());
     }

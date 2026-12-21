@@ -1112,6 +1112,12 @@ target_include_directories(trained_context_test PRIVATE ${CMAKE_SOURCE_DIR}/src 
 target_link_libraries(trained_context_test PRIVATE b70_loader)
 add_test(NAME trained_context_test COMMAND trained_context_test)
 
+# --weights-cache keeps one entry a checkpoint and layout (host only).
+add_executable(weights_cache_test loader/weights_cache_test.cc)
+target_include_directories(weights_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(weights_cache_test PRIVATE b70_loader)
+add_test(NAME weights_cache_test COMMAND weights_cache_test)
+
 add_executable(qwen35_test model/qwen35_test.cc)
 target_include_directories(qwen35_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen35_test PRIVATE b70_model)
@@ -4346,6 +4352,12 @@ if(B70_Q4EXP AND B70_MTP)
         list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I320_${F}_U_PL kernel_q4_moe_M${MM}_E512_T10_D2560_I320_${F}_U_PL_X3)
       endforeach()
     endforeach()
+    if(B70_MTP AND B70_VERIFY_M8)   # the 32-row list's (two groups of requests) against the 16-row one's rows
+      foreach(F SH4 SH4_TBL)
+        list(APPEND _q4u_kernels kernel_q4_moe_M32_E512_T10_D2560_I320_${F}_U_PLR
+                                 kernel_q4_moe_M32_E512_T10_D2560_I320_${F}_U_PLR_X3)
+      endforeach()
+    endif()
     add_executable(qwen4exp_moe_union_test kernels/qwen4exp_moe_union_test.cc)
     target_include_directories(qwen4exp_moe_union_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
     target_link_libraries(qwen4exp_moe_union_test PRIVATE b70_l0 b70_qwen4exp_loader)
@@ -4725,7 +4737,7 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   add_dependencies(dflash_kernels_test ${DFLASH_TARGETS} kernel_gemv_M8_K5120_N2048_S8_L1)
   add_executable(dflash_head_kernels_test kernels/dflash_head_kernels_test.cc)
   target_include_directories(dflash_head_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(dflash_head_kernels_test PRIVATE b70_l0)
+  target_link_libraries(dflash_head_kernels_test PRIVATE b70_l0 b70_dflash_plan)
   b70_target_kernel_dir(dflash_head_kernels_test)
   add_dependencies(dflash_head_kernels_test kernel_df_candidate_R7_N248320_U248077_K64
                    kernel_df_candidate_R7_N248320_U248077_K80
@@ -4753,6 +4765,22 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
     if(TARGET kernel_${_k})
       add_dependencies(dflash_head_kernels_test kernel_${_k})
     endif()
+  endforeach()
+  # its draft attention check and --bench-draft-attn: the drafters' batched draft attention at every list
+  foreach(_k df_attn_M8_Q16KV2_D128_R2048_W2048_P64_dpas_k2_g256_blk df_attn_M8_Q16KV2_D128_R2048_W2048_P64_H1_B4_C)
+    if(TARGET kernel_${_k})
+      add_dependencies(dflash_head_kernels_test kernel_${_k})
+    endif()
+  endforeach()
+  foreach(_m 8 16 32 64)
+    foreach(_h Q16KV2 Q32KV8 Q16KV4)
+      foreach(_k df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_dpas_g256_SEQS df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_dpas_g256_SEQS8
+                 df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_H1_B4_C_SEQS df_attn_M${_m}_${_h}_D128_R2048_W2048_P64_H1_B4_SEQS)
+        if(TARGET kernel_${_k})
+          add_dependencies(dflash_head_kernels_test kernel_${_k})
+        endif()
+      endforeach()
+    endforeach()
   endforeach()
   add_test(NAME dflash_head_kernels_test COMMAND dflash_head_kernels_test)
   set_tests_properties(dflash_head_kernels_test PROPERTIES LABELS dflash TIMEOUT 900)
@@ -5149,6 +5177,15 @@ if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
       tp ${_q4df_cache} floor=8)
     set_tests_properties(qwen4exp_dflash_seqs_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
       SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    # the int3-experts export at 4 and 8 requests: the batched draft (four blocks in 32 rows, eight in 64) and the
+    # row lists (a group's 16-row list; a step over both groups past 4 requests the 32-row list)
+    foreach(_n 4 8)
+      add_test(NAME qwen4exp_int3_dflash_seqs${_n}_tp_test COMMAND qwen4exp_dflash_seqs_test
+        urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_q4df_cache} seqs:${_n} floor=8)
+      set_tests_properties(qwen4exp_int3_dflash_seqs${_n}_tp_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
   endif()
 endif()
 # ==== Qwen3.8-Flash-Next's DFlash 2 drafter ==== (end) ====
@@ -6143,6 +6180,24 @@ add_test(NAME hostile_image_test_no_webp COMMAND hostile_image_test ${CMAKE_SOUR
 set_tests_properties(hostile_image_test_no_webp PROPERTIES
                      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/webp_stub")
 
+# host: audio clip decoding (src/audio: WAV, MP3, FLAC) and d1's resampler against d1's media.resampled (the fixtures
+# tools/oracle/audio_fixtures.py wrote); with B70_DATA, d1-Omni-2B's golden audio clips against ffmpeg's decode
+add_executable(audio_decode_test audio/audio_decode_test.cc)
+target_include_directories(audio_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(audio_decode_test PRIVATE b70_audio b70_third_party_json)
+add_test(NAME audio_decode_test COMMAND audio_decode_test ${CMAKE_SOURCE_DIR}/tests/audio/fixtures
+         ${B70_ORACLE}/d1-omni-2b/audio/clips)
+# host: hostile audio bytes (truncated, flipped, endless, lying headers) decode or are refused, never crash
+add_executable(hostile_audio_test audio/hostile_audio_test.cc)
+target_include_directories(hostile_audio_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(hostile_audio_test PRIVATE b70_audio)
+add_test(NAME hostile_audio_test COMMAND hostile_audio_test ${CMAKE_SOURCE_DIR}/tests/audio/fixtures)
+# host: d1-Omni-2B's log-mel front end against d1's feature extractor (filters bitwise, counts, features)
+add_executable(log_mel_test audio/log_mel_test.cc)
+target_include_directories(log_mel_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(log_mel_test PRIVATE b70_audio b70_third_party_json)
+add_test(NAME log_mel_test COMMAND log_mel_test ${CMAKE_SOURCE_DIR}/tests/audio/fixtures)
+
 # host: cli::VisionSide's image size limits (--vision-min-pixels, --vision-max-pixels)
 add_executable(vision_side_test cli/vision_side_test.cc)
 target_include_directories(vision_side_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -6279,7 +6334,7 @@ set(B70_HOST_TESTS
   tap_mean_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
   toolcall_test trace_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
-  vram_bars_test
+  vram_bars_test weights_cache_test
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
@@ -6340,6 +6395,7 @@ list(APPEND B70_HOST_TESTS fp32_operands_plan_test tp_plan_test_fp32_operands qw
      qwen4exp_plan_test_fp32_ops_none tp_plan_test_fp32_ops_none memory_plan_test_fp32_ops_none)
 list(APPEND B70_HOST_TESTS cli_reject_serve_vision_text_image_token cli_reject_serve_vision_text_mrope)
 list(APPEND B70_HOST_TESTS flash_split_rule_test)
+list(APPEND B70_HOST_TESTS audio_decode_test hostile_audio_test log_mel_test)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
   get_test_property(${t} LABELS labels)
@@ -6409,6 +6465,26 @@ if(B70_LFM3)
     set_tests_properties(d1_decide_test_${_name} PROPERTIES LABELS "lfm3;host" SKIP_RETURN_CODE 77)
   endforeach()
   add_dependencies(host_tests d1_decide_test)
+  # card: d1-Omni-2B's audio encoder - its chunks, a clip's rows whatever came before, and the CPU reference's taps
+  # (tools/oracle/d1_ref.py audio) under oracle-out/d1-omni-2b/audio when present; SKIP 77 without the snapshot
+  add_executable(d1_audio_encoder_test runtime/d1_audio_encoder_test.cc)
+  target_include_directories(d1_audio_encoder_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(d1_audio_encoder_test PRIVATE b70_lfm3_runtime)
+  add_dependencies(d1_audio_encoder_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS} kernel_vis_epi_bias
+                   kernel_vis_epi_gelu_erf kernel_vis_epi_bias_silu)
+  add_test(NAME d1_audio_encoder_test
+           COMMAND d1_audio_encoder_test ${B70_D1_OMNI_SNAPSHOT} ${B70_ORACLE}/d1-omni-2b/audio)
+  set_tests_properties(d1_audio_encoder_test PROPERTIES LABELS "lfm3;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+  # card: b70-serve's d1 routes with audio over HTTP (cli/d1_serve.h) - the clip forms, the slots route's runs, the
+  # refusals, the body limit, the live audio budget, the metrics; d1-2B refusing audio; SKIP 77 without the snapshot
+  add_executable(d1_audio_server_test server/d1_audio_server_test.cc)
+  target_include_directories(d1_audio_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(d1_audio_server_test PRIVATE b70_lfm3_runtime b70_server)
+  add_dependencies(d1_audio_server_test ${LFM3_KERNEL_TARGETS} ${LFM3_GEMM_TARGETS} kernel_vis_epi_bias
+                   kernel_vis_epi_gelu_erf kernel_vis_epi_bias_silu)
+  add_test(NAME d1_audio_server_test COMMAND d1_audio_server_test ${B70_D1_OMNI_SNAPSHOT} ${B70_D1_2B_SNAPSHOT}
+           ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(d1_audio_server_test PROPERTIES LABELS "lfm3;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 # host: the shapes the vision towers' kernels and the M-RoPE builds bake in (16 heads, the 2 x 2 merge walk,
 # MROPE_H_END / MROPE_W_END), read from src/kernels against kernels::vision's mirror of them, and the checkpoint

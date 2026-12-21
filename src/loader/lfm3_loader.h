@@ -21,15 +21,17 @@ std::vector<uint16_t> lfm3_transpose(const uint16_t* w, uint32_t N, uint32_t K);
 // gate [I][K], up [I][K] -> [K][2I] in 16-column blocks: gate cols 16b..16b+15, then up's
 std::vector<uint16_t> lfm3_interleave16(const uint16_t* gate, const uint16_t* up, uint32_t I, uint32_t K);
 
-// The checkpoint's text tensors by their names under kLfm3Root; each read checks its dtype (BF16) and shape.
+// The checkpoint's tensors by their names under `root` (the text model's kLfm3Root, or "model." for d1-Omni-2B's audio
+// encoder and projector); each read checks its dtype (BF16) and shape.
 class Lfm3Checkpoint {
  public:
-  explicit Lfm3Checkpoint(const std::string& snapshot);
+  explicit Lfm3Checkpoint(const std::string& snapshot, std::string root = kLfm3Root);
   const uint16_t* bf16(const std::string& name, std::vector<uint64_t> shape) const;
   std::vector<float> f32(const std::string& name, uint64_t n) const;   // a norm's w / the conv taps, widened
 
  private:
   SafetensorsSet set_;
+  std::string root_;
 };
 
 // Our W8A8 export of a d1 model and the bf16 checkpoint it is quantised from (the export header's `model.repo` and

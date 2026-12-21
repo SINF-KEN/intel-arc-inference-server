@@ -1320,7 +1320,9 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   }
   // each snapshot point's state into its request's shadow before the run's second part of each layer: inside a pass
   // that pass's run before (Q4TpChunk::before), at a pass's start before the pass's units (the earlier pass's parts of
-  // a unit run first on each card)
+  // a unit run first on each card). Only the part that starts at its run's snapshot point copies: a run split only to fit
+  // a pass would copy its later state into the same shadow, after the point's (8 requests served: 12 of 31 prompts that
+  // restored such a snapshot parted from their cold runs).
   struct Snap {
     uint32_t h, i;   // the second part: its pass, its place there
     uint8_t* sh;
@@ -1330,7 +1332,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   for (uint32_t h = 0; h < n; ++h)
     for (uint32_t i = 0; i < parts[h].size(); ++i) {
       const Part* prev = i ? &parts[h][i - 1] : h ? &parts[h - 1].back() : nullptr;
-      if (!prev || prev->k != parts[h][i].k) continue;
+      if (!prev || prev->k != parts[h][i].k || parts[h][i].pos != runs[parts[h][i].k].snap) continue;
       use(runs[parts[h][i].k].slot);
       if (!q().snap_sh) q().snap_sh = std::make_unique<l0::Mem>(q().cards[0]->ctx, l0::MemKind::Host, state_bytes());
       snaps.push_back({h, i, q().snap_sh->as<uint8_t>(), shadow_copies(parts[h][i].pos)});

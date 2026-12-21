@@ -28,3 +28,6 @@ target_compile_options(b70_third_party_httplib INTERFACE $<$<CXX_COMPILER_ID:GNU
 
 add_library(b70_third_party_stb INTERFACE)
 target_include_directories(b70_third_party_stb SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_library(b70_third_party_dr_libs INTERFACE)
+target_include_directories(b70_third_party_dr_libs SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

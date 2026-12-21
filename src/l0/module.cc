@@ -37,11 +37,19 @@ Module::Module(Context& ctx, const std::string& bin_path) {
       for (std::string line; std::getline(stamp, line);)
         if (line.starts_with(key)) target = line.substr(key.size());
       const uint32_t ip = ctx.ip_version();
+      const uint32_t id = ctx.props().deviceId;
+      // The released builds: the default one for the B70 and B65 (bmg-g31), the -bmg-g21 image and tarball for the B60.
+      const std::string fix =
+          id == 0xE211 ? "an Arc Pro B60 runs the bmg-g21 build: the -bmg-g21 image or tarball, or rebuild with "
+                         "-DB70_OCLOC_DEVICE=bmg-g21"
+          : id == 0xE223 || id == 0xE222
+              ? "an Arc Pro B70 or B65 runs the default build (bmg-g31): the image or tarball without -bmg-g21, or "
+                "rebuild with -DB70_OCLOC_DEVICE=bmg-g31"
+              : "rebuild with -DB70_OCLOC_DEVICE=<ocloc device of this card>";
       throw std::runtime_error(std::format("zeModuleCreate({}) -> {}: {} (device ID 0x{:04X}, IP version {}), "
-                                           "kernel build target {}: the kernels are built for another GPU die; "
-                                           "rebuild with -DB70_OCLOC_DEVICE=<ocloc device of this card>\n{}",
-                                           bin_path, result_name(r), ctx.name(), ctx.props().deviceId,
-                                           ip ? std::format("0x{:08X}", ip) : "unavailable", target, text));
+                                           "kernel build target {}: the kernels are built for another GPU die; {}\n{}",
+                                           bin_path, result_name(r), ctx.name(), id,
+                                           ip ? std::format("0x{:08X}", ip) : "unavailable", target, fix, text));
     }
     throw std::runtime_error("zeModuleCreate(" + bin_path + ") -> " + result_name(r) + "\n" + text);
   }

@@ -1236,28 +1236,30 @@ int main(int argc, char** argv) {
   }
 
   // --- 12b. An int3 export (routed experts int3, every layer or the first half: a partial export) under tp --------------
-  // l0 / l0-int8, kv bf16 / int8, MTP, at the default context and at --max-len auto (the longest the planner takes):
-  // b70-serve's planner (cli::qwen4exp::settle) starts, and every expert half of an int3 layer is on the cards (the CPU
-  // route computes int4 only, so the fill takes the int3 layers whole first; a partial export's int4 layers may keep
-  // some of theirs in host memory). An explicit context past auto's, where the int3 halves no longer fit, is refused.
+  // l0 / l0-int8, kv bf16 / int8, MTP, at the default context, at --max-len auto and at the trained context (262144):
+  // b70-serve's planner (cli::qwen4exp::settle) starts at each. The fill takes the int3 layers whole first; where the
+  // context or a wider prompt chunk leaves some int3 expert halves in host memory, the cards read them through the
+  // table (the CPU route computes int4 only) and the idle prefill scratch is lent to them as to int4 ones.
   {
     size_t cases = 0;
     for (const bool partial : {false, true})
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
-          for (const cli::MaxLenArg len : {cli::MaxLenArg{false, 65536}, cli::MaxLenArg{true, 0}}) {
+          for (const cli::MaxLenArg len :
+               {cli::MaxLenArg{false, 65536}, cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 262144}}) {
             Qwen4ExpDesc d = ours;
             d.forms.routed_bits.assign(d.layers, 3);
             if (partial) std::fill(d.forms.routed_bits.begin() + d.layers / 2, d.forms.routed_bits.end(), 4);
             d.pf_int8 = pf_int8;
             d.kv8 = kv8;
+            const std::string ls = len.is_auto ? "auto" : std::to_string(len.value);
             const cli::qwen4exp::DecodeArgs a = serve_args(d, true, false, len, true, nullptr);
             cli::qwen4exp::Settled st;
             try {
               st = settle_quiet(d, a, snapshot);
             } catch (const std::exception& e) {
               std::fprintf(stderr, "int3 tp (%s, %s, %s, --max-len %s) refused: %s\n", partial ? "first half int3" : "every layer int3",
-                           pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", len.is_auto ? "auto" : "65536", e.what());
+                           pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", ls.c_str(), e.what());
               CHECK(false);
               continue;
             }
@@ -1270,10 +1272,11 @@ int main(int argc, char** argv) {
               }
             std::printf("int3 tp (%s, %s, %s, --max-len %s): max_len %u, %u rows, routed experts %.2f GB, int3 halves "
                         "off the cards %u, int4 halves on them %u\n", partial ? "first half int3" : "every layer int3",
-                        pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", len.is_auto ? "auto" : "65536",
-                        st.max_len, st.pf_rows, loader::q4_routed_bytes(d) / 1e9, int3_off, int4_kept);
-            CHECK_EQ(int3_off, 0u);
-            if (!len.is_auto) CHECK_EQ(st.max_len, 65536u);
+                        pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", ls.c_str(), st.max_len,
+                        st.pf_rows, loader::q4_routed_bytes(d) / 1e9, int3_off, int4_kept);
+            if (len.is_auto) CHECK(st.max_len >= 65536u);
+            else CHECK_EQ(st.max_len, len.value);
+            if (!partial && !len.is_auto && len.value == 262144) CHECK(int3_off > 0u);   // the context takes VRAM from experts
             ++cases;
           }
     std::printf("int3 tp planning: %zu configurations\n", cases);
@@ -1415,16 +1418,19 @@ int main(int argc, char** argv) {
         }
       }
     }
-    // every mode, pass, KV form and proposer at 2, 4, 8 and 16 requests: the default and the longest auto keeps
+    // every mode, pass, KV form and proposer at 2, 4, 8 and 16 requests, the int4 export and the int3 one (every routed
+    // expert int3; one request is 12b's): the default and the longest auto keeps
     const model::DFlashDesc dd = flash_next_drafter(ours);
     const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
     size_t cases = 0;
+    for (const bool int3 : {false, true})
     for (const char* mode : {"one card", "tp"})
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
           for (const bool dflash : {false, true})
             for (const uint32_t n : {2u, 4u, 8u, 16u}) {
               Qwen4ExpDesc d = ours;
+              if (int3) d.forms.routed_bits.assign(d.layers, 3);
               d.pf_int8 = pf_int8;
               d.kv8 = kv8;
               d.seqs = n;
@@ -1447,7 +1453,7 @@ int main(int argc, char** argv) {
                 longest = L;
               }
               for (const uint32_t L : {65536u, longest}) {
-                const std::string what = std::format("{} requests, {}, {}, kv {}, {} at {}", n, mode,
+                const std::string what = std::format("{}{} requests, {}, {}, kv {}, {} at {}", int3 ? "int3, " : "", n, mode,
                                                      pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
                                                      dflash ? "DFlash" : "MTP", L);
                 try {
@@ -1493,9 +1499,27 @@ int main(int argc, char** argv) {
                         rq::df_staging_bytes(d.hidden, taps,
                                              rq::df_staging_rows(w, n, (tp ? rq::kTpPfChunks : 1) * rq::kPfC)) -
                         rq::df_staging_bytes(d.hidden, taps, w);
-                    CHECK_EQ(got, alone + more + staged);
+                    // the draft scratch at the batched pass's rows (four blocks, eight past four requests; past 8
+                    // requests a request at a time)
+                    const uint32_t rows = rq::df_draft_rows(d, i4);
+                    CHECK_EQ(rows, n > 8 ? 8u : n > 4 ? 64u : 32u);
+                    const size_t wide = rq::dflash_plan_bytes(dd, d.hidden, d.vocab, L, i4, rows) -
+                                        rq::dflash_plan_bytes(dd, d.hidden, d.vocab, L, i4, 8);
+                    // (under tp the head side's buffers grow with the rows too: tp_drafter_halves_bytes)
+                    CHECK(got >= alone + more + staged + wide);
+                    if (rows == 8) CHECK_EQ(got, alone + more + staged);
                     // the sessions beside the layers on card 0, the staging on card 1
-                    if (tp) CHECK_EQ(pd[1].drafter, p1[1].drafter + staged);
+                    if (tp) CHECK(pd[1].drafter >= p1[1].drafter + staged);
+                    if (tp && rows == 8) CHECK_EQ(pd[1].drafter, p1[1].drafter + staged);
+                    // tp: a group's row card at 16 rows (past 4 requests two groups and the 32-row list's card; past
+                    // 8 none) beside every request's
+                    if (tp)
+                      for (const rq::DevicePlan& p : pd) {
+                        const Qwen4ExpDesc c = model::q4_tp_card(d, p.device);
+                        const size_t s16 = rq::scratch_sizes(c, L, rq::kWideRows).total(),
+                                     s32 = rq::scratch_sizes(c, L, rq::kTpRows).total();
+                        CHECK(p.scratch >= (n > 8 ? n * s16 : (n + (n > 4 ? 2 : 1)) * s16 + (n > 4 ? s32 : 0)));
+                      }
                   }
                   if (tp) {   // with the tier the plan fits both cards
                     const rq::ExpertBudget b = at(pl, L, rq::kPfC);
@@ -1516,8 +1540,8 @@ int main(int argc, char** argv) {
                 }
               }
             }
-    std::printf("pool: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / int8; MTP / DFlash; 2 and 4 "
-                "requests; 65536 and the longest auto) planned\n", cases);
+    std::printf("pool: %zu configurations (int4 / int3 experts; one card, tp; l0 / l0-int8; kv bf16 / int8; MTP / "
+                "DFlash; 2, 4, 8 and 16 requests; 65536 and the longest auto) planned\n", cases);
   }
   // --- 15. A model without a PLE layer (the dense Qwen4: q4d's widths) - every pass and mode, no PLE bytes -----------
   {

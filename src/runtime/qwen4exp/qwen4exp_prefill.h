@@ -395,7 +395,7 @@ struct Q4LendState {
   std::vector<uint8_t> placed_;   // [layer][expert]: copied into some region (the scratch's or a group's)
   const ExpertTier* tier_ = nullptr;
   uint32_t first_ = 0, layers_ = 0, E_ = 0;
-  size_t gu_ = 0, dn_ = 0;
+  std::vector<size_t> gu_, dn_;   // [layer of the part]: its blocks' bytes (an int3 layer's are smaller)
   std::vector<uint64_t> cur_;     // the table as written: at[level_], a fill's landed copies, the lent groups' rows
   void write_table();
 };
