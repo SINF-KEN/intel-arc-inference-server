@@ -682,6 +682,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     o.max_k = impl_->cap;
     o.wide_k = impl_->dflash_lookup ? 0 : engine_.lookup_wide_k(slot);   // MTP's wide verify list
     o.deep_k = impl_->dflash_lookup ? 0 : engine_.lookup_deep_k(slot);   // and its 32- and 64-row lists
+    o.in_window_cascade = impl_->dflash_lookup;
     job->inside = std::make_unique<LookupInDFlash>(o);
     if (job->req.session_store)
       job->inside->reset(job->req.session_store->client(), impl_->mtp_lookup);
@@ -1384,9 +1385,13 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
         j->inside->observe(j->proposed, kept_drafts);
       } else if (j->step_k) {
         j->step_k->observe(kept_drafts, k);
+        if (j->inside) j->inside->observe_head(std::min(k, j->drafted), kept_drafts);
       } else if (j->policy) {
         const uint32_t made = std::min(k, j->drafted);
         j->policy->observe(made, std::min(made, kept_drafts));
+        if (j->inside) j->inside->observe_head(made, kept_drafts);
+      } else if (j->inside) {
+        j->inside->observe_head(std::min(k, j->drafted), kept_drafts);
       }
       ++j->fin.spec_iters;
       const uint32_t drafted = own ? j->proposed : std::min(k, j->drafted);

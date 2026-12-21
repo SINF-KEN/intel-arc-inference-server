@@ -313,6 +313,7 @@ class Qwen4ExpTpEngine {
   void snap_view_at(uint32_t at);
   uint32_t df_staging_cap() const;
   uint32_t df_window() const;
+  uint32_t drafter_window() const { return drafter_ ? drafter_->window() : 0; }
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);
