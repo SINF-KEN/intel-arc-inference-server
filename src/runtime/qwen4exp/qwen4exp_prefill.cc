@@ -89,7 +89,9 @@ class Walk {
         injected_(injected), dense_(pf_dense_rows(pos, C)), mtp_(mtp), ctl_(ctl),
         ids_(ids), tp_(tp), ring_(ring), taps_(taps), ple_stage_(ple_stage), split_(tp && tp_split_rows(pos, C)),
         ctrl_(ctl), rows_(C),
-        R_(tp && tp->rows ? tp->rows : rows ? rows : s.rows), wide_(C > kPfC), rsplit_(tp && rsplit),
+        R_(tp && tp->rows ? tp->rows : rows ? rows : s.rows),
+        SR_((!mtp && !taps && C <= kPfCShort) ? std::min(R_, kPfCShort) : R_),
+        wide_(C > kPfC), rsplit_(tp && rsplit),
         r0_(rsplit_ && tp->rank == 1 ? tp_rows_cut(C) : 0),
         mine_(!rsplit_ ? C : tp->rank == 1 ? C - tp_rows_cut(C) : tp_rows_cut(C)) {}
 
@@ -109,6 +111,11 @@ class Walk {
     runs_ = runs;
     before_ = before;
     split_ = false;
+    const bool fits_short = !mtp_ && rows_ <= kPfCShort &&
+                            std::all_of(runs.begin(), runs.end(), [](const Q4PfRun& r) {
+                              return !r.taps && r.row0 + ((r.C + 7u) & ~7u) <= kPfCShort;
+                            });
+    SR_ = fits_short ? std::min(R_, kPfCShort) : R_;
   }
   void set_yield(uint32_t every, const std::function<void()>& fn) {
     yield_every_ = every;
@@ -690,7 +697,7 @@ class Walk {
   // the fin's fp32 operand arguments, from this card's first row: xf, and with the experts' rows gq / gs; their count
   size_t fin_ptrs(uint32_t ops, std::array<const void*, 3>& p) const {
     if (!ops) return 0;
-    const PfXRows xr = pf_x_rows(d_, R_);
+    const PfXRows xr = pf_x_rows(d_, SR_);
     const size_t r0 = r0_, H = d_.hidden;
     p[0] = xat(xr.xf) + r0 * H * 4;
     if (!(ops & prefill::kQ4ExpertX)) return 1;
@@ -702,7 +709,7 @@ class Walk {
   // rotation, one scale a row, K zero-extended to whole 1024 blocks) for its first linear (x8_), an int3 layer's rotated
   // rows (q4_rot_x_quant) for the routed experts (xr8_); the experts' 64-column groups the fin wrote itself (xe8_).
   void fin_operands(uint32_t ops) {
-    const PfXRows xr = pf_x_rows(d_, R_);
+    const PfXRows xr = pf_x_rows(d_, SR_);
     const uint32_t H = d_.hidden, Kq = int8_padded_k(H), mine = rsplit_ ? mine_ : rows_;
     const size_t r0 = r0_;
     if (ops & prefill::kQ4MixerX) {
@@ -722,7 +729,7 @@ class Walk {
   }
   // the pieces of fin_operands' rows that cross with x's under the row split (tp_hc)
   void fin_pieces(uint32_t ops, std::vector<Piece>& ps) const {
-    const PfXRows xr = pf_x_rows(d_, R_);
+    const PfXRows xr = pf_x_rows(d_, SR_);
     const size_t r0 = r0_, n = mine_, H = d_.hidden, Kq = int8_padded_k(d_.hidden);
     const auto add = [&](size_t off, size_t row) {
       ps.push_back({xat(off) + r0 * row, static_cast<uint8_t*>(tp_->peer_x) + off + r0 * row, n * row});
@@ -996,7 +1003,7 @@ class Walk {
   void ple_mix(const loader::Q4Layer& L) {
     const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
     void* gated = s_.xg.ptr();
-    void* gn = at(s_.xg, size_t(R_) * d_.hc_n() * 2);
+    void* gn = at(s_.xg, size_t(SR_) * d_.hc_n() * 2);
     const void* pw = at(*L.ple, o.norm_key);
     const std::string v = kq::pf_ple_variant(R_, sh());
     // this card's PLE rows from row g: their key||value, H, gated and gn rows
@@ -1025,7 +1032,7 @@ class Walk {
   void mixer_in(const loader::DeviceWeight& w, uint32_t ld, bool bf16_out = false) {
     X8 x8;
     if (std::exchange(x8_, false)) {
-      const PfXRows xr = pf_x_rows(d_, R_);
+      const PfXRows xr = pf_x_rows(d_, SR_);
       x8 = {xat(xr.q), reinterpret_cast<const float*>(xat(xr.s))};
     }
     linear(w, x_(), s_.partials.ptr(), ld, bf16_out, false, x8);
@@ -1049,7 +1056,7 @@ class Walk {
   // the GDN chain over the chunk's (a run's) rows of qkv||z (bf16 words: `zb`) and a||b, its gated head into attn_out,
   // in calls of at most gdn_call_rows rows; `had`: the head's rows rotated and quantised into the int8 walk's xq / xs
   void gdn_rows(uint32_t l, const loader::Q4Layer& L, bool zb, bool had) {
-    const GdnScratchSizes g = gdn_scratch_sizes(R_);
+    const GdnScratchSizes g = gdn_scratch_sizes(SR_);
     const uint32_t w = gdn_call_rows(c_.gdn_v_heads);
     const size_t qkvz_row = size_t(pf_ld(c_.qkvz_n())) * (zb ? 2 : 4), ab_row = size_t(kq::kPfAbPitch) * 4,
                  y_row = size_t(c_.gdn_z_n()) * 2;
@@ -1078,8 +1085,8 @@ class Walk {
     gb.w = carve(g.w);
     gb.u = carve(g.u);
     gb.o = carve(g.o);
-    require(off == g.total() && (R_ == s_.rows ? off == s_.gdn.size() : off <= s_.gdn.size()),
-            "the GDN scratch is not gdn_scratch_sizes'");   // a kPfC-row walk on a wider scratch: its first bytes
+    require(off == g.total() && (SR_ == s_.rows ? off == s_.gdn.size() : off <= s_.gdn.size()),
+            "the GDN scratch is not gdn_scratch_sizes'");   // a narrower walk on a wider scratch: its first bytes
     const uint32_t K = c_.gdn_z_n();
     if (had) gb.had_sgn = s_.i8->signs_f32(K).as<float>();
     gb.had_f32 = had && pf_fp32(d_, prefill::kQ4Head, tp_);
@@ -1257,11 +1264,11 @@ class Walk {
       if (d_.kv8)
         launch(kv_kernel(kq::kv8_variant(fv), "pf_flash_attn_kv8", 9), gx, c_.kv_heads, gz,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(ks), PtrArg(kv_v), PtrArg(vs), PtrArg(o),
-                arg_val(pos_), arg_val(dense_), arg_val(R_)});
+                arg_val(pos_), arg_val(dense_), arg_val(SR_)});
       else
         launch(kv_kernel(fv, "pf_flash_attn", 7), gx, c_.kv_heads, gz,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(o), arg_val(pos_), arg_val(dense_),
-                arg_val(R_)});
+                arg_val(SR_)});
     }
     if (sparse > 0) {
       // q4_pf_sparse_attn(Q, Kc, Vc, lists, O, r0, rows[, Ks, Vs]) - grid (sparse rows, 2 kv heads), after the flash
@@ -1270,15 +1277,15 @@ class Walk {
       if (i8s())
         launch(kv_kernel(kq::kv8_variant(sv) + "_I8S", "q4_pf_sparse_attn", 10), sparse, c_.kv_heads, 1,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o), arg_val(dense_),
-                arg_val(R_), PtrArg(ks), PtrArg(vs), PtrArg(s_.ab.ptr())});
+                arg_val(SR_), PtrArg(ks), PtrArg(vs), PtrArg(s_.ab.ptr())});
       else if (d_.kv8)   // the bf16 q (`l0`, or a chunk with dense rows): int8 scores on q quantised in the kernel
         launch(kv_kernel(kq::kv8_variant(sv) + "_I8SQ", "q4_pf_sparse_attn", 9), sparse, c_.kv_heads, 1,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o), arg_val(dense_),
-                arg_val(R_), PtrArg(ks), PtrArg(vs)});
+                arg_val(SR_), PtrArg(ks), PtrArg(vs)});
       else
         launch(kv_kernel(sv, "q4_pf_sparse_attn", 7), sparse, c_.kv_heads, 1,
                {PtrArg(q16), PtrArg(kv_k), PtrArg(kv_v), PtrArg(lists), PtrArg(o), arg_val(dense_),
-                arg_val(R_)});
+                arg_val(SR_)});
     }
     prefill::profile_wait(cx_, Phase::kAttnFlash);
   }
@@ -1297,12 +1304,12 @@ class Walk {
                     : kc_(kernels::fp32_form(gv, f32), "pf_attn_gate_had"),
              1, C_, 1,
              {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.i8->signs_f32(K).ptr()),
-              PtrArg(s_.i8->xq().ptr()), PtrArg(s_.i8->xs().ptr()), arg_val(uint32_t(R_ * d_.head_dim))});
+              PtrArg(s_.i8->xq().ptr()), PtrArg(s_.i8->xs().ptr()), arg_val(uint32_t(SR_ * d_.head_dim))});
       mixer_out(*L.qsa_o, true);
       return;
     }
     launch(d_.kv8 ? kc_(kq::kv8_variant(gv), "pf_attn_gate_kv8") : kc_(gv, "pf_attn_gate"), c_.q_heads, C_, 1,
-           {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.attn_out.ptr()), arg_val(uint32_t(R_ * d_.head_dim))});
+           {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.attn_out.ptr()), arg_val(uint32_t(SR_ * d_.head_dim))});
     mixer_out(*L.qsa_o);
   }
 
@@ -1390,7 +1397,7 @@ class Walk {
     // under q4_int3, its routed rows fp32 into q4_rot_h_quant)
     const bool fx = std::exchange(xe8_, false), fr = std::exchange(xr8_, false) && x3;
     const bool fh = x3 ? fr : pf_fp32(d_, prefill::kQ4ExpertH, tp_);
-    const PfXRows xl = pf_x_rows(d_, R_);
+    const PfXRows xl = pf_x_rows(d_, SR_);
     uint8_t* xq = fx ? xat(xl.q) : pq;
     float* xs = reinterpret_cast<float*>(fx ? xat(xl.s) : pq + size_t(C_) * d_.hidden);
     const size_t RT = size_t(tmax) * kPfTm;
@@ -1828,6 +1835,7 @@ class Walk {
   const void* ctrl_;                // ctl_, or the head's chunk Control for its pass
   uint32_t rows_;                   // the rows a combine / up_mix / linear covers: C, or the head's rows
   const uint32_t R_;                // the scratch's chunk rows (kPfC or kPfCWide): every [rows] stride, the M builds
+  uint32_t SR_;                     // short-walk stride (kPfCShort when <= kPfCShort rows, else R_) for gdn/xg/o/x
   const bool wide_;                 // a chunk past kPfC rows - the block-store slabs, pf_gemm_T0_R
   // tp: the gated residuals split by rows (Q4TpChunk::rsplit) - this card's first row and rows of the chunk (0 and C
   // without the split); its fold, norm and up-mix cover those, the blocks every row
@@ -2730,8 +2738,13 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
     }
     // If kept scratch slots cover less than 25% of this prompt's host expert traffic, drop to level 0
     // so every scratch slot retargets to the active prompt's hottest experts and refills via BCS.
+    // On a short-walk level (level_ == 4, ~90% of scratch kept), a partial shift (< 45% coverage)
+    // releases cls == 1 short-tail slots (level_ -> 3) while keeping the 320 cls >= 2 anchor slots resident.
     if (total_host_hits > 0 && kept_hits * 4 < total_host_hits) {
       set_level(0);
+      table_changed = true;
+    } else if (level_ == 4 && total_host_hits > 0 && kept_hits * 100 < total_host_hits * 45) {
+      set_level(3);
       table_changed = true;
     }
   }
