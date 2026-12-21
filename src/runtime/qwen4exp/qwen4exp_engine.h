@@ -441,17 +441,10 @@ class Qwen4ExpEngine {
     return rows_max_k(uint32_t(std::ranges::count_if(slots, [&](uint32_t s) { return group_of(s) == group_of(slot); })),
                       group_of(slot));
   }
+  double host_expert_fraction() const { return model_.tier.host_fraction(); }
   // what a step over these requests (`slots`) at these drafts (call order) beside the drafter costs: each row group's
   // batched draft passes and list, one group after the other (rows_step_price, ms at kRowsPriceOneCard; a step over
   // both groups the 32-row list, rows_list32_price); infinity where a group's list does not take its runs
-  double host_expert_fraction() const {
-    const model::Qwen4ExpDesc& d = model_.desc;
-    if (d.dense() || d.layers == 0 || d.experts == 0) return 0.0;
-    size_t resident = 0;
-    for (uint32_t l = 0; l < d.layers; ++l) resident += model_.tier.n_vram(l);
-    const size_t total = size_t(d.layers) * d.experts;
-    return total > resident ? double(total - resident) / double(total) : 0.0;
-  }
   double rows_price(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) const {
     const RowsPrice price =
         rows_price_for_tier(kRowsPriceOneCard, host_expert_fraction(), model_.desc.experts, model_.desc.top_k);

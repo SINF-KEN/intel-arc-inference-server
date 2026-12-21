@@ -408,6 +408,26 @@ void test_qwen4_rows_price() {
   namespace rq = runtime::qwen4exp;
   const rq::RowsPrice& one = rq::kRowsPriceOneCard;
   const rq::RowsPrice& tp = rq::kRowsPriceTp;
+  // Qwen3.8-Flash-Next's tp engine prices by its own table
+  model::Qwen4ExpDesc named{};
+  named.name = "qwen3.8-flash-next";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceFlashNextTp);
+  // its 32-row list priced at two .. eight requests (a step over both groups), rising with the requests
+  const rq::RowsPrice& fn = rq::kRowsPriceFlashNextTp;
+  rq::ExpertTier tier;
+  CHECK_EQ(tier.host_fraction(), 0.0);
+  tier.vram = {1, 1, 1, 1};
+  CHECK_EQ(rq::rows_price_for_tier(fn, tier.host_fraction(), 512, 10).list32, fn.list32);
+  tier.vram = {1, 0, 1, 0};
+  CHECK_EQ(tier.host_fraction(), 0.5);
+  const auto mixed = rq::rows_price_for_tier(rq::rows_price_tp(named), tier.host_fraction(), 512, 10);
+  CHECK_EQ(mixed.own[0], 2 * fn.own[0]);
+  CHECK(mixed.list32.back() > fn.list32.back());
+  CHECK_EQ(mixed.pass32, fn.pass32);
+  CHECK(fn.list32[0] > fn.list16[2] && std::ranges::is_sorted(fn.list32));
+  CHECK_NEAR(rq::rows_list32_price(fn, {3, 3, 3, 3, 3}, 32), fn.list32[3] + fn.pass32, 1e-12);
+  named.name = "qwen4-35b-a3b";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceTp);
   constexpr uint32_t cap = rq::kDfRows;   // the drafter's 8-row passes
   constexpr double inf = std::numeric_limits<double>::infinity();
   // the static depth by a row group's requests, every list built: alone K 7 (its own 8-row lists), two 7 each, three
@@ -729,7 +749,7 @@ void test_host_expert_cost_scaling() {
   const MtpCost live = lc.at(4096);
   const double ratio = live.verify[7] / live.verify[1];
   CHECK(ratio > 2.9 && ratio < 3.1);
-  std::print("host expert cost scaling: VRAM unchanged, 60%% host tier scales verify slope and trims K on low acceptance\n");
+  std::print("host expert cost scaling: VRAM unchanged, 60% host tier scales verify slope and trims K on low acceptance\n");
 }
 
 int main() {

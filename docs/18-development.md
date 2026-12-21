@@ -37,6 +37,7 @@ Developer flags:
 | `--bench` | - | time `--tg` generated ids after `--depth` ids of context (or a `--prefill-length N` prompt); prints a markdown row. d1-Omni-2B runs only this, with `--prefill-length a,b,...`: one pass a length at 1 and 16 questions |
 | `--depth D` | `4096` | context before decoding, for `--bench` / `--profile` |
 | `--prefill-length N` | - | `--bench`, exclusive with `--depth`: prefill N ids and print the prefill row too. A comma list (`4096,32768`): each length on one load, in that order, from the loaded state; one untimed pass of the first length and its `--tg` ids run before them (a 4k pass timed first in a fresh process reads lower) |
+| `--audio-seconds S` | - | d1-Omni-2B, `--bench` only: a seeded noise clip of S seconds (a comma list: `10,60,600`), its log-mel features on the host and its encode on the card (a warm-up and the median of five), then the pass with the clip heading the state at 1 and 16 questions; with `B70_PREFILL_PROFILE=2` one more encode and pass a length print their launches by stage |
 | `--tg N` | `256` | ids to generate in `--bench` |
 | `--prefill-chunk auto\|4k\|8k\|16k\|N` | `auto` | positions per prefill chunk: `auto` is the planner's pick, a width plans its scratch and is refused when the binaries are not built that wide or it does not fit (how it trades memory for speed: [17-running-models.md](17-running-models.md)) |
 | `--profile`, `--steps N`, `--repeats R` | -, `32`, `1` | per-launch timing of the decode step |

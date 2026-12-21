@@ -395,7 +395,7 @@ struct Flags {
               "output), auto: ram when host memory holds it, else ssd.")]]
   Arg<cli::qwen4exp::DecodeArgs::PleTable> n_gram_location{cli::qwen4exp::DecodeArgs::PleTable::Ssd};
   [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
-  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout). The\n"
+  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (53 GB int3, 68 GB int4). The\n"
                  "first load writes them; a later load of the same checkpoint and layout reads\n"
                  "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
   std::string weights_cache;
@@ -456,7 +456,7 @@ void usage() {
              "  directory's; --served-model-name gives it another). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
-             "  is refused at startup, naming why. Cards: Intel Arc Pro B70, B65 or Intel Arc B580. Two cards must\n"
+             "  is refused at startup, naming why. Cards: Intel Arc Pro B70, B65, B60 or Intel Arc B580. Two cards must\n"
              "  be the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
              "\n"
              "{}",
@@ -1443,8 +1443,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
                tokenizer.vocab_used());
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
       make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
-  // the batched draft and its row lists beside Qwen4-35B-A3B's drafter (the pair rule of --parallel tp)
-  const bool want_rows = per > 1 && a.dflash.on && e0.model().desc.name == "qwen4-35b-a3b";
+  // the batched draft and its row lists beside the drafter (the pair rule of --parallel tp)
+  const bool want_rows = per > 1 && a.dflash.on && runtime::qwen4exp::rows_drafter(e0.model().desc);
   if (want_rows)
     for (auto& e : engines) e->build_rows();
   const bool rows = per > 1 && (!a.dflash.on || (want_rows && e0.rows_built()));
@@ -3057,8 +3057,9 @@ int run(int argc, char** argv) {
   }
   if (spec_arg == "auto" && is_q4 && !dflash.have_model) {
     // each model's own drafter (cached_drafter looks per model: Flash-Next's is hidden 2560, Qwen4-35B-A3B's 2048).
-    // Qwen4-35B-A3B takes its drafter in every mode up to kDflashSlots requests a card (cli::qwen4exp::auto_keeps_head;
-    // more keep the head, as on Qwen3.8 and Flash-Next, where --spec dflash would refuse to start); --parallel auto
+    // Qwen4-35B-A3B takes its drafter in every mode up to kDflashSlots requests a card, Flash-Next under tp (both: two
+    // groups of drafter sessions and row lists, up to 2 kDflashSlots requests) (cli::qwen4exp::auto_keeps_head; more
+    // keep the head, as on Qwen3.8, where --spec dflash would refuse to start); --parallel auto
     // on two cards is tp (replica-tp with several requests on four).
     const std::string q4_name = cli::qwen4exp::model_name(path);
     const bool q4_moe = q4_name == "Qwen4-35B-A3B";
@@ -3069,7 +3070,8 @@ int run(int argc, char** argv) {
     } else if (pipe.mode == cli::Parallel::Auto && (q4_seqs || q4_moe)) {
       q4_mode = get_hardware().cards >= 2 ? cli::Parallel::Tp : cli::Parallel::One;
     }
-    const uint32_t q4_per_card = q4_moe && q4_mode == cli::Parallel::Tp ? (max_num_seqs + 1) / 2 : per_card;
+    const uint32_t q4_per_card =
+        (q4_moe || flash_next) && q4_mode == cli::Parallel::Tp ? (max_num_seqs + 1) / 2 : per_card;
     const uint32_t q4_slots = cli::qwen4exp::dflash_slots(q4_name, q4_mode, cli::dflash::kDflashSlots);
     const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_per_card, q4_slots, q4_name);
     auto_dflash = why.empty();
@@ -3122,13 +3124,17 @@ int run(int argc, char** argv) {
     print_drafter("spec: dflash", dflash.model, q4_name);
   }
   cli::dflash::check_flags(dflash);
-  // --spec dflash serves up to kDflashSlots requests a card (above it MTP is faster); Qwen4-35B-A3B's two cards share
-  // 2 kDflashSlots under tp too (its engine's two groups of drafter sessions and row lists).
+  // --spec dflash serves up to kDflashSlots requests a card (above it MTP is faster); Qwen4-35B-A3B's and Flash-Next's
+  // two cards share 2 kDflashSlots under tp too (the engine's two groups of drafter sessions and row lists).
   // Qwen4-35B-A3B's one-card engine (one card, replica) serves up to kMaxSeqsCard with it (cli::qwen4exp::dflash_slots).
-  const bool q4_moe_serve = is_q4 && cli::qwen4exp::model_name(path) == "Qwen4-35B-A3B";
-  const bool q4_two =
-      q4_moe_serve && (pipe.mode == cli::Parallel::Tp || (pipe.mode == cli::Parallel::Auto && get_hardware().cards >= 2));
-  if (q4_moe_serve && q4_two) per_card = (max_num_seqs + 1) / 2;
+  const std::string q4_serve_name = is_q4 ? cli::qwen4exp::model_name(path) : "";
+  const bool q4_moe_serve = q4_serve_name == "Qwen4-35B-A3B";
+  // the card count only for Qwen4-35B-A3B and Flash-Next: any other model, or a path that does not resolve, reaches
+  // its own refusals below before a device opens
+  const bool q4_two = (q4_moe_serve || q4_serve_name == "Qwen3.8-Flash-Next") &&
+                      (pipe.mode == cli::Parallel::Tp ||
+                       (pipe.mode == cli::Parallel::Auto && get_hardware().cards >= 2));
+  if (q4_two) per_card = (max_num_seqs + 1) / 2;
   const uint32_t dflash_slots =
       q4_moe_serve ? cli::qwen4exp::dflash_slots("Qwen4-35B-A3B", q4_two ? cli::Parallel::Tp
                                                  : pipe.mode == cli::Parallel::Auto ? cli::Parallel::One

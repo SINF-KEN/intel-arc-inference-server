@@ -95,8 +95,7 @@ struct Q4Drafter {
       }
     }
   }
-  // whether the batched draft (and with it the row lists, build_rows) serves several requests: Qwen4-35B-A3B's
-  // drafter only (Qwen3.8-Flash-Next's keeps a request a thread; its batched draft is not built)
+  // whether the batched draft (and with it the row lists, build_rows) serves several requests
   template <class E>
   static bool rows_drafter(const E& e) {
     return rows_drafter(e.model().desc);
@@ -113,8 +112,7 @@ struct Q4Drafter {
     e.select(0);
     d.attach_split(*ctx[0], *ctx[1], target(e.model()), layers, heads, max_len,
                    {e.model().parts[0].lm_head.get(), e.model().parts[1].lm_head.get()});
-    // the batched draft: built for Qwen4-35B-A3B's drafter at a TP card's shapes (dflash_capture.cc's draft_seqs);
-    // Qwen3.8-Flash-Next's requests each draft their own block
+    // the batched draft (dflash_capture.cc's draft_seqs at the drafter's one-card shapes, its layers on card 0)
     if (e.seqs() > 1 && rows_drafter(e)) d.attach_split_rows(*ctx[0], *ctx[1], target(e.model()), layers, heads);
   }
 

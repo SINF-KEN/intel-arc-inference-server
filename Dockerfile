@@ -22,6 +22,7 @@
 #   mount the cache as above. The server listens on port 8000. The entrypoint is b70-serve, so the arguments after
 #   the image name are the model and its flags.
 
+ARG UBUNTU=ubuntu:26.04
 ARG GCC_VERSION=16.2.0
 # The GCC stage the build copies from: the published build of the gcc-source stage below, so an image build never
 # downloads or compiles GCC. --build-arg GCC_IMAGE=gcc-source builds it from source again; push that stage as
@@ -33,7 +34,7 @@ ARG RUST_VERSION=1.93.1
 # Built from the GNU source tarball with the configuration of the development box. No distribution ships GCC 16.2
 # yet and the build needs it (C++26 with -freflection and contracts). It installs as /usr/local/bin/g++-16.2, the
 # path the top-level CMakeLists.txt looks for.
-FROM ubuntu:26.04 AS gcc-source
+FROM ${UBUNTU} AS gcc-source
 ARG GCC_VERSION
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl xz-utils bzip2 file flex bison texinfo \
@@ -51,7 +52,7 @@ FROM ${GCC_IMAGE} AS gcc
 # ---- Toolchain -----------------------------------------------------------------------------------------------------
 # Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
 # libwebp7: the host tests decode their WebP images through it, as b70-serve does (the runtime stage installs it too).
-FROM ubuntu:26.04 AS toolchain
+FROM ${UBUNTU} AS toolchain
 ARG RUST_VERSION
 # Intel's compute stack, the same packages and versions as the machine the engine is tested on, pinned by hand and moved
 # together version by version: compute-runtime (ocloc, the OpenCL and Level Zero drivers), the IGC it is built with,
@@ -77,19 +78,34 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-to
 ENV PATH=/root/.cargo/bin:${PATH}
 
 # ---- Builder -------------------------------------------------------------------------------------------------------
+# The kernel cache to start from: empty unless the build names one (--build-context ocloc-seed=<an ocloc cache
+# directory>, tools/ocloc_cache.py's layout, made by the same compiler on the same device for a hit).
+FROM scratch AS ocloc-seed
+
 FROM toolchain AS builder
+ARG B70_OCLOC_DEVICE=bmg-g31
 WORKDIR /opt/b70
 COPY . .
 # The kernel directory's path is compiled into the binaries, so the runtime stage keeps /opt/b70/build/kernels.
-# Every kernel is compiled fresh; ccache lives in a BuildKit cache mount, so a rebuild recompiles only changed C++.
-ENV B70_OCLOC_CACHE=0 CCACHE_DIR=/root/.cache/ccache
+# ccache and the kernel cache (tools/ocloc_cache.py) live in BuildKit cache mounts, so a rebuild recompiles only changed
+# C++ and kernels. A kernel's cache key is its compiler's identity (ocloc, libocloc and IGC: version, path, size and
+# mtime), the device, every option and every file its source can include, so an entry only ever replaces a compile
+# that would give the same binary. The seed's entries are copied in first (existing ones kept); the build prints its
+# hits and misses.
+ENV CCACHE_DIR=/root/.cache/ccache B70_OCLOC_CACHE_DIR=/root/.cache/b70-ocloc
 RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    --mount=type=cache,id=b70-ocloc,target=/root/.cache/b70-ocloc \
+    --mount=type=bind,from=ocloc-seed,target=/opt/ocloc-seed \
+    (cp -rn /opt/ocloc-seed/?? /root/.cache/b70-ocloc/ 2>/dev/null || true) \
+    && python3 tools/ocloc_cache.py --zero-stats \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DB70_OCLOC_DEVICE=${B70_OCLOC_DEVICE} \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-    && cmake --build build -j"$(nproc)"
+    && cmake --build build -j"$(nproc)" \
+    && python3 tools/ocloc_cache.py --stats
 
 # ---- Runtime -------------------------------------------------------------------------------------------------------
-FROM ubuntu:26.04 AS runtime
+FROM ${UBUNTU} AS runtime
 # libssl3t64 (libssl.so.3) and ca-certificates: b70-serve's new-version check (HTTPS to api.github.com, verified
 # against the system CA store). ca-certificates already pulls libssl3t64 in through openssl; named so it stays.
 # libwebp7 (libwebp.so.7): WebP image input (b70-serve opens it at run time; without it WebP images are refused).

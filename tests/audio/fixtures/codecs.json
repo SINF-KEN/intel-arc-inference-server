@@ -1,0 +1,41 @@
+{
+ "tone_44k_stereo.mp3": {
+  "rate": 44100,
+  "channels": 2,
+  "frames": 44100,
+  "source_frames": 44100
+ },
+ "tone_16k_vbr.mp3": {
+  "rate": 16000,
+  "channels": 1,
+  "frames": 5329,
+  "source_frames": 4800,
+  "ffmpeg": "tone_16k_vbr.mp3.ffmpeg.f32"
+ },
+ "tone_8k.mp3": {
+  "rate": 8000,
+  "channels": 1,
+  "frames": 6129,
+  "source_frames": 5600
+ },
+ "tone_44k_no_tag.mp3": {
+  "rate": 44100,
+  "channels": 1,
+  "frames": 24192,
+  "source_frames": 22050
+ },
+ "tone_16k.flac": {
+  "rate": 16000,
+  "channels": 1,
+  "frames": 4800,
+  "source_frames": 4800,
+  "source": "tone_16k.wav"
+ },
+ "tone_48k_24bit.flac": {
+  "rate": 48000,
+  "channels": 2,
+  "frames": 12000,
+  "source_frames": 12000,
+  "source": "tone_48k_24bit.wav"
+ }
+}

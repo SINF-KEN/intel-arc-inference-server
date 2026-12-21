@@ -384,7 +384,8 @@ void Qwen4ExpEngine::build_rows() {
     }
   }
   // a step over both groups beside the drafter: one 32-row list, request q's rows at q x 4 whichever requests step,
-  // where its rows-form MoE and its GDN step over 8 runs are built (the tp card's design at one card's shapes)
+  // where its rows-form MoE and its GDN step over 8 runs are built (the tp card's design at one card's shapes). Not
+  // built for Flash-Next: its weights (53.2 GB, 26.6 GB a tp card's half) are past one card's 33.6 GB, so it runs tp
   if (df && group1_ &&
       std::ifstream(kernels::path(kernels::qwen4exp::rows_moe_variant(kTpRows, false, sh))).good() &&
       std::ifstream(kernels::path(kernels::qwen4exp::gdn_defer_runs_variant(kVerifyRows, kTpRows / kVerifyRows, sh)))

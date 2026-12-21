@@ -252,8 +252,7 @@ if __name__ == '__main__':
     expected = {}
     if (DEVICE/'device').read_text().strip().lower() != '0xe20b':
         parser.error('expected the Arc B580 on card0')
-    goldbach = Path.home()/'coding/goldbach-l0'
-    lock = ((goldbach if goldbach.exists() else Path.home())/'.goldbach-gpu.lock').open('a')
+    lock = Path(os.environ.get('B70_GPU_LOCK', Path.home()/'.b70-gpu.lock')).open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -1487,7 +1487,7 @@ inline std::string tp_head_variant(unsigned M, unsigned hidden, unsigned vocab) 
 }
 // (bf16 KV names: kv8_variants gives the int8 KV twins.)
 // `sh`: the model's shape set (the card's widths are half its heads, expert width and vocabulary).
-// At kTpRows (q4m's list over five to eight requests) the shared rows' binaries: gemm_sm_wide's row chunk (out_proj /
+// At kTpRows (q4m's and Flash-Next's list over five to eight requests) the shared rows' binaries: gemm_sm_wide's row chunk (out_proj /
 // o_proj with the send to the 32-row landing), the crossing's sum, the GDN step over up to 8 runs (_RUNS8), the rows
 // form's MoE (tp_rows_moe_variant), no HC tails (Q4Shapes::hc_tail_rows is 16); tp_rows_variants the replicated ones.
 inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card, unsigned rank, bool table,
@@ -1657,7 +1657,8 @@ inline std::vector<std::string> mtp_prefill_variants(unsigned C = kPfC, const Q4
 // paged twin of the contiguous one, kernels::kv_paged's `_PG<page>` - src/kernels/CMakeLists.txt's pool block builds
 // each at its command line plus -DKV_PAGED, the request's page table a last argument. Flash-Next's set: the decode /
 // verify rows 1 (and 2..4 with `mtp`, 5..8 and 16 with `m8`), the prompt pass's indexer at every chunk width, its
-// writers, dense flash and sparse flash, `kv8`'s int8 forms, `tp` a card's 12 / 1 heads. Another set (`sh`): the same
+// writers, dense flash and sparse flash, `kv8`'s int8 forms, `tp` a card's 12 / 1 heads (and its 32-row list's 8 runs
+// with `m8`). Another set (`sh`): the same
 // at its heads, its 16-row list, and the 8-row ones only where it has a drafter (q4m; its tp card lists 1..4 and 16 rows).
 // tests/kernels/
 // qwen4exp_pool_names_test.cc holds it equal to the block's list (B70_Q4EXP_POOL_KERNELS, B70_Q4EXP_POOL_KERNELS_<set>).
@@ -1682,14 +1683,15 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
         add(n);
         if (kv8) add(list_kv8_variant(n));
       }
-    // a MoE set's lists over several requests' verifies - 16 rows, and Qwen4-35B-A3B's 8 for two requests at 4 rows
-    // beside its drafter: the K / V write, the indexer and selection and the attention over every run in one launch
-    // (runs_variant), one card and Qwen4-35B-A3B's tp card (Flash-Next's tp runs no list over several requests); the
-    // MTP head's K / V write over the 16 rows' runs too (its q||gate||k||v bf16, S 1)
-    if (!sh.dense && mtp && m8 && (M == kWideRows || (M == 8 && is_set(sh, kQwen4Moe)))) {
+    // a MoE set's lists over several requests' verifies - 16 rows, and the drafter sets' 8 for two requests at 4 rows
+    // beside the drafter: the K / V write, the indexer and selection and the attention over every run in one launch
+    // (runs_variant), one card and the tp card; the MTP head's K / V write over the 16 rows' runs too (its
+    // q||gate||k||v bf16, S 1)
+    const bool drafter_set = is_set(sh, kQwen4Moe) || is_set(sh, kFlashNext);
+    if (!sh.dense && mtp && m8 && (M == kWideRows || (M == 8 && drafter_set))) {
       std::vector<std::string> r{attn_prep_q4_variant(M, 2, sh), qsa_attn_variant(M, sh)};
       if (M == kWideRows) r.push_back(attn_prep_q4_variant(M, 1, sh));
-      if (tp && is_set(sh, kQwen4Moe)) r.insert(r.end(), {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)});
+      if (tp && drafter_set) r.insert(r.end(), {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)});
       for (const std::string& n : r) {
         add(runs_variant(n));
         if (kv8) add(runs_variant(list_kv8_variant(n)));
@@ -1704,7 +1706,8 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
     }
     if (!tp) add(runs_variant(qsa_variant(kTpRows, false, sh), 8));   // the indexer's: the tp card's name, below
   }
-  if (tp && mtp && m8 && is_set(sh, kQwen4Moe)) {   // its tp card's kTpRows list over five to eight requests (8 runs)
+  if (tp && mtp && m8 && (is_set(sh, kQwen4Moe) || is_set(sh, kFlashNext))) {   // the tp card's kTpRows list over
+                                                                                 // five to eight requests (8 runs)
     for (const std::string& n : {tp_attn_prep_variant(kTpRows, sh), tp_qsa_attn_variant(kTpRows, sh)}) {
       add(runs_variant(n, 8));
       if (kv8) add(runs_variant(list_kv8_variant(n), 8));

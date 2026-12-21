@@ -3,15 +3,20 @@
 An inference engine for Intel Arc Pro B70 graphics cards, as a plain tarball - no Docker. Extract it anywhere
 and run `bin/b70-serve` (an OpenAI-compatible server) or `bin/b70-decode` (a single-model benchmark) directly.
 
+Each release has two tarballs, one per GPU die the kernels are compiled for:
+`intel-inference-server-<version>-linux-x86_64.tar.gz` for the Arc Pro B70 and B65, and
+`intel-inference-server-<version>-bmg-g21-linux-x86_64.tar.gz` for the Arc Pro B60. A card refuses the other die's
+kernels when they first load, and the message names the tarball it takes.
+
 ```sh
-tar -xzf intel-inference-server-1.11.0-linux-x86_64.tar.gz
-cd intel-inference-server-1.11.0
+tar -xzf intel-inference-server-1.12.0-linux-x86_64.tar.gz
+cd intel-inference-server-1.12.0
 ```
 
 ## What is inside
 
 ```
-intel-inference-server-1.11.0/
+intel-inference-server-1.12.0/
 ├── bin/
 │   ├── b70-serve     # the server: OpenAI-compatible API on port 8000
 │   └── b70-decode    # decode-step benchmark for one checkpoint

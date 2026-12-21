@@ -3,6 +3,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include "common/bf16.h"
 #include "common/json.h"
@@ -32,25 +33,25 @@ std::vector<uint16_t> lfm3_interleave16(const uint16_t* gate, const uint16_t* up
   return t;
 }
 
-Lfm3Checkpoint::Lfm3Checkpoint(const std::string& snapshot)
-    : set_(snapshot, /*single_file_ok=*/true) {}
+Lfm3Checkpoint::Lfm3Checkpoint(const std::string& snapshot, std::string root)
+    : set_(snapshot, /*single_file_ok=*/true), root_(std::move(root)) {}
 
 const uint16_t* Lfm3Checkpoint::bf16(const std::string& name, std::vector<uint64_t> shape) const {
-  const auto it = set_.tensors().find(kLfm3Root + name);
-  if (it == set_.tensors().end()) throw std::runtime_error("d1 checkpoint: no tensor " + std::string(kLfm3Root) + name);
+  const auto it = set_.tensors().find(root_ + name);
+  if (it == set_.tensors().end()) throw std::runtime_error("d1 checkpoint: no tensor " + root_ + name);
   if (it->second.dtype != "BF16" || it->second.shape != shape)
-    throw std::runtime_error("d1 checkpoint: " + std::string(kLfm3Root) + name + " is not a BF16 tensor of the "
+    throw std::runtime_error("d1 checkpoint: " + root_ + name + " is not a BF16 tensor of the "
                              "engine's shape");
   return reinterpret_cast<const uint16_t*>(set_.data(it->second));
 }
 
 std::vector<float> Lfm3Checkpoint::f32(const std::string& name, uint64_t n) const {
-  const auto it = set_.tensors().find(kLfm3Root + name);
-  if (it == set_.tensors().end()) throw std::runtime_error("d1 checkpoint: no tensor " + std::string(kLfm3Root) + name);
+  const auto it = set_.tensors().find(root_ + name);
+  if (it == set_.tensors().end()) throw std::runtime_error("d1 checkpoint: no tensor " + root_ + name);
   uint64_t count = 1;
   for (uint64_t s : it->second.shape) count *= s;
   if (it->second.dtype != "BF16" || count != n)
-    throw std::runtime_error("d1 checkpoint: " + std::string(kLfm3Root) + name + " is not a BF16 tensor of " +
+    throw std::runtime_error("d1 checkpoint: " + root_ + name + " is not a BF16 tensor of " +
                              std::to_string(n) + " elements");
   const auto* p = reinterpret_cast<const uint16_t*>(set_.data(it->second));
   std::vector<float> v(n);

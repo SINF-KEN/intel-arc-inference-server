@@ -56,6 +56,7 @@ Where a license is marked "unverified", the author has not checked it against th
    nlohmann/json MIT   https://github.com/nlohmann/json
    minja         MIT   https://github.com/google/minja (with local patches, listed in third_party/VERSIONS)
    stb_image     MIT or public domain (the user's choice)   https://github.com/nothings/stb (with two local fixes, listed in third_party/VERSIONS)
+   dr_mp3, dr_flac   public domain or MIT No Attribution (the user's choice)   https://github.com/mackron/dr_libs
 
    Each keeps its copyright and license notice in its source header under third_party/.
 

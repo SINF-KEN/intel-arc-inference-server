@@ -1488,7 +1488,9 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   }
   // each snapshot point's state into its request's shadow before the run's second part of each layer: inside a pass
   // that pass's run before (Q4TpChunk::before), at a pass's start before the pass's units (the earlier pass's parts of
-  // a unit run first on each card)
+  // a unit run first on each card). Only the part that starts at its run's snapshot point copies: a run split only to fit
+  // a pass would copy its later state into the same shadow, after the point's (8 requests served: 12 of 31 prompts that
+  // restored such a snapshot parted from their cold runs).
   struct Snap {
     uint32_t h, i;   // the second part: its pass, its place there
     uint8_t* sh;

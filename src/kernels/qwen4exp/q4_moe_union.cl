@@ -76,8 +76,8 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if SHARED_BF16
 #error "q4_moe_union: the shared expert is int4 layout-1 blocks (SHARED_BF16 0); the bf16 one is q4_moe.cl's at M = 1"
 #endif
-#if MOE_K < 1 || MOE_K > 15 || M < 1 || M > (PL_ROWS && PL_DPAS ? 32 : 16)
-#error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16 (1..32 the rows list's PL_DPAS form)"
+#if MOE_K < 1 || MOE_K > 15 || M < 1 || M > (UNION_PLAN && PL_ROWS ? 32 : 16)
+#error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16 (1..32 the rows list's forms)"
 #endif
 #define M16 (M < 16 ? M : 16)       /* the rows one DPAS pass holds (the rows list's past 16 rows: 8-row chunks) */
 #define SLOTS (MOE_K + 1)
@@ -208,6 +208,19 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
     for (uint r = 0; r < nr; ++r) acc[r] += gacc[r] * scale;
   }
 }
+#if M > 16 && PL_ROWS && !PL_DPAS
+// The rows list's scalar chain past 16 rows: a pass is one chunk of 4 pairs (PL_CH_UP), so only acc[0..3] exist for
+// it and n is 1..4 - each row the chain of tile_dot_nr at the same constant counts as the 16-row build's.
+inline void tile_dot_rows(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
+                          uint n, uint g0, uint g1, uint lane, __private float* acc T3_ARG) {
+  #pragma unroll
+  for (uint r = 0; r < 4; ++r) acc[r] = 0.f;
+  if (n == 1) tile_dot_nr(tile, x, xo, 1, g0, g1, lane, acc T3_PASS(t3));
+  else if (n == 2) tile_dot_nr(tile, x, xo, 2, g0, g1, lane, acc T3_PASS(t3));
+  else if (n == 3) tile_dot_nr(tile, x, xo, 3, g0, g1, lane, acc T3_PASS(t3));
+  else tile_dot_nr(tile, x, xo, 4, g0, g1, lane, acc T3_PASS(t3));
+}
+#else
 // n <= M rows (rows past n: acc 0).
 inline void tile_dot_rows(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
                           uint n, uint g0, uint g1, uint lane, __private float* acc T3_ARG) {
@@ -243,6 +256,7 @@ inline void tile_dot_rows(const __global uint* restrict tile, const __global ush
 #endif
 #endif
 }
+#endif
 #define SH_T __global const uint*
 
 // The union schedule in one sub-group's registers (every sub-group derives it alone: no SLM, no barrier): pair
@@ -693,7 +707,9 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 // PL_ROWS: a set's pairs in chunks (the gate||up's 4, 8 under PL_DPAS: one DPAS of 8 rows; the down's 4), each chunk
 // its own work-group (gate||up) or sub-group (the down) - the grids' y x PL_UNITS (unit = set x PL_UNITS + chunk) - so
 // no work-group carries the shared expert's 16 rows alone. PL_DPAS: the gate||up on the DPAS (tile_dot_dpas), the
-// rows list of a shape set whose 4-row _U is U_DPAS.
+// rows list of a shape set whose 4-row _U is U_DPAS. The scalar chain at 17..32 rows keeps the 4-pair chunks: unit ch
+// takes a set's pairs 4 ch .. 4 ch + 3 and then 16 + 4 ch .. (a second pass of the same work-group or sub-group), so
+// the rows past 16 are further chunks of the same chain and the grids are the 16-row build's but for M.
 #if PL_ROWS
 #define PL_UNITS 4
 #if PL_DPAS

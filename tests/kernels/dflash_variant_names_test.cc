@@ -125,6 +125,12 @@ int main(int argc, char** argv) {
   for (const auto& v : kd::seqs_variants(kd::kSeqsRows, false, kd::kQwen4Moe, kd::kSeqsWide)) all.insert(v);
   for (unsigned M : {kd::kM, kd::kSeqsRows})   // its rows projection over eight requests' rings
     all.insert(kd::prep_seqs_wide_variant(M, false, kd::kQwen4Moe.NH, kd::kQwen4Moe.H));
+  // Flash-Next's batched draft under tp (its layers on card 0): the same rows and the rows projection
+  for (unsigned M : {kd::kM, kd::kSeqsRowsHalf, kd::kSeqsRows, kd::kSeqsRowsWide})
+    for (const auto& v : kd::seqs_variants(M, false, kd::kFlashNext)) all.insert(v);
+  for (const auto& v : kd::seqs_variants(kd::kSeqsRows, false, kd::kFlashNext, kd::kSeqsWide)) all.insert(v);
+  for (unsigned M : {kd::kM, kd::kSeqsRows})
+    all.insert(kd::prep_seqs_wide_variant(M, false, kd::kFlashNext.NH, kd::kFlashNext.H));
   // the head split by the cards' vocabulary halves under tp (Flash-Next's and Qwen4-35B-A3B's drafters): each half's
   // rerank and the merge of the two halves' lists
   for (unsigned H : {kd::kFlashNext.H, kd::kQwen4Moe.H})

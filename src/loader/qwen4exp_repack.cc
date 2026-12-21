@@ -105,8 +105,8 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   const auto int4_only = [](Q4Form form, const std::string& name, const char* what) {
     if (form != Q4Form::Int4)
       throw std::runtime_error("load_qwen4exp: '" + name + ".weight' is bf16 - this engine serves the export whose " +
-                               what + " are int4 g64 (AutoRound W4A16 g64, urakozz/Qwen3.8-Flash-Next-W4A16-g64-"
-                               "AutoRound-GPTQ)");
+                               what + " are int4 g64 (AutoRound W4A16 g64: urakozz/Qwen3.8-Flash-Next-int3-experts-g64-"
+                               "GPTQ or urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)");
   };
   int4_only(f.dense, d0, "dense projections");
   if (!d.dense()) int4_only(f.shared, s0, "shared experts");

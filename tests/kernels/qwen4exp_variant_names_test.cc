@@ -156,7 +156,8 @@ model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
-// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones and 32-row one,
+// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the 32-row one
+// (q4m, Flash-Next),
 // the prompt pass at every chunk width and PLE scale form, the int8 walk.
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
@@ -190,8 +191,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       }
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
       for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
-    if (kq::is_set(sh, kq::kQwen4Moe)) {   // q4m's 32-row list over five to eight requests
-      for (unsigned rank : {0u, 1u})
+    if (kq::is_set(sh, kq::kQwen4Moe) || kq::is_set(sh, kq::kFlashNext)) {   // the 32-row list over five to eight
+      for (unsigned rank : {0u, 1u})                                            // requests (q4m's, Flash-Next's)
         for (bool table : {false, true})
           add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kTpRows, sh), d.kv8));
       add(kq::tp_rows_variants(sh));

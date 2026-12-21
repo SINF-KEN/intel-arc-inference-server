@@ -128,9 +128,10 @@ class Walk {
     require(seqs_shape(rows, ctrls.size(), tp_ == nullptr) && b_.seqs && group_fits(ctrls.size()) &&
                 opt_.dflash_attn_dpas && d_.v2() &&
                 (tp_ ? sh_.NH == kd::kQwen38Tp.NH && (rows == kd::kSeqsRowsHalf || rows == kd::kSeqsRows)
-                     : &sh_ == &kd::kQwen38 || &sh_ == &kd::kQwen4Moe),
-            "the batched draft is built for 2..4 slots (8 off a TP card's half), one card (Qwen3.8's or "
-            "Qwen4-35B-A3B's drafter) or a TP card's half at 16 or 32 rows, DFlash 2 with the DPAS attention");
+                     : &sh_ == &kd::kQwen38 || &sh_ == &kd::kQwen4Moe || &sh_ == &kd::kFlashNext),
+            "the batched draft is built for 2..4 slots (8 off a TP card's half), one card's shapes (Qwen3.8's, "
+            "Qwen4-35B-A3B's or Qwen3.8-Flash-Next's drafter) or a TP card's half at 16 or 32 rows, DFlash 2 with the "
+            "DPAS attention");
     // past kM rows the int4 drafter with the 2-bit candidate head (its binaries).
     require(rows == kd::kM || (b_.draft_rows >= rows && int4() && w_.candidate_head && w_.candidate_bits == 2),
             "the batched draft at " + std::to_string(rows) + " rows: kM, or past it for the int4 drafter with the "
@@ -742,7 +743,7 @@ class Walk {
     layer_ = -1;
     if (rows_) {   // df_ctx_store(proj_seqs, kv, qk_norm, rope, ring_k0..S-1, ring_v0..S-1), S 4 or 8
       const uint32_t S = proj_blocks(rows_);
-      const bool other = &sh_ == &kd::kQwen4Moe;
+      const bool other = &sh_ == &kd::kQwen4Moe || &sh_ == &kd::kFlashNext;
       l0::Kernel& k = kernel(S == kd::kSeqs ? prep_seqs()
                                             : kd::prep_seqs_wide_variant(M_, fold(), other ? sh_.NH : 0, other ? sh_.H : 0),
                              "df_ctx_store", d_.head_dim);
@@ -873,11 +874,11 @@ class Walk {
   // The block-aware prep kernels' binary: the SEQS form in the batched draft.
   // A TP card's half: its heads' build (kernels::dflash::prep_seqs_variant's `heads`).
   std::string seqs_prep() const { return ctrls_ ? prep_seqs() : kd::prep_variant(sh_, fold()); }
-  // the SEQS prep at the list's rows: a TP card's half by its heads, kQwen4Moe's drafter by its heads and hidden; its
-  // FOLD build only where the int4 rows write several slices (fold(): Qwen3.8's, not Qwen4's one-slice int4 rows)
-  // (a TP card's half also where no crossing is bound: its rows projection)
+  // the SEQS prep at the list's rows: a TP card's half by its heads, kQwen4Moe's and kFlashNext's drafters by their heads
+  // and hidden; its FOLD build only where the int4 rows write several slices (fold(): Qwen3.8's, not the one-slice int4
+  // rows) (a TP card's half also where no crossing is bound: its rows projection)
   std::string prep_seqs() const {
-    const bool other = &sh_ == &kd::kQwen4Moe;
+    const bool other = &sh_ == &kd::kQwen4Moe || &sh_ == &kd::kFlashNext;
     return kd::prep_seqs_variant(M_, fold(), tp_ || other || &sh_ == &kd::kQwen38Tp ? sh_.NH : 0, other ? sh_.H : 0);
   }
   // The row-wise prep kernels' binary: the block's, or the wide list's SEQS build - FOLD's strides

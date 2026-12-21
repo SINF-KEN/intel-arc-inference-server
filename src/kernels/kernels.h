@@ -157,7 +157,7 @@ enum : unsigned char { kSmAll = 0, kSmVerify4 = 1, kSmDraft8 = 2, kSmDraft7 = 3,
                        kSmTpRows = 11, kSmTpWide32 = 12, kSmPool = 13,
                        kSmTpPool = 14, kSmVerify16Pool = 15, kSmDraft8W16 = 16, kSmDraft7W15 = 17,
                        kSmRows16Pool = 18, kSmVerify8Pool = 19, kSmWide16W32 = 20, kSmDraft8W64 = 21, kSmVerify8D63 = 22,
-                       kSmVerify16PoolW32 = 23 };
+                       kSmVerify16PoolW32 = 23, kSmDraft7W63 = 24 };
 // an int4 row's gemm_sm_wide shape past 16 rows (src/kernels/gemm_sm_wide.cl; both were measured):
 // kWideRc32 - row chunks of 32 a sub-group, a weight prefetch one group ahead, 256 GRF; kWideSwap - one sub-group for
 // every row, the prefetch two groups ahead, 128 GRF. The 64-row list: kWideRc32U - kWideRc32 with the K walk unrolled
@@ -172,7 +172,7 @@ struct SmallMTuning {
   // kSmVerify16: 2..8 and 16 (Qwen3.8-Flash-Next's verify lists, its 8-row DFlash verify lists and its 16-row lookup
   // verify). kSmWide16: 1..8 and 16 (a qwen4_exp tp card's every list: the plain step, the verify lists, the 8-row
   // DFlash verify lists and its 16-row lookup verify, so a row's bits do not depend on the list that computes it).
-  // kSmWide16W32: kSmWide16's and 32 (q4m's card: also its 32-row list over eight requests).
+  // kSmWide16W32: kSmWide16's and 32 (Flash-Next's and q4m's card: also its 32-row list over eight requests).
   // kSmDraft8W / kSmDraft7W: the drafter's 8 / 7 and its batched pass of four blocks, 32 / 31; kSmDraft8W16 /
   // kSmDraft7W15: also DSpine's 16-row block and the batched pass's 16 rows / their candidate head's 15 (Qwen3.8-27B's
   // drafter rows).
@@ -180,12 +180,14 @@ struct SmallMTuning {
   // kSmVerify8D31: 2..8 and 31 (Inkling's and q4m's 2-bit candidate head: the verify rows and the batched draft's four
   // heads). kSmDraft8W64 / kSmVerify8D63: q4m's drafter rows at 8, 16, 32 and 64 and its candidate head at 2..8, 15, 31
   // and 63 (the batched passes of up to four blocks in 16 rows and of eight blocks across a tp card's eight requests).
+  // kSmDraft7W63: 7, 15, 31 and 63 (Flash-Next's 2-bit candidate head: the draft rows and the batched passes' heads).
   // kSmTpRows: 2..8, 16 and 32 (a tp card's verify rows and its row steps of 16 and 32 rows across requests).
   // kSmTpWide32: 32 (a tp card's 32-row step alone, kernels::tp_gate_up_s).
   // kSmPool: kSmAll's and 1 (Qwen3.8's linears and head: a several-request server's plain step binds the row lists'
   // form, so a row's bits do not depend on the list that computes it); kSmTpPool: kSmTpRows' and 1 (the same on a
   // tp card); kSmVerify16Pool: kSmVerify16's and 1 (the qwen4_exp shape sets' one-card plain step, the same);
-  // kSmVerify16PoolW32: kSmVerify16Pool's and 32 (q4m's one-card 32-row list over five to eight requests);
+  // kSmVerify16PoolW32: kSmVerify16Pool's and 32 (q4m's one-card 32-row list over five to eight requests, Flash-Next's
+  // tp card's head half at its 32-row list);
   // kSmRows16Pool / kSmVerify8Pool: kSmRows16's / kSmVerify8's and 1 (Inkling's one-card plain step, the same).
   unsigned char mset = kSmAll;
   // from this M on the variant carries 256 GRF (0: never; grf256 already means every M). GRF changes who
@@ -255,16 +257,18 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // Qwen3.8-Flash-Next's DFlash 2 drafter, the packed int4 g64 form (layout 1) at its block's 8 rows - q||k||v, o,
     // gate||up, down, the conv kernel projections, the selector's, fc over the five taps and the context's k||v - each
     // the in-work-group split-K writing one slice (df_prep / df_select then read plain rows: no FOLD build at these
-    // shapes), magic dequant; the target head's 2-bit candidate pass at the 7 draft rows
-    {2560, 6144, 1, 1, true, true, false, false, kSmDraft8},
-    {4096, 2560, 1, 1, true, true, false, false, kSmDraft8, 0, kWideNone, kWideNone, 8, false, 0, 0, 1, true, true},
-    {2560, 15360, 1, 1, true, true, false, false, kSmDraft8, 0, kWideNone, kWideNone, 8, false, 0, 0, 1, false, true},
-    {7680, 2560, 1, 1, true, true, false, false, kSmDraft8},
-    {2560, 640, 1, 1, true, true, false, false, kSmDraft8, 0, kWideNone, kWideNone, 8, false, 0, 0, 1, false, true},
-    {2560, 256, 1, 1, true, true, false, false, kSmDraft8, 0, kWideNone, kWideNone, 8, false, 0, 0, 1, false, true},
-    {12800, 2560, 1, 1, true, true, false, false, kSmDraft8},
-    {2560, 2048, 1, 1, true, true, false, false, kSmDraft8},
-    {2560, 248320, 1, 3, false, true, false, false, kSmDraft7, 0, kWideNone, kWideNone, 8, false, 0, 0, 1, false, true},
+    // shapes), magic dequant; the target head's 2-bit candidate pass at the 7 draft rows. Beside several requests the
+    // draft list's rows also at the batched passes' 16, 32 and 64 rows (32 and 64 by gemm_sm_wide's row chunk, as
+    // Qwen4-35B-A3B's drafter rows), fc at the rows projection's 32, the candidate head at 15, 31 and 63
+    {2560, 6144, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32},
+    {4096, 2560, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32, 8, false, 0, 0, 1, true, true},
+    {2560, 15360, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32, 8, false, 0, 0, 1, false, true},
+    {7680, 2560, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32},
+    {2560, 640, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32, 8, false, 0, 0, 1, false, true},
+    {2560, 256, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32, 8, false, 0, 0, 1, false, true},
+    {12800, 2560, 1, 1, true, true, false, false, kSmDraft8W, 0, kWideRc32},
+    {2560, 2048, 1, 1, true, true, false, false, kSmDraft8W64, 0, kWideRc32, kWideRc32},
+    {2560, 248320, 1, 3, false, true, false, false, kSmDraft7W63, 31, kWideNone, kWideNone, 8, false, 0, 0, 1, false, true},
     {2560, 124160, 1, 3, false, true, false, false, kSmDraft7, 0, kWideNone, kWideNone, 8, false, 0, 0, 1, false, true},     // its half on a `--parallel tp` card
     // Qwen4-35B-A3B's DFlash 2 drafter loaded as int8 (its bf16 release quantised at load) at its block's 8 rows -
     // q||k||v, o, gate||up, down, fc over the five taps and the selector's; the in-work-group split-K, as z-lab's
@@ -372,7 +376,8 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // one-card head's knobs (gemv_i8w_M16 on q4m's half took 1,569 us at 16 rows, 584 at 8)
     // and at one row (the plain step's: gemv_i8w's sum order parted every verify list's logits rows from the plain
     // step's)
-    {2560, 124160, 1, 2, true, false, false, false, kSmVerify16Pool},
+    {2560, 124160, 1, 2, true, false, false, false, kSmVerify16PoolW32, 32},   // Flash-Next's also at its 32-row list,
+                                                                             // 256 GRF
     {2048, 124160, 1, 2, false, false, false, false, kSmTpPool, 32},   // q4m's also at its 32-row list, 256 GRF
     // its tp card's halves at every row count (kSmWide16: gemv's sum order at the plain step and the 2..4-row lists
     // parted their rows from the 8-row lists', up to 0.013 cosine distance on Qwen4-35B-A3B's prose): the one-card
@@ -381,9 +386,10 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // as before (probe_gemv --sm, card 1, byte-identical main's: 35.5 / 35.3 / 35.7 / 35.7 -> 21.3 / 21.4 / 21.5 /
     // 21.6 us at 5 / 6 / 7 / 8 rows, 256 GRF 23.1-23.4, without the 2D read 21.1-27.1; at 16 the 2D read 37.5 -> 41.9,
     // the ordered split 42.8)
-    {2560, 8192, 1, 0, false, true, false, true, kSmWide16, 16, kWideNone, kWideNone, 8, true, 8},   // GDN qkv||z
-    {2560, 6656, 2, 0, false, true, true, false, kSmWide16},         // QSA q||gate||k||v, the card's heads
-    {3072, 2560, 4, 0, true, true, false, false, kSmWide16},         // GDN out_proj, QSA o_proj (bound as its _tp build)
+    // At its 32-row list over five to eight requests gemm_sm_wide's row chunk, as q4m's below.
+    {2560, 8192, 1, 0, false, true, false, true, kSmWide16W32, 16, kWideRc32, kWideNone, 8, true, 8},   // GDN qkv||z
+    {2560, 6656, 2, 0, false, true, true, false, kSmWide16W32, 0, kWideRc32},   // QSA q||gate||k||v, the card's heads
+    {3072, 2560, 4, 0, true, true, false, false, kSmWide16W32, 0, kWideRc32},   // GDN out_proj, QSA o_proj (_tp build)
     // q4m's card (Qwen4-35B-A3B under tp), its 16-row list and its drafter's 8-row lists: the 2D read and the
     // ordered in-work-group split (probe_gemv --sm, 8 / 16 rows, bitwise: qkv||z 27.1 -> 18.3 / 42.1 -> 38.5 us,
     // q||gate||k||v 13.5 -> 11.5 / 21.8 -> 18.3; out_proj 5.6 -> 5.4 at 8 rows without its send); 256 GRF (bitwise):
@@ -563,6 +569,7 @@ inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
     case kSmVerify8D31: return {2, 3, 4, 5, 6, 7, 8, 31};
     case kSmVerify8D63: return {2, 3, 4, 5, 6, 7, 8, 15, 31, 63};
     case kSmDraft8W64: return {8, 16, 32, 64};
+    case kSmDraft7W63: return {7, 15, 31, 63};
     case kSmTpRows: return {2, 3, 4, 5, 6, 7, 8, 16, 32};
     case kSmTpWide32: return {32};
     case kSmPool: return {1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64};

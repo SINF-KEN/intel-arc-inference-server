@@ -97,8 +97,8 @@ void check_names_and_spec() {
   CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 4, 4).empty());
   CHECK(cli::auto_keeps_mtp("", 1, 4).find("no DFlash 2 drafter in the HF cache") == 0);
   CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 5, 4).find("gives a card 5 requests") != std::string::npos);
-  // the same limit on Qwen3.8-Flash-Next / Qwen4-35B-A3B (cli::qwen4exp::auto_keeps_head): Flash-Next tp at 8 requests
-  // (one group of drafter sessions: 8 a card) keeps MTP, Qwen4-35B-A3B tp at 8 (4 a card, its two groups) the drafter
+  // the same limit on Qwen3.8-Flash-Next / Qwen4-35B-A3B (cli::qwen4exp::auto_keeps_head): tp at 8 requests (4 a card,
+  // the two groups of drafter sessions) takes the drafter, at 16 (8 a card) keeps MTP
   CHECK(cli::dflash_slots_exceeded(4, 4).empty());
   CHECK(cli::dflash_slots_exceeded(8, 4) ==
         "--max-num-seqs gives a card 8 requests at once; the DFlash 2 drafter serves up to 4");
@@ -166,16 +166,21 @@ void check_hardware_rule() {
   CHECK(says([&] { cli::check_hardware({g}, false); }, "is not an Intel GPU (vendor 0x10DE)"));
   g = b70();
   g.device_id = 0xE211;
-  CHECK(says([&] { cli::check_hardware({g}, false, false); }, "Intel Arc Pro B60: not yet tested on this machine"));
-  CHECK(says([&] { cli::check_hardware({g}, false, false); }, "ALLOW_B60_EXPERIMENT=1 runs it as experimental"));
-  CHECK(cli::check_hardware({g}, false, true).experimental);   // ALLOW_B60_EXPERIMENT=1
+  g.name = "Intel(R) Graphics [0xe211]";
+  g.memory_bytes = 25200000000ull;
+  hw = cli::check_hardware({g}, false);
+  CHECK(hw.cards == 1 && hw.card_bytes == 25200000000ull && hw.untested);
+  CHECK_EQ(cli::check_hardware({g, g}, true).cards, 2u);
+  CHECK(says([&] { cli::check_hardware({b70(), g}, true); },
+             "Intel Arc Pro B70 with an Intel Arc Pro B60: use one visible card"));
   g.device_id = 0x56A0;
-  CHECK(says([&] { cli::check_hardware({g}, false); }, "device id 0x56A0) is not a supported card"));
+  CHECK(says([&] { cli::check_hardware({g}, false); },
+             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65, B60 and Intel Arc B580"));
   g = b70();
   g.xe_cores = 20;
   CHECK_EQ(cli::check_hardware({g}, false).cards, 1u);
   CHECK_EQ(cli::check_hardware({b70(), g}, true).cards, 2u);
-  std::printf("hardware gate: B70 and B65 pass with matching cards, B65 is untested, mixed pairs are refused, B60 runs with the experimental disclaimer (ALLOW_B60_EXPERIMENT=1)\n");
+  std::printf("hardware gate: B70 and B65 pass with matching cards, B65 is untested, mixed pairs are refused, B60 is untested like the B65\n");
 }
 }  // namespace
 

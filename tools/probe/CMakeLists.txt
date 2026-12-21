@@ -2166,6 +2166,9 @@ if(B70_Q4EXP)
   b70_target_kernel_dir(qwen4_dflash_rounds)
   add_dependencies(qwen4_dflash_rounds b70-decode)
 endif()
+# step_budget.py --draft's bytes of the drafter's attention (a ring a request, the partials written and read again)
+add_test(NAME step_budget_draft_test COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/test_step_budget.py)
+set_tests_properties(step_budget_draft_test PROPERTIES LABELS host TIMEOUT 30)
 
 # --- qwen4_kv_rows ---
 # Qwen4-35B-A3B's logits rows on a forced continuation after a prompt (bf16 or int8 KV cache), loaded as b70-serve

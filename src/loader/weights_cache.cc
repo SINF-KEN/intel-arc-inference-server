@@ -26,6 +26,16 @@ uint64_t fnv1a(const std::string& s) {
   return h;
 }
 
+// The checkpoint a snapshot folder holds: `org--name` for the hub cache's models--org--name/snapshots/<revision>,
+// else the folder's own name.
+std::string checkpoint_name(const std::string& snapshot) {
+  fs::path p = fs::path(snapshot).lexically_normal();
+  if (p.filename().empty()) p = p.parent_path();
+  const std::string repo = p.parent_path().parent_path().filename().string();
+  if (p.parent_path().filename() == "snapshots" && repo.starts_with("models--")) return repo.substr(8);
+  return p.filename().string();
+}
+
 std::string read_text(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
   std::stringstream s;
@@ -37,8 +47,9 @@ std::string read_text(const fs::path& p) {
 
 WeightsCache::WeightsCache(const std::string& dir, const std::string& name, const std::string& snapshot,
                            const std::string& layout, const std::string& source)
-    : dir_(dir), name_(name) {
+    : dir_(dir) {
   if (dir_.empty()) return;
+  name_ = name + "-" + checkpoint_name(snapshot);
   std::vector<std::string> files;
   for (const fs::directory_entry& e : fs::directory_iterator(snapshot)) {
     struct stat st {};
@@ -51,11 +62,13 @@ WeightsCache::WeightsCache(const std::string& dir, const std::string& name, cons
   path_ = (fs::path(dir_) / std::format("{}-{:016x}", name_, fnv1a(key_))).string();
   hit_ = fs::exists(fs::path(path_) / "complete") && read_text(fs::path(path_) / "key.txt") == key_;
   if (hit_) return;
-  // a miss: this model and layout's entries out (a partial one, an older key), then this one's key
+  // a miss: this checkpoint and layout's entries out (a partial one, an older key), and those named without a
+  // checkpoint (`<caller's name>-<hex>`, written before entries named one), then this one's key
   fs::create_directories(dir_);
   for (const fs::directory_entry& e : fs::directory_iterator(dir_)) {
     const std::string n = e.path().filename().string();
-    if (e.is_directory() && n.size() == name_.size() + 17 && n.starts_with(name_ + "-")) fs::remove_all(e.path());
+    for (const std::string& m : {name_, name})
+      if (e.is_directory() && n.size() == m.size() + 17 && n.starts_with(m + "-")) fs::remove_all(e.path());
   }
   fs::create_directories(path_);
   std::ofstream(fs::path(path_) / "key.txt", std::ios::binary) << key_;

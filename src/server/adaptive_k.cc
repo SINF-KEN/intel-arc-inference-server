@@ -4,6 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "common/expert_cost.h"
+
 namespace server {
 
 MtpCost MtpCost::bf16_head() { return MtpCost{}; }
@@ -208,24 +210,14 @@ MtpCost MtpCost::with_free_drafts() const {
   return c;
 }
 
-namespace {
-double host_expert_distinct_scale(uint32_t rows, uint32_t experts, uint32_t top_k) {
-  if (rows <= 1 || experts == 0 || top_k == 0 || top_k >= experts) return 1.0;
-  const double keep = 1.0 - double(top_k) / double(experts);
-  return double(experts) * (1.0 - std::pow(keep, double(rows))) / double(top_k);
-}
-}  // namespace
-
 MtpCost MtpCost::with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const {
   if (!(host_fraction > 0.0) || experts == 0 || top_k == 0 || verify.empty()) return *this;
-  const double h = std::clamp(host_fraction, 0.0, 1.0);
-  constexpr double kPcieWeight = 2.0;
-  const double pcie_share = h * kPcieWeight;
+  const double pcie_share = common::host_expert_share(host_fraction);
   const double denom = 1.0 + pcie_share;
   MtpCost c = *this;
   c.verify[0] = 1.0;
   for (uint32_t m = 1; m < c.verify.size(); ++m) {
-    const double r = host_expert_distinct_scale(m + 1, experts, top_k);
+    const double r = common::expected_distinct_expert_scale(m + 1, experts, top_k);
     c.verify[m] = (verify[m] + pcie_share * r) / denom;
   }
   for (double& d : c.draft) d /= denom;
@@ -234,14 +226,12 @@ MtpCost MtpCost::with_host_experts(double host_fraction, uint32_t experts, uint3
 
 RowCost RowCost::with_host_experts(double host_fraction, uint32_t experts, uint32_t top_k) const {
   if (!(host_fraction > 0.0) || experts == 0 || top_k == 0) return *this;
-  const double h = std::clamp(host_fraction, 0.0, 1.0);
-  constexpr double kPcieWeight = 2.0;
-  const double pcie_share = h * kPcieWeight;
+  const double pcie_share = common::host_expert_share(host_fraction);
   const double denom = 1.0 + pcie_share;
   RowCost c = *this;
-  c.v8 = (v8 + pcie_share * host_expert_distinct_scale(8, experts, top_k)) / denom;
-  c.v16 = (v16 + pcie_share * host_expert_distinct_scale(16, experts, top_k)) / denom;
-  c.v32 = (v32 + pcie_share * host_expert_distinct_scale(32, experts, top_k)) / denom;
+  c.v8 = (v8 + pcie_share * common::expected_distinct_expert_scale(8, experts, top_k)) / denom;
+  c.v16 = (v16 + pcie_share * common::expected_distinct_expert_scale(16, experts, top_k)) / denom;
+  c.v32 = (v32 + pcie_share * common::expected_distinct_expert_scale(32, experts, top_k)) / denom;
   c.mtp_draft /= denom;
   c.dflash8 /= denom;
   c.dflash32 /= denom;

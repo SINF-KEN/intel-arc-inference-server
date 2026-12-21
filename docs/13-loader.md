@@ -45,7 +45,7 @@ config parser and `LinearSrc::classify`, all described below.
 | `load_kolibri1` | Kolibri-1 | `kolibri1_*` |
 | `load_qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (see the section near the end) | `qwen4exp_*` |
 | `load_drafter` | the DFlash 2 and DSpine draft models: the bf16 original, quantised to int8 at load, or our packed int4 export, loaded as shipped | `dflash_*`, `nvfp4.h` |
-| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B and d1-2B: the text model's bf16 tensors, and our W8A8 export of each (`d1-w8a8.safetensors`, its format, version, layer types and source checkpoint - repo and revision - checked, so one model's export is refused for the other) | `lfm3_loader.*` |
+| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B and d1-2B: the text model's bf16 tensors, and our W8A8 export of each (`d1-w8a8.safetensors`, its format, version, layer types and source checkpoint - repo and revision - checked, so one model's export is refused for the other); d1-Omni-2B's audio encoder reads its tensors through `Lfm3Checkpoint` at the root `model.` ([below](#d1-omni-2bs-audio-encoder-weights)) | `lfm3_loader.*` |
 
 ### Three forms of Qwen3.8's output head
 
@@ -712,8 +712,10 @@ checkpoint has the same form at its own widths, and its int8 n-gram table and it
 Checkpoint forms are read from the tensor names. `q4_forms` reads three groups, each all-or-nothing, as `.qweight`
 (int4) or `.weight` (bf16): the dense projections (the delta-net `in_proj_qkv`, `in_proj_z` and `out_proj`, and the
 attention `q/k/v/o_proj`), the shared experts, and the MTP head's experts. A mixed group is refused, naming the first
-odd tensor. The engine serves our export, `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ`, which is int4 g64
-everywhere AutoRound quantises: the routed experts, the shared experts and the dense projections. A bf16 dense or
+odd tensor. The engine serves our exports: `urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ`, whose routed experts
+are int3 g64 (GPTQ on Hadamard-128-rotated inputs, read from its `quantization_config`) and every other tensor int4 g64,
+and `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ`, which is int4 g64 everywhere AutoRound quantises: the routed
+experts, the shared experts and the dense projections. A bf16 dense or
 shared group, a routed expert at any group size but 64, and a bf16 or fused (`mlp.experts.gate_up_proj`) routed expert
 in the main model are each refused by name: the bf16 original is the reference's input, never the engine's.
 `quantization_config.group_size` must be 64.
@@ -735,7 +737,8 @@ checkpoint's 128 bf16 shards for it are skipped by design. The engine reads `<sn
 by `tools/quantize/qwen4exp/ple_int8.py`: per n-gram head, an int8 row table with per-row scales, plus three I64
 constants. [17-running-models.md](17-running-models.md) has the command. A checkpoint without the file is refused with
 the converter's command line, and the I64 tensors are held to the hash formula in `qwen4exp_ple_hash.h`.
-`q4_ple_alloc` refuses a table larger than MemAvailable minus 16 GiB. It then pins the table as 16 + 16 ranges of host
+`q4_ple_alloc` refuses a table larger than MemAvailable minus 16 GiB, the measured pinned cap
+(`B70_HOST_MARGIN_GB` sets another margin, [environment-variables.md](environment-variables.md)). It then pins the table as 16 + 16 ranges of host
 USM (memory the card can read directly over PCIe), one per head and about 3.2 GB each, never as one 51.8 GB
 allocation. Before copying the data it writes and reads back a tag on every 2 MiB page of every range, to catch two
 ranges that alias the same memory. It then copies the rows, compares sampled rows, and uploads the device pointer
@@ -867,6 +870,34 @@ patches of an image are 4 a token: 1,920 x 1,080 (1,296 tokens, 5,184 patches) 1
 757,924,096 B (722.8 MiB) on card 0; the largest image `--vision-max-pixels 4194304` takes (2,621 tokens, 10,484
 patches) 173,803,520 B, 810,352,896 B in all (772.8 MiB); 65,536 patches 738,459,648 B.
 `cli::InklingVisionSide::planned_bytes(dir, max_pixels)` is the sum the planner keeps off device 0.
+
+## d1-Omni-2B's audio encoder weights
+
+d1-Omni-2B's `model.audio_encoder.*` and `model.audio_projector.*` (115,278,144 parameters, bf16, in the checkpoint's
+one `model.safetensors` beside the text model) are not read by the text model's loader. `runtime::lfm3::AudioEncoder`'s
+constructor (`src/runtime/lfm3/audio_encoder.cc`) reads them through `Lfm3Checkpoint` at the tensor root `model.` (the
+text model's root is `model.language_model.`), each tensor checked by name and shape. It first holds config.json's
+`audio_encoder_config` to what the kernels are built for (128 mel bins, 256 channels, hidden 768, a window of 32; its
+`text_config`: 17 layers of 768, 8 / 4 heads, a 3-tap short convolution, norm eps 1e-5, RoPE theta 1e6, 10 `conv`
+and 7 `full_attention` layer types) and throws naming the field that differs. `has_audio` is true when config.json
+has `audio_encoder_config` and the checkpoint holds the downsampler's and the projector's tensors; b70-serve loads the
+encoder whenever it is true, with no flag. The layout changes, to what the kernels and `pf_gemm` read:
+
+| tensor | checkpoint | on the device |
+|---|---|---|
+| each linear and 1x1 convolution weight | `[N][K]` (`[N][K][1][1]`, `[N][K][1]`) | transposed to `[K][N padded to 256]`, the padding zero |
+| `downsample.lin_out.weight` | `[768][4096][1]`, input index c x 16 + f (channel-major) | its columns permuted to f x 256 + c (the maps are time-major, channels innermost), then transposed |
+| `downsample.conv_{in,mid,end}.weight` | `[256][1][3][3]` | fp32 `[9][256]`: tap-major (tap 3 i + j: mel tap i, time tap j), one tap's channels contiguous |
+| `conv.conv.weight` (short convolution) | `[768][1][3]` | fp32 `[3][768]`, tap-major |
+| `self_attn.q_proj`, `k_proj`, `v_proj` | `[768][768]`, 2 x `[384][768]` | one `[768][1536]`: columns q, k, v |
+| `feed_forward.w1`, `w3` | 2 x `[1792][768]` | one `[768][3584]`, w1 and w3 interleaved in blocks of 16 columns (the SiLU epilogue's pairs) |
+| norms, `q_layernorm` / `k_layernorm`, the 3x3 convolutions' biases | `[n]` | fp32 |
+| `lin_mid` / `lin_end` / `lin_out` / projector biases, the projector's LayerNorm | `[n]` | bf16, as they are |
+| RoPE cos / sin | not in the checkpoint | fp32 `[7680][2][48]` (a clip's most rows, padded), each value rounded to bf16 (theta 1e6 over the whole head of 96) |
+
+The bytes are `AudioEncoder::weights_bytes()`, 233.6 MB (`d1_audio_encoder_test` holds the uploads to it):
+the 230.6 MB of the checkpoint's bf16 tensors, the fp32 taps and norms, and the RoPE table of 2.95 MB. The
+`model.codebook_embedding.*` and `model.depth_decoder.*` tensors (the audio output) and the vision tower are not read.
 
 ## Deliberately not loaded
 

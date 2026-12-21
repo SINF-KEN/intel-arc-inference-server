@@ -1587,7 +1587,6 @@ PoolSeg pool_seg(const model::Qwen4ExpDesc& d, bool tp, bool mtp) {
 
 ElasticPlan elastic_plan(const ExpertBudget& b, const std::array<size_t, model::kQ4TpCards>& seg_bytes, uint32_t want) {
   ElasticPlan e;
-  if (b.forms.any_int3()) return e;   // int3 experts stay resident and lend nothing: no segment to take
   uint32_t n = want;
   const size_t x = b.expert_bytes, E = b.experts;
   for (uint32_t r = 0; r < b.devices; ++r) {

@@ -121,7 +121,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     if (seq_ == 0) expert_check();
     if (cpu_experts != CpuExperts::Mode::Off) {   // Qwen4ExpEngine's rule (each request its route, one CPU pool)
       // the CPU route only at its widths, or asked for by name (which refuses any other model); none for int3 experts
-      // (the CPU computes int4 blocks only: the planner keeps every int3 expert on the cards)
+      // (the CPU computes int4 blocks only: the cards read an int3 export's host experts through the table)
       if (!model_.desc.forms.any_int3() && CpuExperts::has_host_experts(model_) &&
           (CpuExperts::built_for(model_.desc) || cpu_experts == CpuExperts::Mode::All))
         q().cpu = std::make_unique<CpuExperts>(std::vector<l0::Context*>{&d0, &d1}, model_, cpu_experts,
@@ -1796,10 +1796,12 @@ void Qwen4ExpTpEngine::build_rows() {
       }
     }
   }
-  // a step over both groups: one 32-row list a card, request q's rows at q x 4 whichever requests step (q4m, where
-  // its RUNS8 GDN step and its row card's MoE are built). 5 / 6 / 7 / 8 requests at K 3 verify in 19.43 / 20.16 /
-  // 20.82 / 21.16 ms against the two groups' lists one after the other's 22.80 / 23.85 / 28.43 / 28.84 (4k int8); up
-  // to 4 requests a group's 16-row list stays (four at K 3 14.25 ms against 18.02 on the 32-row list)
+  // a step over both groups: one 32-row list a card, request q's rows at q x 4 whichever requests step (q4m and
+  // Flash-Next, where the RUNS8 GDN step and the row card's MoE are built). q4m: 5 / 6 / 7 / 8 requests at K 3 verify in
+  // 19.43 / 20.16 / 20.82 / 21.16 ms against the two groups' lists one after the other's 22.80 / 23.85 / 28.43 / 28.84
+  // (4k int8); up to 4 requests a group's 16-row list stays (four at K 3 14.25 ms against 18.02 on the 32-row list).
+  // Flash-Next (int3 experts): 5 / 6 / 7 / 8 at K 3 36.11 / 37.33 / 38.59 / 39.45 against the groups' 36.17 / 40.14 at
+  // 5 / 6
   if (group1_ && std::ifstream(kernels::path(kernels::qwen4exp::tp_gdn_defer_runs_variant(kVerifyRows, seqs, sh))).good() &&
       std::ifstream(kernels::path(kernels::qwen4exp::tp_rows_moe_variant(kTpRows, false, sh))).good()) {
     cards(all_, kTpRows);

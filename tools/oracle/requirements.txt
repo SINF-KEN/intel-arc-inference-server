@@ -2,9 +2,9 @@
 # PyTorch's CPU index, so nothing here pulls a CUDA build. Stable releases only.
 # transformers 5.24.1, the current release: every reference imports its model classes (Qwen3.8's qwen3_5, Flash-Next's qwen4_exp,
 # Kolibri's port); Flash-Next's layer-major batch checks its restatement against this version (tools/toolcall/test_oracle_batched.py). tokenizers / huggingface_hub: the newest within its bounds.
-transformers==5.27.0
+transformers==5.24.1
 tokenizers==0.23.3
-huggingface_hub==2.6.0
+huggingface_hub==2.5.0
 safetensors==0.8.0
 numpy==2.5.5
 jinja2==3.1.6

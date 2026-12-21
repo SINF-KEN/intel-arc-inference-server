@@ -6,15 +6,22 @@
 // strings, spans and paths exact; probabilities within 2e-5: d1 subtracts the logsumexp in fp32 and dots the pointer
 // in fp32, the engine reads both in double) and usage; d1's strict number / date / unit readings on their own
 // inputs; and the refusals (picture questions, media, spoken instructions, the limits, d1's own checks).
+// For d1-Omni-2B, the audio requests too (clips heading a text or null state, two clips, spoken questions packed in a
+// set, a decoded waveform): each clip the fixture names by file (the tones it wrote beside itself) sent as
+// input_audio base64, every sequence's <|audio|> runs on d1's clips and rows; and the clip refusals (a picture, a
+// path, an unknown format, bad base64, a waveform without its rate or with 9 channels, a clip past 600 s, a request
+// past 30 min). For d1-2B, audio of any form is refused.
 //
 //   d1_decide_test FIXTURE.json SNAPSHOT_DIR   (the snapshot's tokenizer.json, tokenizer_config.json, config.json,
 //                                              calibration.json; skips, 77, when absent)
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -72,6 +79,54 @@ json request(json body, json state, json questions) {
   return body;
 }
 
+std::string base64(const std::vector<uint8_t>& b) {
+  static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < b.size(); i += 3) {
+    const uint32_t v = uint32_t(b[i]) << 16 | (i + 1 < b.size() ? uint32_t(b[i + 1]) << 8 : 0) |
+                       (i + 2 < b.size() ? b[i + 2] : 0);
+    const size_t kept = std::min<size_t>(b.size() - i, 3) + 1;   // characters that carry bits; the rest pad
+    for (size_t k = 0; k < 4; ++k) out += k < kept ? abc[(v >> (18 - 6 * k)) & 63] : '=';
+  }
+  return out;
+}
+
+json input_audio(const std::vector<uint8_t>& bytes, const char* format = "wav") {
+  return {{"type", "input_audio"}, {"input_audio", {{"data", base64(bytes)}, {"format", format}}}};
+}
+
+// The fixture's clips named by file (d1 read them from its folder) as the server takes them: input_audio, base64
+json sent(const json& item, const std::string& dir) {
+  if (!item.is_object() || !item.contains("path")) return item;
+  std::ifstream f(dir + "/" + item["path"].get<std::string>(), std::ios::binary);
+  CHECK(f.good());
+  return input_audio(std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {}));
+}
+
+json sent_request(json req, const std::string& dir) {
+  if (req.contains("media"))
+    for (json& m : req["media"]) m = sent(m, dir);
+  for (auto& [name, q] : req["questions"].items())
+    if (q.contains("instructions")) q["instructions"] = sent(q["instructions"], dir);
+  return req;
+}
+
+// an 8-bit mono WAV of `frames` silent frames at `rate`
+std::vector<uint8_t> silent_wav(uint32_t frames, uint32_t rate) {
+  std::vector<uint8_t> b;
+  const auto put = [&](uint32_t v, int n) {
+    for (int i = 0; i < n; ++i) b.push_back(uint8_t(v >> (8 * i)));
+  };
+  b.insert(b.end(), {'R', 'I', 'F', 'F'});
+  put(36 + frames, 4);
+  b.insert(b.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+  put(16, 4), put(1, 2), put(1, 2), put(rate, 4), put(rate, 4), put(1, 2), put(8, 2);
+  b.insert(b.end(), {'d', 'a', 't', 'a'});
+  put(frames, 4);
+  b.resize(b.size() + frames, 128);
+  return b;
+}
+
 void refused(const Decider& d, const json& req, const char* what) {
   try {
     (void)d.plan(req);
@@ -98,12 +153,15 @@ int main(int argc, char** argv) {
     }
   std::ifstream in(argv[1]);
   const json fixture = json::parse(in);
+  const std::string dir = std::filesystem::path(argv[1]).parent_path().string();
   const Decider decider(snapshot);
+  std::ifstream config_file(snapshot + "/config.json");
+  const bool audio = json::parse(config_file).contains("audio_encoder_config");
   const uint32_t hidden = fixture.at("hidden").get<uint32_t>();
   size_t sequences = 0, slots = 0;
   for (const json& c : fixture.at("cases")) {
     const std::string name = c.at("name").get<std::string>();
-    const runtime::lfm3::Plan plan = decider.plan(c.at("request"));
+    const runtime::lfm3::Plan plan = decider.plan(sent_request(c.at("request"), dir));
     const json& want = c.at("sequences");
     CHECK_EQ(plan.sequences.size(), want.size());
     std::vector<runtime::lfm3::Answer> passes;
@@ -125,6 +183,13 @@ int main(int argc, char** argv) {
       CHECK_EQ(g.slots.size(), w.at("slots").size());
       CHECK_EQ(g.width, w.contains("state_rows") ? uint32_t(w["state_rows"].size()) : 0u);
       CHECK_EQ(seq.state_rows, g.width);
+      const json clips = w.contains("clips") ? w["clips"] : json::array();   // [clip, first row, rows] a run
+      CHECK_EQ(g.runs.size(), clips.size());
+      for (size_t r = 0; r < clips.size(); ++r) {
+        CHECK_EQ(g.runs[r].clip, clips[r][0].get<uint32_t>());
+        CHECK_EQ(g.runs[r].row, clips[r][1].get<uint32_t>());
+        CHECK_EQ(plan.clips[g.runs[r].clip].rows, clips[r][2].get<uint32_t>());
+      }
       runtime::lfm3::Answer a;
       for (size_t j = 0; j < g.slots.size(); ++j) {   // d1's slot order is the plan's: question, then its slot
         const runtime::lfm3::Plan::Slot& sl = g.slots[j];
@@ -184,9 +249,31 @@ int main(int argc, char** argv) {
   refused(decider, request(base, "x", json::array()), "questions not an object");
   refused(decider, request(base, "x", {{"a", {{"type", "box"}, {"instructions", "Where is the cup?"}}}}), "box");
   refused(decider, request(base, "x", {{"a", {{"type", "boxes"}, {"instructions", "Every cup."}}}}), "boxes");
-  refused(decider, request({{"media", {{{"type", "image"}, {"path", "a.png"}}}}}, nullptr, {{"a", noul}}), "media");
+  refused(decider, request({{"media", {{{"type", "image"}, {"path", "a.png"}}}}}, nullptr, {{"a", noul}}), "a picture");
   refused(decider, request(base, "x", {{"a", {{"type", "noul"}, {"instructions", {{"type", "audio"}, {"path", "q.wav"}}}}}}),
-          "spoken instructions");
+          "spoken instructions by path");
+  const json tone = input_audio(silent_wav(1600, 16000));
+  const auto with_media = [&](const json& item) {
+    return request({{"media", json::array({item})}}, nullptr, {{"a", noul}});
+  };
+  if (!audio) {
+    refused(decider, with_media(tone), "audio on a checkpoint without an audio encoder");
+    refused(decider, request(base, "x", {{"a", {{"type", "noul"}, {"instructions", tone}}}}), "spoken, no audio encoder");
+  } else {
+    CHECK_EQ(decider.plan(with_media(tone)).clips.at(0).rows, 2u);   // 1,600 samples: padded to 1,680, 9 frames
+    refused(decider, with_media({{"type", "audio"}, {"path", "a.wav"}}), "a clip path");
+    refused(decider, with_media(input_audio(silent_wav(1600, 16000), "ogg")), "an unknown format");
+    refused(decider, with_media({{"type", "input_audio"}, {"input_audio", {{"data", "UklG*"}, {"format", "wav"}}}}),
+            "bad base64");
+    refused(decider, with_media({{"type", "audio"}, {"audio", {0.1, 0.2}}}), "a waveform without its rate");
+    json nine = json::array();
+    for (int c = 0; c < 9; ++c) nine.push_back(json::array({0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9}));
+    refused(decider, with_media({{"type", "audio"}, {"audio", nine}, {"sampling_rate", 16000}}), "9 channels");
+    refused(decider, with_media(input_audio(silent_wav(600 * 8000 + 1, 8000))), "a clip past 600 s");
+    const json long_clip = input_audio(silent_wav(500 * 8000, 8000));
+    refused(decider, request({{"media", json::array({long_clip, long_clip, long_clip, long_clip})}}, nullptr,
+                             {{"a", noul}}), "a request past 30 min");
+  }
   refused(decider, request(base, "x", {{"a", {{"instructions", "Is it?"}}}}), "no type");
   refused(decider, request(base, "x", {{"a", {{"type", "noul"}, {"instructions", "  "}}}}), "blank instructions");
   refused(decider, request(base, "x", {{"a", {{"type", "choice"}, {"instructions", "Which?"}}}}), "choice without criteria");

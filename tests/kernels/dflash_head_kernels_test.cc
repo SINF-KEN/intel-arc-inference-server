@@ -37,6 +37,15 @@
 //                                            K 15, A / B interleaved, the median of 7 rounds in us a layer (the default
 //                                            run checks them first: partials and outputs byte for byte at positions
 //                                            600 / 4100 / 9000 / 33000 and K 15 / 5 / 0)
+//   dflash_head_kernels_test --draft-attn [<dir>]  the drafters' draft attention at every batched list (Qwen4-35B-A3B's
+//                                            8-row ring form and its batched forms at 8 / 16 / 32 / 64 rows, Qwen3.8 /
+//                                            Flash-Next's at 8 / 16 / 32, a tp card's half's at 16 / 32, packed as the
+//                                            drafters pack 1..8 requests): the binaries the drafters load against the
+//                                            variants' own (or the same names in <dir>), partials and outputs byte for
+//                                            byte (the default run checks it against the own binaries)
+//   dflash_head_kernels_test --bench-draft-attn [<dir>]  the same, then each list's part, reduce and pair timed: 5
+//                                            layers a pass, own / loaded interleaved, the median of 15 rounds in us a
+//                                            layer
 //   dflash_head_kernels_test --bench-prep <dir>  the drafters' df_norm (8 rows) and df_qkv_prep (8 rows at position
 //                                            4000) - every model's df_prep build, one card and a tp card - timed
 //                                            against the same names' binaries in <dir> (another tree's
@@ -69,6 +78,7 @@
 #include "l0/queue.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_control.h"
+#include "runtime/dflash/dflash_rows.h"
 
 namespace kd = kernels::dflash;
 
@@ -1208,6 +1218,226 @@ void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
   }
 }
 
+// ---- the drafters' batched draft attention at every list (Qwen4-35B-A3B; Qwen3.8 / Flash-Next; a tp card's half) ----
+// draft_attn: Qwen4-35B-A3B's 8-row ring form (the KS 2 DPAS part, its 2D reads and SLM K / V, and the H1 B4 causal
+// reduce) and its batched forms (the SEQS part at KS 1 and its reduce) at 8 / 16 / 32 / 64 rows; the batched forms
+// Qwen3.8's and Flash-Next's one-card drafter binds (32 / 8 heads) at 8 / 16 / 32 rows and a tp card's half's (16 / 4)
+// at 16 / 32 rows; the blocks packed as the drafter packs them (runtime::dflash::pack_rows) at the request counts that
+// take each list. Per list: the binaries the
+// drafter loads (kernels::path) against the variants' own (kernel_dir()/<v>.bin, or <bdir>/<v>.bin) - every partial
+// and output word byte for byte at positions 600 (the window part-filled), 4300 and 33000; `bench`: 5 layers (each
+// layer and request its own rings) of the part alone, the reduce alone and the pair, 8 passes a list, own / loaded
+// interleaved, the median of 15 rounds in us a layer (with B70_EXTRA_KERNELS=0 and no bdir both arms are one binary).
+// Exits 1 on any difference.
+int draft_attn(Env& e, bool bench, const std::string& bdir) {
+  namespace rd = runtime::dflash;
+  constexpr unsigned HD = 128, RING = 2048, TGT = RING / kd::kAttnPb, PART = HD + 2, LAYERS = 5, REPS = 8,
+                     ROUNDS = 15;
+  struct Case {
+    const char* what;
+    const kd::Shape* s0;
+    unsigned M, slots;              // M 8 slots 0: the ring form (Qwen4-35B-A3B's)
+    std::vector<unsigned> need;     // each request's rows (K + 1)
+  };
+  const kd::Shape *q4 = &kd::kQwen4Moe, *q38 = &kd::kQwen38, *tp = &kd::kQwen38Tp;
+  const std::vector<Case> cases = {
+      {"Qwen4-35B-A3B 1 request, K 7", q4, 8, 0, {8}},
+      {"Qwen4-35B-A3B 2 requests, K 3", q4, 8, 4, {4, 4}},
+      {"Qwen4-35B-A3B 2 requests, K 7", q4, 16, 4, {8, 8}},
+      {"Qwen4-35B-A3B 4 requests, K 3", q4, 16, 4, {4, 4, 4, 4}},
+      {"Qwen4-35B-A3B 4 requests, K 7", q4, 32, 4, {8, 8, 8, 8}},
+      {"Qwen4-35B-A3B 8 requests, K 3", q4, 32, 8, {4, 4, 4, 4, 4, 4, 4, 4}},
+      {"Qwen4-35B-A3B 8 requests, K 7", q4, 64, 8, {8, 8, 8, 8, 8, 8, 8, 8}},
+      {"Qwen4-35B-A3B 3 requests, K 0 / 6 / 7", q4, 16, 4, {1, 7, 8}},
+      {"Qwen4-35B-A3B 8 requests, K 0..7", q4, 32, 8, {3, 5, 2, 6, 1, 7, 4, 4}},
+      {"Qwen3.8 / Flash-Next 2 requests, K 3", q38, 8, 4, {4, 4}},
+      {"Qwen3.8 / Flash-Next 4 requests, K 3", q38, 16, 4, {4, 4, 4, 4}},
+      {"Qwen3.8 / Flash-Next 4 requests, K 7", q38, 32, 4, {8, 8, 8, 8}},
+      {"Qwen3.8 / Flash-Next 4 requests, K 2..5", q38, 16, 4, {3, 5, 2, 6}},
+      {"tp half 4 requests, K 3", tp, 16, 4, {4, 4, 4, 4}},
+      {"tp half 4 requests, K 7", tp, 32, 4, {8, 8, 8, 8}},
+  };
+  constexpr unsigned NKV_MAX = 8;
+  std::mt19937 g(4242);
+  const auto uni = [&] { return float(int(g() % 2001) - 1000) / 1000.0f; };
+  std::vector<std::vector<uint16_t>> hring(3, std::vector<uint16_t>(size_t(RING) * NKV_MAX * HD));
+  for (auto& r : hring)
+    for (auto& h : r) h = dfref::rne(uni());
+  std::vector<l0::Mem> rk, rv;   // [layer][request]
+  for (unsigned i = 0; i < LAYERS * kd::kSeqsWide; ++i) {
+    rk.push_back(e.up(hring[i % 3]));
+    rv.push_back(e.up(hring[(i + 1) % 3]));
+  }
+  const auto own = [&](const std::string& v) {
+    return (bdir.empty() ? kernels::kernel_dir() : bdir) + "/" + v + ".bin";
+  };
+  const float scale = 0.0883883f;
+  bool all_ok = true;
+  for (const Case& c : cases) {
+    const kd::Shape& s0 = *c.s0;
+    const unsigned NH = s0.NH, NKV = s0.NKV, G = NH / NKV;
+    kd::Shape s = s0;
+    s.M = c.M;
+    const bool ring = c.slots == 0;
+    const std::string pv = ring ? kd::attn_dpas_variant(s0, kd::kQwen4MoeAttnKs) : kd::attn_seqs_part_variant(s, c.slots);
+    const std::string rv_ = ring ? kd::attn_variant(s0, 1, 4) : kd::attn_seqs_reduce_variant(s);
+    const unsigned wg = ring ? 16 * G * kd::kQwen4MoeAttnKs : 16 * G;
+    if (!std::filesystem::exists(own(pv)) || !std::filesystem::exists(own(rv_))) {   // a build without Qwen4-35B-A3B's
+      std::printf("draft-attn %s: %s not built, skipped\n", c.what, pv.c_str());
+      continue;
+    }
+    rd::RowsPack pk;
+    if (!ring) {
+      const std::vector<rd::SeqsList> lists = {{c.M, c.slots}};
+      pk = rd::pack_rows(c.need, lists);
+      CHECK(pk.rows == c.M);
+    }
+    std::vector<float> q(size_t(c.M) * NH * HD), kv(size_t(c.M) * NKV * HD);
+    for (auto& x : q) x = uni() * 2.0f;
+    for (auto& x : kv) x = uni();
+    auto bq = e.up(dfref::q_image(q, c.M, NH, HD)), bk = e.up(kv), bv = e.up(kv);
+    const size_t parts = size_t(NH) * TGT * c.M * PART, outs = size_t(c.M) * NH * HD;
+    auto part = e.up(std::vector<float>(parts)), out = e.up(std::vector<uint16_t>(outs));
+    l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
+        dctl(e.ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashCtl)),
+        tab(e.ctx, l0::MemKind::Shared, rd::seqs_table_words(c.M, ring ? kd::kSeqs : c.slots) * 4);
+    const auto place = [&](unsigned pos) {
+      runtime::Control ct{};
+      ct.pos = pos;
+      runtime::dflash::DFlashCtl dc{};
+      dc.k = c.need[0] - 1;
+      std::memcpy(ctrl.ptr(), &ct, sizeof ct);
+      std::memcpy(dctl.ptr(), &dc, sizeof dc);
+      if (!ring) {
+        std::vector<rd::SeqsBlock> blocks;
+        for (unsigned z = 0; z < c.need.size(); ++z)
+          blocks.push_back({z, pk.row0[z], c.need[z], pos + 977 * z, c.need[z] - 1, 0, 0.0f, 0, 0});
+        rd::fill_seqs_table(static_cast<uint32_t*>(tab.ptr()), c.M, c.slots, blocks);
+      }
+    };
+    struct Arm {
+      l0::Module mp, mr;
+      l0::Kernel kp, kr;
+      l0::CmdList both, parts_only, reduce_only;
+      Arm(l0::Context& ctx, const std::string& p, const std::string& r)
+          : mp(ctx, p), mr(ctx, r), kp(mp, "df_attn_part"), kr(mr, "df_attn_reduce"),
+            both(l0::CmdList::regular(ctx)), parts_only(l0::CmdList::regular(ctx)),
+            reduce_only(l0::CmdList::regular(ctx)) {}
+    };
+    const auto arm = [&](const std::string& pbin, const std::string& rbin) {
+      auto x = std::make_unique<Arm>(e.ctx, pbin, rbin);
+      x->kp.group_size(wg);
+      x->kr.group_size(HD);
+      const auto add = [&](l0::CmdList& list, unsigned l, bool p, bool r) {
+        if (p) {
+          unsigned a = 0;
+          if (ring) {
+            x->kp.arg_ptr(a++, ctrl.ptr());
+            x->kp.arg_ptr(a++, dctl.ptr());
+            x->kp.arg_ptr(a++, bq.ptr());
+            x->kp.arg_ptr(a++, rk[l * kd::kSeqsWide].ptr());
+            x->kp.arg_ptr(a++, rv[l * kd::kSeqsWide].ptr());
+          } else {
+            x->kp.arg_ptr(a++, tab.ptr());
+            x->kp.arg_ptr(a++, bq.ptr());
+            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rk[l * kd::kSeqsWide + z].ptr());
+            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rv[l * kd::kSeqsWide + z].ptr());
+          }
+          x->kp.arg(a++, scale);
+          x->kp.arg_ptr(a, part.ptr());
+          list.launch(x->kp, NKV, TGT, ring ? 1 : unsigned(c.need.size()));
+        }
+        if (r) {
+          unsigned a = 0;
+          if (ring) {
+            x->kr.arg_ptr(a++, ctrl.ptr());
+            x->kr.arg_ptr(a++, dctl.ptr());
+          } else {
+            x->kr.arg_ptr(a++, tab.ptr());
+          }
+          x->kr.arg_ptr(a++, part.ptr());
+          x->kr.arg_ptr(a++, bq.ptr());
+          x->kr.arg_ptr(a++, bk.ptr());
+          x->kr.arg_ptr(a++, bv.ptr());
+          x->kr.arg(a++, scale);
+          x->kr.arg_ptr(a, out.ptr());
+          list.launch(x->kr, NH, c.M);
+        }
+      };
+      for (unsigned i = 0; i < REPS; ++i)
+        for (unsigned l = 0; l < LAYERS; ++l) {
+          add(x->both, l, true, true);
+          add(x->parts_only, l, true, false);
+          add(x->reduce_only, l, false, true);
+        }
+      x->both.close();
+      x->parts_only.close();
+      x->reduce_only.close();
+      return x;
+    };
+    const auto A = arm(own(pv), own(rv_));
+    const auto B = arm(kernels::path(pv), kernels::path(rv_));
+    const auto run = [&](l0::CmdList& list) {
+      const auto t0 = std::chrono::steady_clock::now();
+      e.q.execute(list, &e.fence);
+      e.fence.wait();
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+             (REPS * LAYERS);
+    };
+    // the bytes: one layer's pair from the same cleared partials, the loaded binaries against the own ones
+    bool same = true;
+    for (const unsigned pos : {600u, 4300u, 33000u}) {
+      place(pos);
+      std::vector<std::vector<uint32_t>> pw(2);
+      std::vector<std::vector<uint16_t>> ow(2);
+      for (unsigned w = 0; w < 2; ++w) {
+        e.imm.copy(part.ptr(), std::vector<uint32_t>(parts, 0x7FA5A5A5u).data(), parts * 4);
+        e.imm.copy(out.ptr(), std::vector<uint16_t>(outs, 0x7FA5).data(), outs * 2);
+        run((w ? B : A)->both);
+        pw[w] = e.read<uint32_t>(part, parts);
+        ow[w] = e.read<uint16_t>(out, outs);
+      }
+      bool nonzero = false;
+      for (uint16_t h : ow[0]) nonzero |= h != 0 && h != 0x7FA5;
+      const bool ok = pw[0] == pw[1] && ow[0] == ow[1] && nonzero;
+      if (!ok)
+        std::printf("draft-attn %s (M %u): position %u - partials %s, outputs %s%s\n", c.what, c.M, pos,
+                    pw[0] == pw[1] ? "bitwise" : "DIFFER", ow[0] == ow[1] ? "bitwise" : "DIFFER",
+                    nonzero ? "" : ", outputs all zero");
+      same &= ok;
+    }
+    all_ok &= same;
+    std::printf("draft-attn %s: %s + %s (%s) - loaded %s own at positions 600 / 4300 / 33000\n", c.what, pv.c_str(),
+                rv_.c_str(), kernels::path(pv).find("/extra_") != std::string::npos ? "the part an extra form"
+                : kernels::path(rv_).find("/extra_") != std::string::npos ? "the reduce an extra form"
+                                                                          : "the variants' own binaries",
+                same ? "bitwise" : "DIFFERS from");
+    if (!bench) continue;
+    place(4300);
+    const auto median = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    std::vector<double> t[3][2];
+    for (unsigned w = 0; w < 2; ++w) run((w ? B : A)->both);   // warm-up
+    for (unsigned i = 0; i < ROUNDS; ++i)
+      for (unsigned j = 0; j < 2; ++j) {   // A B, then B A
+        const unsigned first = i % 2 ? 1 - j : j;
+        Arm* x = (first ? B : A).get();
+        t[0][first].push_back(run(x->parts_only));
+        t[1][first].push_back(run(x->reduce_only));
+        t[2][first].push_back(run(x->both));
+      }
+    std::printf("bench draft-attn %s (M %u, position 4300): own / loaded us a layer - part %.2f / %.2f (%.3fx), reduce "
+                "%.2f / %.2f (%.3fx), pair %.2f / %.2f (%.3fx)\n",
+                c.what, c.M, median(t[0][0]), median(t[0][1]), median(t[0][1]) / median(t[0][0]), median(t[1][0]),
+                median(t[1][1]), median(t[1][1]) / median(t[1][0]), median(t[2][0]), median(t[2][1]),
+                median(t[2][1]) / median(t[2][0]));
+  }
+  std::printf("draft-attn: %s\n", all_ok ? "every list bitwise" : "DIFFERS");
+  return all_ok ? 0 : 1;
+}
+
 const char* const kSpineRb2Tp = "df_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2";
 
 int main(int argc, char** argv) {
@@ -1217,6 +1447,8 @@ int main(int argc, char** argv) {
     spine_rb2(e, true, kd::kQwen38SpineTp, kSpineRb2Tp);
     return 0;
   }
+  if (argc >= 2 && argc <= 3 && (std::string(argv[1]) == "--draft-attn" || std::string(argv[1]) == "--bench-draft-attn"))
+    return draft_attn(e, std::string(argv[1]) == "--bench-draft-attn", argc == 3 ? argv[2] : "");
   if (argc == 5 && std::string(argv[1]) == "--bench-head") {
     bench_head(e, argv + 2);
     return 0;
@@ -1262,6 +1494,7 @@ int main(int argc, char** argv) {
   check_readback(e, kd::candidate_half_variant(123917, 64), kd::kTpVocabHalf, 123917, 64);
   check_readback(e, "df_candidate_R7_N128000_U127998_K128", 128000, 127998, 128);
   spine_attn(e, false);
+  CHECK(draft_attn(e, false, "") == 0);
   spine_rb2(e, false, kd::kQwen38Spine, kd::attn_dpas_rb2_variant(kd::kQwen38Spine));
   spine_rb2(e, false, kd::kQwen38SpineTp, kSpineRb2Tp);
   std::puts("dflash_head_kernels_test: PASS");

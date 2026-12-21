@@ -7,9 +7,8 @@ FROM ubuntu:26.04
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-dev g++ \
     && apt-get dist-clean
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-COPY torch_requirements.txt /opt/torch_requirements.txt
 RUN python3 -m venv /opt/venv \
-    && pip install --index-url https://download.pytorch.org/whl/cpu -r /opt/torch_requirements.txt
+    && pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
 COPY requirements.txt /opt/requirements.txt
 RUN pip install -r /opt/requirements.txt && chmod -R a+rX /opt/venv
 LABEL org.opencontainers.image.source="https://github.com/urakozz/intel-arc-inference-server"

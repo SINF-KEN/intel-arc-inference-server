@@ -1,7 +1,9 @@
 // lfm3_plan_test - d1-Omni-2B's one pass on the host (no device): the descriptor of its config.json and its refusals,
-// the weights' host layouts against the checkpoint's [N][K], a sequence's question spans, the device bytes of a
-// pass, bf16 and W8A8, at one row, the 4096 of the bench and the largest (65536 rows) inside one 32 GB card, and each
-// model's W8A8 export: its repo, and an export's recorded source checkpoint held to the model run.
+// the weights' host layouts against the checkpoint's [N][K], a sequence's question spans and its media runs (refused
+// where they break d1's placeholder rule), the device bytes of a pass, bf16 and W8A8, at one row, the 4096 of the
+// bench and the largest (65536 rows) with d1-Omni-2B's audio encoder at a clip of one row and at the 600 s cap (7,500
+// rows) inside one 32 GB card, and each model's W8A8 export: its repo, and an export's recorded source checkpoint held
+// to the model run.
 #include <unistd.h>
 
 #include <cstdint>
@@ -9,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +21,7 @@
 #include "loader/lfm3_loader.h"
 #include "loader/snapshot.h"
 #include "model/lfm3.h"
+#include "runtime/lfm3/audio_encoder.h"
 #include "runtime/lfm3/lfm3_pass.h"
 
 namespace {
@@ -154,20 +158,56 @@ int main() {
     CHECK(b.head_ids.size() == 16 && b.head_ids[0].size() == cli::d1::kAsked && b.head_ids[0][51] < d.vocab);
     (void)runtime::lfm3::question_spans(b);
   }
-  std::printf("3. question spans (state rows see all, a question its own run; a split question refused) and the "
-              "bench's layouts\n");
+  {   // the media runs' checks: a run over <|audio|> ids only, inside the sequence, in order, covering every one
+    constexpr uint32_t kAudio = 125031, Hd = 8;
+    runtime::lfm3::Sequence s;
+    s.ids = {1, 2, kAudio, kAudio, kAudio, 3, kAudio, kAudio, 4};
+    s.question.assign(s.ids.size(), -1);
+    s.state_len = uint32_t(s.ids.size());
+    auto rows = [](uint32_t at, size_t n) {
+      return runtime::PromptMedia::Rows(at, std::make_shared<const std::vector<uint16_t>>(n * Hd, uint16_t(0x3F80)));
+    };
+    auto refused = [&](std::vector<runtime::PromptMedia::Rows> media, const char* why) {
+      s.media = std::move(media);
+      try {
+        runtime::lfm3::check_media(s, kAudio, Hd);
+      } catch (const std::invalid_argument& e) {
+        return std::string(e.what()).find(why) != std::string::npos;
+      }
+      return false;
+    };
+    s.media = {rows(2, 3), rows(6, 2)};
+    runtime::lfm3::check_media(s, kAudio, Hd);
+    CHECK(refused({rows(1, 3), rows(6, 2)}, "row 1 is not an <|audio|> id"));
+    CHECK(refused({rows(2, 4), rows(6, 2)}, "row 5 is not an <|audio|> id"));
+    CHECK(refused({rows(6, 2), rows(2, 3)}, "overlap or are out of order"));
+    CHECK(refused({rows(2, 3)}, "5 <|audio|> ids and 3 media rows"));
+    CHECK(refused({rows(2, 3), rows(7, 3)}, "past the sequence"));
+    CHECK(refused({runtime::PromptMedia::Rows(2, std::make_shared<const std::vector<uint16_t>>(Hd + 1, 0))},
+                  "not whole 8-wide rows"));
+  }
+  std::printf("3. question spans (state rows see all, a question its own run; a split question refused), the media "
+              "runs' checks and the bench's layouts\n");
 
   const double card = 32e9 * 0.95;
+  using runtime::lfm3::AudioEncoder;
+  const double enc_weights = double(AudioEncoder::weights_bytes());
   for (bool w8a8 : {false, true}) {
     const double weights = double(runtime::lfm3::Pass::weights_bytes(d, w8a8));
     for (uint32_t rows : {1u, 4096u, runtime::lfm3::Pass::kMaxRows}) {
       const double scratch = double(runtime::lfm3::Pass::scratch_bytes(d, rows, 64, w8a8));
-      std::printf("   %s %5u rows: weights %.2f GB + pass %.2f GB\n", w8a8 ? "W8A8" : "bf16", rows, weights / 1e9,
-                  scratch / 1e9);
-      CHECK(weights + scratch < card);
+      for (uint32_t clip : {1u, 7500u}) {   // the audio encoder at a clip of one row and at the 600 s cap
+        const double enc = double(AudioEncoder::scratch_bytes(clip));
+        std::printf("   %s %5u rows, a %4u-row clip: weights %.2f GB + pass %.2f GB + encoder %.2f GB + its scratch "
+                    "%.3f GB\n", w8a8 ? "W8A8" : "bf16", rows, clip, weights / 1e9, scratch / 1e9, enc_weights / 1e9,
+                    enc / 1e9);
+        CHECK(weights + scratch + enc_weights + enc < card);
+      }
     }
   }
-  std::printf("4. the device bytes, bf16 and W8A8, at 1, 4096 and 65536 rows (64 head rows) inside one card\n");
+  CHECK(AudioEncoder::scratch_bytes(7500) < size_t(320) << 20);   // the downsampler's chunks keep a 600 s clip small
+  std::printf("4. the device bytes, bf16 and W8A8, at 1, 4096 and 65536 rows (64 head rows), with the audio encoder "
+              "at a clip of 1 and 7500 rows, inside one card\n");
 
   // each model's W8A8 export: d1-2B looks for its own repo (missing: the hf download line), and an export is loaded
   // only for the model its header names

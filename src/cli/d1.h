@@ -2,18 +2,27 @@
 // d1-Omni-2B (LFM3's text model, one pass a request, no decode) in b70-decode and b70-serve: the checkpoint test, the
 // bench of b70-decode --bench (the route of b70-serve: cli/d1_serve.h).
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <map>
+#include <memory>
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "audio/decode.h"
+#include "audio/log_mel.h"
+#include "audio/resample.h"
+#include "common/json.h"
 #include "l0/context.h"
 #include "loader/snapshot.h"
 #include "model/lfm3.h"
 #include "runtime/prefill_backend.h"
+#include "runtime/lfm3/audio_encoder.h"
 #include "runtime/lfm3/lfm3_pass.h"
 
 namespace cli::d1 {
@@ -85,6 +94,93 @@ inline int bench(const std::string& path, const std::vector<uint32_t>& lens, boo
       n += e.first;
     }
     std::print("pp: {} ids in {:.2f} ms (chunk {}, PROFILED), {} L0 launches\n", len, a.ms, len, n);
+  }
+  return 0;
+}
+
+// The launches of a profiled run by stage and entry (B70_PREFILL_PROFILE=2); their count.
+inline size_t print_profile(const std::map<std::pair<std::string, std::string>, std::pair<size_t, double>>& profile) {
+  std::print("  per-launch trace (B70_PREFILL_PROFILE=2): stage, entry, launches, L0_gpu_ms\n");
+  size_t n = 0;
+  for (const auto& [key, e] : profile) {
+    std::print("    {:<13} {:<36} {:8d} {:10.3f}\n", key.first, key.second, e.first, e.second);
+    n += e.first;
+  }
+  return n;
+}
+
+// b70-decode d1-Omni-2B --bench --audio-seconds a,b,...: a seeded noise clip of each length at 16 kHz, its log-mel
+// features on the host, its encode on the card (a warm-up and the median of five, the copies included), then the pass
+// with the clip's rows heading the state and 1 and 16 questions after it (as the text bench: a warm-up pass and the
+// median of five). With B70_PREFILL_PROFILE=2 one more encode and one more pass (1 question) a length print their
+// launches by stage and entry, an "audio:" and a "pp:" line.
+inline int bench_audio(const std::string& path, const std::vector<uint32_t>& seconds, bool w8a8) {
+  l0::Context ctx(0);
+  runtime::lfm3::Pass pass(ctx, path, w8a8);
+  if (!runtime::lfm3::has_audio(path))
+    throw std::runtime_error("--audio-seconds: " + pass.desc().name + " has no audio encoder (d1-Omni-2B has)");
+  runtime::lfm3::AudioEncoder encoder(ctx, path);
+  const common::json::Value cfg = loader::read_json(loader::resolve_snapshot(path) + "config.json");
+  const common::json::Value* id = cfg.find("audio_token_id");
+  if (id == nullptr || !id->is_number()) throw std::runtime_error("--audio-seconds: config.json has no audio_token_id");
+  const uint32_t audio_id = uint32_t(id->num());
+  std::print("{} on {}: {:.2f} GB of weights, {}; audio encoder {:.2f} GB\n", pass.desc().name, ctx.name(),
+             pass.weight_bytes() / 1e9, w8a8 ? "W8A8" : "bf16", encoder.weight_bytes() / 1e9);
+  std::print("| audio s | rows | front end ms | encode ms | tokens | questions | pass ms |\n|---|---|---|---|---|---|---|\n");
+  const bool profiled = [] {
+    const char* p = std::getenv("B70_PREFILL_PROFILE");
+    return p != nullptr && std::string(p) == "2";
+  }();
+  for (uint32_t sec : seconds) {
+    if (sec == 0 || sec > audio::kMaxClipSeconds)
+      throw std::runtime_error("--audio-seconds: a clip is 1 to 600 s, not " + std::to_string(sec));
+    std::vector<float> samples(size_t(sec) * audio::kTargetRate);
+    uint64_t r = 0x2545F4914F6CDD1Dull + sec;
+    for (float& x : samples) {
+      r ^= r << 13;
+      r ^= r >> 7;
+      r ^= r << 17;
+      x = float(int32_t(r >> 40) - (1 << 23)) / float(1 << 25);   // noise at a quarter of full scale
+    }
+    const auto f0 = std::chrono::steady_clock::now();
+    const std::vector<uint16_t> features = audio::features(samples);
+    const double front = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
+    (void)encoder.encode(features);
+    std::vector<double> enc;
+    runtime::lfm3::AudioEncoder::Encoded e;
+    for (int i = 0; i < 5; ++i) {
+      e = encoder.encode(features);
+      enc.push_back(e.ms);
+    }
+    std::sort(enc.begin(), enc.end());
+    const uint32_t n = uint32_t(e.rows.size() / runtime::lfm3::AudioEncoder::kOutHidden);
+    const auto rows = std::make_shared<const std::vector<uint16_t>>(std::move(e.rows));
+    // the clip's run from row 1 (its markers' rows around it), the questions after the state
+    auto sequence = [&](uint32_t questions) {
+      runtime::lfm3::Sequence s = synthetic(n + 2 + 32 * questions, questions, pass.desc().vocab);
+      for (uint32_t& id : s.ids)
+        if (id == audio_id) --id;
+      std::fill(s.ids.begin() + 1, s.ids.begin() + 1 + n, audio_id);
+      s.media.emplace_back(1u, rows);
+      return s;
+    };
+    for (uint32_t questions : {1u, 16u}) {
+      const runtime::lfm3::Sequence s = sequence(questions);
+      (void)pass.run(s);
+      std::vector<double> ms;
+      for (int i = 0; i < 5; ++i) ms.push_back(pass.run(s).ms);
+      std::sort(ms.begin(), ms.end());
+      std::print("| {} | {} | {:.1f} | {:.2f} | {} | {} | {:.2f} |\n", sec, n, front, enc[2], s.ids.size(), questions,
+                 ms[2]);
+    }
+    if (!profiled) continue;
+    const runtime::lfm3::AudioEncoder::Encoded pe = encoder.encode(features);
+    const size_t el = print_profile(pe.profile);
+    std::print("audio: {} s, {} rows in {:.2f} ms (PROFILED), {} L0 launches\n", sec, n, pe.ms, el);
+    const runtime::lfm3::Sequence s = sequence(1);
+    const runtime::lfm3::Answer a = pass.run(s);
+    const size_t pl = print_profile(a.profile);
+    std::print("pp: {} ids in {:.2f} ms (chunk {}, PROFILED), {} L0 launches\n", s.ids.size(), a.ms, s.ids.size(), pl);
   }
   return 0;
 }

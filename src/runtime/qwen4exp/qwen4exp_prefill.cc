@@ -2396,8 +2396,7 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     else if (std::strcmp(sv, "0") != 0)
       throw std::invalid_argument("B70_Q4_LEND_STATS must be '0' or '1', got '" + std::string(sv) + "'");
   }
-  // int3 experts are all resident at decode (the planner's rule): nothing to lend to, and no int3-sized slots
-  if (tier.rank.empty() || card.forms.any_int3()) return;
+  if (tier.rank.empty()) return;
   for (uint32_t i = 0; i < n; ++i)
     for (uint32_t rpos = 0; rpos < E; ++rpos) {
       const uint32_t e = tier.rank[size_t(part.first + i) * E + rpos];
@@ -2412,9 +2411,10 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
         dyn_score_[idx] = 0.05f + 1.90f * (float(E - rpos) / float(E));
       }
     }
-  const size_t gu = loader::q4_gate_up_block_bytes(card), dn = loader::q4_down_block_bytes(card);
-  gu_ = gu;
-  dn_ = dn;
+  for (uint32_t i = 0; i < n; ++i) {   // each layer's blocks in its form (int4, or int3's smaller tiles)
+    gu_.push_back(loader::q4_gate_up_block_bytes(card, part.first + i));
+    dn_.push_back(loader::q4_down_block_bytes(card, part.first + i));
+  }
   // the pool's segments first, each in its arena, copied in now (the borrowed ones when they come back)
   if (!segments.empty()) {
     seg_ev_ = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2);
@@ -2458,11 +2458,11 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     const uint32_t i = j / E, e = j % E;
     const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
     cls = 4;
-    void* pg = place(gu);
-    void* pd = pg ? place(dn) : nullptr;
+    void* pg = place(gu_[i]);
+    void* pd = pg ? place(dn_[i]) : nullptr;
     if (!pd) break;
-    copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu, cls, a});
-    copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn, cls, b});
+    copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu_[i], cls, a});
+    copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn_[i], cls, b});
     placed_[j] = 1;
     for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {   // the levels that hold this class
       at[L][a] = reinterpret_cast<uint64_t>(pg);
@@ -2539,12 +2539,12 @@ Q4LendState::Group Q4LendState::place(const std::vector<Region>& regions) {
   };
   for (uint32_t j : tier_->lend_order(first_, layers_, placed_)) {
     const uint32_t i = j / E_, e = j % E_;
-    void* pg = place(gu_);
-    void* pd = pg ? place(dn_) : nullptr;
+    void* pg = place(gu_[i]);
+    void* pd = pg ? place(dn_[i]) : nullptr;
     if (!pd) break;
     const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
-    g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_, 0, a});
-    g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_, 0, b});
+    g.copies.push_back({pg, reinterpret_cast<const void*>(host_[a]), gu_[i], 0, a});
+    g.copies.push_back({pd, reinterpret_cast<const void*>(host_[b]), dn_[i], 0, b});
     g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
     g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
     placed_[j] = 1;
@@ -2862,21 +2862,39 @@ bool Q4LendState::launch_decode_promotions() {
     const size_t ja = (ra / (2 * E_)) * E_ + (ra % E_), jb = (rb / (2 * E_)) * E_ + (rb % E_);
     return dyn_score_[ja] < dyn_score_[jb];
   };
+  const bool uniform_blocks = std::all_of(gu_.begin(), gu_.end(), [&](size_t b) { return b == gu_[0]; }) &&
+                              std::all_of(dn_.begin(), dn_.end(), [&](size_t b) { return b == dn_[0]; });
   const size_t nvict = std::min(ncand, victims.size());
-  if (victims.size() > nvict)
+  if (uniform_blocks && victims.size() > nvict)
     std::partial_sort(victims.begin(), victims.begin() + nvict, victims.end(), victim_less);
   else
     std::sort(victims.begin(), victims.end(), victim_less);
 
+  std::vector<uint8_t> victim_used(victims.size(), 0);
   std::vector<PromoSlot> plan;
   plan.reserve(nvict);
-  for (size_t idx = 0; idx < nvict; ++idx) {
+  for (size_t idx = 0; idx < ncand && plan.size() < nvict; ++idx) {
     const uint32_t cj = cands[idx];
-    const size_t vs = victims[idx];
+    const uint32_t ci = cj / E_;
+    size_t vpos = victims.size();
+    for (size_t vp = 0; vp < victims.size(); ++vp) {
+      if (victim_used[vp]) continue;
+      const size_t vs = victims[vp];
+      if (gu_[ci] <= orig_copies_[vs * 2].bytes && dn_[ci] <= orig_copies_[vs * 2 + 1].bytes) {
+        vpos = vp;
+        break;
+      }
+    }
+    if (vpos == victims.size()) continue;
+    const size_t vs = victims[vpos];
     const float rate_e = promo_req_miss_[cj] / eff_miss_rows;
     const float rate_v = slot_heat_[vs] / eff_slot_rows;
     const float expected_net_saves = horizon * (rate_e - rate_v) - transfer_cost;
-    if (expected_net_saves <= 0.0f) break;
+    if (expected_net_saves <= 0.0f) {
+      if (uniform_blocks) break;
+      continue;
+    }
+    victim_used[vpos] = 1;
     plan.push_back({vs * 2, cj});
   }
   if (plan.empty()) return false;
@@ -2902,16 +2920,18 @@ bool Q4LendState::launch_decode_promotions() {
   for (const PromoSlot& ps : plan) {
     const uint32_t i = ps.new_j / E_, e = ps.new_j % E_;
     const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
-    ZE_CHECK(zeCommandListAppendMemoryCopy(list, copies[ps.k].dst, reinterpret_cast<const void*>(host_[a]), gu_,
+    copies[ps.k].bytes = gu_[i];
+    copies[ps.k + 1].bytes = dn_[i];
+    ZE_CHECK(zeCommandListAppendMemoryCopy(list, copies[ps.k].dst, reinterpret_cast<const void*>(host_[a]), gu_[i],
                                            nullptr, 0, nullptr));
-    ZE_CHECK(zeCommandListAppendMemoryCopy(list, copies[ps.k + 1].dst, reinterpret_cast<const void*>(host_[b]), dn_,
+    ZE_CHECK(zeCommandListAppendMemoryCopy(list, copies[ps.k + 1].dst, reinterpret_cast<const void*>(host_[b]), dn_[i],
                                            nullptr, 0, nullptr));
+    stat_promo_bytes_ += gu_[i] + dn_[i];
   }
   ZE_CHECK(zeCommandListAppendBarrier(list, promo_ev_->handle(0), 0, nullptr));
   promo_inflight_ = std::move(plan);
   ++stat_promo_batches_;
   stat_promo_experts_ += promo_inflight_.size();
-  stat_promo_bytes_ += uint64_t(promo_inflight_.size()) * (gu_ + dn_);
   return true;
 }
 bool Q4LendState::retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
@@ -3032,7 +3052,7 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
   // In-place per-layer permanent VRAM <-> host mirror swaps: preserves every layer's mirror bounds so
   // Q4PfRingState and CpuExperts require zero extra VRAM or host RAM. Skipped on layers whose host mirror is
   // shared across sibling engines (e.g. replica-tp) so another engine's weights are never mutated in place.
-  if (dynamic_lru_ && max_swaps > 0 && gu_ > 0 && dn_ > 0 && !(ret_ && ret_->busy())) {
+  if (dynamic_lru_ && max_swaps > 0 && !gu_.empty() && !dn_.empty() && !(ret_ && ret_->busy())) {
     std::vector<SwapPair> all_swaps;
     std::vector<uint32_t> cold_vram, hot_host;
     cold_vram.reserve(E_);
@@ -3040,6 +3060,7 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
     const float mult = short_prompt ? 1.65f : 1.25f;
     const float margin = short_prompt ? 4.5f : 1.5f;
     for (uint32_t i = 0; i < layers_; ++i) {
+      if (gu_[i] == 0 || dn_[i] == 0) continue;
       if (shared_mirror(i)) {
         if (!shared_warned_) {
           shared_warned_ = true;
@@ -3094,19 +3115,40 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
   cand.reserve(size_t(layers_) * E_);
   for (uint32_t j = 0; j < layers_ * E_; ++j)
     if (eligible_[j] && !placed_[j]) cand.push_back(j);
+  const bool uniform_blocks = std::all_of(gu_.begin(), gu_.end(), [&](size_t b) { return b == gu_[0]; }) &&
+                              std::all_of(dn_.begin(), dn_.end(), [&](size_t b) { return b == dn_[0]; });
   const size_t take = std::min(free_slots.size(), cand.size());
-  std::partial_sort(cand.begin(), cand.begin() + take, cand.end(),
-                    [&](uint32_t x, uint32_t y) { return l1_score(x) > l1_score(y); });
-  // Assign highest-scoring experts to the earliest free slots (highest cls first -> landed in earliest fill batch).
-  for (size_t s = 0; s < take; ++s) {
-    const size_t k = free_slots[s];
-    const uint8_t cls = copies[k].cls;
-    const uint32_t j = cand[s];
+  if (uniform_blocks)
+    std::partial_sort(cand.begin(), cand.begin() + take, cand.end(),
+                      [&](uint32_t x, uint32_t y) { return l1_score(x) > l1_score(y); });
+  else
+    std::sort(cand.begin(), cand.end(), [&](uint32_t x, uint32_t y) { return l1_score(x) > l1_score(y); });
+  // Assign highest-scoring experts to the earliest fitting free slots (highest cls first -> landed in earliest fill batch).
+  std::vector<uint8_t> slot_used(free_slots.size(), 0);
+  size_t assigned = 0;
+  for (size_t ci = 0; ci < cand.size() && assigned < take; ++ci) {
+    const uint32_t j = cand[ci];
     const uint32_t i = j / E_, e = j % E_;
+    size_t fs = free_slots.size();
+    for (size_t s = 0; s < free_slots.size(); ++s) {
+      if (slot_used[s]) continue;
+      const size_t k = free_slots[s];
+      if (gu_[i] <= orig_copies_[k].bytes && dn_[i] <= orig_copies_[k + 1].bytes) {
+        fs = s;
+        break;
+      }
+    }
+    if (fs == free_slots.size()) continue;
+    slot_used[fs] = 1;
+    ++assigned;
+    const size_t k = free_slots[fs];
+    const uint8_t cls = copies[k].cls;
     const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
     copies[k].src = reinterpret_cast<const void*>(host_[a]);
+    copies[k].bytes = gu_[i];
     copies[k].row = a;
     copies[k + 1].src = reinterpret_cast<const void*>(host_[b]);
+    copies[k + 1].bytes = dn_[i];
     copies[k + 1].row = b;
     placed_[j] = 1;
     if (!slot_of_expert_.empty()) {
@@ -3130,9 +3172,13 @@ bool Q4LendState::shared_mirror(uint32_t layer) const {
 void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap) {
   if (nswap == 0) return;
   stat_l2_swaps_ += nswap;
-  stat_l2_bytes_ += uint64_t(nswap) * (gu_ + dn_) * 2;
   constexpr size_t kSwapBatch = 16;
-  const size_t slot_bytes = gu_ + dn_;
+  size_t slot_bytes = 0;
+  for (uint32_t i = 0; i < layers_; ++i) slot_bytes = std::max(slot_bytes, gu_[i] + dn_[i]);
+  for (size_t s = 0; s < nswap; ++s) {
+    const uint32_t li = swaps[s].vc / E_;
+    stat_l2_bytes_ += uint64_t(gu_[li] + dn_[li]) * 2;
+  }
   for (uint32_t bi = 0; bi < (nswap > kSwapBatch ? 2u : 1u); ++bi)
     if (!swap_stage_[bi])
       swap_stage_[bi] = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, kSwapBatch * slot_bytes);
@@ -3142,33 +3188,39 @@ void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap
     uint8_t* const st_base = swap_stage_[buf_idx]->as<uint8_t>();
     for (size_t b = 0; b < nb; ++b) {
       const uint32_t vc = swaps[off + b].vc;
-      const size_t vc_a = size_t(vc / E_) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
+      const uint32_t li = vc / E_;
+      const size_t gu = gu_[li], dn = dn_[li];
+      const size_t vc_a = size_t(li) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
       uint8_t* const st = st_base + b * slot_bytes;
-      ZE_CHECK(zeCommandListAppendMemoryCopy(list, st, reinterpret_cast<const void*>(at[0][vc_a]), gu_, nullptr, 0, nullptr));
-      ZE_CHECK(zeCommandListAppendMemoryCopy(list, st + gu_, reinterpret_cast<const void*>(at[0][vc_b]), dn_, nullptr, 0, nullptr));
+      ZE_CHECK(zeCommandListAppendMemoryCopy(list, st, reinterpret_cast<const void*>(at[0][vc_a]), gu, nullptr, 0, nullptr));
+      ZE_CHECK(zeCommandListAppendMemoryCopy(list, st + gu, reinterpret_cast<const void*>(at[0][vc_b]), dn, nullptr, 0, nullptr));
     }
     ZE_CHECK(zeCommandListAppendBarrier(list, nullptr, 0, nullptr));
     for (size_t b = 0; b < nb; ++b) {
       const uint32_t vc = swaps[off + b].vc, hh = swaps[off + b].hh;
-      const size_t vc_a = size_t(vc / E_) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
+      const uint32_t li = vc / E_;
+      const size_t gu = gu_[li], dn = dn_[li];
+      const size_t vc_a = size_t(li) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
       const size_t hh_a = size_t(hh / E_) * 2 * E_ + (hh % E_), hh_b = hh_a + E_;
       ZE_CHECK(zeCommandListAppendMemoryCopy(list, reinterpret_cast<void*>(at[0][vc_a]),
-                                             reinterpret_cast<const void*>(host_[hh_a]), gu_, nullptr, 0, nullptr));
+                                             reinterpret_cast<const void*>(host_[hh_a]), gu, nullptr, 0, nullptr));
       ZE_CHECK(zeCommandListAppendMemoryCopy(list, reinterpret_cast<void*>(at[0][vc_b]),
-                                             reinterpret_cast<const void*>(host_[hh_b]), dn_, nullptr, 0, nullptr));
+                                             reinterpret_cast<const void*>(host_[hh_b]), dn, nullptr, 0, nullptr));
     }
   };
   auto commit_batch = [&](size_t off, size_t nb, uint32_t buf_idx) {
     const uint8_t* const st_base = swap_stage_[buf_idx]->as<uint8_t>();
     for (size_t b = 0; b < nb; ++b) {
       const uint32_t vc = swaps[off + b].vc, hh = swaps[off + b].hh;
-      const size_t vc_a = size_t(vc / E_) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
+      const uint32_t li = vc / E_;
+      const size_t gu = gu_[li], dn = dn_[li];
+      const size_t vc_a = size_t(li) * 2 * E_ + (vc % E_), vc_b = vc_a + E_;
       const size_t hh_a = size_t(hh / E_) * 2 * E_ + (hh % E_), hh_b = hh_a + E_;
       const uint64_t v_gu = at[0][vc_a], v_dn = at[0][vc_b];
       const uint64_t h_gu = host_[hh_a], h_dn = host_[hh_b];
       const uint8_t* const st = st_base + b * slot_bytes;
-      std::memcpy(reinterpret_cast<void*>(h_gu), st, gu_);
-      std::memcpy(reinterpret_cast<void*>(h_dn), st + gu_, dn_);
+      std::memcpy(reinterpret_cast<void*>(h_gu), st, gu);
+      std::memcpy(reinterpret_cast<void*>(h_dn), st + gu, dn);
       std::swap(slot_[vc], slot_[hh]);
       perm_[vc] = 0;
       eligible_[vc] = 1;
@@ -3207,10 +3259,10 @@ void Q4LendState::reset_to_load() {
   if ((!dynamic_ && !promo_stride_) || orig_perm_.empty()) return;
   reclaim(true, kPfCMax);
   // Restore every in-place L2 VRAM <-> host-mirror swap back to load-time ownership.
-  if (gu_ > 0 && dn_ > 0) {
+  if (!gu_.empty() && !dn_.empty()) {
     std::vector<SwapPair> undo;
     for (uint32_t i = 0; i < layers_; ++i) {
-      if (shared_mirror(i)) continue;
+      if (gu_[i] == 0 || dn_[i] == 0 || shared_mirror(i)) continue;
       std::vector<uint32_t> moved_in, moved_out;
       for (uint32_t e = 0; e < E_; ++e) {
         const uint32_t j = i * E_ + e;
@@ -3224,6 +3276,7 @@ void Q4LendState::reset_to_load() {
     // Each remaining cycle lies within one tier. Exchange two slots through a
     // temporary slot on the other tier, returning the temporary to its owner.
     for (uint32_t i = 0; i < layers_; ++i) {
+      if (gu_[i] == 0 || dn_[i] == 0 || shared_mirror(i)) continue;
       const uint32_t end = (i + 1) * E_;
       uint32_t v = end, h = end;
       for (uint32_t j = i * E_; j < end; ++j) {

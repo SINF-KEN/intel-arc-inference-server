@@ -1,3 +1,0 @@
-# CPU-only PyTorch for tools/oracle/Dockerfile, installed from PyTorch's CPU index before requirements.txt
-# so nothing pulls a CUDA build.
-torch==2.15.0

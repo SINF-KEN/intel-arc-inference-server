@@ -256,6 +256,8 @@ int main(int argc, char** argv) {
         forms.push_back({tp ? qk::tp_wide_moe_variant(M, tbl, false, sh) : qk::wide_moe_variant(M, tbl, false, sh), M,
                          tp, tbl, qk::wide_moe_scalar(sh)});
   for (bool tbl : {false, true}) forms.push_back({qk::rows_moe_variant(16, tbl, sh), 16, false, tbl, true});
+  if (set == "q4m")   // the 8-row rows form: two requests' verifies beside the drafter
+    for (bool tbl : {false, true}) forms.push_back({qk::rows_moe_variant(8, tbl, sh), 8, false, tbl, true});
 
   const Weights one(d, sh, sh.inter, 900), half(d, sh, qk::tp_inter(sh), 950);
   const l0::Mem xb = d.up([&] {

@@ -1368,7 +1368,7 @@ class Walk {
       launch(k, 1, M_);
     }
     if (cpu) step_.list.barrier_signal(ch.ready);
-    void* const x_rot = static_cast<uint8_t*>(b_->moe_h.ptr()) + x_rot_offset(d_, b_->rows);
+    void* const x_rot = static_cast<uint8_t*>(b_->moe_h.ptr()) + x_rot_offset(b_->desc, b_->rows);   // the card's width: d_ is the whole model's
     if (x3) {
       // q4_rot_x(x, x_rot), grid (2560 / 128 sub-groups, M)
       l0::Kernel& k = kernel(kq::rot_x_variant(sh()), "q4_rot_x", 16);

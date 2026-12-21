@@ -43,8 +43,9 @@
 //      into its shadow) against the same ids cut there into two calls: its state at the point (save_state under
 //      snap_view) and both requests' traces bitwise - 200 ids at 192 and 2100 at 2048 beside a second request of 300
 //      ids, and on tp the second request first with 2048 ids (the point at the second pass's start) and 2900 (inside
-//      it); and each run alone (one card: one pass; tp: two prefill() calls cut there inside one prefill_runs), 200
-//      at 192, 2100 at 2048 and 3272 at 3264.
+//      it), and with 2972 ids before 1500 at 1024 (the run also split to fit its pass after the point, at 1088); and
+//      each run alone (one card: one pass; tp: two prefill() calls cut there inside one prefill_runs), 200 at 192, 2100
+//      at 2048 and 3272 at 3264.
 // With `rows` (one card): the requests' prompts in pieces as above, then each iteration's verifies in one list
 // (each request's own draft chain; verify_rows: one verify over every request's 4 rows; each commits):
 //   V1 two requests, V2 every request (up to 4: 16 rows): each bitwise itself alone - its ids, its logits after each
@@ -625,6 +626,8 @@ int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, co
     if (two) {
       bad += snap_case(*e, head(0, 2100), head(1, 2048), 2048, true);
       bad += snap_case(*e, head(0, 2100), head(1, 2900), 2048, true);
+      // the run split to fit its pass after the point too (1024 | 1088, the rest the next pass): the point's state only
+      bad += snap_case(*e, head(0, 1500), head(1, 2972), 1024, true);
     }
   }
   return bad;

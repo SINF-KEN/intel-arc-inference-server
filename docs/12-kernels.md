@@ -1683,11 +1683,13 @@ with them, so a pair's angle is computed 4 times a patch, once a phase, for the 
 
 ### `vis_epi`
 
-One source, five builds (`EPI`): the epilogues in the table above and Inkling's, from C `[rows][ldc]` fp32 and a bf16
-bias to a bf16 output. `EPI=0` is the bias only (`vis_epi_bias`); `EPI=1` adds into the output in place
+One source, six builds (`EPI`): the epilogues in the table above, Inkling's and d1-Omni-2B's audio downsampler's,
+from C `[rows][ldc]` fp32 and a bf16 bias to a bf16 output. `EPI=0` is the bias only (`vis_epi_bias`); `EPI=1` adds into the output in place
 (`y = bf16(y + h)`); `EPI=2` is `gelu_pytorch_tanh`, `0.5 h (1 + tanh(0.7978845608 (h + 0.044715 h^3)))`; `EPI=3` is
 the exact GELU, `0.5 h (1 + erf(h / sqrt(2)))`, both in fp32 from the bf16 `h`; `EPI=4` is Inkling's layer-scaled
-residual, `y = bf16(y + bf16(gamma * h))` (`vis_epi_resid_scaled`, [below](#inklings-vision-tower)). GELU(0) = 0 is
+residual, `y = bf16(y + bf16(gamma * h))` (`vis_epi_resid_scaled`, [below](#inklings-vision-tower)); `EPI=5` is the
+bias then SiLU, `y = bf16(silu(h))` in fp32 from the bf16 `h` (`vis_epi_bias_silu`: the downsampler's 1x1
+convolutions, [below](#d1-omni-2bs-audio-encoder)). GELU(0) = 0 is
 used: the MLP's 4,304 columns are padded to 4,320 (a multiple of 32, which `pf_gemm` needs as fc2's K) with zero
 weights and a zero bias, so the pad columns come out exact zeros and fc2's zero weight rows see zeros. Grid: one
 work-group of 256 a row.
@@ -1994,9 +1996,33 @@ in a directory or file of `src/kernels/` and are described in their source heade
 | `qwen4exp/` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the block-selection attention, experts, hyper-connections, per-layer embeddings, multi-token head (below) |
 | `inkling2/` | Inkling 2 Mini: the FP32 residual and depth mix, the rows into the attention cache, the int8 prompt linears, the drafter's inputs |
 | `dflash/` | the DFlash 2 and DSpine drafters: their attention over the context ring, the candidate lists and the selector walk; DSpine's code bridge (`ds_bridge.cl`) and serial refinement walk (`df_select.cl`'s `DSPINE` build), and its 16-row draft attention, which on one card runs both 8-row blocks of a KV head in one work-group (`RB2`); `df_candidate.cl` also gives every model's sampled rows their top 64 (or 128) candidates |
-| `lfm3/`, `kolibri/`'s LFM3 forms | d1-Omni-2B's one pass: the short convolution (`lfm3_conv.cl`), the attention prep and flash attention under d1's question mask and the 256-key window, and with W8A8 the norm that writes the next linear's rows rotated and quantised (`pf_norm_fused.cl`'s `KOL_NORM`, with the block's closing norm in one launch: `pf_sandwich_norm_quant`) |
+| `lfm3/`, `kolibri/`'s LFM3 forms | d1-Omni-2B's one pass: the short convolution (`lfm3_conv.cl`), the attention prep and flash attention under d1's question mask and the 256-key window, and with W8A8 the norm that writes the next linear's rows rotated and quantised (`pf_norm_fused.cl`'s `KOL_NORM`, with the block's closing norm in one launch: `pf_sandwich_norm_quant`); its audio encoder's builds ([below](#d1-omni-2bs-audio-encoder)) |
 | `tp.cl`, `prefill/pf_tp.cl`, `tp_mail.h` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax. `tp_mail.h` is the mailbox form, a flag in every word: Inkling's all-reduce in one launch (`tp_mail`) and the MoE crossing inside `q4_moe_finish_mail` |
 | `noop.cl`, `ctrl_read.cl`, `bw_sum.cl` | measurement helpers: per-launch fixed cost, a control-block read, a read-only bandwidth probe |
+
+### d1-Omni-2B's audio encoder
+
+`runtime::lfm3::AudioEncoder` (`src/runtime/lfm3/audio_encoder.h`) encodes one clip's log-mel features into the rows the
+prompt pass writes over the clip's `<|audio|>` run, bf16 under both prompt backends. Its linears are `pf_gemm` (the
+prompt pass's GEMM, `pf_gemm_small` up to 2^20 outputs, as the pass's linears); the rest are new builds of shared sources and one new source, each
+bitwise its host twin in `lfm3_kernels_test` (timed by its `--bench-audio`):
+
+| step | kernel and build | launches |
+|---|---|---|
+| downsampler: conv_in, conv_mid, conv_end (3x3, stride 2, over mel and time) | `lfm3/lfm3_audio_conv.cl` (new): `lfm3_audio_conv_in_C256` (one input channel to 256, bias, SiLU) and `lfm3_audio_conv_dw_C256` (depthwise, bias); products in fp32 with the mel tap outer and the time tap inner, no fused multiply-add, one bf16 rounding | 3 a chunk of 256 output rows |
+| downsampler: lin_mid, lin_end (1x1), lin_out (4096 -> 768) | `pf_gemm`, then `vis_epi_bias_silu` (lin_mid, lin_end) or `vis_epi_bias` (lin_out) | 6 a chunk |
+| residual and norm before each mixer and MLP | `pf_res_fold_K768_SP0_G3` / `_SP1_G3` and `lfm3_audio_norm_M7680_K768_G3_W3` (`kol_norm_finish` at 768) | 4 a layer |
+| conv layer: in_proj, short conv, out_proj | `pf_gemm`, `lfm3_short_conv_D768_T3` (`lfm3_conv.cl` with `TAPS` 3: the define is new, its default 7 the text model's), `pf_gemm` | 3 |
+| attention layer: q‖k‖v, prep, attention, o_proj | `pf_gemm`, `lfm3_audio_attn_prep_M7680_N1536_Q8KV4` (`kol_prep.cl`'s `LFM2` form: head 96, the per-head norms, RoPE over the whole head with torch's three bf16 roundings, no gate), `lfm3_audio_flash_attn_Q8KV4_W32_QL` (`kol_pf_attn.cl`'s `LFM2` form: head 96, a causal window of 32 keys, no gate), `pf_gemm` | 4 |
+| MLP | gate‖up `pf_gemm` with its SiLU epilogue, down `pf_gemm` | 2 |
+| projector | `lfm3_audio_ln_D768` (`vis_ln` at 768, eps 1e-5), `pf_gemm` + `vis_epi_gelu_erf`, `pf_gemm` + `vis_epi_bias` | 5 |
+
+The downsampler runs in chunks of 256 output rows (2,048 frames); a chunk's input carries the 7 frames of halo its
+first row reads, and the convolution pads only at the clip's ends, so a chunk's bytes are the whole clip's. A 10 s clip
+is 176 launches, a 600 s clip 437. The convolution, short-convolution and window builds round with the hardware bf16
+convert, as the text model's builds do; the SiLU epilogue and the attention prep round with `bf16.h`. The time of each
+group against its floor is in the budget tables, made with `tools/probe/step_budget.py --prompt --model d1-omni-2b
+--audio`
 
 ### Flash-Next and Qwen4-35B-A3B (`qwen4exp/`)
 

@@ -14,7 +14,9 @@
 // The int3 binaries (_X3: q4_moe_union.cl EXP_BITS 3, a tp card's; the routed experts' tiles int3, their gate||up over
 // a rotated x given apart): the union bitwise the per-row _X3 at M 2..4, and the planned 8- / 16-row lists (_U_PL_X3)
 // against the int4 planned binary over int4 blocks of the same codes - each routed slot's h over x_rot, the shared
-// slot's over x, the partials over the same h; `--time` adds int3 against int4 at 4, 8 and 16 rows.
+// slot's over x, the partials over the same h; `--time` adds int3 against int4 at 4, 8 and 16 rows. The 32-row list
+// (_U_PLR, int4 and _X3): every row bitwise the 16-row list's same row, rows cut or not; `--bench-moe-rows32` times one
+// 32-row list against two 16-row lists over the same rows and prints its entries' spill.
 // Needs a B70, no checkpoint; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
@@ -308,16 +310,18 @@ bool counts_ok(const std::vector<uint32_t>& cnt, const std::vector<uint32_t>& ro
 
 // A tp card's planned list form (_U_PL, the 8- and 16-row lists): q4_moe_plan, gate||up into h, down into the fp32
 // partials [M][11][2560]. xr: an _X3 binary's rotated x; h_in: the down over these h rows (no gate||up). `reps` > 0:
-// the plan, gate||up and down 50 times a list, the median microseconds a block in `us`.
+// the plan, gate||up and down 50 times a list, the median microseconds a block in `us`. `cut`: Control::cut_rows (bit
+// r: row r planned for no pair).
 struct PlOut {
   std::vector<uint16_t> h;
   std::vector<uint32_t> part;
 };
 PlOut run_pl(Dev& d, const std::string& variant, uint32_t M, bool tbl, const Weights& W, const l0::Mem& rb,
-             const l0::Mem& xb, const l0::Mem* xr, const std::vector<uint16_t>* h_in, int reps = 0, double* us = nullptr) {
+             const l0::Mem& xb, const l0::Mem* xr, const std::vector<uint16_t>* h_in, int reps = 0, double* us = nullptr,
+             uint32_t cut_rows = 0) {
   const uint32_t inter = qk::kTpInter;
   l0::Module mod(d.ctx, kernels::path(variant));
-  l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, kK)) * 4), cut = d.zeros(4);
+  l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, kK)) * 4), cut = d.up(std::vector<uint32_t>{cut_rows});
   l0::Mem hb = h_in ? d.up(*h_in) : d.zeros(size_t(M) * kS * inter * 2), pb = d.zeros(size_t(M) * kS * kD * 4);
   l0::Kernel pk(mod, "q4_moe_plan"), gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
   if (tbl) {
@@ -394,6 +398,7 @@ double time_pair(Dev& d, const std::string& variant, uint32_t M, bool tp, bool t
 
 int main(int argc, char** argv) {
   const bool timing = argc > 1 && std::string(argv[1]) == "--time";
+  const bool bench_rows32 = argc > 1 && std::string(argv[1]) == "--bench-moe-rows32";
   if (l0::Context::gpu_count() < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;
@@ -472,6 +477,84 @@ int main(int argc, char** argv) {
           report("int3 " + v3 + (tbl ? " (table) " : " ") + c.name +
                      ": h the int4 form's (routed over x_rot, shared over x), the partials its down's",
                  hok && a.part == dn4.part);
+        }
+      }
+    }
+    // The 32-row list (two groups of requests in one list, _U_PLR): every row's h and partials bitwise the 16-row
+    // _U_PL's over the same route row (rows 0..15 and 16..31 each their own 16-row list), int4 and _X3, direct and
+    // table; with rows cut (Control::cut_rows) every kept row the same and the cut rows' h and partials not written.
+    // (The route cases' expert ids mod 512: their disjoint rows run past the 512 ids from row 10.)
+    if (std::ifstream(kernels::path(qk::tp_rows_moe_variant(32, false))).good()) {
+      constexpr uint32_t M = 32, H = 16;
+      const std::vector<uint16_t> x = random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1600),
+                                  xr = random_bf16(size_t(M) * kD, -0.5f, 0.5f, 1700);
+      const auto half = [](const std::vector<uint16_t>& v, uint32_t i) {
+        return std::vector<uint16_t>(v.begin() + size_t(i) * H * kD, v.begin() + size_t(i + 1) * H * kD);
+      };
+      const l0::Mem xb = d.up(x), xrb = d.up(xr);
+      const l0::Mem xb0 = d.up(half(x, 0)), xb1 = d.up(half(x, 1)), xr0 = d.up(half(xr, 0)), xr1 = d.up(half(xr, 1));
+      for (Case c : cases(M, 2600)) {
+        for (uint32_t m = 0; m < M; ++m)
+          for (uint32_t k = 0; k < kK; ++k) c.route[m * kRw + qk::route::kIds + k] %= kE;
+        const l0::Mem rb = d.up(c.route);
+        const l0::Mem r0 = d.up(std::vector<uint32_t>(c.route.begin(), c.route.begin() + H * kRw));
+        const l0::Mem r1 = d.up(std::vector<uint32_t>(c.route.begin() + H * kRw, c.route.end()));
+        for (const bool x3 : {false, true})
+          for (const bool tbl : {false, true}) {
+            const std::string sfx = x3 ? "_X3" : "", v32 = qk::tp_rows_moe_variant(M, tbl) + sfx,
+                              v16 = qk::tp_wide_moe_variant(H, tbl) + sfx;
+            const Weights& w = x3 ? w3.w3 : w3.w4;
+            const PlOut a = run_pl(d, v32, M, tbl, w, rb, xb, x3 ? &xrb : nullptr, nullptr);
+            const PlOut b0 = run_pl(d, v16, H, tbl, w, r0, xb0, x3 ? &xr0 : nullptr, nullptr);
+            const PlOut b1 = run_pl(d, v16, H, tbl, w, r1, xb1, x3 ? &xr1 : nullptr, nullptr);
+            std::vector<uint16_t> h = b0.h;
+            h.insert(h.end(), b1.h.begin(), b1.h.end());
+            std::vector<uint32_t> part = b0.part;
+            part.insert(part.end(), b1.part.begin(), b1.part.end());
+            const bool nz = std::any_of(a.part.begin(), a.part.end(), [](uint32_t u) { return u != 0; });
+            // rows 3, 17 and 30 cut: the others bitwise, the cut rows' h and partials left at 0
+            const uint32_t cut = (1u << 3) | (1u << 17) | (1u << 30);
+            const PlOut ac = run_pl(d, v32, M, tbl, w, rb, xb, x3 ? &xrb : nullptr, nullptr, 0, nullptr, cut);
+            bool cok = true;
+            const size_t hr = size_t(kS) * qk::kTpInter, pr = size_t(kS) * kD;
+            for (uint32_t m = 0; m < M; ++m) {
+              const bool gone = cut >> m & 1;
+              for (size_t i = 0; i < hr; ++i) cok = cok && ac.h[m * hr + i] == (gone ? 0 : a.h[m * hr + i]);
+              for (size_t i = 0; i < pr; ++i) cok = cok && ac.part[m * pr + i] == (gone ? 0u : a.part[m * pr + i]);
+            }
+            report(v32 + " " + c.name + ": h and partials bitwise the 16-row " + v16 + "'s rows; rows 3 / 17 / 30 cut",
+                   nz && a.h == h && a.part == part && cok,
+                   std::string(a.h == h ? "" : " (h differs)") + (a.part == part ? "" : " (partials differ)") +
+                       (cok ? "" : " (cut rows)"));
+          }
+      }
+      if (bench_rows32) {   // one 32-row list against two 16-row lists over the same rows (the random case)
+        Case c = cases(M, 2700)[4];
+        const l0::Mem rb = d.up(c.route);
+        const l0::Mem r0 = d.up(std::vector<uint32_t>(c.route.begin(), c.route.begin() + H * kRw));
+        const l0::Mem r1 = d.up(std::vector<uint32_t>(c.route.begin() + H * kRw, c.route.end()));
+        for (const bool x3 : {false, true}) {
+          const std::string sfx = x3 ? "_X3" : "", v32 = qk::tp_rows_moe_variant(M, false) + sfx,
+                            v16 = qk::tp_wide_moe_variant(H, false) + sfx;
+          const Weights& w = x3 ? w3.w3 : w3.w4;
+          {
+            l0::Module mod(d.ctx, kernels::path(v32));
+            for (const char* e : {"q4_moe_plan", "q4_moe_gate_up", "q4_moe_down", "q4_moe_finish_part"}) {
+              l0::Kernel k(mod, e);
+              ze_kernel_properties_t pr{};
+              pr.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+              zeKernelGetProperties(k.handle(), &pr);
+              std::printf("  %s %s: spill %u B, private %u B, local %u B\n", v32.c_str(), e, pr.spillMemSize,
+                          pr.privateMemSize, pr.localMemSize);
+            }
+          }
+          double a = 0, b0 = 0, b1 = 0;
+          run_pl(d, v32, M, false, w, rb, xb, x3 ? &xrb : nullptr, nullptr, 9, &a);   // the warm-up
+          run_pl(d, v32, M, false, w, rb, xb, x3 ? &xrb : nullptr, nullptr, 9, &a);
+          run_pl(d, v16, H, false, w, r0, xb0, x3 ? &xr0 : nullptr, nullptr, 9, &b0);
+          run_pl(d, v16, H, false, w, r1, xb1, x3 ? &xr1 : nullptr, nullptr, 9, &b1);
+          std::printf("  bench-moe-rows32%s: one 32-row list %.1f us, two 16-row lists %.1f + %.1f = %.1f us a MoE "
+                      "block (x%.3f)\n", x3 ? " int3" : " int4", a, b0, b1, b0 + b1, a / (b0 + b1));
         }
       }
     }
