@@ -2254,7 +2254,7 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
   }
   if (buffer > 0)
     for (auto& b : stage) b = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, buffer);
-  for (uint32_t L = 0; L < 5; ++L) plan(L, t);   // no lend yet: every level the load's table
+  for (uint32_t L = 0; L < kLendLevels; ++L) plan(L, t);   // no lend yet: every level the load's table
   rows = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, t.size() * 8);
   imm.copy(rows->ptr(), rows_at[0].data(), t.size() * 8);
   ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, 2 * n);
@@ -2295,9 +2295,9 @@ void Q4PfRingState::plan(uint32_t lv, std::vector<uint64_t> t) {
   }
   rows_at[lv] = std::move(t);
 }
-void Q4PfRingState::plan_levels(const std::array<std::vector<uint64_t>, 5>& at) {
-  for (uint32_t L = 0; L < 5; ++L) plan(L, at[L]);
-  level = 5;   // the device's rows are the load's: the next use_level writes its level's
+void Q4PfRingState::plan_levels(const std::array<std::vector<uint64_t>, kLendLevels>& at) {
+  for (uint32_t L = 0; L < kLendLevels; ++L) plan(L, at[L]);
+  level = kLendLevels;   // the device's rows are the load's: the next use_level writes its level's
 }
 void Q4PfRingState::use_level(uint32_t lv) {
   if (lv == level) return;
@@ -2317,7 +2317,7 @@ Q4PfRing Q4PfRingState::view(bool issue_first, bool issue_rest, bool deferred) {
   r.stage[0] = stage[0] ? stage[0]->ptr() : nullptr;
   r.stage[1] = stage[1] ? stage[1]->ptr() : nullptr;
   r.rows = rows->as<uint8_t>();
-  r.segs = segs_at[level < 5 ? level : 0].data();
+  r.segs = segs_at[level < kLendLevels ? level : 0].data();
   r.list = list;
   r.ev = ev.get();
   r.issue_first = issue_first;
@@ -2419,7 +2419,7 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     write_table();
   }
   size_t r = 0, off = 0;   // the region and the offset in it the next block goes to
-  uint8_t cls = 3;         // the expert's class so far: the lowest of its blocks' regions
+  uint8_t cls = 4;         // the expert's class so far: the lowest of its blocks' regions
   const auto place = [&](size_t bytes) -> void* {
     while (r < regions.size() && off + bytes > regions[r].bytes) {
       ++r;
@@ -2428,27 +2428,32 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     if (r == regions.size()) return nullptr;
     void* p = static_cast<uint8_t*>(regions[r].ptr) + off;
     off += (bytes + 255) / 256 * 256;
-    cls = std::min<uint8_t>(cls, regions[r].far ? 3 : regions[r].tail ? 2 : regions[r].keep ? 1 : 0);
+    cls = std::min<uint8_t>(cls, regions[r].far          ? 4
+                                 : regions[r].tail       ? 3
+                                 : regions[r].keep       ? 2
+                                 : regions[r].short_tail ? 1
+                                                         : 0);
     return p;
   };
   for (uint32_t j : tier.lend_order(part.first, n, placed_)) {
     const uint32_t i = j / E, e = j % E;
     const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
-    cls = 3;
+    cls = 4;
     void* pg = place(gu);
     void* pd = pg ? place(dn) : nullptr;
     if (!pd) break;
     copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu, cls, a});
     copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn, cls, b});
     placed_[j] = 1;
-    for (uint32_t L = 4 - cls; L < 5; ++L) {   // the levels that hold this class
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {   // the levels that hold this class
       at[L][a] = reinterpret_cast<uint64_t>(pg);
       at[L][b] = reinterpret_cast<uint64_t>(pd);
     }
     ++n_;
-    k_ += cls >= 1;
-    t_ += cls >= 2;
-    f_ += cls == 3;
+    s_ += cls >= 1;
+    k_ += cls >= 2;
+    t_ += cls >= 3;
+    f_ += cls == 4;
   }
   if (dynamic_) {
     orig_perm_ = perm_;
@@ -2465,7 +2470,7 @@ void Q4LendState::append_batch() {
   static const size_t batch = std::getenv("B70_Q4_SMALL_BATCH") ? size_t(32) << 20 : kLendBatchBytes;
   for (; next_ < copies.size() && bytes < batch; ++next_) {
     const Copy& c = copies[next_];
-    if (c.cls >= 4 - level_) continue;   // in place: the table's level holds it
+    if (c.cls >= kMaxLevel - level_) continue;   // in place: the table's level holds it
     ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
     bytes += c.bytes;
   }
@@ -2481,7 +2486,7 @@ void Q4LendState::write_table() {
   cur_ = at[level_];
   if (filling_)   // the landed batches' copies (those the level does not hold already)
     for (size_t i = 0; i < pub_; ++i)
-      if (copies[i].cls < 4 - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
+      if (copies[i].cls < kMaxLevel - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
   for (const Group& g : reqs_)
     if (g.lent)
       for (const auto& [i, v] : g.rows) cur_[i] = v;
@@ -2592,7 +2597,7 @@ void Q4LendState::reclaim_request(uint32_t g) {
   write_table();
 }
 void Q4LendState::fill() {
-  if (copies.empty() || filling_ || level_ == 4) return;
+  if (copies.empty() || filling_ || level_ == kMaxLevel) return;
   next_ = pub_ = 0;
   head_ = inflight_ = 0;
   append_batch();
@@ -2600,11 +2605,11 @@ void Q4LendState::fill() {
   filling_ = true;
 }
 void Q4LendState::fill_now() {
-  if (copies.empty() || filling_ || level_ == 4) return;
+  if (copies.empty() || filling_ || level_ == kMaxLevel) return;
   for (const Copy& c : copies)
-    if (c.cls < 4 - level_) ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
+    if (c.cls < kMaxLevel - level_) ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
   ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
-  set_level(4);
+  set_level(kMaxLevel);
 }
 bool Q4LendState::ready() const {
   return (filling_ && inflight_ > 0 && ev->signalled(head_)) || (ret_ && ret_->due());
@@ -2620,16 +2625,16 @@ bool Q4LendState::lend() {
   }
   if (filling_ && inflight_ == 0) {
     filling_ = false;
-    set_level(4);
+    set_level(kMaxLevel);
     return true;
   }
   if (pub_ == was) return landed;
   write_table();
   return true;
 }
-bool Q4LendState::reclaim(bool staged, uint32_t walk) {
+bool Q4LendState::reclaim(bool staged, uint32_t walk, bool short_walk) {
   // the most a prefill of this kind leaves lent
-  const uint32_t cap = walk > kPfCWide ? 0 : walk > kPfC ? 1 : staged ? 2 : 3;
+  const uint32_t cap = walk > kPfCWide ? 0 : walk > kPfC ? 1 : staged ? 2 : short_walk ? 4 : 3;
   uint32_t level = std::min(level_, cap);
   bool landed = false;   // the table holds a fill's landed batches past its level
   if (filling_) {   // the batches in flight land first: the table holds the fill's first level and its landed batches
@@ -2639,7 +2644,7 @@ bool Q4LendState::reclaim(bool staged, uint32_t walk) {
     inflight_ = 0;
     // the copies are placed by class, highest first: the ones level `cap` holds are in place once the fill passed them
     size_t need = 0;
-    while (need < copies.size() && copies[need].cls >= 4 - cap) ++need;
+    while (need < copies.size() && copies[need].cls >= kMaxLevel - cap) ++need;
     if (cap > level_ && need > 0 && next_ >= need) level = cap;
   }
   if (level == level_ && !landed) return false;
@@ -2713,7 +2718,7 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
   if (active_host == 0) return false;
   bool table_changed = false;
   if (level_ > 0) {
-    const uint32_t kept_cls = 4 - level_;
+    const uint32_t kept_cls = kMaxLevel - level_;
     uint32_t kept_hits = 0, total_host_hits = 0;
     for (size_t j = 0; j < size_t(layers_) * E_; ++j)
       if (eligible_[j]) total_host_hits += counts[j];
@@ -2730,7 +2735,7 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
       table_changed = true;
     }
   }
-  const uint32_t cut_cls = 4 - level_;
+  const uint32_t cut_cls = kMaxLevel - level_;
   // Release every reclaimed scratch slot (cls < cut_cls) first so those host experts can also compete for permanent VRAM.
   std::vector<size_t> free_slots;
   for (size_t k = 0; k < copies.size(); k += 2) {
@@ -2739,7 +2744,7 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
     const size_t a = copies[k].row, b = copies[k + 1].row;
     const size_t i = a / (2 * E_), e = a % E_;
     placed_[i * E_ + e] = 0;
-    for (uint32_t L = 4 - cls; L < 5; ++L) {
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {
       at[L][a] = host_[a];
       at[L][b] = host_[b];
     }
@@ -2825,7 +2830,7 @@ bool Q4LendState::retarget(std::span<const uint32_t> counts, uint32_t sample_row
     copies[k + 1].src = reinterpret_cast<const void*>(host_[b]);
     copies[k + 1].row = b;
     placed_[j] = 1;
-    for (uint32_t L = 4 - cls; L < 5; ++L) {
+    for (uint32_t L = kMaxLevel - cls; L < kLevels; ++L) {
       at[L][a] = reinterpret_cast<uint64_t>(copies[k].dst);
       at[L][b] = reinterpret_cast<uint64_t>(copies[k + 1].dst);
     }
@@ -2886,7 +2891,7 @@ void Q4LendState::execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap
       host_[vc_b] = h_dn;
       host_[hh_a] = v_gu;
       host_[hh_b] = v_dn;
-      for (uint32_t L = 0; L < 5; ++L) {
+      for (uint32_t L = 0; L < kLevels; ++L) {
         at[L][vc_a] = h_gu;
         at[L][vc_b] = h_dn;
         at[L][hh_a] = v_gu;
@@ -2958,7 +2963,7 @@ void Q4LendState::reset_to_load() {
     const size_t a = copies[k].row, b = copies[k + 1].row;
     const size_t i = a / (2 * E_), e = a % E_;
     placed_[i * E_ + e] = 0;
-    for (uint32_t L = 4 - copies[k].cls; L < 5; ++L) {
+    for (uint32_t L = kMaxLevel - copies[k].cls; L < kLevels; ++L) {
       at[L][a] = host_[a];
       at[L][b] = host_[b];
     }
@@ -2970,7 +2975,7 @@ void Q4LendState::reset_to_load() {
     copies[k].src = reinterpret_cast<const void*>(host_[a]);
     copies[k + 1].src = reinterpret_cast<const void*>(host_[b]);
     placed_[i * E_ + e] = 1;
-    for (uint32_t L = 4 - copies[k].cls; L < 5; ++L) {
+    for (uint32_t L = kMaxLevel - copies[k].cls; L < kLevels; ++L) {
       at[L][a] = reinterpret_cast<uint64_t>(copies[k].dst);
       at[L][b] = reinterpret_cast<uint64_t>(copies[k + 1].dst);
     }
@@ -3023,6 +3028,33 @@ std::vector<Q4LendState::Region> lend_tail_regions(const std::vector<Q4WalkBytes
     r.push_back(g);
   }
   return r;
+}
+
+std::vector<Q4LendState::Region> lend_short_tail_regions(const std::vector<std::pair<const l0::Mem*, size_t>>& short_bufs,
+                                                         std::vector<Q4LendState::Region> regions) {
+  const auto page = [](size_t b) { return (b + 4095) & ~size_t(4095); };
+  std::vector<Q4LendState::Region> hi, st, lo;
+  for (Q4LendState::Region g : regions) {
+    if (g.far || g.tail || g.keep || g.short_tail) {
+      hi.push_back(g);
+      continue;
+    }
+    size_t cut = g.bytes;
+    for (const auto& [m, sb] : short_bufs) {
+      if (m->ptr() == g.ptr) {
+        cut = std::min(g.bytes, page(sb));
+        break;
+      }
+    }
+    if (cut < g.bytes) {
+      st.push_back({static_cast<uint8_t*>(g.ptr) + cut, g.bytes - cut, false, false, false, true});
+      g.bytes = cut;
+    }
+    if (g.bytes > 0) lo.push_back(g);
+  }
+  hi.insert(hi.end(), st.begin(), st.end());
+  hi.insert(hi.end(), lo.begin(), lo.end());
+  return hi;
 }
 
 bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s,
