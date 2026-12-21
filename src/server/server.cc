@@ -760,10 +760,17 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
                                 : r.enable_thinking;
       prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
       prompt += inkling_prompt_end(opts_.chat_format, kwargs, thinking);
+      if (prefix_char_end && opts_.chat_format.kind == ChatFormat::Kind::Mistral5 && r.messages.size() >= 2) {
+        nlohmann::ordered_json prefix_msgs = nlohmann::ordered_json::array();
+        for (size_t i = 0; i + 1 < r.messages.size(); ++i) prefix_msgs.push_back(r.messages[i]);
+        const std::string pfx =
+            deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, prefix_msgs), r.tools, thinking, kwargs);
+        if (!pfx.empty() && pfx.size() < prompt.size() && prompt.starts_with(pfx)) *prefix_char_end = pfx.size();
+      }
     } else {
       prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
     }
-    if (prefix_char_end && r.chat && pieces.empty() && r.messages.size() >= 2 &&
+    if (prefix_char_end && *prefix_char_end == 0 && r.chat && pieces.empty() && r.messages.size() >= 2 &&
         r.messages[0].is_object() && r.messages[0].value("role", std::string()) == "system") {
       constexpr std::string_view kImEnd = "<|im_end|>\n";
       const size_t pos = prompt.find(kImEnd);
@@ -874,6 +881,7 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   const uint32_t max_len = deps_.engine.max_len();
   std::string prompt;
   ImagePrompt ip;
+  uint32_t prefix_hint = 0;
   if (images != nullptr) {
     prompt = std::move(images->prompt);
     ip = std::move(images->ip);
@@ -883,9 +891,28 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // beside another request's prepare_images or /tokenize
     std::vector<PromptPiece> pieces;
     std::vector<std::string> parts;
-    prompt = render_prompt(r, pieces, parts);
+    size_t prefix_piece_end = 0, prefix_char_end = 0;
+    prompt = render_prompt(r, pieces, parts, &prefix_piece_end, &prefix_char_end);
     outcome.t_rendered = steady_seconds();
-    ip.ids = pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
+    if (!pieces.empty()) {
+      if (parts.empty() && prefix_piece_end > 0 && prefix_piece_end < pieces.size()) {
+        std::vector<PromptPiece> head(pieces.begin(), pieces.begin() + ptrdiff_t(prefix_piece_end));
+        std::vector<PromptPiece> tail(pieces.begin() + ptrdiff_t(prefix_piece_end), pieces.end());
+        ip.ids = deps_.tok.encode_pieces(head, /*reuse=*/false);
+        prefix_hint = static_cast<uint32_t>(ip.ids.size());
+        const std::vector<uint32_t> rest = deps_.tok.encode_pieces(tail, /*reuse=*/false);
+        ip.ids.insert(ip.ids.end(), rest.begin(), rest.end());
+      } else {
+        ip.ids = deps_.tok.encode_pieces(pieces, /*reuse=*/true);
+      }
+    } else {
+      ip.ids = deps_.tok.encode_prompt(prompt);
+      if (parts.empty() && prefix_char_end > 0 && prefix_char_end < prompt.size()) {
+        const std::vector<uint32_t> pfx = deps_.tok.encode(std::string_view(prompt).substr(0, prefix_char_end));
+        if (!pfx.empty() && pfx.size() < ip.ids.size() && std::equal(pfx.begin(), pfx.end(), ip.ids.begin()))
+          prefix_hint = static_cast<uint32_t>(pfx.size());
+      }
+    }
   }
   outcome.prompt_ids = std::move(ip.ids);
   outcome.t_encoded = steady_seconds();
@@ -913,7 +940,8 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   // as one cancelled in decode does.
   try {
     outcome.prefix = session.begin(outcome.prompt_ids, r.chat && opts_.prefix_split_last, /*defer_prompt_end=*/true,
-                                   gone, ip.media ? &ip.keys : nullptr, opts_.reuse_prompt_kv, max_tokens);
+                                   gone, ip.media ? &ip.keys : nullptr, opts_.reuse_prompt_kv, max_tokens,
+                                   ip.media ? 0u : prefix_hint);
   } catch (const PrefixSession::Cancelled& c) {
     outcome.cancelled = true;
     outcome.finish_reason = "length";
