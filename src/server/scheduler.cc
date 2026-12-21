@@ -1129,7 +1129,7 @@ void Scheduler::peek_pending(const std::shared_ptr<Job>& j, bool first) {
   try {
     if (j->req.masked) engine_.redraw_banned(static_cast<uint32_t>(j->slot), *j->req.masked);
     const auto pending = engine_.pending_id(static_cast<uint32_t>(j->slot), j->req.sampling);
-    if (first) j->first = pending;
+    j->first = pending;
     if (!pending) return;
     const uint32_t id = *pending;
     std::optional<Finish::Reason> end;
@@ -1142,8 +1142,13 @@ void Scheduler::peek_pending(const std::shared_ptr<Job>& j, bool first) {
       if (j->req.on_token && !j->req.on_token(id)) end = Finish::Stop;
       else if (j->steps + 1 >= j->max_tokens) end = Finish::Length;
     }
-    if (opts_.reuse_prompt_kv && end) finish(j, *end);
-    else j->first_ends = end;
+    if (opts_.reuse_prompt_kv && end) {
+      j->first.reset();
+      j->first_ends.reset();
+      finish(j, *end);
+    } else {
+      j->first_ends = end;
+    }
   } catch (const std::exception& error) {
     finish(j, Finish::Error, error.what());
   }
@@ -1393,10 +1398,13 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
         if (j->req.on_fed) j->req.on_fed(id);
         ++j->steps;
         if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
-          if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
-          if (j->first_ends) {
+          const uint32_t expected = *j->first;
+          j->first.reset();
+          const auto ends = std::exchange(j->first_ends, std::nullopt);
+          if (id != expected) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
+          if (ends) {
             ended = true;
-            reason = *j->first_ends;
+            reason = *ends;
             break;
           }
         } else {
@@ -1520,7 +1528,7 @@ bool Scheduler::decode_round() {
     if (!j || j->state != Job::State::Decoding || j->cancelled_ || j->pending_force ||
         busy[impl_->slot_card[static_cast<uint32_t>(j->slot)]]) continue;
     const uint32_t slot = static_cast<uint32_t>(j->slot);
-    if (opts_.reuse_prompt_kv && j->steps != 0 && j->steps + 1 == j->max_tokens) {
+    if (opts_.reuse_prompt_kv && !j->first && j->steps != 0 && j->steps + 1 == j->max_tokens) {
       peek_pending(j, /*first=*/false);
       if (j->finished_) {
         finished = true;
@@ -1528,7 +1536,7 @@ bool Scheduler::decode_round() {
       }
     }
     if (pooled(slot) && !grow(j, engine_.pos(slot) + 1)) continue;   // the page the step writes
-    if (j->req.masked) engine_.redraw_banned(slot, *j->req.masked);
+    if (j->req.masked && !j->first) engine_.redraw_banned(slot, *j->req.masked);
     jobs.push_back(j);
     rows.push_back({slot, &j->req.sampling, &j->rng});
   }
@@ -1572,10 +1580,27 @@ bool Scheduler::decode_round() {
       if (cache_) cache_->fed(rows[i].slot, id);
       if (j->req.on_fed) j->req.on_fed(id);
       ++j->steps;
-      if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
-        if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
-        if (j->first_ends) finish(j, *j->first_ends);
-        else if (j->req.force_due && j->req.force_due()) { if (impl_->in_prefill_yield) j->pending_force = true; else forces.push_back(j); }
+      const auto can_peek_next = [&] {
+        const uint32_t slot = rows[i].slot;
+        const uint32_t next_pos = engine_.pos(slot) + 1;
+        return j->steps < j->max_tokens && next_pos <= impl_->slot_len[slot] &&
+               (!pooled(slot) || next_pos <= engine_.pages_held(slot) * engine_.block());
+      };
+      if (j->first) {   // peeked - its rules have run; stream the next pending id immediately
+        const uint32_t expected = *j->first;
+        j->first.reset();
+        const auto ends = std::exchange(j->first_ends, std::nullopt);
+        if (id != expected) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
+        if (ends) {
+          finish(j, *ends);
+        } else if (j->req.force_due && j->req.force_due()) {
+          if (impl_->in_prefill_yield) j->pending_force = true;
+          else forces.push_back(j);
+        } else if (j->steps >= j->max_tokens) {
+          finish(j, Finish::Length);
+        } else if (can_peek_next()) {
+          peek_pending(j, /*first=*/false);
+        }
         continue;
       }
       const bool is_eos = impl_->eos.contains(id);
@@ -1990,6 +2015,7 @@ bool Scheduler::pause(uint32_t slot) {
   newest->state = Job::State::Waiting;
   newest->slot = -1;
   newest->prefilled = 0;
+  if (newest->first && newest->steps < newest->fin.completion_tokens) ++newest->steps;
   newest->first.reset();
   newest->first_ends.reset();
   newest->resumed = true;
