@@ -1375,12 +1375,44 @@ PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& 
   const model::Qwen4ExpDesc c = tp ? model::q4_tp_card(d, 0) : d;
   const std::vector<uint32_t> none;
   const std::vector<uint32_t>& prof = counts ? *counts : none;
-  // decode's residents: the budget's cache plus what the tier borrows between prefills (fill_tier's rank either way)
+  // Project decode time from the actual permanent tier plus the scratch slots lent between prefills.
+  // Permanent experts get full credit; volatile lent scratch experts get discounted credit so a wider
+  // chunk cannot hide permanent-tier loss behind scratch capacity that prompts reclaim and refill.
+  constexpr double kLendCredit = 0.85;
   const auto decode_ms = [&](const ExpertBudget& b) {
-    ExpertBudget dec = b;
-    for (uint32_t i = 0; i < b.devices; ++i)
-      if (b.cache[i] > 0) dec.cache[i] += pf_lend_bytes(c, b.max_len, b.pf_rows, tp ? &d : nullptr, b.ring[i]);
-    return tier_decode_ms(dec, tp ? tp_fill_tier(d, dec, 0, counts) : fill_tier(d, dec, counts), prof, cpu && !tp);
+    const ExpertTier t = tp ? tp_fill_tier(d, b, 0, counts) : fill_tier(d, b, counts);
+    size_t ring_bytes = 0;
+    if (b.prefill && d.experts > 0) {
+      uint32_t lo = d.experts;
+      for (uint32_t l = b.first[0]; l < b.end[0]; ++l) lo = std::min(lo, t.n_vram(l));
+      ring_bytes = pf_ring_buffer(c, lo);
+    }
+    const size_t n_layers = b.end[0] - b.first[0];
+    std::vector<uint8_t> lent(size_t(t.layers) * t.experts, 0);
+    if (b.cache[0] > 0 && b.expert_bytes > 0 && !t.rank.empty() && !c.forms.any_int3()) {
+      const size_t lend_slots =
+          pf_lend_bytes(c, b.max_len, b.pf_rows, tp ? &d : nullptr, ring_bytes) / b.expert_bytes;
+      const std::vector<uint8_t> none_placed(n_layers * t.experts, 0);
+      const std::vector<uint32_t> order = t.lend_order(b.first[0], uint32_t(n_layers), none_placed);
+      const size_t take = std::min(lend_slots, order.size());
+      for (size_t k = 0; k < take; ++k) {
+        const uint32_t j = order[k];
+        const uint32_t l = b.first[0] + j / t.experts, e = j % t.experts;
+        lent[size_t(l) * t.experts + e] = 1;
+      }
+    }
+    double hit = 0.0, all = 0.0;
+    for (uint32_t l = 0; l < t.layers; ++l)
+      for (uint32_t e = 0; e < t.experts; ++e) {
+        const size_t idx = size_t(l) * t.experts + e;
+        const double w = prof.empty() ? 1.0 : double(prof[idx]);
+        all += w;
+        if (t.resident(l, e)) hit += w;
+        else if (lent[idx]) hit += w * kLendCredit;
+      }
+    const double h = all > 0.0 ? hit / all : 1.0, R = double(b.read_routed);
+    const double host = kTierHostGbps + ((cpu && !tp) ? kTierCpuGbps : 0.0);
+    return ((double(b.read_non_routed) + h * R) / kTierVramGbps + (1.0 - h) * R / host) / 1e6;
   };
   PfChunkChoice ch;
   ch.wide = wide.pf_rows;
