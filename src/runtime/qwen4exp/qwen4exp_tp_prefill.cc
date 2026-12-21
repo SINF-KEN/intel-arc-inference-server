@@ -414,7 +414,7 @@ void Qwen4ExpTpEngine::prepare_prefill() {
         }
       }
   };
-  if (ps->dev[0]->lend && ps->dev[0]->lend->dynamic_on()) {
+  if (ps->dev[0]->lend && (ps->dev[0]->lend->dynamic_on() || ps->dev[0]->lend->decode_promote_on())) {
     pf_decode_route_ = [this, ps](uint32_t r, l0::CmdList& imm, const Qwen4ExpBuffers& bufs, uint32_t rows,
                                   uint32_t cut_rows) {
       Q4LendState* const L = ps->dev[r]->lend.get();

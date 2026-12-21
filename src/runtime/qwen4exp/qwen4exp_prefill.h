@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -331,6 +332,8 @@ struct Q4LendState {
   // same-layer host experts in-place (bounded by max_swaps), and retarget reclaimed scratch slots globally
   // when B70_Q4_DYNAMIC_LEND=1. Returns true if level_ or table rows changed.
   bool dynamic_on() const { return dynamic_; }
+  bool decode_promote_on() const { return promo_stride_ > 0; }
+  bool stats_on() const { return stats_enabled_; }
   bool sample_decode_step(uint32_t rows);
   void observe_decode(std::span<const uint32_t> counts, uint32_t rows);
   bool retarget_routes(const Qwen4ExpPrefillScratch& s, const model::Qwen4ExpDesc& d,
@@ -422,9 +425,39 @@ struct Q4LendState {
     float gain;
     uint32_t vc, hh;
   };
+  struct PromoSlot {
+    size_t k;         // even index into copies (k = gate_up, k + 1 = down)
+    uint32_t new_j;   // expert (layer * E_ + expert) copying into copies[k..k+1]
+  };
   bool shared_mirror(uint32_t layer) const;
   void execute_swaps(const std::vector<SwapPair>& swaps, size_t nswap);
+  bool publish_promotions(bool write);
+  bool finish_promotions(bool write);
+  bool launch_decode_promotions();
   std::array<std::unique_ptr<l0::Mem>, 2> swap_stage_;   // double-buffered lazy pinned host staging for BCS swaps
+  std::unique_ptr<l0::SyncEventPool> promo_ev_;          // [0]: async decode-promotion BCS batch landed
+  std::vector<PromoSlot> promo_inflight_;                // victims detached, hot experts copying on BCS
+  std::atomic<bool> promo_pending_{false};               // decode miss window ready for between-step check
+  uint32_t promo_stride_ = 0;                            // decode rows per promotion window (0: off)
+  uint32_t promo_step_ = 1;                              // monotonic promotion-window counter (0: never hit)
+  uint32_t promo_rows_ = 0;                              // decode rows accumulated since last promotion check
+  float promo_churn_ = 0.0f;                             // EMA [0..1] of prompt domain-shift churn
+  std::vector<uint32_t> promo_miss_;                     // [layer][expert]: host misses in current window
+  std::vector<float> promo_req_miss_;                    // [layer][expert]: decayed decode miss heat
+  std::vector<int32_t> slot_of_expert_;                  // [layer][expert]: L1 scratch slot index, or -1
+  std::vector<uint32_t> slot_last_hit_;                  // [slot]: last promo_step_ this L1 slot was routed
+  std::vector<float> slot_heat_;                         // [slot]: decayed decode hit heat of this L1 slot
+  bool stats_enabled_ = false;
+  uint64_t stat_promo_batches_ = 0;
+  uint64_t stat_promo_experts_ = 0;
+  uint64_t stat_promo_bytes_ = 0;
+  uint64_t stat_promo_skipped_churn_ = 0;
+  uint64_t stat_l2_swaps_ = 0;
+  uint64_t stat_l2_bytes_ = 0;
+  uint64_t stat_retarget_calls_ = 0;
+  uint64_t stat_decode_obs_rows_ = 0;
+  uint64_t stat_decode_obs_hits_ = 0;
+  uint64_t stat_decode_obs_misses_ = 0;
   const loader::Q4DevicePart* part_ = nullptr;
   std::vector<uint8_t> orig_perm_;
   std::vector<uint32_t> slot_;   // load-time owner of each expert's current physical slot
