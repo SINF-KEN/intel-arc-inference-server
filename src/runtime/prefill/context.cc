@@ -9,7 +9,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "common/copy_chunks.h"
@@ -124,8 +123,6 @@ struct Context::Impl {
   // timestamp()'s clock, read on first use (0 = not yet).
   mutable double ts_hz = 0;
   mutable uint64_t ts_mask = 0;
-  // Kernels whose reqd_work_group_size has already been validated and applied via zeKernelSetGroupSize.
-  std::unordered_set<ze_kernel_handle_t> group_set = {};
 };
 
 Context::Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev) {
@@ -164,6 +161,16 @@ void Context::wait() {
 
 void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
                      l0::Event* signal) {
+  launch_impl(k, gx, gy, gz, args, signal, nullptr);
+}
+
+void Context::launch(l0::Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
+                     l0::Event* signal) {
+  launch_impl(k.handle(), gx, gy, gz, args, signal, &k);
+}
+
+void Context::launch_impl(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
+                          l0::Event* signal, l0::Kernel* owner) {
   using Clock = std::chrono::steady_clock;
   const auto begin = p_->profiler ? Clock::now() : Clock::time_point{};
   if (p_->profiler && signal)
@@ -182,8 +189,9 @@ void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz
   }
   // The group size comes from the kernel's own reqd_work_group_size (every prefill kernel
   // declares one); a kernel without one is rejected by name, never launched at a guess.
-  // Group size is sticky on ze_kernel_handle_t, so validate and set it once per handle.
-  if (!p_->group_set.contains(k)) {
+  // When launched through l0::Kernel, cache the applied state on the kernel object so it
+  // stays bound to that handle's lifetime (raw handles always validate and apply).
+  if (!owner || !owner->reqd_group_set()) {
     ze_kernel_properties_t kp{};
     kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     zc(zeKernelGetProperties(k, &kp), "zeKernelGetProperties");
@@ -192,7 +200,7 @@ void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz
                                " has no reqd_work_group_size");
     zc(zeKernelSetGroupSize(k, kp.requiredGroupSizeX, kp.requiredGroupSizeY, kp.requiredGroupSizeZ),
        "zeKernelSetGroupSize");
-    p_->group_set.insert(k);
+    if (owner) owner->mark_reqd_group_set();
   }
   ze_group_count_t g{gx, gy, gz};
   ze_event_handle_t event = p_->profiler ? p_->profiler->next()
