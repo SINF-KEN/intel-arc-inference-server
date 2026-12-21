@@ -13,6 +13,7 @@
 
 #include "common/copy_chunks.h"
 #include "l0/event.h"
+#include "l0/spin_wait.h"
 
 // The prefill Context: the Level Zero immediate list every prefill launch goes on.
 namespace runtime::prefill {
@@ -156,7 +157,14 @@ Context::~Context() {
 }
 
 void Context::wait() {
-  zc(zeCommandListHostSynchronize(p_->list, UINT64_MAX), "zeCommandListHostSynchronize");
+  const ze_result_t r =
+      l0::spin_sync_enabled()
+          ? l0::spin_then_block(
+                ZE_RESULT_NOT_READY, UINT64_MAX, l0::kSpinSyncPauseNs, l0::kSpinSyncLimitNs,
+                [this] { return zeCommandListHostSynchronize(p_->list, 0); },
+                [this](uint64_t rem) { return zeCommandListHostSynchronize(p_->list, rem); })
+          : zeCommandListHostSynchronize(p_->list, UINT64_MAX);
+  zc(r, "zeCommandListHostSynchronize");
 }
 
 void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz, std::span<const KernelArg> args,
@@ -261,7 +269,13 @@ void Context::timestamp(uint64_t* dst) {
 }
 
 bool Context::wait_for(uint64_t timeout_ns) {
-  const ze_result_t r = zeCommandListHostSynchronize(p_->list, timeout_ns);
+  const ze_result_t r =
+      l0::spin_sync_enabled() && timeout_ns > 0
+          ? l0::spin_then_block(
+                ZE_RESULT_NOT_READY, timeout_ns, l0::kSpinSyncPauseNs, l0::kSpinSyncLimitNs,
+                [this] { return zeCommandListHostSynchronize(p_->list, 0); },
+                [this](uint64_t rem) { return zeCommandListHostSynchronize(p_->list, rem); })
+          : zeCommandListHostSynchronize(p_->list, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   zc(r, "zeCommandListHostSynchronize (bounded)");
   return true;
