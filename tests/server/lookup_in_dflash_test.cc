@@ -464,6 +464,58 @@ void in_window_suffix_cascade() {
   std::printf("in-window suffix cascade: >= 8 match with >= 4 drafts bypasses drafter, backs off on low acceptance\n");
 }
 
+void confidence_and_jacobi_carry() {
+  // Ambiguous in-window match (8 branches -> p = 0.125) is pruned instead of bypassing the drafter.
+  {
+    LookupInDFlashOptions o = opts(2048, 7);
+    o.in_window_cascade = true;
+    o.cascade_min_draft = 4;
+    o.confidence_scoring = true;
+    PromptLookup m;
+    for (uint32_t b = 0; b < 8; ++b) {
+      for (uint32_t i = 0; i < 8; ++i) m.append(500 + i);
+      for (uint32_t j = 0; j < 6; ++j) m.append(2000 + b * 100 + j);
+    }
+    for (uint32_t i = 0; i < 8; ++i) m.append(500 + i);
+    LookupInDFlash p(o);
+    CHECK(p.propose(m).empty());
+    CHECK_EQ(p.cascade_hits, uint64_t(0));
+    CHECK_EQ(p.confidence_pruned, uint64_t(1));
+  }
+  // Jacobi carry caches unaccepted verified target tails and proposes them when suffix lookup misses.
+  {
+    LookupInDFlashOptions o = opts(2048, 7);
+    o.jacobi_carry = true;
+    LookupInDFlash p(o);
+    const std::vector<uint32_t> drafts = {10, 20, 30, 40};
+    // Suppose draft[0]=10 matched, draft[1]=20 was rejected (verified[1]=99), and verified[2..4] = {201, 202, 203}.
+    const std::vector<uint32_t> verified = {10, 99, 201, 202, 203};
+    p.observe_verify_tail(drafts, verified, /*kept=*/1);
+
+    PromptLookup m;
+    m.append(std::vector<uint32_t>{1, 2, 3, 20});  // pending == 20 (the rejected draft trigger), no suffix match
+    const std::vector<uint32_t> carried = p.propose(m);
+    CHECK(carried == (std::vector<uint32_t>{201, 202, 203}));
+    CHECK_EQ(p.jacobi_hits, uint64_t(1));
+
+    // Update in place for the same trigger overwrites with the newest verified continuation.
+    const std::vector<uint32_t> verified2 = {10, 88, 301, 302, 303};
+    p.observe_verify_tail(drafts, verified2, /*kept=*/1);
+    CHECK(p.propose_jacobi(20, 7) == (std::vector<uint32_t>{301, 302, 303}));
+    CHECK(p.propose_jacobi(20, 2) == (std::vector<uint32_t>{301, 302}));
+
+    // Fill 16 distinct triggers to exercise ring eviction of trigger 20.
+    for (uint32_t t = 500; t < 516; ++t) {
+      const std::vector<uint32_t> dr = {t, t + 1};
+      const std::vector<uint32_t> vr = {999, 800 + t, 900 + t};
+      p.observe_verify_tail(dr, vr, /*kept=*/0);
+    }
+    CHECK(p.propose_jacobi(20, 7).empty());
+    CHECK(p.propose_jacobi(515, 7) == (std::vector<uint32_t>{800 + 515, 900 + 515}));
+  }
+  std::printf("confidence pruning and Jacobi carry: ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -476,6 +528,7 @@ int main() {
   deep64_runs();
   head_round();
   in_window_suffix_cascade();
+  confidence_and_jacobi_carry();
   std::printf("lookup_in_dflash_test: ok\n");
   return 0;
 }
