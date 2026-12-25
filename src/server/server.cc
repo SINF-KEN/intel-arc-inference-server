@@ -33,6 +33,7 @@
 #include "server/lookup_in_dflash.h"
 #include "server/metrics.h"
 #include "server/prompt_lookup.h"
+#include "server/reasoning_memory.h"
 #include "server/scheduler.h"
 #include "server/sha256.h"
 #include "server/step_k.h"
@@ -271,6 +272,8 @@ struct Server::Impl {
   std::shared_ptr<const grammar::TokenTable> tokens;
   std::map<std::string, std::shared_ptr<const grammar::Grammar>> grammars;
   static constexpr size_t kGrammars = 64;
+  // Multi-turn coding-agent reasoning and raw tool-call JSON memory (thread-safe bounded LRU).
+  ReasoningMemory reasoning_memory;
   // stop() sets it first: every request's cancel signal (beside its own client's hang-up) from then on.
   std::atomic<bool> stopping{false};
   std::unique_ptr<Metrics> metrics;   // --metrics (null: off)
@@ -741,12 +744,27 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
   if (has_images && !opts_.vision)
     throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on)");
   try {
+    nlohmann::ordered_json restored_msgs;
+    std::map<size_t, std::vector<uint32_t>> restored_rids;
+    const nlohmann::ordered_json* msgs_ptr = &r.messages;
+    const std::map<size_t, std::vector<uint32_t>>* rids_ptr = &r.reasoning_ids;
+    if (r.chat && impl_->reasoning_memory.entries() > 0) {
+      restored_msgs = r.messages;
+      restored_rids = r.reasoning_ids;
+      if (impl_->reasoning_memory.restore(restored_msgs, restored_rids) > 0) {
+        msgs_ptr = &restored_msgs;
+        rids_ptr = &restored_rids;
+      }
+    }
+    const nlohmann::ordered_json& msgs = *msgs_ptr;
+    const std::map<size_t, std::vector<uint32_t>>& rids = *rids_ptr;
+
     if (!r.chat) {
       prompt = r.prompt;
     } else if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4) {
       // the release's encoder, in pieces: message data stays plain text (server/chat_qwen4.h)
-      pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images,
-                            &r.reasoning_ids, prefix_piece_end);
+      pieces = qwen4_prompt(msgs, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images, &rids,
+                            prefix_piece_end);
       for (const PromptPiece& p : pieces) prompt += p.text;
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
@@ -758,20 +776,20 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
       const bool thinking = kwargs.is_object() && kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean()
                                 ? kwargs.at("enable_thinking").get<bool>()
                                 : r.enable_thinking;
-      prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
+      prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, msgs), r.tools, thinking, kwargs);
       prompt += inkling_prompt_end(opts_.chat_format, kwargs, thinking);
-      if (prefix_char_end && opts_.chat_format.kind == ChatFormat::Kind::Mistral5 && r.messages.size() >= 2) {
+      if (prefix_char_end && opts_.chat_format.kind == ChatFormat::Kind::Mistral5 && msgs.size() >= 2) {
         nlohmann::ordered_json prefix_msgs = nlohmann::ordered_json::array();
-        for (size_t i = 0; i + 1 < r.messages.size(); ++i) prefix_msgs.push_back(r.messages[i]);
+        for (size_t i = 0; i + 1 < msgs.size(); ++i) prefix_msgs.push_back(msgs[i]);
         const std::string pfx =
             deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, prefix_msgs), r.tools, thinking, kwargs);
         if (!pfx.empty() && pfx.size() < prompt.size() && prompt.starts_with(pfx)) *prefix_char_end = pfx.size();
       }
     } else {
-      prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
+      prompt = deps_.tmpl.render(msgs, r.tools, r.enable_thinking);
     }
-    if (prefix_char_end && *prefix_char_end == 0 && r.chat && pieces.empty() && r.messages.size() >= 2 &&
-        r.messages[0].is_object() && r.messages[0].value("role", std::string()) == "system") {
+    if (prefix_char_end && *prefix_char_end == 0 && r.chat && pieces.empty() && msgs.size() >= 2 &&
+        msgs[0].is_object() && msgs[0].value("role", std::string()) == "system") {
       constexpr std::string_view kImEnd = "<|im_end|>\n";
       const size_t pos = prompt.find(kImEnd);
       if (pos != std::string::npos && pos + kImEnd.size() < prompt.size()) *prefix_char_end = pos + kImEnd.size();
@@ -779,7 +797,7 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
     // Qwen4's encoder returned its own above)
     if (has_images && images.empty())
-      for (const nlohmann::ordered_json& m : r.messages)
+      for (const nlohmann::ordered_json& m : msgs)
         if (const nlohmann::ordered_json& c = m.at("content"); c.is_array())
           for (const nlohmann::ordered_json& p : c)
             if (p.is_object() && p.contains("type") && p.at("type") == "image_url")
@@ -1137,6 +1155,10 @@ struct Server::TextRouter {
     verdict = GuardVerdict{};
     if (!is_eos) {
       const std::string piece = streamer->push(id);
+      if (out.think_close_pos == 0 && piece == "</think>" && !out.out_ids.empty() &&
+          out.raw_text.find("<think>") == std::string::npos) {
+        out.think_close_pos = out.out_ids.size() - 1;
+      }
       add_text(piece);
       if (opener && !forced) opener->push(piece);
       if (guard) {
@@ -1366,6 +1388,11 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         burst_head_indexed = true;
         std::vector<uint32_t> d =
             k > 0 ? matcher.propose(k, opts_.lookup_min_match) : std::vector<uint32_t>{};
+        if (k > 0 && sampling.grammar && !sampling.grammar->off()) {
+          const uint32_t p[1] = {pending};
+          std::vector<uint32_t> fp = sampling.grammar->forced_prefix(p, k);
+          if (fp.size() > d.size()) d = std::move(fp);
+        }
         proposed = static_cast<uint32_t>(d.size());
         return d;
       });
@@ -1403,12 +1430,26 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         head.cost = deps_.engine.round_cost(pos, k);
         head.verify = [&, pos](uint32_t rows) { return deps_.engine.verify_cost(pos, rows); };
       }
+      bool grammar_proposed = false;
       const EngineIface::Proposer propose = [&](uint32_t pending) {
         if (burst_head_indexed) throw std::logic_error(std::string(lookup_call) + ": propose twice");
         matcher.append(pending);
         burst_head_indexed = true;
+        grammar_proposed = false;
         std::vector<uint32_t> d = lid.propose(matcher, 0, mtp_lookup ? &head : nullptr);
-        if (d.size() > deps_.engine.lookup_cap(sampling)) d.resize(deps_.engine.lookup_cap(sampling));
+        const uint32_t lcap = deps_.engine.lookup_cap(sampling);
+        if (d.empty() && sampling.grammar && !sampling.grammar->off()) {
+          const uint32_t gcap = std::min(lcap, lid.options().max_k);
+          if (gcap >= 2) {
+            const uint32_t p[1] = {pending};
+            std::vector<uint32_t> fp = sampling.grammar->forced_prefix(p, gcap);
+            if (fp.size() >= 2) {
+              d = std::move(fp);
+              grammar_proposed = true;
+            }
+          }
+        }
+        if (d.size() > lcap) d.resize(lcap);
         proposed = static_cast<uint32_t>(d.size());
         return d;
       };
@@ -1441,7 +1482,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       const uint32_t kept = static_cast<uint32_t>(burst.size() - 1);
       if (proposed > 0) {
         if (kept > proposed) throw std::runtime_error(std::string(lookup_call) + " returned more ids than drafts + 1");
-        lid.observe(proposed, kept);
+        if (!grammar_proposed) lid.observe(proposed, kept);
         guard_step(proposed, kept);
       } else if (step_k) {
         step_k->observe(kept);
@@ -1669,6 +1710,18 @@ void Server::record_session(const Outcome& outcome) {
       std::fflush(stderr);
     }
   }).detach();
+}
+
+void Server::remember_turn(const Request& r, const Outcome& outcome) {
+  if (!r.chat || outcome.cancelled) return;
+  if (outcome.finish_reason != "stop" && outcome.finish_reason != "tool_calls") return;
+  std::vector<uint32_t> rids;
+  if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4 && outcome.think_close_pos > 0 &&
+      outcome.think_close_pos <= outcome.out_ids.size()) {
+    rids.assign(outcome.out_ids.begin(), outcome.out_ids.begin() + ptrdiff_t(outcome.think_close_pos));
+  }
+  impl_->reasoning_memory.remember(r.messages, outcome.parsed.content, outcome.parsed.tool_calls,
+                                   outcome.parsed.reasoning, rids);
 }
 
 void Server::finish_request() {
@@ -2500,6 +2553,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       if (outcome.cancelled && deadline.passed() && !stopping()) outcome.finish_reason = "timeout";
       meter(parsed, t_start, outcome);
       log_request(parsed, request.body, t_start, outcome);
+      remember_turn(parsed, outcome);
       record_session(outcome);
       const std::unique_ptr<Reply> reply = make_reply(parsed);
       log_guard(reply->id, outcome);
@@ -2570,6 +2624,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
           (void)write(reply->end(outcome, t_start));
           log_guard(reply->id, outcome);
           log_request(parsed, body, t_start, outcome);
+          remember_turn(parsed, outcome);
           record_session(outcome);
           ok = true;
         } catch (const BadRequest& error) {
@@ -2953,6 +3008,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       if (outcome.cancelled && deadline.passed() && !stopping()) outcome.finish_reason = "timeout";
       meter(parsed, t_start, outcome);
       log_request(parsed, request.body, t_start, outcome);
+      remember_turn(parsed, outcome);
       record_session(outcome);
       const std::unique_ptr<Reply> reply = make_reply(parsed);
       log_guard(reply->id, outcome);
@@ -3002,6 +3058,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
             (void)write(reply->end(outcome, t_start));
             log_guard(reply->id, outcome);
             log_request(parsed, body, t_start, outcome);
+            remember_turn(parsed, outcome);
             record_session(outcome);
           } catch (const std::exception& error) {
             meter_failed(parsed, t_start, false, error.what());
