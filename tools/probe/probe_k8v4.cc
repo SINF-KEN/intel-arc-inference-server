@@ -50,7 +50,8 @@ void check_no_spill(l0::Kernel& k, const char* name) {
   }
 }
 
-void seed_bytes(l0::Context& ctx, l0::CmdList& imm, void* dst, size_t bytes, uint32_t salt) {
+void seed_bytes(l0::Context& ctx, l0::CmdList& imm, void* dst, size_t bytes, uint32_t salt,
+                bool finite_bf16 = false) {
   const size_t chunk = std::min<size_t>(bytes, 16ul << 20);
   std::vector<uint32_t> h((chunk + 259) / 4);
   uint32_t s = 0x9E3779B9u ^ salt;
@@ -58,7 +59,7 @@ void seed_bytes(l0::Context& ctx, l0::CmdList& imm, void* dst, size_t bytes, uin
     s ^= s << 13;
     s ^= s >> 17;
     s ^= s << 5;
-    w = s;
+    w = finite_bf16 ? (s & 0xBFFFBFFFu) : s;
   }
   l0::Mem host(ctx, l0::MemKind::Host, h.size() * 4);
   std::memcpy(host.ptr(), h.data(), h.size() * 4);
@@ -337,8 +338,8 @@ int main(int argc, char** argv) {
     v4.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, v4_bytes));
     vs4.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, sc_bytes));
 
-    seed_bytes(ctx, imm, k16.back()->ptr(), k16_bytes, 10 * l + 1);
-    seed_bytes(ctx, imm, v16.back()->ptr(), k16_bytes, 10 * l + 2);
+    seed_bytes(ctx, imm, k16.back()->ptr(), k16_bytes, 10 * l + 1, /*finite_bf16=*/true);
+    seed_bytes(ctx, imm, v16.back()->ptr(), k16_bytes, 10 * l + 2, /*finite_bf16=*/true);
     seed_bytes(ctx, imm, k8.back()->ptr(), k8_bytes, 10 * l + 3);
     seed_bytes(ctx, imm, v8.back()->ptr(), k8_bytes, 10 * l + 4);
     seed_bytes(ctx, imm, v4.back()->ptr(), v4_bytes, 10 * l + 5);
