@@ -56,7 +56,6 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
         empirical_expected = cd.expected_accept;
         d = std::move(cd.ids);
         cascade_active_ = true;
-        ++cascade_hits;
       } else if (cd.match_count > 1) {
         ++confidence_pruned;
       }
@@ -65,7 +64,6 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
       if (cd.size() >= need) {
         d = std::move(cd);
         cascade_active_ = true;
-        ++cascade_hits;
       }
     }
   }
@@ -84,10 +82,7 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
   }
   if (d.empty() && o_.jacobi_carry && k > 0 && m.size() > 0) {
     d = propose_jacobi(m.ids().back(), k);
-    if (!d.empty()) {
-      jacobi_active_ = true;
-      ++jacobi_hits;
-    }
+    if (!d.empty()) jacobi_active_ = true;
   }
   if (!d.empty() && head != nullptr && head->cost > 0) {
     // the narrow verify (up to k drafts) or, past k, the wide one (wide_k + 1 rows whatever the source holds), the
@@ -96,7 +91,7 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
     const double a = look_.alpha();
     const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(d.size()), k);
     double exp_n = expected_ids(a, n);
-    if (empirical_expected >= 0.0 && d.size() == n) exp_n = std::min(exp_n, 1.0 + empirical_expected);
+    if (empirical_expected >= 0.0) exp_n = std::min(exp_n, 1.0 + empirical_expected);
     double best = exp_n / head->verify(n + 1);
     uint32_t take = n;
     if (d.size() > k) {
@@ -120,6 +115,17 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
     lookup_ = false;
     return d;
   }
+  if (jacobi_active_) {
+    ++jacobi_hits;
+    if (lookup_) {
+      ++exits;
+      lookup_ = hot_ = false;
+      streak_ = 0;
+      width_ = o_.wide_k;
+    }
+    return d;
+  }
+  if (cascade_active_) ++cascade_hits;
   if (!lookup_) ++enters;
   if (store_active_ && !(was_store && continued)) ++session_counts.entries;
   lookup_ = true;
@@ -130,6 +136,13 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
   if (proposed == 0 || kept > proposed)
     throw std::invalid_argument("LookupInDFlash::observe: " + std::to_string(kept) + " kept of " +
                                 std::to_string(proposed) + " lookup drafts");
+  if (jacobi_active_) {
+    jacobi_active_ = false;
+    ++iterations;
+    drafted += proposed;
+    accepted += kept;
+    return;
+  }
   if (store_active_) {
     session_counts.drafted += proposed;
     session_counts.accepted += kept;

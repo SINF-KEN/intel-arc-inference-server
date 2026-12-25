@@ -512,6 +512,55 @@ void confidence_and_jacobi_carry() {
     }
     CHECK(p.propose_jacobi(20, 7).empty());
     CHECK(p.propose_jacobi(515, 7) == (std::vector<uint32_t>{800 + 515, 900 + 515}));
+
+    // Jacobi carry does not enter sticky lookup or increment jacobi_hits when HeadRound yields.
+    p.reset();
+    p.observe_verify_tail(drafts, verified, /*kept=*/1);
+    server::HeadRound head;
+    head.k = 3;
+    head.cost = 1.0;
+    head.verify = [](uint32_t) { return 2.0; };
+    for (int i = 0; i < 30; ++i) p.observe_head(3, 3);
+    const uint64_t hits_before = p.jacobi_hits;
+    CHECK(p.propose(m, 0, &head).empty());
+    CHECK_EQ(p.jacobi_hits, hits_before);
+    CHECK(!p.in_lookup());
+
+    // Without HeadRound, taking a Jacobi carry does not enter sticky lookup.
+    CHECK(p.propose(m) == (std::vector<uint32_t>{201, 202, 203}));
+    CHECK_EQ(p.jacobi_hits, hits_before + 1);
+    CHECK(!p.in_lookup());
+    p.observe(3, 1);
+    CHECK(!p.in_lookup());
+  }
+  // Wide proposal (d.size() > k) with low empirical branch confidence must also tighten exp_n against HeadRound.
+  {
+    LookupInDFlashOptions o = opts(0, 3);
+    o.wide_k = 15;
+    o.confidence_scoring = true;
+    LookupInDFlash p(o);
+    // Enter and become hot on an unambiguous far copy first.
+    const PromptLookup clean = context(200, 64, 8);
+    CHECK_EQ(p.propose(clean).size(), size_t(3));
+    p.observe(3, 3);
+
+    // Now build an ambiguous context with 6 equal branches (p = 1/6 >= 0.15) of 9 tokens after an 8-id suffix,
+    // yielding 9 > k drafts with empirical_expected = 9/6 = 1.5 < expected_ids(0.97, 3) - 1.
+    PromptLookup amb;
+    for (uint32_t b = 0; b < 6; ++b) {
+      for (uint32_t i = 0; i < 8; ++i) amb.append(700 + i);
+      for (uint32_t j = 0; j < 9; ++j) amb.append(5000 + b * 100 + j);
+      amb.boundary();
+    }
+    for (uint32_t i = 0; i < 8; ++i) amb.append(700 + i);
+    server::HeadRound head;
+    head.k = 3;
+    head.cost = 1.6;
+    head.verify = [](uint32_t rows) { return rows <= 4 ? 1.2 : 4.2; };
+    for (int i = 0; i < 20; ++i) p.observe_head(3, 3);
+    // Head expects ~4.0 / 1.6 = 2.5 ids/step; ambiguous narrow expects <= (1 + ~1.5)/1.2 = 2.08 -> must yield.
+    CHECK(p.propose(amb, 0, &head).empty());
+    CHECK_EQ(p.yielded, uint64_t(1));
   }
   std::printf("confidence pruning and Jacobi carry: ok\n");
 }
