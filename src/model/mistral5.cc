@@ -163,8 +163,8 @@ Mistral5Plan plan_mistral5(const Mistral5Desc& d, uint32_t max_len, size_t vram_
   if (options.chunk < 1 || options.chunk > 64) throw std::invalid_argument("Mistral 5 needs a chunk of 1..64 rows");
   if (options.int4_head && options.funnel_head)
     throw std::invalid_argument("Mistral 5 cannot combine --m5-int4-head and --m5-funnel-head");
-  if (options.funnel_head && (d.dim % 64 != 0 || d.vocab % 16 != 0))
-    throw std::invalid_argument("Mistral 5 --m5-funnel-head requires dim % 64 == 0 and vocab % 16 == 0");
+  if (options.funnel_head && (d.dim % 256 != 0 || d.vocab % 16 != 0))
+    throw std::invalid_argument("Mistral 5 --m5-funnel-head requires dim % 256 == 0 and vocab % 16 == 0");
   if (options.drafts && (d.mtp_layers != 1 || !d.mtp_is_moe || !d.mtp_shortcut_moe ||
                          options.drafts > std::min(3u, d.mtp_depth)))
     throw std::invalid_argument("Mistral 5 needs a shortcut MoE prediction head and 1..3 drafts");

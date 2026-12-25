@@ -341,7 +341,7 @@ __kernel void m5_funnel_topk(__global const float* restrict logits,
     const uint win = win_id_sm;
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
-      if (ri[s] == win) rv[s] = -INFINITY;
+      if (ri[s] == win) { rv[s] = -INFINITY; ri[s] = V; }
     }
   }
 }

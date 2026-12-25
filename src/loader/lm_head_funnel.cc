@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -222,8 +223,10 @@ void quantise_funnel_lm_head(const uint16_t* w_bf16, uint32_t K, uint32_t N,
                              int8_t* out_i8, float* out_s8,
                              uint32_t* out_q2_tiled, float* out_s2,
                              bool kmajor, unsigned threads) {
-  if (K == 0 || K % 64 != 0 || N == 0 || N % 16 != 0)
-    throw std::invalid_argument("quantise_funnel_lm_head: K % 64 == 0 and N % 16 == 0 required");
+  const uint32_t k_align = kmajor ? 64u * kFunnelQ2KBlock : 64u;
+  if (K == 0 || K % k_align != 0 || N == 0 || N % 16 != 0)
+    throw std::invalid_argument("quantise_funnel_lm_head: K % " + std::to_string(k_align) +
+                                " == 0 and N % 16 == 0 required");
   run_threads(N, threads, [&](uint32_t n0, uint32_t n1) {
     for (uint32_t n = n0; n < n1; ++n) {
       int8_t* qr = out_i8 + size_t(n) * K;
@@ -237,8 +240,10 @@ void quantise_funnel_lm_head(const uint16_t* w_bf16, uint32_t K, uint32_t N,
 void quantise_funnel_q2_from_int8(const int8_t* w_i8, const float* s8, uint32_t K, uint32_t N,
                                   uint32_t* out_q2_tiled, float* out_s2,
                                   bool kmajor, unsigned threads) {
-  if (K == 0 || K % 64 != 0 || N == 0 || N % 16 != 0)
-    throw std::invalid_argument("quantise_funnel_q2_from_int8: K % 64 == 0 and N % 16 == 0 required");
+  const uint32_t k_align = kmajor ? 64u * kFunnelQ2KBlock : 64u;
+  if (K == 0 || K % k_align != 0 || N == 0 || N % 16 != 0)
+    throw std::invalid_argument("quantise_funnel_q2_from_int8: K % " + std::to_string(k_align) +
+                                " == 0 and N % 16 == 0 required");
   run_threads(N, threads, [&](uint32_t n0, uint32_t n1) {
     for (uint32_t n = n0; n < n1; ++n)
       quantise_row_q2(w_i8 + size_t(n) * K, s8[n], K, n, N, out_q2_tiled, out_s2, kmajor);

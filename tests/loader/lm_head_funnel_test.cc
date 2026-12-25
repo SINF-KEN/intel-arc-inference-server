@@ -97,6 +97,25 @@ int main() {
       return 1;
     }
   }
+  // Verify kmajor rejects K % 256 != 0 (while non-kmajor accepts K % 64 == 0).
+  {
+    bool threw = false;
+    std::vector<int8_t> small_i8(size_t(16) * 128, 1);
+    std::vector<float> small_s(16, 1.0f), small_s2(16);
+    std::vector<uint32_t> small_q2(loader::funnel_q2_weight_u32(128, 16));
+    try {
+      loader::quantise_funnel_q2_from_int8(small_i8.data(), small_s.data(), 128, 16, small_q2.data(), small_s2.data(),
+                                           /*kmajor=*/true, 1);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    if (!threw) {
+      std::fprintf(stderr, "FAIL: kmajor=true should reject K=128 (not multiple of 256)\n");
+      return 1;
+    }
+    loader::quantise_funnel_q2_from_int8(small_i8.data(), small_s.data(), 128, 16, small_q2.data(), small_s2.data(),
+                                         /*kmajor=*/false, 1);
+  }
   std::printf("PASS\n");
   return 0;
 }

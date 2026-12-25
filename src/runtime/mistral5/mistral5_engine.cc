@@ -217,6 +217,7 @@ void Mistral5Engine::reset() {
   imm_.host_synchronize();
   pos_ = 0;
   pending_ = 0;
+  funnel_scores_valid_ = false;
 }
 
 void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split) {
@@ -632,7 +633,7 @@ void Mistral5Engine::logits(const void* hidden, uint32_t rows) {
           bi = id;
         }
       }
-      next_ids[r] = bi;
+      next_ids[r] = bi < vocab() ? bi : 0u;
     }
     funnel_scores_valid_ = true;
     acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

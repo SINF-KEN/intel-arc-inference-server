@@ -30,7 +30,7 @@ inline size_t funnel_q2_tile_index(uint32_t K, uint32_t N, uint32_t k64, uint32_
 
 // Quantise row-major bf16 [N][K] into exact row-major int8 [N][K] + fp32 scales [N],
 // plus 2-step Lloyd-Max 2-bit tiled weights [N * K / 16] u32 + fp32 scales [N] for Stage 1.
-// K must be a multiple of 64, N a multiple of 16.
+// K must be a multiple of 64 (or 256 when kmajor is true), N a multiple of 16.
 void quantise_funnel_lm_head(const uint16_t* w_bf16, uint32_t K, uint32_t N,
                              int8_t* out_i8, float* out_s8,
                              uint32_t* out_q2_tiled, float* out_s2,
