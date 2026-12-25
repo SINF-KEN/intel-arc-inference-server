@@ -636,11 +636,11 @@ CapturedStep& Qwen4ExpEngine::active() const { return injected_ ? *st().inj_step
 
 void Qwen4ExpEngine::step_once() {
   const bool cpu = q().cpu && !injected_;
-  if (cpu) q().cpu->before_step(1);
-  submit(cpu && q().cpu->on(1) ? *st().step_cpu : active());
+  submit(active(), false, cpu ? q().cpu.get() : nullptr, 1,
+         cpu && st().step_cpu ? &*st().step_cpu : nullptr);
 }
 
-void Qwen4ExpEngine::submit(CapturedStep& list, bool wide) {
+void Qwen4ExpEngine::submit(CapturedStep& list, bool wide, CpuExperts* cpu, uint32_t cpu_m, CapturedStep* cpu_list) {
   if (q().lent) throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine: a step of a request whose buffers are lent");
   q().rows_at = kNoRows;   // its logits are its own buffers' again
   if (q().broken) throw std::runtime_error("prefill: a chunk failed earlier in this session; reset() first");
@@ -686,10 +686,12 @@ void Qwen4ExpEngine::submit(CapturedStep& list, bool wide) {
     pf_lend_(true, false);
   }
   const std::shared_lock running(run_mu_);
+  if (cpu) cpu->before_step(cpu_m);
+  CapturedStep& run_list = (cpu && cpu_list && cpu->on(cpu_m)) ? *cpu_list : list;
   // the list, after a deferred commit's list in the same submission
   Stage& s = st();
   const bool commit = std::exchange(s.commit_pending, false);
-  ze_command_list_handle_t h[2] = {commit ? s.wide_commit->list.handle() : nullptr, list.list.handle()};
+  ze_command_list_handle_t h[2] = {commit ? s.wide_commit->list.handle() : nullptr, run_list.list.handle()};
   s.queue.execute(commit ? 2 : 1, commit ? h : h + 1, &s.fence);
   ple_release();
   s.fence.wait();
@@ -1522,12 +1524,13 @@ void Qwen4ExpEngine::verify_wide(uint32_t M, CapturedStep* given) {
   q().verify_k = M - 1;
   q().last_verify_m = M;
   q().rings = true;
-  if (q().cpu && !given) q().cpu->before_step(M);
-  const bool cpu = q().cpu && !given && q().cpu->on(M);
   submit(given    ? *given
-         : sixteen ? (cpu ? *st().wide_cpu : *st().wide)
-                   : (cpu ? st().eight_cpu : st().eight)[M - kVerifyRows - 1],
-         true);
+         : sixteen ? *st().wide
+                   : st().eight[M - kVerifyRows - 1],
+         true, q().cpu.get(), M,
+         given    ? nullptr
+         : sixteen ? (st().wide_cpu ? &*st().wide_cpu : nullptr)
+                   : (q().cpu ? &st().eight_cpu[M - kVerifyRows - 1] : nullptr));
   st().ctl->gdn_pend &= ~0xFFu;   // the list replayed the committed rows
 }
 
@@ -1597,7 +1600,6 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_wide(uint32_
     for (l0::Event& e : prof.events) e.reset();
     if (wf) {
       for (uint32_t i = 0; i + 1 < M; ++i) set_draft_input(i, pending());
-      if (q().cpu) q().cpu->before_step(M);
       const auto t0 = std::chrono::steady_clock::now();
       verify_wide(M, &list);
       wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / replays;
@@ -1653,8 +1655,7 @@ void Qwen4ExpEngine::verify(uint32_t k) {
   q().verify_k = k;
   q().last_verify_m = k + 1;
   q().rings = false;
-  if (q().cpu) q().cpu->before_step(k + 1);
-  submit(q().cpu && q().cpu->on(k + 1) ? st().verify_cpu[k] : st().verify[k]);
+  submit(st().verify[k], false, q().cpu.get(), k + 1, q().cpu ? &st().verify_cpu[k] : nullptr);
   // the lists replayed the committed rows; a second replay must not (gdn_step.cl, DEFERRED)
   st().ctl->gdn_pend &= ~0xFFu;
 }
@@ -1718,17 +1719,31 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
     q().ple_ready->host_reset();
     q().ple->begin(st().ctl->pos, st().ctl->cur_token, st().ctl->n_active);
   }
+  std::unique_lock<std::shared_mutex> alone;
   std::shared_lock<std::shared_mutex> running;
+  struct CpuReset {
+    CpuExperts* cpu;
+    ~CpuReset() {
+      if (cpu) cpu->reset();
+    }
+  } cpu_guard{nullptr};
   try {
     if (pf_lend_ && pf_lend_(false, false)) {
-      const std::unique_lock alone(run_mu_);
+      const std::unique_lock lend_lock(run_mu_);
       pf_lend_(true, false);
     }
-    running = std::shared_lock(run_mu_);
-    if (w.cpu) w.cpu->before_step(w.list_m, G.ctl->cut_rows);
+    if (w.cpu) {
+      alone = std::unique_lock(run_mu_);
+      w.cpu->before_step(w.list_m, G.ctl->cut_rows);
+      cpu_guard.cpu = w.cpu;
+    } else {
+      running = std::shared_lock(run_mu_);
+    }
     G.queue.execute(*w.list, &G.fence);
   } catch (...) {
+    cpu_guard.cpu = nullptr;
     if (w.cpu) w.cpu->reset();
+    alone = {};
     running = {};
     restore();
     throw;
@@ -1745,8 +1760,10 @@ void Qwen4ExpEngine::verify_group(const std::vector<Run>& runs, uint32_t g,
     q().ple_ready->host_signal();
   }
   G.fence.wait();
+  cpu_guard.cpu = nullptr;
   G.trace_routes(model_.parts[0], model_.desc, G.ctl->n_active);
   if (pf_decode_route_) pf_decode_route_(G.imm, G.buffers, G.ctl->n_active, G.ctl->cut_rows);
+  alone = {};
   running = {};
   restore();
   for (size_t i = 0; i < runs.size(); ++i) {
@@ -1931,6 +1948,10 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
     throw std::invalid_argument("profile_rows: the runs of one group");
   if (g == kAllRows && eight) throw std::invalid_argument("profile_rows: the 32-row list's runs take 4 rows");
   RowSet& G = row_set(g);
+  std::vector<uint32_t> ks;
+  for (const Run& r : runs) ks.push_back(r.k);
+  const bool two4 = g != kAllRows && !eight && two_short(ks, g);
+  const uint32_t list_m = g == kAllRows ? kTpRows : two4 ? kDfRows : kWideRows;
   const std::vector<uint32_t> key = g == kAllRows ? every_slot() : order;
   std::vector<RowRun> rr;
   for (uint32_t sq : key)
@@ -1938,17 +1959,21 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
   ProfileEvents prof(G.st->ctx);
   ListSpec ls;
   ls.kind = ListKind::Verify;
-  ls.M = g == kAllRows ? kTpRows : kWideRows;
+  ls.M = list_m;
   ls.opt = cap_;
   ls.runs = rr;
   ls.prof = &prof;
+  CpuExperts* const cpu = seqs_[0]->cpu.get();
+  auto& cpu_lists = eight ? G.cpu_lists8 : two4 ? G.cpu_lists2 : G.cpu_lists;
+  const bool use_cpu = cpu && cpu->on(list_m) && !cpu_lists.empty();
+  if (use_cpu) ls.cpu = cpu;
   if (df) {   // the taps as build_rows' lists write them (a group's from row kWideRows g)
     const size_t tap_row = drafter_->tap_layers().size() * size_t(model_.desc.hidden) * 2;
     ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + (g == kAllRows ? 0 : g * kWideRows) * tap_row;
     ls.df_layers = &drafter_->tap_layers();
   }
   CapturedStep profiled = build(G.st->ctx, model_, model_.parts[0], G.st->buffers, nullptr, nullptr, ls);
-  auto& lists = eight ? G.lists8 : G.lists;
+  auto& lists = use_cpu ? cpu_lists : (eight ? G.lists8 : two4 ? G.lists2 : G.lists);
   auto kept = lists.extract(key);   // verify_rows replays the profiled list, the captured one back after
   lists.emplace(key, std::move(profiled));
   order = key;   // the profiled list's key below

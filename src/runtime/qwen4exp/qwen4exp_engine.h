@@ -575,7 +575,8 @@ class Qwen4ExpEngine {
   CapturedStep& active() const;
   // One step of `list` (the bounds, the PLE reads) - step_once's body; the plain step, the verify lists.
   // `wide`: a wide-form list (its rows' ids in Control::wide_cur; --n-gram-location ssd stages them from there).
-  void submit(CapturedStep& list, bool wide = false);
+  void submit(CapturedStep& list, bool wide = false, CpuExperts* cpu = nullptr, uint32_t cpu_m = 0,
+              CapturedStep* cpu_list = nullptr);
   // a snapshot run's device bytes (the GDN state's live slot with the MTP head).
   uint8_t* snap_ptr(const SnapRun& r) const;
   void settle_all(const char* what);

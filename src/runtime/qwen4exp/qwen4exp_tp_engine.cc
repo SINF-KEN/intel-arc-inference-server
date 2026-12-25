@@ -1701,21 +1701,29 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
     if (per[i] == kDfRows && runs.size() > 2) wide = runs[i].slot;
   if (wide != ~0u) throw std::invalid_argument("profile_rows: a set with one request at 8 rows is not profiled");
   const bool two8 = g != kAllRows && runs.size() == 2 && per[0] == kDfRows, two4 = g != kAllRows && two_short(ks);
+  const uint32_t list_m = two4 ? kDfRows : g == kAllRows ? kTpRows : kWideRows;
+  CpuExperts* const cpu = seqs_[0]->cpu.get();
+  const bool use_cpu = cpu && cpu->on(list_m) &&
+                       !(two8 ? gr.cpu_lists8 : two4 ? gr.cpu_lists2 : gr.cpu_lists)[0].empty();
+  const auto& list_set = [&](uint32_t r) -> auto& {
+    return (use_cpu ? (two8 ? gr.cpu_lists8 : two4 ? gr.cpu_lists2 : gr.cpu_lists)
+                    : (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists))[r];
+  };
   const std::vector<uint32_t> key = g == kAllRows ? every_slot() : order;
   std::array<std::unique_ptr<ProfileEvents>, 2> prof;
   std::array<std::optional<CapturedStep>, 2> kept;
   for (uint32_t r = 0; r < 2; ++r) {
-    auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
+    auto& lists = list_set(r);
     prof[r] = std::make_unique<ProfileEvents>(gr.cards[r]->ctx);
-    CapturedStep p = group_list(g, r, key, two8 ? kDfRows : kVerifyRows, ~0u,
-                                two4 ? kDfRows : g == kAllRows ? kTpRows : kWideRows, prof[r].get());
+    CapturedStep p =
+        group_list(g, r, key, two8 ? kDfRows : kVerifyRows, ~0u, list_m, prof[r].get(), use_cpu ? cpu : nullptr);
     kept[r].emplace(std::move(lists.at(key)));
     lists.erase(key);
     lists.emplace(key, std::move(p));
   }
   std::vector<std::pair<std::string, double>> out;
   for (uint32_t r = 0; r < 2; ++r) {
-    const CapturedStep& l = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key);
+    const CapturedStep& l = list_set(r).at(key);
     for (size_t k = 0; k < l.kernel_count; ++k) out.emplace_back("d" + std::to_string(r) + " " + l.labels[k], 0.0);
   }
   double wall = 0, span[2] = {};   // span: a card's first launch's start to its last one's end
@@ -1736,7 +1744,7 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
     }
     size_t at = 0;
     for (uint32_t r = 0; r < 2; ++r) {
-      const size_t n = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r].at(key).kernel_count;
+      const size_t n = list_set(r).at(key).kernel_count;
       for (size_t k = 0; k < n; ++k, ++at) out[at].second += prof[r]->events[k].duration_us() / replays;
       span[r] += prof[r]->events[n - 1].elapsed_us(prof[r]->events[0]) / replays;
     }
@@ -1745,7 +1753,7 @@ std::vector<std::pair<std::string, double>> Qwen4ExpTpEngine::profile_rows(const
   out.emplace_back("host wall ms", wall * 1000);
   for (uint32_t r = 0; r < 2; ++r) out.emplace_back("d" + std::to_string(r) + " span", span[r]);
   for (uint32_t r = 0; r < 2; ++r) {
-    auto& lists = (two8 ? gr.lists8 : two4 ? gr.lists2 : gr.lists)[r];
+    auto& lists = list_set(r);
     lists.erase(key);
     lists.emplace(key, std::move(*kept[r]));
   }
