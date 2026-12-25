@@ -57,6 +57,7 @@ class NvmeUringReader {
   }
   bool fixed_buffers_active() const { return fixed_bufs_; }
   uint32_t queue_capacity() const { return sq_entries_; }
+  uint32_t inflight() const { return inflight_; }
   uint64_t total_reads() const { return total_reads_; }
   uint64_t total_bytes() const { return total_bytes_; }
 
@@ -80,6 +81,7 @@ class NvmeUringReader {
   void* sqes_ = nullptr;
   size_t sqes_sz_ = 0;
 
+  uint32_t* sq_head_ = nullptr;
   uint32_t* sq_tail_ = nullptr;
   uint32_t* sq_mask_ = nullptr;
   uint32_t* sq_array_ = nullptr;

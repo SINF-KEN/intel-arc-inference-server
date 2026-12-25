@@ -526,11 +526,6 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
     for (uint32_t j = 0; j < row.count; ++j) row.index[j] = uint32_t(eval_index_[row.index[j]]);
 
   bool submitted = false;
-  if (!eval_reqs_.empty()) {
-    uring_->submit_async(eval_reqs_.data(), eval_reqs_.size());
-    submitted = true;
-  }
-
   auto wait_io = [&]() {
     if (submitted) {
       submitted = false;
@@ -544,11 +539,16 @@ double M5HostExpertStore::evaluate(uint32_t layer, std::span<cpu::Mxfp4Row> rows
 
   double ms = 0.0;
   try {
+    if (!eval_reqs_.empty()) {
+      uring_->submit_async(eval_reqs_.data(), eval_reqs_.size());
+      submitted = true;
+    }
     ms = cpu::mxfp4_rows_async(rows, eval_views_, ready, wait_io, latent_, inter_, clamp, scratch, pool, isa);
   } catch (...) {
-    if (submitted) {
+    const uint32_t inflight = uring_ ? uring_->inflight() : 0u;
+    if (inflight > 0) {
       try {
-        uring_->wait_async(eval_reqs_.data(), eval_reqs_.size());
+        uring_->wait_async(eval_reqs_.data(), inflight);
       } catch (...) {
       }
     }

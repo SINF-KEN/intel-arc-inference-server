@@ -142,6 +142,7 @@ void NvmeUringReader::init_files(const std::vector<std::string>& paths, uint32_t
 
   uint8_t* sb = static_cast<uint8_t*>(sq_ptr);
   uint8_t* cb = static_cast<uint8_t*>(cq_ptr);
+  sq_head_ = reinterpret_cast<uint32_t*>(sb + p.sq_off.head);
   sq_tail_ = reinterpret_cast<uint32_t*>(sb + p.sq_off.tail);
   sq_mask_ = reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_mask);
   sq_array_ = reinterpret_cast<uint32_t*>(sb + p.sq_off.array);
@@ -152,6 +153,7 @@ void NvmeUringReader::init_files(const std::vector<std::string>& paths, uint32_t
   uring_active_ = true;
 #else
   (void)queue_depth;
+  (void)try_o_direct;
 #endif
 }
 
@@ -225,16 +227,19 @@ void NvmeUringReader::submit_async(const NvmeReadReq* reqs, size_t count) {
     sqe.user_data = uint64_t(i);
     sq_array_[idx] = idx;
   }
-  std::atomic_ref<uint32_t>(*sq_tail_).store(tail + wave, std::memory_order_release);
+  const uint32_t target_head = tail + wave;
+  std::atomic_ref<uint32_t>(*sq_tail_).store(target_head, std::memory_order_release);
 
   uint32_t left = wave;
   while (left > 0) {
     const int rc = sys_io_uring_enter(ring_fd_, left, 0, 0);
+    const uint32_t cur_head = std::atomic_ref<uint32_t>(*sq_head_).load(std::memory_order_acquire);
+    left = target_head - cur_head;
     if (rc < 0) {
       if (errno == EINTR) continue;
+      inflight_ = wave - left;
       throw std::runtime_error(std::string("NvmeUringReader: async io_uring_enter failed: ") + std::strerror(errno));
     }
-    left -= uint32_t(rc);
   }
   inflight_ = wave;
 #endif
@@ -256,6 +261,7 @@ void NvmeUringReader::wait_async(const NvmeReadReq* reqs, size_t count) {
   uint32_t remaining = inflight_;
   const uint32_t done_first = inflight_;
   inflight_ = 0;
+  std::exception_ptr first_err;
 
   while (remaining > 0) {
     uint32_t head = std::atomic_ref<uint32_t>(*cq_head_).load(std::memory_order_relaxed);
@@ -271,13 +277,18 @@ void NvmeUringReader::wait_async(const NvmeReadReq* reqs, size_t count) {
     uint32_t reaped = 0;
     while (head != ctail) {
       const struct io_uring_cqe& cqe = cqe_arr[head & cmask];
-      finish_cqe(reqs[size_t(cqe.user_data)], cqe.res);
+      try {
+        finish_cqe(reqs[size_t(cqe.user_data)], cqe.res);
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
       ++head;
       ++reaped;
     }
     std::atomic_ref<uint32_t>(*cq_head_).store(head, std::memory_order_release);
     remaining -= reaped;
   }
+  if (first_err) std::rethrow_exception(first_err);
   if (done_first < count) read_batch(reqs + done_first, count - done_first);
 #endif
 }
@@ -316,32 +327,37 @@ void NvmeUringReader::read_batch(const NvmeReadReq* reqs, size_t count) {
       sqe.user_data = uint64_t(pos + i);
       sq_array_[idx] = idx;
     }
-    std::atomic_ref<uint32_t>(*sq_tail_).store(tail + wave, std::memory_order_release);
+    const uint32_t target_head = tail + wave;
+    std::atomic_ref<uint32_t>(*sq_tail_).store(target_head, std::memory_order_release);
 
     uint32_t remaining = wave;
     uint32_t to_submit = wave;
+    std::exception_ptr first_err;
     while (remaining > 0) {
       const int rc = sys_io_uring_enter(ring_fd_, to_submit, remaining, IORING_ENTER_GETEVENTS);
+      const uint32_t cur_head = std::atomic_ref<uint32_t>(*sq_head_).load(std::memory_order_acquire);
+      to_submit = target_head - cur_head;
       if (rc < 0) {
-        if (errno == EINTR) {
-          to_submit = 0;
-          continue;
-        }
+        if (errno == EINTR) continue;
         throw std::runtime_error(std::string("NvmeUringReader: io_uring_enter failed: ") + std::strerror(errno));
       }
-      to_submit = 0;
       uint32_t head = std::atomic_ref<uint32_t>(*cq_head_).load(std::memory_order_relaxed);
       const uint32_t ctail = std::atomic_ref<uint32_t>(*cq_tail_).load(std::memory_order_acquire);
       uint32_t reaped = 0;
       while (head != ctail) {
         const struct io_uring_cqe& cqe = cqe_arr[head & cmask];
-        finish_cqe(reqs[size_t(cqe.user_data)], cqe.res);
+        try {
+          finish_cqe(reqs[size_t(cqe.user_data)], cqe.res);
+        } catch (...) {
+          if (!first_err) first_err = std::current_exception();
+        }
         ++head;
         ++reaped;
       }
       std::atomic_ref<uint32_t>(*cq_head_).store(head, std::memory_order_release);
       remaining -= reaped;
     }
+    if (first_err) std::rethrow_exception(first_err);
     pos += wave;
   }
 #endif
