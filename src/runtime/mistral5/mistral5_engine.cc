@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -13,6 +14,7 @@
 #include "common/bf16.h"
 #include "cpu/cpu_pick.h"
 #include "kernels/kernels.h"
+#include "loader/lm_head_funnel.h"
 
 namespace runtime::mistral5 {
 namespace {
@@ -102,6 +104,15 @@ void Mistral5Engine::load_kernels() {
   k_argmax_s1_->group_size(256);
   k_argmax_s2_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_argmax_s2"));
   k_argmax_s2_->group_size(256);
+  if (model_.plan.options.funnel_head) {
+    k_funnel_topk_ = std::make_unique<l0::Kernel>(mod_lin_->kernel("m5_funnel_topk"));
+    k_funnel_topk_->group_size(256);
+    for (uint32_t m = 0; m < 4; ++m) {
+      mod_funnel_q2_[m] = std::make_unique<l0::Module>(ctx_, kernels::path("m5_funnel_q2_M" + std::to_string(m + 1)));
+      k_funnel_q2_[m] = std::make_unique<l0::Kernel>(mod_funnel_q2_[m]->kernel("gemv_q2_funnel"));
+      k_funnel_q2_[m]->group_size(64);
+    }
+  }
 }
 
 void Mistral5Engine::alloc_state() {
@@ -138,7 +149,8 @@ void Mistral5Engine::alloc_state() {
   mk(d_idx_q_f32_, size_t(d.idx_heads) * d.idx_dim * sizeof(float));
   mk(d_idx_k_f32_, size_t(d.idx_dim) * sizeof(float));
   mk(d_idx_w_f32_, size_t(d.idx_heads) * sizeof(float));
-  l0::Mem scores = dev_alloc(ctx_, size_t(max_len_) * sizeof(float));
+  idx_batch_cap_ = std::max(1u, std::min(capacity_, uint32_t((16ULL << 20) / (size_t(max_len_) * sizeof(float)))));
+  l0::Mem scores = dev_alloc(ctx_, size_t(idx_batch_cap_) * max_len_ * sizeof(float));
   scores.swap(d_idx_scores_f32_);
   mk(d_topk_idx_, size_t(d.idx_topk) * sizeof(int32_t));
   mk(d_ffn_h_f32_, size_t(d.hidden_dim) * sizeof(float));
@@ -166,6 +178,18 @@ void Mistral5Engine::alloc_state() {
   mk(d_arg_ids_, 256 * sizeof(uint32_t));
   mk(d_arg_vals_, 256 * sizeof(float));
   mk(d_arg_out_, sizeof(uint32_t));
+  if (model_.plan.options.funnel_head) {
+    l0::Mem fi = dev_alloc(ctx_, size_t(verify) * 1024 * sizeof(uint32_t));
+    fi.swap(d_funnel_ids_);
+    l0::Mem fv = dev_alloc(ctx_, size_t(verify) * 1024 * sizeof(float));
+    fv.swap(d_funnel_vals_);
+    l0::Mem hfx(ctx_, l0::MemKind::Host, size_t(verify) * d.dim * sizeof(uint16_t), 64);
+    h_funnel_x_usm_.swap(hfx);
+    l0::Mem hfi(ctx_, l0::MemKind::Host, size_t(verify) * 1024 * sizeof(uint32_t), 64);
+    h_funnel_ids_usm_.swap(hfi);
+    l0::Mem hfv(ctx_, l0::MemKind::Host, size_t(verify) * 1024 * sizeof(float), 64);
+    h_funnel_vals_usm_.swap(hfv);
+  }
 
   cpu_rows_.resize(capacity_);
   {
@@ -179,8 +203,8 @@ void Mistral5Engine::alloc_state() {
     l0::Mem hn(ctx_, l0::MemKind::Host, 64, 64);
     h_next_id_usm_.swap(hn);
   }
-  h_idx_scores_.resize(max_len_);
-  h_topk_idx_.resize(d.idx_topk);
+  h_idx_scores_.resize(size_t(idx_batch_cap_) * max_len_);
+  h_topk_idx_.resize(size_t(idx_batch_cap_) * d.idx_topk);
   route_counts_.assign(d.total_routed_experts(), 0);
 }
 
@@ -194,6 +218,7 @@ void Mistral5Engine::reset() {
   imm_.host_synchronize();
   pos_ = 0;
   pending_ = 0;
+  funnel_scores_valid_ = false;
 }
 
 void Mistral5Engine::linear(const loader::M5Linear& lin, const void* x, void* out, uint32_t rows, bool split) {
@@ -318,40 +343,58 @@ void Mistral5Engine::run_mixer(const loader::M5BlockWeights& bw, uint32_t pos, u
       cl.launch(*k_dsa_attn_, d.dsa_q_heads, n);
     };
     if (dense) attention(0, dense, false);
-    for (uint32_t row = dense; row < rows; ++row) {
-      const uint32_t seq_len = first + row;
-      // q_input_norm -> wq_b, weights_proj -> scores -> top-2048
-      k_dsa_ln_->arg_ptr(0, d_h_attn_.as<uint16_t>() + row * d.dim);
+    for (uint32_t row0 = dense; row0 < rows; row0 += idx_batch_cap_) {
+      const uint32_t nb = std::min(idx_batch_cap_, rows - row0);
+      const uint32_t seq0 = first + row0;
+      const uint32_t stride = seq0 + nb - 1;
+      // Batch q_input_norm -> wq_b, weights_proj -> scores across all `nb` sparse rows (1 GPU sync instead of nb).
+      k_dsa_ln_->arg_ptr(0, d_h_attn_.as<uint16_t>() + size_t(row0) * d.dim);
       k_dsa_ln_->arg_ptr(1, bw.dsa.idx_q_norm_w.ptr());
       k_dsa_ln_->arg_ptr(2, bw.dsa.idx_q_norm_b.ptr());
       k_dsa_ln_->arg_ptr(3, d_idx_q_in_.ptr());
       k_dsa_ln_->arg(4, d.dim);
       k_dsa_ln_->arg(5, d.idx_norm_eps);
-      cl.launch(*k_dsa_ln_, 1);
+      cl.launch(*k_dsa_ln_, 1, nb);
 
-      bf16_linear(bw.dsa.idx_wq_b, d_idx_q_in_.ptr(), d_idx_q_f32_.ptr(), 1);
-      bf16_linear(bw.dsa.idx_wproj, d_h_attn_.as<uint16_t>() + row * d.dim, d_idx_w_f32_.ptr(), 1);
+      bf16_linear(bw.dsa.idx_wq_b, d_idx_q_in_.ptr(), d_idx_q_f32_.ptr(), nb);
+      bf16_linear(bw.dsa.idx_wproj, d_h_attn_.as<uint16_t>() + size_t(row0) * d.dim, d_idx_w_f32_.ptr(), nb);
 
       k_dsa_idx_score_->arg_ptr(0, d_idx_q_f32_.ptr());
       k_dsa_idx_score_->arg_ptr(1, d_idx_w_f32_.ptr());
       k_dsa_idx_score_->arg_ptr(2, keys);
       k_dsa_idx_score_->arg_ptr(3, d_idx_scores_f32_.ptr());
-      k_dsa_idx_score_->arg(4, seq_len);
-      cl.launch(*k_dsa_idx_score_, cdiv(seq_len, 16));
+      k_dsa_idx_score_->arg(4, seq0);
+      k_dsa_idx_score_->arg(5, stride);
+      cl.launch(*k_dsa_idx_score_, cdiv(stride, 16), nb);
 
-      cl.copy(h_idx_scores_.data(), d_idx_scores_f32_.ptr(), size_t(seq_len) * sizeof(float));
+      cl.copy(h_idx_scores_.data(), d_idx_scores_f32_.ptr(), size_t(nb) * stride * sizeof(float));
       cl.host_synchronize();
 
-      // Exact top-2048 positions by score on host
-      std::vector<int32_t> idx(seq_len);
-      std::iota(idx.begin(), idx.end(), 0);
-      std::nth_element(idx.begin(), idx.begin() + d.idx_topk, idx.end(), [&](int32_t a, int32_t b) {
-        if (h_idx_scores_[a] != h_idx_scores_[b]) return h_idx_scores_[a] > h_idx_scores_[b];
-        return a < b;
-      });
-      std::memcpy(h_topk_idx_.data(), idx.data(), size_t(d.idx_topk) * sizeof(int32_t));
-      cl.copy(d_topk_idx_.ptr(), h_topk_idx_.data(), size_t(d.idx_topk) * sizeof(int32_t));
-      attention(row, 1, true);
+      // Exact top-2048 positions per row (parallelized across CPU pool when nb > 1).
+      auto select_row = [&](uint32_t r) {
+        const uint32_t seq_len = seq0 + r;
+        const float* sc = h_idx_scores_.data() + size_t(r) * stride;
+        thread_local std::vector<int32_t> idx;
+        idx.resize(seq_len);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::nth_element(idx.begin(), idx.begin() + d.idx_topk, idx.end(), [&](int32_t a, int32_t b) {
+          if (sc[a] != sc[b]) return sc[a] > sc[b];
+          return a < b;
+        });
+        std::memcpy(h_topk_idx_.data() + size_t(r) * d.idx_topk, idx.data(), size_t(d.idx_topk) * sizeof(int32_t));
+      };
+      if (nb == 1) {
+        select_row(0);
+      } else {
+        std::atomic<uint32_t> next_r{0};
+        auto job = [&](unsigned) {
+          for (uint32_t r; (r = next_r.fetch_add(1, std::memory_order_relaxed)) < nb;) select_row(r);
+        };
+        const auto wfn = [](void* p, unsigned t, unsigned) { (*static_cast<decltype(job)*>(p))(t); };
+        cpu_pool_->run(wfn, &job);
+      }
+      cl.copy(d_topk_idx_.ptr(), h_topk_idx_.data(), size_t(nb) * d.idx_topk * sizeof(int32_t));
+      attention(row0, nb, true);
     }
 
     // 4) wo [4096 -> 3072]
@@ -549,6 +592,73 @@ void Mistral5Engine::project_draft(const uint16_t* embedding, const uint16_t* hi
 
 void Mistral5Engine::logits(const void* hidden, uint32_t rows) {
   const auto t0 = std::chrono::steady_clock::now();
+  if (model_.plan.options.funnel_head) {
+    constexpr uint32_t kStage1Top = 1024;
+    constexpr uint32_t kRescoreTop = 512;
+    const auto& fh = model_.funnel_head;
+    auto& kq2 = *k_funnel_q2_[rows - 1];
+    kq2.arg_ptr(0, fh.q2_weight.ptr());
+    kq2.arg_ptr(1, fh.q2_scales.ptr());
+    kq2.arg_ptr(2, hidden);
+    kq2.arg_ptr(3, d_logits_f32_.ptr());
+    imm_.launch(kq2, vocab() / 64);
+
+    k_funnel_topk_->arg_ptr(0, d_logits_f32_.ptr());
+    k_funnel_topk_->arg_ptr(1, d_funnel_ids_.ptr());
+    k_funnel_topk_->arg_ptr(2, d_funnel_vals_.ptr());
+    k_funnel_topk_->arg(3, vocab());
+    imm_.launch(*k_funnel_topk_, 256, rows);
+
+    imm_.copy(h_funnel_x_usm_.ptr(), hidden, size_t(rows) * fh.K * sizeof(uint16_t));
+    imm_.copy(h_funnel_ids_usm_.ptr(), d_funnel_ids_.ptr(), size_t(rows) * kStage1Top * sizeof(uint32_t));
+    imm_.copy(h_funnel_vals_usm_.ptr(), d_funnel_vals_.ptr(), size_t(rows) * kStage1Top * sizeof(float));
+    imm_.host_synchronize();
+
+    const uint32_t* raw_ids = h_funnel_ids_usm_.as<uint32_t>();
+    const float* raw_vals = h_funnel_vals_usm_.as<float>();
+    funnel_cand_ids_.clear();
+    funnel_cand_ids_.reserve(size_t(rows) * kRescoreTop);
+    uint32_t ord[kStage1Top];
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t* rids = raw_ids + size_t(r) * kStage1Top;
+      const float* rvals = raw_vals + size_t(r) * kStage1Top;
+      std::iota(ord, ord + kStage1Top, 0u);
+      std::nth_element(ord, ord + kRescoreTop, ord + kStage1Top, [&](uint32_t a, uint32_t b) {
+        if (rvals[a] != rvals[b]) return rvals[a] > rvals[b];
+        return rids[a] < rids[b];
+      });
+      for (uint32_t i = 0; i < kRescoreTop; ++i) {
+        if (rids[ord[i]] < vocab()) funnel_cand_ids_.push_back(rids[ord[i]]);
+      }
+    }
+    std::sort(funnel_cand_ids_.begin(), funnel_cand_ids_.end());
+    funnel_cand_ids_.erase(std::unique(funnel_cand_ids_.begin(), funnel_cand_ids_.end()), funnel_cand_ids_.end());
+
+    const uint32_t n_cand = uint32_t(funnel_cand_ids_.size());
+    funnel_exact_scores_.resize(size_t(rows) * n_cand);
+    loader::rescore_funnel_int8(fh.i8_weight.data(), fh.i8_scales.data(), fh.K,
+                                h_funnel_x_usm_.as<uint16_t>(), rows,
+                                funnel_cand_ids_.data(), n_cand,
+                                funnel_exact_scores_.data(), cpu_pool_.get(), cpu_isa_);
+    uint32_t* next_ids = h_next_id_usm_.as<uint32_t>();
+    for (uint32_t r = 0; r < rows; ++r) {
+      const float* sc = funnel_exact_scores_.data() + size_t(r) * n_cand;
+      float bv = -std::numeric_limits<float>::infinity();
+      uint32_t bi = vocab();
+      for (uint32_t u = 0; u < n_cand; ++u) {
+        const uint32_t id = funnel_cand_ids_[u];
+        if (sc[u] > bv || (sc[u] == bv && id < bi)) {
+          bv = sc[u];
+          bi = id;
+        }
+      }
+      next_ids[r] = bi < vocab() ? bi : 0u;
+    }
+    funnel_scores_valid_ = true;
+    acc_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return;
+  }
+
   linear(model_.lm_head, hidden, d_logits_f32_.ptr(), rows, false);
   k_argmax_s1_->arg_ptr(0, d_logits_f32_.ptr());
   k_argmax_s1_->arg_ptr(1, d_arg_ids_.ptr());
@@ -732,6 +842,7 @@ void Mistral5Engine::load_head(const void* host) {
   imm_.copy(d_logits_f32_.ptr(), host, size_t(vocab()) * sizeof(float));
   imm_.host_synchronize();
   logit_row_ = 0;
+  funnel_scores_valid_ = false;
   std::memcpy(&pending_, static_cast<const float*>(host) + vocab(), sizeof(pending_));
 }
 
@@ -757,6 +868,11 @@ std::vector<uint32_t> Mistral5Engine::generate(uint32_t n, const std::function<v
 void Mistral5Engine::read_logits_into(float* dst) {
   imm_.copy(dst, d_logits_f32_.as<float>() + logit_row_ * vocab(), size_t(vocab()) * sizeof(float));
   imm_.host_synchronize();
+  if (model_.plan.options.funnel_head && funnel_scores_valid_) {
+    const uint32_t n_cand = uint32_t(funnel_cand_ids_.size());
+    const float* sc = funnel_exact_scores_.data() + size_t(logit_row_) * n_cand;
+    for (uint32_t u = 0; u < n_cand; ++u) dst[funnel_cand_ids_[u]] = sc[u];
+  }
 }
 
 M5Stats Mistral5Engine::stats() const {

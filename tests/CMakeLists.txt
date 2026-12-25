@@ -202,6 +202,12 @@ target_include_directories(prompt_lookup_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(prompt_lookup_test PRIVATE b70_server)
 add_test(NAME prompt_lookup_test COMMAND prompt_lookup_test)
 
+# multi-turn coding-agent reasoning and raw tool-call JSON memory, host only.
+add_executable(reasoning_memory_test server/reasoning_memory_test.cc)
+target_include_directories(reasoning_memory_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(reasoning_memory_test PRIVATE b70_server)
+add_test(NAME reasoning_memory_test COMMAND reasoning_memory_test)
+
 # b70-serve's new-version check: the version comparison, host only.
 add_executable(update_check_test server/update_check_test.cc)
 target_include_directories(update_check_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -1080,6 +1086,12 @@ add_executable(lm_head_int8_test loader/lm_head_int8_test.cc)
 target_include_directories(lm_head_int8_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(lm_head_int8_test PRIVATE b70_loader)
 add_test(NAME lm_head_int8_test COMMAND lm_head_int8_test)
+
+# 2-bit Lloyd-Max funnel lm_head quantiser and CPU Stage-2 exact int8 rescorer.
+add_executable(lm_head_funnel_test loader/lm_head_funnel_test.cc)
+target_include_directories(lm_head_funnel_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(lm_head_funnel_test PRIVATE b70_loader b70_cpu)
+add_test(NAME lm_head_funnel_test COMMAND lm_head_funnel_test)
 
 add_executable(quant_test loader/quant_test.cc)
 target_include_directories(quant_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -6338,7 +6350,7 @@ set(B70_HOST_TESTS
   json_test
   kernel_dir_test kolibri1_repack_test kolibri1_rope_test kolibri1_test kolibri_pf_ref_test
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
-  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_elastic_test kv_pool_test lm_head_int8_test
+  kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_elastic_test kv_pool_test lm_head_funnel_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
@@ -6545,6 +6557,13 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
 endif()
 # ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====
 
+add_executable(nvme_uring_test loader/nvme_uring_test.cc)
+target_include_directories(nvme_uring_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(nvme_uring_test PRIVATE b70_loader)
+add_test(NAME nvme_uring_test COMMAND nvme_uring_test)
+set_tests_properties(nvme_uring_test PROPERTIES LABELS "host")
+add_dependencies(host_tests nvme_uring_test)
+
 # ==== Mistral 5 (NemoChonk) host & GPU tests ====
 add_executable(mistral5_test mistral5_test.cc)
 target_include_directories(mistral5_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -6564,7 +6583,8 @@ if(TARGET b70_tokenizer)
   add_executable(mistral5_inference_test mistral5_inference_test.cc)
   target_link_libraries(mistral5_inference_test PRIVATE b70_mistral5_runtime b70_tokenizer)
   b70_target_kernel_dir(mistral5_inference_test)
-  add_dependencies(mistral5_inference_test kernel_m5_wide_res kernel_m5_gdp kernel_m5_dsa kernel_m5_moe kernel_m5_linear)
+  add_dependencies(mistral5_inference_test kernel_m5_wide_res kernel_m5_gdp kernel_m5_dsa kernel_m5_moe kernel_m5_linear
+                   kernel_m5_funnel_q2_M1 kernel_m5_funnel_q2_M2 kernel_m5_funnel_q2_M3 kernel_m5_funnel_q2_M4)
   add_test(NAME mistral5_inference_test COMMAND mistral5_inference_test)
   set_tests_properties(mistral5_inference_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
