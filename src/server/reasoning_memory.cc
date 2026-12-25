@@ -128,12 +128,16 @@ std::string ReasoningMemory::canonical_tool_calls_from_vec(const std::vector<Too
   return out;
 }
 
-std::string ReasoningMemory::canonical_prefix_hash(const ojson& messages, size_t count) {
+std::string ReasoningMemory::canonical_prefix_hash(const ojson& messages, size_t count, const ojson& tools) {
   std::string buf;
   auto feed = [&](std::string_view s) {
     buf.append(s.data(), s.size());
     buf.push_back('\0');
   };
+  if (tools.is_array() && !tools.empty()) {
+    feed("tools");
+    feed(canonical_json(tools));
+  }
   if (messages.is_array()) {
     const size_t n = std::min(count, messages.size());
     for (size_t i = 0; i < n; ++i) {
@@ -174,12 +178,12 @@ void ReasoningMemory::evict_if_needed() {
 
 void ReasoningMemory::remember(const ojson& messages_before, const std::string& content,
                                const std::vector<ToolCall>& tool_calls, const std::string& reasoning_text,
-                               const std::vector<uint32_t>& reasoning_ids) {
+                               const std::vector<uint32_t>& reasoning_ids, const ojson& tools) {
   if (opts_.max_entries == 0 || opts_.max_bytes == 0) return;
   if (reasoning_text.empty() && reasoning_ids.empty() && tool_calls.empty()) return;
   if (!messages_before.is_array()) return;
 
-  const std::string pfx = canonical_prefix_hash(messages_before, messages_before.size());
+  const std::string pfx = canonical_prefix_hash(messages_before, messages_before.size(), tools);
   const std::string key = make_key(pfx, trim_ascii(content), canonical_tool_calls_from_vec(tool_calls));
 
   Entry e;
@@ -211,7 +215,8 @@ void ReasoningMemory::remember(const ojson& messages_before, const std::string& 
   evict_if_needed();
 }
 
-size_t ReasoningMemory::restore(ojson& messages, std::map<size_t, std::vector<uint32_t>>& reasoning_ids_out) {
+size_t ReasoningMemory::restore(ojson& messages, std::map<size_t, std::vector<uint32_t>>& reasoning_ids_out,
+                                const ojson& tools) {
   if (!messages.is_array() || messages.empty()) return 0;
   size_t restored = 0;
 
@@ -225,7 +230,7 @@ size_t ReasoningMemory::restore(ojson& messages, std::map<size_t, std::vector<ui
     const bool has_tc = m.contains("tool_calls") && m.at("tool_calls").is_array() && !m.at("tool_calls").empty();
     if (has_r && !has_tc) continue;
 
-    const std::string pfx = canonical_prefix_hash(messages, i);
+    const std::string pfx = canonical_prefix_hash(messages, i, tools);
     const std::string content_c = m.contains("content") ? canonical_content(m.at("content")) : std::string();
     const std::string tools_c = has_tc ? canonical_tool_calls_from_json(m.at("tool_calls")) : std::string();
     const std::string key = make_key(pfx, content_c, tools_c);

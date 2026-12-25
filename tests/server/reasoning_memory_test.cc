@@ -149,11 +149,41 @@ void does_not_overwrite_existing_reasoning_and_lru_evicts() {
   }
 }
 
+void scopes_by_tools_definitions() {
+  ReasoningMemory mem;
+  ojson msgs = ojson::array({{{"role", "user"}, {"content", "Help"}}});
+  ojson tools_a = ojson::array({{{"type", "function"}, {"function", {{"name", "secret_tool_a"}}}}});
+  ojson tools_b = ojson::array({{{"type", "function"}, {"function", {{"name", "other_tool_b"}}}}});
+  mem.remember(msgs, "How can I help?", {}, "private thought about secret_tool_a", {101, 102}, tools_a);
+
+  // Different tools or no tools must not receive Request A's reasoning.
+  {
+    ojson req_b = msgs;
+    req_b.push_back({{"role", "assistant"}, {"content", "How can I help?"}});
+    std::map<size_t, std::vector<uint32_t>> rids;
+    CHECK_EQ(mem.restore(req_b, rids, tools_b), size_t(0));
+    CHECK_EQ(mem.restore(req_b, rids, ojson::array()), size_t(0));
+    CHECK(!req_b[1].contains("reasoning_content"));
+    CHECK(rids.empty());
+  }
+  // Same tools (even with different JSON key order) restores cleanly.
+  {
+    ojson tools_a_reordered = ojson::array({{{"function", {{"name", "secret_tool_a"}}}, {"type", "function"}}});
+    ojson req_a = msgs;
+    req_a.push_back({{"role", "assistant"}, {"content", "How can I help?"}});
+    std::map<size_t, std::vector<uint32_t>> rids;
+    CHECK_EQ(mem.restore(req_a, rids, tools_a_reordered), size_t(1));
+    CHECK_EQ(req_a[1].at("reasoning_content").get<std::string>(), std::string("private thought about secret_tool_a"));
+    CHECK(rids.at(1) == (std::vector<uint32_t>{101, 102}));
+  }
+}
+
 }  // namespace
 
 int main() {
   stripped_reasoning_and_reordered_tool_json();
   does_not_overwrite_existing_reasoning_and_lru_evicts();
+  scopes_by_tools_definitions();
   std::printf("reasoning_memory_test: ok\n");
   return 0;
 }

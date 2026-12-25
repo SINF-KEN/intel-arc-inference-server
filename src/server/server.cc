@@ -748,10 +748,13 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     std::map<size_t, std::vector<uint32_t>> restored_rids;
     const nlohmann::ordered_json* msgs_ptr = &r.messages;
     const std::map<size_t, std::vector<uint32_t>>* rids_ptr = &r.reasoning_ids;
-    if (r.chat && impl_->reasoning_memory.entries() > 0) {
+    if (r.chat && impl_->reasoning_memory.entries() > 0 && r.messages.is_array() &&
+        std::any_of(r.messages.begin(), r.messages.end(), [](const nlohmann::ordered_json& m) {
+          return m.is_object() && m.value("role", std::string()) == "assistant";
+        })) {
       restored_msgs = r.messages;
       restored_rids = r.reasoning_ids;
-      if (impl_->reasoning_memory.restore(restored_msgs, restored_rids) > 0) {
+      if (impl_->reasoning_memory.restore(restored_msgs, restored_rids, r.tools) > 0) {
         msgs_ptr = &restored_msgs;
         rids_ptr = &restored_rids;
       }
@@ -1119,10 +1122,13 @@ struct Server::TextRouter {
     for (const Delta& d : deltas) {
       if (d.kind == Delta::Reasoning) {
         reasoning_seen = true;
-      } else if (keep_reasoning_ids && reasoning_seen && !reasoning_kept) {
-        reasoning_kept = true;
-        reasoning_ids = out.out_ids;
-        out.reasoning_end = out.out_ids.size();
+      } else {
+        think_closed = true;
+        if (keep_reasoning_ids && reasoning_seen && !reasoning_kept) {
+          reasoning_kept = true;
+          reasoning_ids = out.out_ids;
+          out.reasoning_end = out.out_ids.size();
+        }
       }
       if (d.kind == Delta::Content) {
         pending += d.text;
@@ -1148,6 +1154,7 @@ struct Server::TextRouter {
     if (parser) route(parser->push(text));
     else pending += text;
   }
+  bool think_closed = false;
   // One generated id (already in out.out_ids): its text, then the stop strings. True when one ended the request.
   // `forced`: an id the server wrote (the close of the reasoning, a tool_choice call), which the guard reads for its
   // markers only; the opener was given the text of the server's ids before they were written.
@@ -1155,9 +1162,10 @@ struct Server::TextRouter {
     verdict = GuardVerdict{};
     if (!is_eos) {
       const std::string piece = streamer->push(id);
-      if (out.think_close_pos == 0 && piece == "</think>" && !out.out_ids.empty() &&
+      if (!think_closed && piece == "</think>" && !out.out_ids.empty() && reasoning_seen &&
           out.raw_text.find("<think>") == std::string::npos) {
         out.think_close_pos = out.out_ids.size() - 1;
+        think_closed = true;
       }
       add_text(piece);
       if (opener && !forced) opener->push(piece);
@@ -1716,12 +1724,13 @@ void Server::remember_turn(const Request& r, const Outcome& outcome) {
   if (!r.chat || outcome.cancelled) return;
   if (outcome.finish_reason != "stop" && outcome.finish_reason != "tool_calls") return;
   std::vector<uint32_t> rids;
-  if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4 && outcome.think_close_pos > 0 &&
-      outcome.think_close_pos <= outcome.out_ids.size()) {
-    rids.assign(outcome.out_ids.begin(), outcome.out_ids.begin() + ptrdiff_t(outcome.think_close_pos));
+  if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4 && !outcome.parsed.reasoning.empty() &&
+      outcome.think_close_pos && *outcome.think_close_pos > 0 &&
+      *outcome.think_close_pos <= outcome.out_ids.size()) {
+    rids.assign(outcome.out_ids.begin(), outcome.out_ids.begin() + ptrdiff_t(*outcome.think_close_pos));
   }
   impl_->reasoning_memory.remember(r.messages, outcome.parsed.content, outcome.parsed.tool_calls,
-                                   outcome.parsed.reasoning, rids);
+                                   outcome.parsed.reasoning, rids, r.tools);
 }
 
 void Server::finish_request() {

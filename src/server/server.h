@@ -245,7 +245,7 @@ class Server {
     // A Messages API request: the generated ids when the first output after the reasoning came (0: none came) - its
     // thinking block is signed over them, streamed or not.
     size_t reasoning_end = 0;
-    size_t think_close_pos = 0;   // out_ids index of closing "</think>" token (0: none)
+    std::optional<size_t> think_close_pos;   // out_ids index of closing "</think>" token (nullopt: none)
     double t_first_token = 0;
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
     // The serial path's host stages (steady seconds, 0 on the scheduler path): generate() entered, the template

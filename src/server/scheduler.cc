@@ -1369,6 +1369,7 @@ void Scheduler::spec_rows(std::function_ref<bool(uint32_t card)> take, std::vect
       j->iter_k = row.k;
       j->proposed = 0;
       j->head_indexed = false;
+      j->grammar_proposed = false;
       row.propose = &j->propose;
     }
     if (impl_->mtp_lookup) {   // the iteration is lookup's when the request's policy proposes
