@@ -202,6 +202,12 @@ target_include_directories(prompt_lookup_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(prompt_lookup_test PRIVATE b70_server)
 add_test(NAME prompt_lookup_test COMMAND prompt_lookup_test)
 
+# multi-turn coding-agent reasoning and raw tool-call JSON memory, host only.
+add_executable(reasoning_memory_test server/reasoning_memory_test.cc)
+target_include_directories(reasoning_memory_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(reasoning_memory_test PRIVATE b70_server)
+add_test(NAME reasoning_memory_test COMMAND reasoning_memory_test)
+
 # b70-serve's new-version check: the version comparison, host only.
 add_executable(update_check_test server/update_check_test.cc)
 target_include_directories(update_check_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -6550,6 +6556,13 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
     EXPECT "--limit-mm-per-prompt: \"image\" expects a whole number of images, got -1")
 endif()
 # ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====
+
+add_executable(nvme_uring_test loader/nvme_uring_test.cc)
+target_include_directories(nvme_uring_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(nvme_uring_test PRIVATE b70_loader)
+add_test(NAME nvme_uring_test COMMAND nvme_uring_test)
+set_tests_properties(nvme_uring_test PROPERTIES LABELS "host")
+add_dependencies(host_tests nvme_uring_test)
 
 # ==== Mistral 5 (NemoChonk) host & GPU tests ====
 add_executable(mistral5_test mistral5_test.cc)
