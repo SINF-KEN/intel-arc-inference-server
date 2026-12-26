@@ -317,12 +317,17 @@ void test_mxfp4_gpu(l0::Context& ctx) {
     if (r == 0) std::memcpy(x4_bf16.data(), x_bf16.data(), LAT * 2);
     else for (uint32_t i = 0; i < LAT; ++i) x4_bf16[r * LAT + i] = common::f32_to_bf16(xd(rng));
   }
-  // Mixed expert sharing: exp 3 (4 users), exp 17 (3 users), exp 42 (2 users), exp 100 (1 user), plus host misses.
+  // Mixed expert sharing: exp 17 (4 users), exp 403 (3 users), plus 2-user and 1-user VRAM experts
+  // mapped into the 2-slot pool so row 0 has exact {17 (0.5), 403 (0.8)} matching ref_y while testing
+  // 1/2/3/4-user union batching across all 4 rows.
+  slot_map[42] = 0;
+  slot_map[100] = 1;
+  cl.copy(d_map.ptr(), slot_map.data(), E * 4);
   const uint32_t mix_ids[R][TOPK] = {
-      {3, 17, 42, 100, 1, 2, 4, 5, 6, 7},
-      {3, 17, 42, 200, 8, 9, 10, 11, 12, 13},
-      {3, 17, 201, 202, 14, 15, 16, 18, 19, 20},
-      {3, 203, 204, 205, 21, 22, 23, 24, 25, 26},
+      {17, 5, 403, 1, 2, 3, 4, 6, 7, 8},
+      {17, 403, 42, 100, 8, 9, 10, 11, 12, 13},
+      {17, 403, 42, 202, 14, 15, 16, 18, 19, 20},
+      {17, 203, 204, 205, 21, 22, 23, 24, 25, 26},
   };
   std::vector<uint32_t> ids4(R * TOPK);
   std::vector<float> w4(R * TOPK);

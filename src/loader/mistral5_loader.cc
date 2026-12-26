@@ -1,6 +1,7 @@
 #include "loader/mistral5_loader.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
@@ -216,11 +217,30 @@ void load_wide_conn(l0::Context& ctx, l0::CmdList& cl, const SafetensorsSet& set
 
 size_t detect_safe_host_ram_budget() {
   struct sysinfo si{};
-  if (::sysinfo(&si) != 0) return 16ULL << 30;
-  const size_t total = size_t(si.totalram) * size_t(si.mem_unit);
-  // Leave ~6.5 GiB for OS, Level Zero driver, and headroom beside the O_DIRECT expert slab.
-  const size_t reserve = 6500ULL << 20;
-  return total > reserve ? (total - reserve) : (4ULL << 30);
+  const size_t total = (::sysinfo(&si) == 0) ? (size_t(si.totalram) * size_t(si.mem_unit)) : (24ULL << 30);
+  // Read MemAvailable so the host expert slab stays completely in physical RAM rather than
+  // spilling early layers and the funnel INT8 head into zram/disk swap during inference.
+  size_t avail = 0;
+  if (std::ifstream mi("/proc/meminfo"); mi) {
+    std::string key;
+    size_t kb = 0;
+    std::string unit;
+    while (mi >> key >> kb >> unit) {
+      if (key == "MemAvailable:") {
+        avail = kb << 10;
+        break;
+      }
+    }
+  }
+  // Reserve 5.5 GiB below MemAvailable (for Level Zero GTT/driver buffers, temporary load
+  // buffers, slab alignment, and OS headroom) and at least 6.5 GiB below total RAM.
+  const size_t by_total = total > (6500ULL << 20) ? (total - (6500ULL << 20)) : (4ULL << 30);
+  if (avail > 0) {
+    const size_t reserve = 5632ULL << 20;
+    const size_t by_avail = avail > reserve ? (avail - reserve) : (4ULL << 30);
+    return std::min(by_total, by_avail);
+  }
+  return by_total;
 }
 
 }  // namespace
@@ -1100,6 +1120,18 @@ Mistral5LoadedModel load_mistral5(l0::Context& ctx, const std::string& snapshot_
 
     set.drop_page_cache();
   }
+
+  set.drop_page_cache();
+  // Release temporary staging buffers before warming the funnel head so early host pages
+  // pushed to zram during checkpoint loading are faulted back into RAM once at load time.
+  vram_raw.reset();
+  vram_swiz.clear();
+  vram_swiz.shrink_to_fit();
+#ifdef MADV_POPULATE_READ
+  if (!out.funnel_head.i8_weight.empty()) {
+    ::madvise(out.funnel_head.i8_weight.data(), out.funnel_head.i8_weight.size(), MADV_POPULATE_READ);
+  }
+#endif
 
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::print(stderr, "mistral5: loaded in {:.1f} s\n", load_s);

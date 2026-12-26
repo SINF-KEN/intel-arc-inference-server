@@ -153,6 +153,15 @@ B70_FUNNEL_AVX512 void dot_i8_avx512(const int8_t* w_i8, const float* s8, uint32
                                      const uint32_t* ids, uint32_t u0, uint32_t u1, float* out, uint32_t n_cand) {
   uint32_t u = u0;
   for (; u + 4 <= u1; u += 4) {
+    if (u + 8 <= u1) {
+      for (uint32_t p = 4; p < 8; ++p) {
+        const char* np = reinterpret_cast<const char*>(w_i8 + size_t(ids[u + p]) * K);
+        _mm_prefetch(np + 0, _MM_HINT_T0);
+        _mm_prefetch(np + 64, _MM_HINT_T0);
+        _mm_prefetch(np + 128, _MM_HINT_T0);
+        _mm_prefetch(np + 192, _MM_HINT_T0);
+      }
+    }
     const uint32_t i0 = ids[u + 0], i1 = ids[u + 1], i2 = ids[u + 2], i3 = ids[u + 3];
     const int8_t *w0 = w_i8 + size_t(i0) * K, *w1 = w_i8 + size_t(i1) * K;
     const int8_t *w2 = w_i8 + size_t(i2) * K, *w3 = w_i8 + size_t(i3) * K;
