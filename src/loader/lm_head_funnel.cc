@@ -123,11 +123,11 @@ B70_FUNNEL_AVX512 void dot_i8_4rows_avx512(const int8_t* w0, const int8_t* w1, c
     a3[m] = _mm512_setzero_ps();
   }
   for (uint32_t k = 0; k < K; k += 16) {
-    if (k + 128 < K) {
-      _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 128), _MM_HINT_T0);
-      _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 128), _MM_HINT_T0);
-      _mm_prefetch(reinterpret_cast<const char*>(w2 + k + 128), _MM_HINT_T0);
-      _mm_prefetch(reinterpret_cast<const char*>(w3 + k + 128), _MM_HINT_T0);
+    if (k + 256 < K) {
+      _mm_prefetch(reinterpret_cast<const char*>(w0 + k + 256), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(w1 + k + 256), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(w2 + k + 256), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(w3 + k + 256), _MM_HINT_T0);
     }
     const __m512 f0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + k))));
     const __m512 f1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + k))));

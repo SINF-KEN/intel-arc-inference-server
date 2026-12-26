@@ -195,6 +195,53 @@ void test_mxfp4_cpu_kernel() {
   } else {
     std::print("PASS test_mxfp4_cpu_kernel (AVX2={:.2e}/{:.2e})\n", max_err2, max_err2_t);
   }
+
+  // Production latent=768 (nb == 8 AVX-512 branch), non-BF16 clamp parity, and injected incremental I/O error.
+  {
+    constexpr uint32_t kProdLat = 768;
+    constexpr uint32_t kProdInter = 128;
+    constexpr float kOddClamp = 16.0626f;
+    std::vector<float> px(kProdLat);
+    for (float& v : px) v = common::bf16_to_f32(common::f32_to_bf16(x_dist(rng) * 20.0f));
+    std::vector<uint8_t> pw1q(kProdInter * (kProdLat / 2)), pw1s(kProdInter * (kProdLat / 32));
+    std::vector<uint8_t> pw2q(kProdLat * (kProdInter / 2)), pw2s(kProdLat * (kProdInter / 32));
+    for (auto& b : pw1q) b = uint8_t(byte_dist(rng));
+    for (auto& b : pw1s) b = uint8_t(scale_dist(rng));
+    for (auto& b : pw2q) b = uint8_t(byte_dist(rng));
+    for (auto& b : pw2s) b = uint8_t(scale_dist(rng));
+    std::vector<uint8_t> pw2q_t(pw2q.size()), pw2s_t(pw2s.size());
+    cpu::transpose_w2_mxfp4(pw2q.data(), pw2s.data(), pw2q_t.data(), pw2s_t.data(), kProdLat, kProdInter);
+    cpu::Mxfp4ExpertView pv{pw1q.data(), pw1s.data(), pw2q.data(), pw2s.data(), 0.75f, false};
+    cpu::Mxfp4ExpertView pvt{pw1q.data(), pw1s.data(), pw2q_t.data(), pw2s_t.data(), 0.75f, true};
+    std::vector<float> pref(kProdLat, 0.0f), pgot(kProdLat, 0.0f), pgott(kProdLat, 0.0f);
+    cpu::mxfp4_latent_expert_ref(pv, px.data(), kProdLat, kProdInter, kOddClamp, pref.data());
+    const cpu::Isa best = cpu::best_isa();
+    cpu::mxfp4_latent_experts_add(&pv, 1, px.data(), kProdLat, kProdInter, kOddClamp, pgot.data(), scratch, &pool, best);
+    cpu::mxfp4_latent_experts_add(&pvt, 1, px.data(), kProdLat, kProdInter, kOddClamp, pgott.data(), scratch, &pool, best);
+    float max_p = 0.0f, max_pt = 0.0f;
+    for (uint32_t i = 0; i < kProdLat; ++i) {
+      max_p = std::max(max_p, std::fabs(pgot[i] - pref[i]) / std::max(1.0f, std::fabs(pref[i])));
+      max_pt = std::max(max_pt, std::fabs(pgott[i] - pref[i]) / std::max(1.0f, std::fabs(pref[i])));
+    }
+    check(max_p < 1e-4f && max_pt < 1e-4f, "latent=768 / non-BF16 clamp MXFP4 mismatch vs scalar ref");
+
+    // Injected incremental I/O failure must propagate cleanly without deadlocking workers or touching null buffers.
+    std::vector<cpu::Mxfp4ExpertView> bad_views = {pvt, {}, {}};
+    std::vector<float> out_err(kProdLat, 0.0f);
+    cpu::Mxfp4Row erow{px.data(), out_err.data(), 3, {0, 1, 2}, {0.5f, 0.25f, 0.25f}};
+    bool caught = false;
+    try {
+      auto nop_promote = [](unsigned, unsigned) {};
+      auto fail_some = [](uint32_t*, uint32_t) -> uint32_t { throw std::runtime_error("injected nvme error"); };
+      auto fail_wait = []() {};
+      cpu::mxfp4_rows_async_pipelined(std::span<const cpu::Mxfp4Row>(&erow, 1), bad_views, 1, false, nop_promote, true,
+                                      fail_some, fail_wait, kProdLat, kProdInter, kClamp, scratch, pool, best);
+    } catch (const std::runtime_error& e) {
+      caught = std::string(e.what()).find("injected nvme error") != std::string::npos;
+    }
+    check(caught, "injected incremental I/O failure must propagate cleanly");
+    std::print("PASS test_mxfp4_prod768_and_error (raw={:.2e}, trans={:.2e})\n", max_p, max_pt);
+  }
 }
 
 }  // namespace
