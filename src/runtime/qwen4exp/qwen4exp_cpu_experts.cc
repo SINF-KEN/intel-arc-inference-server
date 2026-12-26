@@ -403,16 +403,38 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
   float* y = c.y->as<float>();
   const uint64_t* row = c.rows.data() + size_t(li) * 2 * e_;
   const uint32_t skip = cut_rows_.load(std::memory_order_acquire) & (M < 32 ? (1u << M) - 1u : ~0u);
+  int16_t e2d[512];
+  std::fill_n(e2d, e_, int16_t(-1));
   uint32_t ids[kMaxN], nd = 0, n = 0;
   bool host[kMaxN];
+  int16_t head[kMaxN], tail[kMaxN], next_p[kMaxN];
+  uint16_t pair_r[kMaxN], pair_k[kMaxN];
+  uint32_t np = 0;
   for (uint32_t r = 0; r < M; ++r) {
     if ((skip >> r) & 1u) continue;
+    const uint32_t* rr = rt + r * kRw;
     for (uint32_t k = 0; k < top_k_; ++k) {
-      const uint32_t e = std::min(rt[r * kRw + k], e_ - 1);
-      if (std::find(ids, ids + nd, e) != ids + nd) continue;
-      host[nd] = row[e] - c.mlo[li] < c.msz[li];
-      n += host[nd];
-      ids[nd++] = e;
+      const uint32_t e = std::min(rr[k], e_ - 1);
+      int16_t d = e2d[e];
+      if (d < 0) {
+        d = int16_t(nd);
+        e2d[e] = d;
+        ids[nd] = e;
+        const bool is_h = row[e] - c.mlo[li] < c.msz[li];
+        host[nd] = is_h;
+        head[nd] = tail[nd] = -1;
+        n += is_h;
+        ++nd;
+      }
+      if (host[d]) {
+        const int16_t p = int16_t(np++);
+        pair_r[p] = uint16_t(r);
+        pair_k[p] = uint16_t(k);
+        next_p[p] = -1;
+        if (tail[d] >= 0) next_p[tail[d]] = p;
+        else head[d] = p;
+        tail[d] = p;
+      }
     }
   }
   const uint32_t lim = dec_->as<uint32_t>()[size_t(M) * (max_n_ + 1) + n];
@@ -420,21 +442,16 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
   for (uint32_t d = 0; d < nd && taken < lim; ++d) {
     if (!host[d]) continue;
     ++taken;
-    // an expert's rows, cpu::kMaxRows a job (each row's sums do not depend on the job's other rows)
     cpu::Q4Job j;
     j.gu = reinterpret_cast<const uint32_t*>(row[ids[d]]);
     j.dn = reinterpret_cast<const uint32_t*>(row[e_ + ids[d]]);
-    for (uint32_t r = 0; r < M; ++r) {
-      if ((skip >> r) & 1u) continue;
-      for (uint32_t k = 0; k < top_k_; ++k)
-        if (std::min(rt[r * kRw + k], e_ - 1) == ids[d]) {
-          if (j.n == cpu::kMaxRows) {
-            jobs.push_back(j);
-            j.n = 0;
-          }
-          j.x[j.n] = x + size_t(r) * hidden_;
-          j.out[j.n++] = y + (size_t(r) * slots_ + k) * hidden_;
-        }
+    for (int16_t p = head[d]; p >= 0; p = next_p[p]) {
+      if (j.n == cpu::kMaxRows) {
+        jobs.push_back(j);
+        j.n = 0;
+      }
+      j.x[j.n] = x + size_t(pair_r[p]) * hidden_;
+      j.out[j.n++] = y + (size_t(pair_r[p]) * slots_ + pair_k[p]) * hidden_;
     }
     jobs.push_back(j);
   }
@@ -485,11 +502,11 @@ void CpuExperts::loop() {
       }
       std::atomic_thread_fence(std::memory_order_acquire);
       for (uint32_t i : batch) collect(cards_[i], M, cards_[i].host_layers[cards_[i].cursor[M]], jobs);
-      std::unique_lock one(*pool_mu_);
-      const auto t0 = Clock::now();
-      cpu::q4_experts(jobs.data(), uint32_t(jobs.size()), pool_.get(), isa_, shape_);
-      one.unlock();
       if (!jobs.empty()) {
+        std::unique_lock one(*pool_mu_);
+        const auto t0 = Clock::now();
+        cpu::q4_experts(jobs.data(), uint32_t(jobs.size()), pool_.get(), isa_, shape_);
+        one.unlock();
         const double us = us_since(t0) / double(jobs.size());
         obs_cpu_[M] = obs_cpu_[M] > 0.0 ? 0.9 * obs_cpu_[M] + 0.1 * us : us;
       }

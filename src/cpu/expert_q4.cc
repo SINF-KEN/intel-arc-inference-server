@@ -327,10 +327,10 @@ B70_AVX512 void down_unit_avx512(const uint32_t* dn, uint32_t nt, const float* h
 }
 
 // Both phases run inside one Pool::run call with an atomic barrier between gate||up and down, cutting thread-pool
-// dispatches in half per layer. Units go out from shared counters (the box's cores are shared: no static split), over
-// every expert of the batch (expert-major). Each thread caches its own fp32 copy of the active rows (comparing row
-// pointers in phase 1 so experts sharing the layer's activation rows convert each row once per thread).
-constexpr uint32_t kChunk = 4;   // down n-tiles a unit
+// dispatches in half per layer. Chunking gate||up by kGuChunk = 2 halves atomic counter contention across cores
+// while preserving fine dynamic load balance.
+constexpr uint32_t kGuChunk = 2;   // gate||up n-tiles a unit
+constexpr uint32_t kChunk = 4;     // down n-tiles a unit
 struct Batch {
   const Q4Job* jobs;
   uint32_t count = 0;
@@ -343,8 +343,12 @@ struct Batch {
 
 template <bool W, int R>
 void gu_unit(const Batch& b, const Q4Job& j, uint16_t* h, uint32_t u, const float* mine) {
-  if constexpr (W) gate_up_unit_avx512<R>(j.gu, u, mine, h, b.sh);
-  else gate_up_unit_avx2<R>(j.gu, u, mine, h, b.sh);
+  const uint32_t gu_tiles = b.sh.inter / 16;
+  const uint32_t end = std::min(u * kGuChunk + kGuChunk, gu_tiles);
+  for (uint32_t t = u * kGuChunk; t < end; ++t) {
+    if constexpr (W) gate_up_unit_avx512<R>(j.gu, t, mine, h, b.sh);
+    else gate_up_unit_avx2<R>(j.gu, t, mine, h, b.sh);
+  }
 }
 template <bool W, int R>
 void dn_unit(const Batch& b, const Q4Job& j, uint32_t u, const float* mine) {
@@ -361,7 +365,8 @@ void run_both(void* p, unsigned tid, unsigned nt) {
   Batch& b = *static_cast<Batch*>(p);
   const uint32_t wtid = common::chrome_trace::kTidWorkerBase + tid;
   thread_local std::vector<float> mine;
-  const uint32_t per_gu = b.sh.inter / 16;
+  const uint32_t gu_tiles = b.sh.inter / 16;
+  const uint32_t per_gu = (gu_tiles + kGuChunk - 1) / kGuChunk;
   const uint32_t total_gu = b.count * per_gu;
   const uint16_t* have_x[kMaxRows]{};
   uint32_t have_n = 0;
